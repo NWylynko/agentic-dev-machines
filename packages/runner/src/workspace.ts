@@ -72,6 +72,7 @@ import { BotProfileDocument, botExtension } from "./bot.ts";
 import type { BotAgentManagement } from "./bot-management.ts";
 import { WorkspaceBrowser } from "./browser.ts";
 import { ignoredFilesExtension } from "./ignored-files.ts";
+import { workspaceStorageExtension } from "./workspace-storage.ts";
 import { managerMessageExtension } from "./manager-messages.ts";
 import { ClaudeCodeSession } from "./claude-agent.ts";
 import { WorkspaceConnectors, type ConnectorLifecycle } from "./connectors.ts";
@@ -470,6 +471,7 @@ export class Workspace {
           assertActive,
         );
         browser.open();
+        registry.install(workspaceStorageExtension);
         if (config.repositories) registry.install(ignoredFilesExtension);
       }
       if (config.role === "coding" && config.manager && !passive) {

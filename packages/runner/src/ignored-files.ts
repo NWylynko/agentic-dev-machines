@@ -6,7 +6,7 @@
 import { defineExtension } from "@earendil-works/pi-durable";
 
 export const IGNORED_FILES_NOTE =
-  "Files git ignores inside /repos checkouts (node_modules, build output, .env, local databases) are kept on this machine's local disk, not with the workspace: they are deleted whenever this workspace's Pod is replaced (updates, moves to another node). When they are missing, reinstall dependencies and recreate ignored files such as .env. Put anything that must survive in a file git does not ignore.";
+  "Files git ignores inside /repos checkouts (node_modules, build output, .env, local databases) are kept on this machine's local disk, not with the workspace: they are deleted whenever this workspace's Pod is replaced (updates, moves to another node). When they are missing, reinstall dependencies and recreate ignored files such as .env. Put anything that must survive in a file git does not ignore. /repos only holds checkouts of registered repositories: folders cannot be created beside them, so put other work under ~.";
 
 export const ignoredFilesExtension = defineExtension({
   name: "ignored-files",

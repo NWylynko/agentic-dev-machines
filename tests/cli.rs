@@ -4367,6 +4367,72 @@ fn manifest_exposes_the_workspace_security_profile_and_isolated_storage() {
 }
 
 #[test]
+fn coding_home_directory_lives_on_the_work_volume_seeded_once_from_the_image() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest = assert_ok(adm(
+        root.path(),
+        &[
+            "manifest",
+            "home",
+            "--role",
+            "coding",
+            "--image",
+            "example.com/custom:1",
+        ],
+    ));
+    let items = manifest["items"].as_array().unwrap();
+    let deployment = items
+        .iter()
+        .find(|item| item["kind"] == "Deployment")
+        .unwrap();
+    let pod = &deployment["spec"]["template"]["spec"];
+    let dev = &pod["containers"][0];
+    // ~ is on the volume, so work an agent keeps outside /repos survives a
+    // container restart (an OOM kill wiped ~/clubhouse-promo, 2026-11-29).
+    assert!(
+        dev["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mount| mount["name"] == "work"
+                && mount["mountPath"] == "/home/node"
+                && mount["subPath"] == "home"),
+        "{dev}"
+    );
+    // The first start copies the dev image's own home (dotfiles, the .zshrc
+    // link, whatever a custom image put there) onto the volume, as the
+    // development user, after initialize has chowned /workspace.
+    let init = pod["initContainers"].as_array().unwrap();
+    assert_eq!(init[0]["name"], "initialize");
+    let seed = init
+        .iter()
+        .find(|container| container["name"] == "home")
+        .expect("home seed init container");
+    assert_eq!(seed["image"], "example.com/custom:1");
+    assert_eq!(seed["securityContext"]["runAsUser"], 1000);
+    let script = seed["command"].as_array().unwrap().last().unwrap();
+    assert!(
+        script.as_str().unwrap().contains("/workspace/home"),
+        "{script}"
+    );
+    // Bots keep the image's home: they have no shell to put work in it.
+    let bot = assert_ok(adm(root.path(), &["manifest", "home-bot", "--role", "bot"]));
+    let bot_pod = &bot["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "Deployment")
+        .unwrap()["spec"]["template"]["spec"];
+    assert!(
+        !bot_pod["initContainers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|container| container["name"] == "home")
+    );
+}
+
+#[test]
 fn repository_sidecar_runs_as_the_development_user_and_catalog_is_the_repos_view() {
     let root = tempfile::tempdir().unwrap();
     let manifest = assert_ok(adm(root.path(), &["manifest", "repos"]));
