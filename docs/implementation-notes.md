@@ -233,3 +233,7 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - No Durable replay: `api.taskId` is a fresh UUID per call and `api.memo` returns its value, so a retried createAgent after a lost reply is a new operation.
 - Gap: an agent's `messageManager` report reaches the bot's Pi conversation, not its Claude. A Claude bot sees results by `monitorAgent`.
 - Still to verify live: `adm claude BOT`, then ask it to list and prompt an agent.
+
+## 2026-12-02 — Claude 2.1.334 wraps pasted prompts
+
+- Claude Code 2.1.334 records (and sends the model) a pasted multi-line prompt as `<pasted_content id="N">\n…\n</pasted_content id="N">`; 2.1.316 (the image pin) kept the bare text. `ClaudeCodeSession.input` matched the transcript exactly, so on 2.1.334 every multi-line paste 504'd `CLAUDE_CODE_PROMPT_UNCONFIRMED` although Claude took it. `userText`/queue matching in `claude-agent.ts` now unwrap it (history shows the bare prompt too); `image/claude-tui-fake-api.mjs` unwraps before echoing. Safe to bump the pin past it.

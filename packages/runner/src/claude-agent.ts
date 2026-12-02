@@ -300,7 +300,8 @@ export class ClaudeCodeSession {
           }
           return (entry.type === "queue-operation" &&
             entry.operation === "enqueue" &&
-            entry.content?.trim() === expected) ||
+            withoutPastedContentTags(entry.content ?? "").trim() ===
+              expected) ||
             (entry.type === "user" &&
               !entry.isMeta &&
               userText(entry)?.trim() === expected)
@@ -468,7 +469,25 @@ type TranscriptEntry = {
   };
 };
 
+/**
+ * Claude Code 2.1.334 records a pasted multi-line prompt wrapped as
+ * `<pasted_content id="N">\n...\n</pasted_content id="N">` (2.1.316 kept
+ * the bare text). The prompt is what was typed, without the wrapper.
+ */
+function withoutPastedContentTags(text: string) {
+  const wrapped =
+    /^\s*<pasted_content id="([^"]*)">\n?([\s\S]*?)\n?<\/pasted_content id="\1">\s*$/.exec(
+      text,
+    );
+  return wrapped ? wrapped[2]! : text;
+}
+
 function userText(entry: TranscriptEntry) {
+  const text = userTranscriptText(entry);
+  return text === undefined ? undefined : withoutPastedContentTags(text);
+}
+
+function userTranscriptText(entry: TranscriptEntry) {
   const content = entry.message?.content;
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return undefined;

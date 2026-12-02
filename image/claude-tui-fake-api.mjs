@@ -18,10 +18,15 @@ const lastUserBlocks = (body) => {
   const message = body.messages.findLast((m) => m.role === "user");
   return typeof message.content === "string" ? [{ type: "text", text: message.content }] : message.content;
 };
+// Claude 2.1.334 sends a pasted multi-line prompt wrapped in
+// <pasted_content id="N"> tags (2.1.316 sent the bare text): the user's text
+// is what was pasted.
+const unwrapPaste = (text) =>
+  text.replace(/^\s*<pasted_content id="([^"]*)">\n([\s\S]*)\n<\/pasted_content id="\1">\s*$/, "$2");
 const texts = (blocks) =>
   blocks
     .filter((b) => b.type === "text" && !b.text.startsWith("<system-reminder>"))
-    .map((b) => b.text)
+    .map((b) => unwrapPaste(b.text))
     .join(" | ");
 
 export function startTuiFake({ log } = {}) {
