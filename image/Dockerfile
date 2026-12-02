@@ -102,9 +102,20 @@ ENV NODE_PATH=/opt/adm/node_modules \
 WORKDIR /
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/adm-dev-entrypoint"]
 
-FROM adm-workspace AS adm-code
-# Claude Code for `adm claude` (TASK-90); pinned, since the Pod cannot auto-update a root-owned install.
+# What coding workspaces and bots share on top of adm-workspace: Claude Code
+# for `adm claude` (TASK-90) in its tmux session, and curl for a bot's shell.
+FROM adm-workspace AS adm-agent
+# Pinned, since the Pod cannot auto-update a root-owned install.
 ARG CLAUDE_CODE_VERSION=2.1.316
+RUN apt-get update && apt-get install -y --no-install-recommends tmux curl \
+ && rm -rf /var/lib/apt/lists/*
+RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force && claude --version
+COPY image/adm-claude /usr/local/bin/adm-claude
+COPY image/adm-claude-mcp /usr/local/bin/adm-claude-mcp
+COPY image/adm-claude-credentials /usr/local/bin/adm-claude-credentials
+RUN chmod 0755 /usr/local/bin/adm-claude /usr/local/bin/adm-claude-mcp /usr/local/bin/adm-claude-credentials
+
+FROM adm-agent AS adm-code
 # Everyday build tools a coding agent expects; npm needs python3, make and g++ for native modules.
 RUN apt-get update && apt-get install -y --no-install-recommends git chromium nano wget ca-certificates tmux \
     build-essential curl python3 pkg-config openssh-client unzip xz-utils bzip2 file patch gnupg \
@@ -128,26 +139,22 @@ COPY image/adm-browser-mcp /usr/local/bin/adm-browser-mcp
 # state under /workspace/.adm/repositories, so the same pinned binary at the same
 # path lets git in this container use it instead of failing every command.
 COPY --from=go-build /go/bin/artifact-fs /usr/local/bin/artifact-fs
-RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force && claude --version
 # Docker CLI, compose and buildx (static binaries), for the workspace's Docker engine Pod
 # through DOCKER_HOST; same release as the engine image pinned in src/workspaces.rs.
 COPY --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
-COPY image/adm-claude /usr/local/bin/adm-claude
-COPY image/adm-claude-mcp /usr/local/bin/adm-claude-mcp
-COPY image/adm-claude-credentials /usr/local/bin/adm-claude-credentials
 # Every new zsh and bash exports a fresh INFISICAL_TOKEN from `adm infisical login` (TASK-138).
 COPY image/adm-infisical-token /usr/local/bin/adm-infisical-token
 COPY image/adm-infisical-env.sh /usr/local/share/adm/infisical-env.sh
 RUN chown root:root /usr/local/bin/artifact-fs \
- && chmod 0755 /usr/local/bin/artifact-fs /usr/local/bin/adm-git-credential /usr/local/bin/adm-github-token /usr/local/bin/adm-git-identity /usr/local/bin/gh /usr/local/bin/adm-claude /usr/local/bin/adm-claude-mcp /usr/local/bin/adm-claude-credentials /usr/local/bin/adm-infisical-token /usr/local/bin/adm-browser-mcp \
+ && chmod 0755 /usr/local/bin/artifact-fs /usr/local/bin/adm-git-credential /usr/local/bin/adm-github-token /usr/local/bin/adm-git-identity /usr/local/bin/gh /usr/local/bin/adm-infisical-token /usr/local/bin/adm-browser-mcp \
  && chmod 0644 /usr/local/share/adm/infisical-env.sh \
  && printf '\n# ADM: INFISICAL_TOKEN from the cluster login (TASK-138).\n. /usr/local/share/adm/infisical-env.sh\n' | tee -a /etc/zsh/zshenv >> /etc/bash.bashrc \
  && git config --system --add credential.https://github.com.helper '!/usr/local/bin/adm-git-credential' \
  && git config --system include.path /workspace/.adm/gitconfig
 ENV BASH_ENV=/usr/local/share/adm/infisical-env.sh
 
-FROM adm-workspace AS adm-bot
+FROM adm-agent AS adm-bot
 
 # Go without its own tests: they carry private-key fixtures the image credential scan rejects,
 # and building programs never needs them.

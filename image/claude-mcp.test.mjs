@@ -113,6 +113,13 @@ test(
     for (const secret of fixture.issuedTokens)
       assert.ok(!text.includes(secret), "the config holds no connector token");
     assert.deepEqual(Object.keys(JSON.parse(text).mcpServers), ["browser", "fixture"]);
+    // A bot has no browser: its Claude gets the connectors only.
+    const botWorkspace = join(directory, "bot-workspace.json");
+    await writeFile(botWorkspace, JSON.stringify({ name: "mcp-bot", role: "bot", cwd: directory }));
+    const botConfig = join(directory, "bot-mcp.json");
+    const botWritten = await run(helper, ["config", botConfig], { ...env, ADM_WORKSPACE_CONFIG: botWorkspace }, directory);
+    assert.equal(botWritten.code, 0, botWritten.stderr);
+    assert.deepEqual(Object.keys(JSON.parse(await readFile(botConfig, "utf8")).mcpServers), ["fixture"]);
 
     const ask = () =>
       run(

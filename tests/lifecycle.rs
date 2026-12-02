@@ -2884,6 +2884,18 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .status(),
         200
     );
+    // A bot runs Claude Code too, on the installation's shared Claude login.
+    let bot_claude = request_with_token(
+        &url,
+        "POST",
+        "/v1/runtime/claude/credentials",
+        Some(&json!({})),
+        Some("bot-token"),
+    )
+    .unwrap()
+    .text()
+    .unwrap();
+    assert!(!bot_claude.contains("restricted to coding"), "{bot_claude}");
     let runtime_directory = request_with_token(
         &url,
         "GET",

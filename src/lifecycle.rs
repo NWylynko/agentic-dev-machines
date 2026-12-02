@@ -1086,10 +1086,6 @@ fn route(
             matches!(caller.phase.as_str(), "provisioning" | "ready"),
             "workspace lifecycle is not active for provider requests"
         );
-        ensure!(
-            caller.role == "coding",
-            "Claude Code is restricted to coding workspaces"
-        );
         return proxy_provider_auth(method, path, body);
     }
     if method == "GET" && path == "/v1/runtime/agents-file" {

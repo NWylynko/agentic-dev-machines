@@ -5906,8 +5906,10 @@ fn claude_creates_a_missing_workspace_then_attaches_and_reuses_an_existing_one()
     assert!(!changed.status.success(), "{changed:?}");
     assert!(claude_calls(root.path()).is_empty());
 
-    // Bots have no shell or coding tools, so no Claude Code.
-    for args in [
+    // A bot runs Claude Code too, in its own container: create one with
+    // --claude, or add Claude to it with adm claude.
+    let bot = assert_ok(adm(
+        root.path(),
         &[
             "create",
             "bot-claude",
@@ -5915,17 +5917,16 @@ fn claude_creates_a_missing_workspace_then_attaches_and_reuses_an_existing_one()
             "bot",
             "--claude",
             "--no-attach",
-        ][..],
-        &["claude", "bot-claude", "--role", "bot", "--no-attach"][..],
-    ] {
-        let output = adm(root.path(), args);
-        assert!(!output.status.success(), "{output:?}");
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains("bots"),
-            "{output:?}"
-        );
-    }
-    assert!(claude_calls(root.path()).is_empty());
+        ],
+    ));
+    assert_eq!(bot["role"], "bot");
+    assert_eq!(claude_calls(root.path()), ["start"]);
+    let exec = exec_command(root.path());
+    let container = exec.iter().position(|arg| arg == "-c").unwrap();
+    assert_eq!(exec[container + 1], "bot", "{exec:?}");
+    fs::remove_file(root.path().join("last-manifest.json")).unwrap();
+    assert_ok(adm(root.path(), &["claude", "bot-claude", "--no-attach"]));
+    assert_eq!(claude_calls(root.path()), ["start"]);
     assert!(!root.path().join("last-manifest.json").exists());
 }
 

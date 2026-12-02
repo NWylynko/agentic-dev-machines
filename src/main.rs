@@ -1128,14 +1128,6 @@ fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Wo
     cli.wait_for_lifecycle_workspace(operation_id, workspace_id, "create", &workspace.name)
 }
 
-fn claude_requires_coding(options: &CreateOptions) -> Result<()> {
-    anyhow::ensure!(
-        options.role == "coding",
-        "bots have no shell or coding tools, so they cannot run Claude Code"
-    );
-    Ok(())
-}
-
 /// Start the workspace's long-lived Claude Code (image/adm-claude) and, with a
 /// terminal and without --no-attach, attach to it; otherwise print the record.
 fn open_claude(
@@ -1143,10 +1135,6 @@ fn open_claude(
     workspace: &workspaces::Workspace,
     options: &CreateOptions,
 ) -> Result<()> {
-    anyhow::ensure!(
-        workspace.role == "coding",
-        "bots have no shell or coding tools, so they cannot run Claude Code"
-    );
     workspaces::verify_ownership(cli, workspace)?;
     let attach =
         !options.no_attach && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
@@ -1157,7 +1145,7 @@ fn open_claude(
         &workspace.namespace,
         "deployment/workspace",
         "-c",
-        "dev",
+        workspaces::workspace_container_name(&workspace.role),
     ]);
     if attach {
         eprintln!(
@@ -1187,7 +1175,6 @@ fn open_claude(
 fn run(cli: &Cli) -> Result<()> {
     match &cli.command {
         Action::Claude(options) => {
-            claude_requires_coding(options)?;
             // A bare `adm claude NAME` on an existing workspace adds Claude to it.
             // Spec options always go through create admission, which re-admits the
             // same spec and refuses a changed one (TASK-73).
@@ -1212,9 +1199,6 @@ fn run(cli: &Cli) -> Result<()> {
             open_claude(cli, &workspace, options)
         }
         Action::Create(options) => {
-            if options.claude {
-                claude_requires_coding(options)?;
-            }
             let workspace = create_workspace(cli, options)?;
             if options.claude {
                 return open_claude(cli, &workspace, options);

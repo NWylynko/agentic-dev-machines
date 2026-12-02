@@ -19,9 +19,14 @@ case "$action" in
   start | attach | boot) ;;
   run)
     shift
-    prompt="You have a built-in browser in this workspace: headless Chromium driven by the mcp__browser__* tools (browser_navigate, browser_snapshot, browser_click, browser_take_screenshot, ...). It sees the workspace's own network, so use it to open dev servers on localhost. Pages and cookies are discarded when the workspace restarts.
+    prompt="Your home directory (~) is on this workspace's volume: it survives crashes, restarts and moves to another node. The rest of this machine's filesystem outside ~ and /workspace (/tmp, /usr, /opt, anything installed with apt or sudo) is reset whenever this workspace's container restarts. Put work that is not in a repository checkout in its own folder under ~ (for example ~/promo-video), and install tools you want to keep under ~/.local."
+    role=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).role ?? "coding"' "$config")
+    if [ "$role" = coding ]; then
+      # Bots have no browser (adm-claude-mcp config leaves it out for them).
+      prompt="You have a built-in browser in this workspace: headless Chromium driven by the mcp__browser__* tools (browser_navigate, browser_snapshot, browser_click, browser_take_screenshot, ...). It sees the workspace's own network, so use it to open dev servers on localhost. Pages and cookies are discarded when the workspace restarts.
 
-Your home directory (~) is on this workspace's volume: it survives crashes, restarts and moves to another node. The rest of this machine's filesystem outside ~ and /workspace (/tmp, /usr, /opt, anything installed with apt or sudo) is reset whenever this workspace's container restarts. Put work that is not in a repository checkout in its own folder under ~ (for example ~/promo-video), and install tools you want to keep under ~/.local."
+$prompt"
+    fi
     repositories=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).repositories === true' "$config")
     if [ "$repositories" = true ]; then
       # With /repos, ignored files live on node-local disk (TASK-81). Keep this

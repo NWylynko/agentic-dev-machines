@@ -64,9 +64,13 @@
     // Claude's cwd may be the read-only /repos catalog.
     const output = `${process.getBuiltinModule("node:path").dirname(file)}/browser`;
     // A managed agent reports to its bot with messageManager (TASK-141).
-    const managed = !!workspaceConfig().manager;
+    const { manager, role = "coding" } = workspaceConfig();
+    const managed = !!manager;
     const mcpServers = {
-      browser: { type: "stdio", command: "adm-browser-mcp", args: [output] },
+      // Bots have no browser, like their Pi agent.
+      ...(role === "coding"
+        ? { browser: { type: "stdio", command: "adm-browser-mcp", args: [output] } }
+        : {}),
       ...(managed
         ? { manager: { type: "stdio", command: "adm-claude-mcp", args: ["manager"] } }
         : {}),

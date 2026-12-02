@@ -218,3 +218,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - `adm shell`, `adm shells`, `adm exec` work on bots, in container `bot`, starting in `~`.
 - Still to verify live: `adm update` on an existing bot seeds `~` from the bot image and the Pi bot can write there.
 - `claude-agent.test.mjs` "a bot prompts, watches and aborts its Claude agent" fails with 504 on clean `main` too on Nick's host (not this change); `shell_sessions_survive…` needs `dtach` on PATH.
+
+## 2026-12-02 — Claude Code on bots
+
+- `adm claude NAME` / `adm create --claude` work for bots: Claude runs in container `bot`, cwd `~` (from `workspace.json`). The lifecycle's `POST /v1/runtime/claude/credentials` serves bot Pods too.
+- New Dockerfile stage `adm-agent` (tmux, curl, Claude Code, `adm-claude*`) under both `adm-code` and `adm-bot`.
+- `adm-claude` and `adm-claude-mcp config` read `role` from `workspace.json` (absent = coding) and give a bot no browser note and no `browser` server.
+- A bot's Claude has no control tools yet (createAgent etc.): next chunk.
+- Still to verify live: `adm update` an existing bot to the new image, then `adm claude BOT`.

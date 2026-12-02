@@ -86,3 +86,47 @@ test(
     assert.match(sent, new RegExp(`Additional working directories:[^"]*${directory}`), "~ is a working directory");
   },
 );
+
+test(
+  "a bot's Claude is told about its folder under ~, not a browser or /repos",
+  { timeout: 120000, skip: claude ? false : "claude is not on PATH" },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "adm-claude-diet-bot-"));
+    const model = startFakeAnthropic(() => [{ type: "text", text: "done" }]);
+    t.after(async () => {
+      model.server.closeAllConnections();
+      await new Promise((resolve) => model.server.close(resolve));
+      await rm(directory, { recursive: true });
+    });
+    await new Promise((resolve) => model.server.listen(0, "127.0.0.1", resolve));
+    const state = join(directory, "state");
+    await mkdir(state);
+    await writeFile(join(state, "mcp.json"), '{"mcpServers":{}}\n');
+    const workspace = join(directory, "workspace.json");
+    await writeFile(workspace, JSON.stringify({ name: "diet-bot", role: "bot", cwd: directory, repositories: false }));
+    const child = spawn(admClaude, ["run", "-p", "hello"], {
+      cwd: directory,
+      env: {
+        PATH: process.env.PATH,
+        HOME: directory,
+        ADM_CLAUDE_STATE: state,
+        ADM_WORKSPACE_CONFIG: workspace,
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${model.server.address().port}`,
+        ANTHROPIC_API_KEY: "sk-ant-fixture",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.stderr.on("data", (chunk) => (output += chunk));
+    const [code] = await once(child, "close");
+    assert.equal(code, 0, output);
+    const turn = model.requests.find((body) => JSON.stringify(body.messages).includes("hello"));
+    assert.ok(turn, `no model request carried the prompt:\n${output}`);
+    const sent = JSON.stringify([turn.system, turn.messages]);
+    assert.ok(sent.includes("own folder under ~"), "the storage note is in the prompt");
+    assert.ok(!sent.includes("built-in browser"), "a bot has no browser");
+    assert.ok(!sent.includes("kept on this machine's local disk"), "a bot has no /repos");
+  },
+);
