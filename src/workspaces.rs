@@ -1614,9 +1614,9 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
         "model":w.model,
         "repositories":w.repositories,
     });
+    workspace_config["localRoot"] = json!("/workspace");
+    workspace_config["cwd"] = json!(agent_working_directory(w));
     if w.role == "coding" {
-        workspace_config["localRoot"] = json!("/workspace");
-        workspace_config["cwd"] = json!(w.cwd);
         if let Some(manager) = &w.manager {
             workspace_config["manager"] = json!(manager);
         }
@@ -1690,18 +1690,18 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
         containers.push(json!({"name":"repositories","image":w.repositories_image,"imagePullPolicy":"IfNotPresent","command":["/usr/local/bin/adm-repositories","serve","--state","/workspace/.adm/repositories","--git-root","/workspace/.adm/git","--views","/workspace/.adm/views","--mount","/workspace/.adm/catalog","--ignored",IGNORED_PATHS_MOUNT,"--uid","1000","--gid","1000","--artifact-fs","/usr/local/bin/artifact-fs"],"securityContext":{"privileged":true,"runAsUser":1000,"runAsGroup":1000,"runAsNonRoot":true},"env":[{"name":"ADM_LIFECYCLE_URL","value":lifecycle_url}],"resources":{"requests":{"cpu":"50m","memory":"128Mi"},"limits":{"memory":"512Mi"}},"volumeMounts":sidecar_mounts}));
     }
     let init = json!({"name":"initialize","image":w.workspace_image,"imagePullPolicy":"IfNotPresent","command":["/usr/local/bin/adm-init-workspace",if w.repositories{"repositories"}else{"plain"}],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"}]});
-    let mut init_containers = vec![init];
-    if w.role == "coding" {
-        // ~ lives on the volume, so an agent's work outside /repos survives a
-        // container restart. The first start copies the dev image's own home
-        // (dotfiles, the .zshrc link, a custom image's additions) there,
-        // through a temporary name so an interrupted copy is redone.
-        init_containers.push(json!({"name":"home","image":w.image,"imagePullPolicy":"IfNotPresent","command":["sh","-euc",CODING_HOME_SEED],"securityContext":workspace_security_context(),"volumeMounts":[{"name":"work","mountPath":"/workspace"}]}));
-        containers[0]["volumeMounts"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"name":"work","mountPath":CODING_HOME,"subPath":"home"}));
-    }
+    // ~ lives on the volume, so an agent's work outside /repos (a bot's, all
+    // of it) survives a container restart. The first start copies the image's
+    // own home (dotfiles, the .zshrc link, a custom image's additions) there,
+    // through a temporary name so an interrupted copy is redone.
+    let init_containers = vec![
+        init,
+        json!({"name":"home","image":w.image,"imagePullPolicy":"IfNotPresent","command":["sh","-euc",WORKSPACE_HOME_SEED],"securityContext":workspace_security_context(),"volumeMounts":[{"name":"work","mountPath":"/workspace"}]}),
+    ];
+    containers[0]["volumeMounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"work","mountPath":WORKSPACE_HOME,"subPath":"home"}));
     let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata(w,"workspace"),"spec":{"replicas":1,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"serviceAccountName":"adm-runtime","automountServiceAccountToken":false,"terminationGracePeriodSeconds":30,"initContainers":init_containers,"containers":containers,"volumes":volumes}}}});
     let mut deployment = deployment;
     if w.role == "coding" {
@@ -1733,9 +1733,9 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
 
 const IGNORED_PATHS_MOUNT: &str = "/var/lib/adm-ignored";
 const IGNORED_PATHS_SIZE_LIMIT: &str = "8Gi";
-/// The dev user's home in a coding workspace, mounted from `home` on the volume.
-const CODING_HOME: &str = "/home/node";
-const CODING_HOME_SEED: &str = "if [ ! -d /workspace/home ]; then rm -rf /workspace/.adm/home-seed; cp -a /home/node /workspace/.adm/home-seed; mv /workspace/.adm/home-seed /workspace/home; fi";
+/// The workspace user's home, mounted from `home` on the volume.
+const WORKSPACE_HOME: &str = "/home/node";
+const WORKSPACE_HOME_SEED: &str = "if [ ! -d /workspace/home ]; then rm -rf /workspace/.adm/home-seed; cp -a /home/node /workspace/.adm/home-seed; mv /workspace/.adm/home-seed /workspace/home; fi";
 
 pub fn workspace_security_context() -> Value {
     json!({
@@ -1826,6 +1826,9 @@ pub fn navigation_guidance(workspace: &Workspace, opening_shell: bool) -> String
     } else {
         "adm: work in"
     };
+    if workspace.role != "coding" {
+        return format!("{context} ~ (the bot's own folder on its volume).");
+    }
     if let Some(repository) = &workspace.repository {
         let next = if opening_shell {
             String::new()
@@ -2136,6 +2139,16 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
     );
     workspace.runtime_status = None;
     Ok(workspace)
+}
+
+/// Where the agent and a shell start: the checkout for a coding workspace,
+/// ~ for a bot, which has no /repos.
+pub(crate) fn agent_working_directory(w: &Workspace) -> &str {
+    if w.role == "coding" {
+        &w.cwd
+    } else {
+        WORKSPACE_HOME
+    }
 }
 
 /// The workspace Pod's main container: `dev` for coding workspaces, `bot`

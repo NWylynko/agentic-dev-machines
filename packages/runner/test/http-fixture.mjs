@@ -134,7 +134,7 @@ async function startPodRunner(
       name,
       role,
       environment: "pod",
-      ...(role === "coding" ? { localRoot: join(root, id, "repos") } : {}),
+      localRoot: join(root, id, role === "coding" ? "repos" : "home"),
       ...(manager ? { manager } : {}),
       model: { provider: "faux", id: "faux-1" },
     }),

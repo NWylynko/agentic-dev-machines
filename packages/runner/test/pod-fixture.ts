@@ -162,7 +162,7 @@ export async function startPodRunner(
       name,
       role,
       environment: "pod",
-      ...(role === "coding" ? { localRoot: join(directory, "repos") } : {}),
+      localRoot: join(directory, role === "coding" ? "repos" : "home"),
       ...(model ? { model: { provider: "faux", id: "faux-1" } } : {}),
       ...(repositories ? { repositories: true } : {}),
     }),

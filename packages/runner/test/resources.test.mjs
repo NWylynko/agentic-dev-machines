@@ -307,6 +307,7 @@ test(
           id: "bot-resources",
           name: "bot resources",
           role: "bot",
+          localRoot: join(tmpdir(), "adm-test-bot-resources-309"),
           environment: "local",
         })
       ).status,

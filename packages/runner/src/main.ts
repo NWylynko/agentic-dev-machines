@@ -721,12 +721,14 @@ function validateConfig(id: string, input: unknown): WorkspaceConfig {
     );
   if (
     config.role === "bot" &&
-    (config.localRoot || config.cwd || config.namespace || config.kubeconfig)
+    (config.environment === "kubernetes" ||
+      config.namespace ||
+      config.kubeconfig)
   )
     throw new ApiError(
       400,
       "BOT_ENVIRONMENT_FORBIDDEN",
-      "Bots cannot have coding filesystems or runtime namespaces",
+      "Bots run in their own Pod, not in a Kubernetes namespace",
     );
   if (
     config.manager !== undefined &&
@@ -757,14 +759,13 @@ function validateConfig(id: string, input: unknown): WorkspaceConfig {
       "Per-workspace MCP servers are replaced by installation connectors; add one with adm mcp add NAME URL",
     );
   if (
-    config.role === "coding" &&
     ["local", "pod"].includes(config.environment) &&
     (!config.localRoot || !isAbsolute(config.localRoot))
   )
     throw new ApiError(
       400,
       "INVALID_LOCAL_ROOT",
-      "Local and pod coding workspaces require an explicit absolute localRoot",
+      "Local and pod workspaces require an explicit absolute localRoot",
     );
   if (config.role === "coding" && config.environment === "kubernetes") {
     if (

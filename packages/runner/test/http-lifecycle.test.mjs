@@ -40,6 +40,7 @@ test("a pod runtime opens its immutable workspace directly from mounted runtime 
       id: "workspace-pod-runtime",
       name: "pod-runtime",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-lifecycle-42"),
       environment: "pod",
     }),
   );
@@ -68,6 +69,7 @@ test("a mounted bot runtime keeps its identity when the Pod restarts", async (t)
       id: "mounted-bot-restart",
       name: "watcher",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-lifecycle-70"),
       environment: "pod",
     }),
   );
@@ -190,6 +192,7 @@ test("ownership loss during input admission rejects promptly and closes the work
       id,
       name: "admission-fence",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-lifecycle-192"),
       environment: "pod",
     }),
   );
@@ -268,6 +271,7 @@ test("workspace requests are authorized by lifecycle against the caller's projec
       id: "workspace-lifecycle-auth",
       name: "lifecycle-auth",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-lifecycle-270"),
       environment: "pod",
       model: { provider: "faux", id: "faux-1" },
     }),

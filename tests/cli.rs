@@ -2338,7 +2338,7 @@ fn shell_sessions_survive_a_dropped_connection_and_can_be_reattached() {
 }
 
 #[test]
-fn shell_sessions_are_not_offered_to_bots_or_mixed_with_one_shot_options() {
+fn shell_sessions_are_not_mixed_with_one_shot_options_and_bots_have_a_shell() {
     let root = fixture();
     assert_ok(adm(
         root.path(),
@@ -2351,16 +2351,17 @@ fn shell_sessions_are_not_offered_to_bots_or_mixed_with_one_shot_options() {
         let output = adm(root.path(), &conflicting);
         assert!(!output.status.success(), "{conflicting:?}: {output:?}");
     }
+    // A bot has a shell too, in its own container.
     assert_ok(adm(
         root.path(),
         &["create", "helper", "--role", "bot", "--no-repositories"],
     ));
-    let output = adm(root.path(), &["shells", "helper"]);
-    assert!(!output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("bots have no development shell"),
-        "{output:?}"
-    );
+    let output = adm(root.path(), &["exec", "helper", "--", "true"]);
+    assert!(output.status.success(), "{output:?}");
+    let exec: Vec<String> =
+        serde_json::from_slice(&fs::read(root.path().join("exec-args.json")).unwrap()).unwrap();
+    let container = exec.iter().position(|arg| arg == "-c").unwrap();
+    assert_eq!(exec[container + 1], "bot", "{exec:?}");
 }
 
 #[test]
@@ -4367,7 +4368,7 @@ fn manifest_exposes_the_workspace_security_profile_and_isolated_storage() {
 }
 
 #[test]
-fn coding_home_directory_lives_on_the_work_volume_seeded_once_from_the_image() {
+fn home_directory_lives_on_the_work_volume_seeded_once_from_the_image() {
     let root = tempfile::tempdir().unwrap();
     let manifest = assert_ok(adm(
         root.path(),
@@ -4415,21 +4416,54 @@ fn coding_home_directory_lives_on_the_work_volume_seeded_once_from_the_image() {
         script.as_str().unwrap().contains("/workspace/home"),
         "{script}"
     );
-    // Bots keep the image's home: they have no shell to put work in it.
-    let bot = assert_ok(adm(root.path(), &["manifest", "home-bot", "--role", "bot"]));
-    let bot_pod = &bot["items"]
-        .as_array()
-        .unwrap()
+    // A bot keeps its files in ~ too, and its agent works there: a bot has
+    // no /repos, so ~ is its working directory.
+    let bot = assert_ok(adm(
+        root.path(),
+        &[
+            "manifest",
+            "home-bot",
+            "--role",
+            "bot",
+            "--image",
+            "example.com/bot:1",
+        ],
+    ));
+    let bot_items = bot["items"].as_array().unwrap();
+    let bot_pod = &bot_items
         .iter()
         .find(|item| item["kind"] == "Deployment")
         .unwrap()["spec"]["template"]["spec"];
     assert!(
-        !bot_pod["initContainers"]
+        bot_pod["containers"][0]["volumeMounts"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|container| container["name"] == "home")
+            .any(|mount| mount["name"] == "work"
+                && mount["mountPath"] == "/home/node"
+                && mount["subPath"] == "home"),
+        "{bot_pod}"
     );
+    let bot_seed = bot_pod["initContainers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|container| container["name"] == "home")
+        .expect("bot home seed init container");
+    assert_eq!(bot_seed["image"], "example.com/bot:1");
+    let bot_runtime: Value = serde_json::from_str(
+        bot_items
+            .iter()
+            .find(|item| {
+                item["kind"] == "ConfigMap" && item["metadata"]["name"] == "workspace-runtime"
+            })
+            .unwrap()["data"]["workspace.json"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(bot_runtime["cwd"], "/home/node");
+    assert_eq!(bot_runtime["localRoot"], "/workspace");
 }
 
 #[test]

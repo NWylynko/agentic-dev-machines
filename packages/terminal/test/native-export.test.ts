@@ -80,7 +80,7 @@ test(
         name: id,
         role,
         environment: "local",
-        ...(role === "coding" ? { localRoot: join(directory, "repo") } : {}),
+        localRoot: join(directory, role === "coding" ? "repo" : "home"),
         model: { provider: "faux", id: "faux-1" },
       });
       const transport = new WorkspaceConnection({

@@ -118,6 +118,7 @@ test(
       id: "bot-view",
       name: "bot view",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-conversation-120"),
       environment: "local",
       model: { provider: "faux", id: "faux-1" },
     };
@@ -714,6 +715,7 @@ test("a bot without a selected model waits without admitting onboarding", async 
     id: "unconfigured-bot",
     name: "unconfigured",
     role: "bot",
+    localRoot: join(tmpdir(), "adm-test-bot-http-conversation-716"),
     environment: "local",
   });
   assert.equal(registered.status, 200);
@@ -742,6 +744,7 @@ test(
       id: "bot-model-selection",
       name: "model-selected bot",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-conversation-744"),
       environment: "local",
     };
     const path = `/v1/workspaces/${bot.id}`;
@@ -1177,6 +1180,7 @@ test("workspace behavior settings update through HTTP and persist across runner 
     id: secondId,
     name: "isolated settings",
     role: "bot",
+    localRoot: join(tmpdir(), "adm-test-bot-http-conversation-1179"),
     environment: "local",
     model: { provider: "faux", id: "faux-1" },
   });
@@ -1476,6 +1480,7 @@ test(
       id: "onboarding-bot",
       name: "watcher",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-conversation-1478"),
       environment: "local",
       model: { provider: "faux", id: "faux-1" },
     };
@@ -1615,6 +1620,7 @@ test(
       id: "legacy-bot",
       name: "legacy",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-conversation-1617"),
       environment: "local",
       model: { provider: "faux", id: "faux-1" },
     };
@@ -1689,6 +1695,7 @@ test("per-workspace MCP server grants are rejected in favor of installation conn
     id: "mcp-bot",
     name: "lookup bot",
     role: "bot",
+    localRoot: join(tmpdir(), "adm-test-bot-http-conversation-1691"),
     environment: "local",
     model: { provider: "faux", id: "faux-1" },
     mcpServers: [{ id: "fixture", command: "/bin/true", tools: ["lookup"] }],

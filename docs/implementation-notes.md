@@ -210,3 +210,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Fix: `~` is the volume's `home/` subPath, seeded once from the dev image's `/home/node` by init container `home` (UID 1000, so `cp -a` gives the node user ownership; through `.adm/home-seed` and a rename, so an interrupted copy is redone). Checked locally with `adm-code`: the seed keeps the `.zshrc` link, a second start does not overwrite, and `adm-dev-entrypoint --check` passes with `~` mounted from the volume.
 - Agents (Pi section `workspace-storage`, Claude `--append-system-prompt`) are told only `~` and `/workspace` persist and to keep non-repository work in a folder under `~`; the `/repos` note adds that `/repos` takes no new folders.
 - Existing workspaces get it on `adm update --workspace NAME`.
+
+## 2026-12-02 — bots get a shell and their own folder
+
+- A bot's `~` is on its volume like a coding workspace's (init container `home`, now for both roles; `WORKSPACE_HOME`). Its runtime config gets `localRoot: /workspace` and `cwd: /home/node` (`agent_working_directory`), derived at manifest time, so existing bots' stored specs (`cwd: /repos`) are unchanged and still admit.
+- Pi bots install `CodingTools` (read/write/edit/bash) with cwd `~`, reachable through Code Mode too. The runner now requires an absolute `localRoot` for every local/pod workspace, bots included (`INVALID_LOCAL_ROOT`); bots may not be `kubernetes` environment or carry `namespace`/`kubeconfig`.
+- `adm shell`, `adm shells`, `adm exec` work on bots, in container `bot`, starting in `~`.
+- Still to verify live: `adm update` on an existing bot seeds `~` from the bot image and the Pi bot can write there.
+- `claude-agent.test.mjs` "a bot prompts, watches and aborts its Claude agent" fails with 504 on clean `main` too on Nick's host (not this change); `shell_sessions_survive…` needs `dtach` on PATH.

@@ -940,6 +940,7 @@ test(
       id: "private-bot",
       name: "private bot",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-terminal-controls-942"),
       environment: "local",
     });
     assert.equal(registered.status, 200);

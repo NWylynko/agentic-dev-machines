@@ -432,7 +432,9 @@ export class Workspace {
     let browser: WorkspaceBrowser | undefined;
     let closeOpenedState: (() => Promise<void>) | undefined;
     try {
-      if (config.role === "coding") {
+      // Bots get the same shell and file tools, working in their own folder
+      // (~ in a Pod): they have no repository, but keep notes and run scripts.
+      {
         registry.install(CodingTools);
         if (config.environment === "local" || config.environment === "pod") {
           await mkdir(config.localRoot!, { recursive: true });
@@ -471,9 +473,10 @@ export class Workspace {
           assertActive,
         );
         browser.open();
-        registry.install(workspaceStorageExtension);
         if (config.repositories) registry.install(ignoredFilesExtension);
       }
+      if (config.environment === "pod" && !passive)
+        registry.install(workspaceStorageExtension);
       if (config.role === "coding" && config.manager && !passive) {
         if (!connectorLifecycle)
           throw new Error(

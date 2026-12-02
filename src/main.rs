@@ -1388,10 +1388,6 @@ fn run(cli: &Cli) -> Result<()> {
             command,
         } => {
             let workspace = cli.active_workspace(name)?;
-            anyhow::ensure!(
-                workspace.role == "coding",
-                "bots have no development shell or repository access"
-            );
             workspaces::verify_ownership(cli, &workspace)?;
             let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             anyhow::ensure!(
@@ -1402,7 +1398,12 @@ fn run(cli: &Cli) -> Result<()> {
                 eprintln!("{}", workspaces::navigation_guidance(&workspace, true));
             }
             if *manage {
-                return runtime_access::managed_shell(cli, &workspace, &workspace.cwd, command);
+                return runtime_access::managed_shell(
+                    cli,
+                    &workspace,
+                    workspaces::agent_working_directory(&workspace),
+                    command,
+                );
             }
             let launch = [
                 "env",
@@ -1412,7 +1413,7 @@ fn run(cli: &Cli) -> Result<()> {
                 "-c",
                 "cd -- \"$1\" && export PWD=\"$1\" USER=\"$(id -un)\" SHELL=/usr/bin/zsh && exec zsh -l",
                 "adm-shell",
-                &workspace.cwd,
+                workspaces::agent_working_directory(&workspace),
             ]
             .map(str::to_owned);
             if let Some(session) = session {
@@ -1429,7 +1430,7 @@ fn run(cli: &Cli) -> Result<()> {
                 &workspace.namespace,
                 "deployment/workspace",
                 "-c",
-                "dev",
+                workspaces::workspace_container_name(&workspace.role),
             ]);
             child.arg("-it");
             child.arg("--");
@@ -1444,19 +1445,11 @@ fn run(cli: &Cli) -> Result<()> {
         }
         Action::Shells { name } => {
             let workspace = cli.active_workspace(name)?;
-            anyhow::ensure!(
-                workspace.role == "coding",
-                "bots have no development shell or repository access"
-            );
             workspaces::verify_ownership(cli, &workspace)?;
             shell_sessions::list(cli, &workspace)
         }
         Action::Exec { name, command } => {
             let workspace = cli.active_workspace(name)?;
-            anyhow::ensure!(
-                workspace.role == "coding",
-                "bots have no development shell or repository access"
-            );
             workspaces::verify_ownership(cli, &workspace)?;
             let status = cli
                 .kubectl_command()?
@@ -1466,7 +1459,7 @@ fn run(cli: &Cli) -> Result<()> {
                     &workspace.namespace,
                     "deployment/workspace",
                     "-c",
-                    "dev",
+                    workspaces::workspace_container_name(&workspace.role),
                     "--",
                 ])
                 .args(command)

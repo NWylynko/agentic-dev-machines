@@ -40,7 +40,11 @@ impl Connection<'_> {
         let mut command = self.cli.kubectl_command()?;
         command
             .args(["exec", "-n", &self.workspace.namespace])
-            .args(["deployment/workspace", "-c", "dev"])
+            .args([
+                "deployment/workspace",
+                "-c",
+                crate::workspaces::workspace_container_name(&self.workspace.role),
+            ])
             .args(flags)
             .args(["--", TOOL])
             .args(arguments);

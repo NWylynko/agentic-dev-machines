@@ -14,7 +14,7 @@ Decisions confirmed on 2026-10-18 further define the target: clients already hav
 - Keep agents running autonomously while their workspace exists, including when nobody is connected.
 - Treat explicit manual Herdr space removal delivered by the optional bridge as workspace destruction: stop execution and remove the dev container and its private files. Never infer deletion when the bridge is unavailable.
 - Use Pi-style terminal interaction inside Herdr for development work and bot conversations.
-- Bots have no repository access or coding tools. They can monitor and prompt coding agents, use Code Mode to compose permitted tools, and manage their own goals and recurring work.
+- Bots have no repository access, but have a shell and their own folder (`~`, on their volume) for notes and scripts. They can monitor and prompt coding agents, use Code Mode to compose permitted tools, and manage their own goals and recurring work.
 - Bot model output stays private unless it calls `sendMessage` to publish a message in the terminal conversation.
 - Support browser automation and a way to access development sites and ports from client laptops.
 - Support ordinary CLI use from any device with existing Tailscale and Kubernetes access, independently of Herdr integration.
@@ -53,7 +53,7 @@ A **runtime** is the current container or machine executing its commands. It can
 
 A **Herdr space**, when associated through the optional integration, owns the workspace's lifetime. Multiple panes attach to the same workspace rather than each allocating another runtime. A delivered manual removal event triggers destruction; terminal disconnection or bridge unavailability does not.
 
-A **coding agent** executes development work inside that workspace. A **bot** is a separate agent role with monitoring, prompting, messaging, and goal/loop tools, running in its own workspace Pod. It has no development filesystem or coding tools and does not receive a `/repos` mount. Whether a bot has its own Herdr space or shares the interface of a coding workspace remains open; ownership must be explicit in either case.
+A **coding agent** executes development work inside that workspace. A **bot** is a separate agent role with monitoring, prompting, messaging, and goal/loop tools, running in its own workspace Pod. It has a shell and file tools in its own folder (`~`, on its volume) but no repository: it does not receive a `/repos` mount. Whether a bot has its own Herdr space or shares the interface of a coding workspace remains open; ownership must be explicit in either case.
 
 There are several separate recovery goals:
 
@@ -273,7 +273,7 @@ Coding agents and bots can reuse durable execution infrastructure, but have diff
 | Role         | User interaction                                                                           | Tools and access                                                                                                                         |
 | ------------ | ------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
 | Coding agent | Normal visible Pi-style terminal interaction in Herdr                                      | Its own repositories and development tools; works unattended                                                                             |
-| Bot          | Pi-style terminal conversation in Herdr; only `sendMessage` publishes AI-authored messages | No repository access or coding tools; can discover and control all live coding-agent lifecycles, use Code Mode, and maintain goals/loops |
+| Bot          | Pi-style terminal conversation in Herdr; only `sendMessage` publishes AI-authored messages | No repository access; a shell and file tools in its own folder (`~`); can discover and control all live coding-agent lifecycles, use Code Mode, and maintain goals/loops |
 
 The bot acts as a supervisor and general assistant with broad monitoring, prompting, lifecycle, messaging, and goal/loop tools. Runtime APIs enforce bot identity and coding-agent role while denying repository, shell, and general cross-workspace access. This role does not select a particular model provider.
 
@@ -281,7 +281,7 @@ In bot mode, streaming tokens, ordinary responses, intermediate notes, and raw t
 
 The runner records message delivery state alongside the session so recovery can distinguish pending delivery from a recorded result. The destination is the bot's terminal conversation in Herdr; the terminal protocol, input transport, and delivery guarantees remain implementation choices. Execution logs, failures, and status remain inspectable separately from the bot's published messages.
 
-The bot can use Code Mode to combine its permitted tools and process their results. Pi's [Code Mode](https://pi.dev/docs/latest/codemode) runs JavaScript in a sandbox without direct filesystem or network access, but can call the session's tools. Therefore the bot's tool registry must exclude repository, shell, Git, editing, and other coding tools, including tools hidden from the model but discoverable through Code Mode. Disabling their UI display is insufficient.
+The bot can use Code Mode to combine its permitted tools and process their results. Pi's [Code Mode](https://pi.dev/docs/latest/codemode) runs JavaScript in a sandbox without direct filesystem or network access, but can call the session's tools. The bot's shell and file tools are reachable through Code Mode too; isolation is the bot Pod (no `/repos`, no repository credentials), not the tool list.
 
 Monitoring and control use lifecycle-authorized runtime APIs, not a mount or shell connection into coding workspaces. Bots discover all live coding agents and target immutable workspace IDs; lifecycle checks the bot Pod identity and current runtime lease for each call. The interface includes status, full cursor-paginated history, steering/follow-up, resume/abort, goals/loops, model selection, and durable create/delete receipts. It grants no repository, shell, or general workspace access.
 

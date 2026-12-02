@@ -54,7 +54,11 @@ const workspace = {
     selectedModel: { provider: "faux", id: "faux-1" },
   },
 };
-const podRunnerConfig = { ...workspace, environment: "pod" };
+const podRunnerConfig = {
+  ...workspace,
+  environment: "pod",
+  localRoot: join(root, "home"),
+};
 delete podRunnerConfig.namespace;
 await writeFile(configFile, JSON.stringify(podRunnerConfig));
 

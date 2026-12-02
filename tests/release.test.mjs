@@ -593,6 +593,7 @@ esac
         id: "release-bot",
         name: "release",
         role: "bot",
+        localRoot: join(tmpdir(), "adm-test-bot-release-595"),
         environment: "pod",
         model: { provider: "faux", id: "faux-1" },
       }),

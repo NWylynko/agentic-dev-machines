@@ -138,7 +138,7 @@ export async function startWorkspace(
       name: id,
       role,
       environment: "local",
-      ...(role === "coding" ? { localRoot: root } : {}),
+      localRoot: root,
       ...(model ? { model } : {}),
     }),
   });

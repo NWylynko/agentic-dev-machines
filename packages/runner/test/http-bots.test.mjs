@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp } from "node:fs/promises";
+import { access, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,7 +12,7 @@ import {
 } from "./http-fixture.mjs";
 
 test(
-  "a bot publishes only explicit messages and cannot use coding tools through Code Mode",
+  "a bot publishes only explicit messages and has a shell and files in its own folder, also through Code Mode",
   { timeout: 20000 },
   async (t) => {
     const directory = await mkdtemp(join(tmpdir(), "adm-runner-bot-"));
@@ -31,6 +31,7 @@ test(
       name: "bot",
       role: "bot",
       environment: "local",
+      localRoot: join(directory, "bot"),
       model: { provider: "faux", id: "faux-1" },
     };
     assert.equal(
@@ -45,8 +46,8 @@ test(
     );
     assert.equal(registration.status, 200);
     assert.ok(registration.body.tools.includes("sendMessage"));
-    for (const forbidden of ["read", "write", "edit", "bash"])
-      assert.ok(!registration.body.tools.includes(forbidden));
+    for (const tool of ["read", "write", "edit", "bash"])
+      assert.ok(registration.body.tools.includes(tool), tool);
     const send = {
       calls: [{ tool: "sendMessage", args: { text: "The agent is ready." } }],
       answer: "This private model response must not be published.",
@@ -62,17 +63,17 @@ test(
         event.kind === "message" && event.data.text === "The agent is ready.",
     );
     assert.equal(published.data.text, "The agent is ready.");
-    const denied = {
+    const shell = {
       calls: [
         {
           tool: "codemode",
-          args: { code: 'await tools.bash({command:"touch forbidden"})' },
+          args: { code: 'await tools.bash({command:"touch notes.md"})' },
         },
       ],
-      answer: "Private after denial.",
+      answer: "Private after the shell.",
     };
     await runner.request("/v1/workspaces/private-bot/input", "POST", {
-      message: "/faux " + JSON.stringify(denied),
+      message: "/faux " + JSON.stringify(shell),
       requestId: "bot-codemode",
     });
     const codeResult = await nextEvent(
@@ -82,7 +83,8 @@ test(
       published.seq,
       true,
     );
-    assert.equal(codeResult.data.isError, true);
+    assert.equal(codeResult.data.isError, false, JSON.stringify(codeResult));
+    await access(join(bot.localRoot, "notes.md"));
     const history = await runner.request(
       "/v1/workspaces/private-bot/history?limit=1000",
     );
@@ -656,6 +658,7 @@ test(
       id,
       name: "scheduled",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-bots-660"),
       environment: "local",
       model: { provider: "faux", id: "faux-1" },
     };
@@ -760,6 +763,7 @@ test(
       id,
       name: "reactivated-loop",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-bots-764"),
       environment: "local",
       model: { provider: "faux", id: "faux-1" },
     });
@@ -828,6 +832,7 @@ test(
       id,
       name: "reused-loop-task",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-bots-832"),
       environment: "local",
       model: { provider: "faux", id: "faux-1" },
     });
@@ -882,6 +887,7 @@ test(
       id,
       name: "deleted-due-loop",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-bots-886"),
       environment: "local",
       model: { provider: "faux", id: "faux-1" },
     });
@@ -915,6 +921,7 @@ test(
       id,
       name: "loop-bounds",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-bots-919"),
       environment: "local",
       model: { provider: "faux", id: "faux-1" },
     });
@@ -981,6 +988,7 @@ test(
       id,
       name: "loop-cancel",
       role: "bot",
+      localRoot: join(tmpdir(), "adm-test-bot-http-bots-985"),
       environment: "local",
       model: { provider: "faux", id: "faux-1" },
     });
