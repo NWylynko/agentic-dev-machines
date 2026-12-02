@@ -108,7 +108,7 @@ async function startRunner(
 async function startPodRunner(
   root,
   lifecycle,
-  { id, name, role, host, podUid, port = 7432, manager },
+  { id, name, role, host, podUid, port = 7432, manager, env = {} },
 ) {
   const workspace = {
     id,
@@ -142,7 +142,7 @@ async function startPodRunner(
   );
   const runner = await startRunner(
     join(root, id),
-    { ADM_RUNTIME_PORT: String(port) },
+    { ADM_RUNTIME_PORT: String(port), ...env },
     {
       host,
       port,
@@ -371,6 +371,38 @@ async function startBotLifecycle(
               : { error: { message: "not authorized" } },
           ),
         );
+      return;
+    }
+    // A bot's Claude Code (adm-claude start): the shared login and the
+    // connector catalog, as the lifecycle serves any workspace Pod.
+    if (
+      request.method === "POST" &&
+      request.url === "/v1/runtime/claude/credentials"
+    ) {
+      response.writeHead(200, headers).end(
+        JSON.stringify({
+          accessToken: "sk-ant-oat01-fixture",
+          expiresAt: Date.now() + 8 * 3600_000,
+          scopes: [
+            "user:inference",
+            "user:profile",
+            "user:sessions:claude_code",
+          ],
+          subscriptionType: "max",
+          oauthAccount: {
+            accountUuid: "acct-fixture",
+            emailAddress: "bot@example.com",
+            organizationUuid: "org-fixture",
+          },
+        }),
+      );
+      return;
+    }
+    if (
+      request.method === "POST" &&
+      request.url === "/v1/runtime/connectors/catalog"
+    ) {
+      response.writeHead(200, headers).end("[]");
       return;
     }
     if (request.method === "POST" && request.url === "/v1/runtime/operations") {

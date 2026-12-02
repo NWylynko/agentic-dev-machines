@@ -6,9 +6,12 @@
 // Test: test/bot-mcp.test.mjs.
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { mkdir, writeFile } from "node:fs/promises";
+import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 import { botAgentManagementFromEnvironment } from "./bot-management.ts";
 import { botExtension } from "./bot.ts";
+import { claudeCreatedAgentFile } from "./claude-agent.ts";
 import type { WorkspaceConfig } from "./types.ts";
 
 const PI_ONLY_BOT_TOOLS = new Set(["sendMessage", "saveProfile"]);
@@ -62,6 +65,17 @@ async function callBotTool(name: string, args: unknown) {
   const result = await tool.execute(args ?? {}, api, {
     abortSignal: new AbortController().signal,
   });
+  if (name === "createAgent") {
+    // Its reports (messageManager) come to this Claude, not the Pi agent.
+    const receipt = JSON.parse(result.output[0]?.text ?? "{}");
+    if (typeof receipt.workspaceId !== "string")
+      throw new Error(
+        `createAgent returned no workspaceId: ${result.output[0]?.text}`,
+      );
+    const marker = claudeCreatedAgentFile(config, receipt.workspaceId);
+    await mkdir(dirname(marker), { recursive: true });
+    await writeFile(marker, "");
+  }
   return result.output
     .filter((part) => part.type === "text")
     .map((part) => ({ type: "text", text: part.text ?? "" }));

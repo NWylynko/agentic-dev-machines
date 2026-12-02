@@ -21,6 +21,13 @@ case "$action" in
     shift
     prompt="Your home directory (~) is on this workspace's volume: it survives crashes, restarts and moves to another node. The rest of this machine's filesystem outside ~ and /workspace (/tmp, /usr, /opt, anything installed with apt or sudo) is reset whenever this workspace's container restarts. Put work that is not in a repository checkout in its own folder under ~ (for example ~/promo-video), and install tools you want to keep under ~/.local."
     role=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).role ?? "coding"' "$config")
+    if [ "$role" = bot ]; then
+      # Agent reports reach this Claude (packages/runner/src/main.ts
+      # agent-messages) only for agents it created itself.
+      prompt="$prompt
+
+You are a bot: you drive coding agents with the mcp__bot__* tools (listAgents, createAgent, promptAgent, monitorAgent, abortAgent, ...). Coding agents you create with mcp__bot__createAgent report back to you here, as messages starting [agent NAME ID]."
+    fi
     if [ "$role" = coding ]; then
       # Bots have no browser (adm-claude-mcp config leaves it out for them).
       prompt="You have a built-in browser in this workspace: headless Chromium driven by the mcp__browser__* tools (browser_navigate, browser_snapshot, browser_click, browser_take_screenshot, ...). It sees the workspace's own network, so use it to open dev servers on localhost. Pages and cookies are discarded when the workspace restarts.

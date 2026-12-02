@@ -133,6 +133,7 @@ test(
     assert.ok(sent.includes("own folder under ~"), "the storage note is in the prompt");
     assert.ok(!sent.includes("built-in browser"), "a bot has no browser");
     assert.ok(!sent.includes("kept on this machine's local disk"), "a bot has no /repos");
+    assert.ok(sent.includes("report back to you here"), "the bot's Claude is told its agents report to it");
     const tools = turn.tools.map((tool) => tool.name);
     for (const name of ["mcp__bot__listAgents", "mcp__bot__promptAgent", "mcp__bot__createAgent"])
       assert.ok(tools.includes(name), `${name} in ${tools}`);

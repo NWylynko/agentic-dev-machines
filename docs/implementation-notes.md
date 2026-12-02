@@ -231,9 +231,16 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 
 - `adm-claude-mcp config` adds stdio server `bot` (`node /opt/adm/bot-mcp.mjs`) for `role: bot`. `bot-mcp.ts` builds `botExtension` with the runner's own `botAgentManagementFromEnvironment` and serves every tool except `sendMessage`/`saveProfile` over hand-rolled JSON-RPC, like `adm-claude-mcp manager`.
 - No Durable replay: `api.taskId` is a fresh UUID per call and `api.memo` returns its value, so a retried createAgent after a lost reply is a new operation.
-- Gap: an agent's `messageManager` report reaches the bot's Pi conversation, not its Claude. A Claude bot sees results by `monitorAgent`.
+- Agent reports route by creator (next entry).
 - Still to verify live: `adm claude BOT`, then ask it to list and prompt an agent.
 
 ## 2026-12-02 — Claude 2.1.334 wraps pasted prompts
 
 - Claude Code 2.1.334 records (and sends the model) a pasted multi-line prompt as `<pasted_content id="N">\n…\n</pasted_content id="N">`; 2.1.316 (the image pin) kept the bare text. `ClaudeCodeSession.input` matched the transcript exactly, so on 2.1.334 every multi-line paste 504'd `CLAUDE_CODE_PROMPT_UNCONFIRMED` although Claude took it. `userText`/queue matching in `claude-agent.ts` now unwrap it (history shows the bare prompt too); `image/claude-tui-fake-api.mjs` unwraps before echoing. Safe to bump the pin past it.
+
+## 2026-12-02 — agent reports reach the bot's Claude that created them
+
+- Nick: an agent a bot's Claude started must report to that Claude, or reports are useless. Routing is per agent, by creator: `bot-mcp.ts` createAgent writes `$ADM_CLAUDE_STATE/agents/<workspaceId>`; the bot runner's `agent-messages` route checks it and pastes into Claude (`ClaudeCodeSession.input`, followUp) instead of a Pi turn. The marker is on the bot's volume, so it survives restarts; it is never removed (a destroyed agent cannot report).
+- `ClaudeCodeSession.input` creates Claude's transcript directory before watching it: a bot's Claude may have no conversation yet (coding Claude agents always start with a task, so they never hit this).
+- The bot's Claude prompt says its agents report to it as `[agent NAME ID] …`.
+- Still to verify live: bot Claude → createAgent (claude or pi harness) → the agent's messageManager lands in `adm claude BOT`.

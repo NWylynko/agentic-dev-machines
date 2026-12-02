@@ -16,7 +16,7 @@ import { realpathSync, watch } from "node:fs";
 import { access, mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { ApiError, type WorkspaceConfig } from "./types.ts";
+import { ApiError, type WorkspaceConfig, workspaceIdPattern } from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -59,6 +59,31 @@ export type ClaudeAgentStatus = {
   sessionId?: string;
 };
 
+/** Claude's state, same default as image/adm-claude: the workspace volume. */
+export function claudeStateDirectory(config: WorkspaceConfig) {
+  if (!config.localRoot)
+    throw new Error(
+      `Workspace ${config.id} has no localRoot for Claude's state`,
+    );
+  return (
+    process.env.ADM_CLAUDE_STATE ?? join(config.localRoot, ".adm", "claude")
+  );
+}
+
+/**
+ * One empty file per coding agent a bot's Claude created (bot-mcp.ts
+ * createAgent): that agent's messageManager reports go to the bot's Claude,
+ * not its Pi agent.
+ */
+export function claudeCreatedAgentFile(
+  config: WorkspaceConfig,
+  agentId: string,
+) {
+  if (!workspaceIdPattern.test(agentId))
+    throw new Error(`Invalid agent workspace ID ${agentId}`);
+  return join(claudeStateDirectory(config), "agents", agentId);
+}
+
 export class ClaudeCodeSession {
   readonly config: WorkspaceConfig;
   readonly state: string;
@@ -71,9 +96,7 @@ export class ClaudeCodeSession {
       throw new Error(
         `Claude Code workspace ${config.id} has no localRoot for Claude's state`,
       );
-    // Same default as image/adm-claude: the workspace volume.
-    this.state =
-      process.env.ADM_CLAUDE_STATE ?? join(config.localRoot, ".adm", "claude");
+    this.state = claudeStateDirectory(config);
     this.configDir = join(this.state, "config");
   }
 
@@ -280,6 +303,9 @@ export class ClaudeCodeSession {
     const directory = transcript
       ? dirname(transcript)
       : this.transcriptDirectory();
+    // A Claude with no conversation yet (a bot's, opened by adm claude) has
+    // no transcript directory to watch; Claude creates the same one.
+    if (!transcript) await mkdir(directory, { recursive: true });
     await whenDirectoryShows(
       directory,
       async () => {

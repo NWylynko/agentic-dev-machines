@@ -121,6 +121,7 @@ export function agentMessageInput(
       "Agent message requestId must be 1-128 characters",
     );
   return {
+    agentId: agent.id,
     content: `[agent ${agent.name} ${agent.id}] ${data.text}`,
     requestId: `agent-message:${agent.id}:${data.requestId}`,
   };

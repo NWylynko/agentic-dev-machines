@@ -31,8 +31,10 @@ import {
 } from "./lifecycle-availability.ts";
 import { botAgentManagementFromEnvironment } from "./bot-management.ts";
 import {
+  ClaudeCodeSession,
   claudeAgentUnsupported,
   claudeAgentUnsupportedActions,
+  claudeCreatedAgentFile,
 } from "./claude-agent.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
 import {
@@ -249,6 +251,8 @@ try {
   if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 }
 const workspaces = new Map<string, Workspace>();
+/** A bot's own Claude Code (adm claude on a bot), for its agents' reports. */
+const botClaudeSessions = new Map<string, ClaudeCodeSession>();
 async function isDeleted(id: string) {
   try {
     await access(join(stateDirectory, "tombstones", `${id}.json`));
@@ -1315,9 +1319,35 @@ const server = createServer(async (request, response) => {
           "WORKSPACE_NOT_FOUND",
           "Agent messages go to a bot workspace on this runner",
         );
-      const { content, requestId } = agentMessageInput(authorization, data);
+      const { agentId, content, requestId } = agentMessageInput(
+        authorization,
+        data,
+      );
+      // An agent the bot's Claude created reports to that Claude, typed into
+      // its session; any other agent's report is a Pi follow-up turn.
+      const toClaude = await access(
+        claudeCreatedAgentFile(workspace.config, agentId),
+      ).then(
+        () => true,
+        (error) => {
+          if (error.code === "ENOENT") return false;
+          throw error;
+        },
+      );
       return await serialized(async () => {
         await assertActive(id, requestSignal);
+        if (toClaude) {
+          let session = botClaudeSessions.get(id);
+          if (!session) {
+            session = new ClaudeCodeSession(workspace.config);
+            botClaudeSessions.set(id, session);
+          }
+          return json(
+            response,
+            202,
+            await session.input(content, requestId, "followUp"),
+          );
+        }
         return json(
           response,
           202,
