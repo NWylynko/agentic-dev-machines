@@ -83,9 +83,12 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
     fi
     # skipDangerousModePermissionPrompt: --dangerously-skip-permissions starts
     # without its warning screen (harness claude only passes the flag).
+    # additionalDirectories: ~ is where agents keep non-repository work, so it
+    # is a working directory and reading it never stops a session on a prompt.
+    # Not --add-dir, which asks to trust the directory first.
     exec claude --mcp-config "$state/mcp.json" --no-chrome \
       --tools "Bash,Read,Edit,Write,Glob,Grep,ToolSearch,Skill,AskUserQuestion" \
-      --settings '{"skipDangerousModePermissionPrompt":true,"skillOverrides":{"built-in-browser":"off","plugin-authoring":"off","chrome-browser":"off","computer-use":"off","deep-research":"off","docs":"off","docx":"off","pdf":"off","pptx":"off","xlsx":"off"}}' \
+      --settings '{"permissions":{"additionalDirectories":["'"$HOME"'"]},"skipDangerousModePermissionPrompt":true,"skillOverrides":{"built-in-browser":"off","plugin-authoring":"off","chrome-browser":"off","computer-use":"off","deep-research":"off","docs":"off","docx":"off","pdf":"off","pptx":"off","xlsx":"off"}}' \
       "$@"
     ;;
   credentials-loop)

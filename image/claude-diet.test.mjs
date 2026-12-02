@@ -80,5 +80,9 @@ test(
       assert.ok(!sent.includes(bundled), `bundled skill ${bundled} is not listed`);
     assert.ok(sent.includes("repo-release"), "the repo's own skill is still listed");
     assert.ok(sent.includes("kept on this machine's local disk"), "the /repos note is in the prompt");
+    // Agents are told to keep non-repository work under ~, so ~ is a working
+    // directory: reading it must not stop an unattended session on a prompt.
+    assert.ok(sent.includes("own folder under ~"), "the storage note is in the prompt");
+    assert.match(sent, new RegExp(`Additional working directories:[^"]*${directory}`), "~ is a working directory");
   },
 );
