@@ -299,7 +299,7 @@ if (role === "adm-dev") {
   await smokeDockerCliDrivesTheEngine();
   await smokeInitLeavesDockerDataAlone();
 } else if (role === "adm-bot") {
-  await run(["test -x /usr/local/bin/adm-dev-entrypoint", 'test "$(locale charmap)" = UTF-8', "! command -v gh >/dev/null 2>&1", "! command -v chromium >/dev/null 2>&1", "test -x /usr/bin/zsh", "test -f /opt/adm/runner.mjs", 'test "$(node --version)" = "v$ADM_NODE_VERSION"', "fnm --version >/dev/null", "claude --version >/dev/null", "command -v tmux >/dev/null", "curl --version >/dev/null", "test -x /usr/local/bin/adm-claude", "! command -v adm-browser-mcp >/dev/null 2>&1"].join(" && "));
+  await run(["test -x /usr/local/bin/adm-dev-entrypoint", 'test "$(locale charmap)" = UTF-8', "! command -v gh >/dev/null 2>&1", "! command -v chromium >/dev/null 2>&1", "test -x /usr/bin/zsh", "test -f /opt/adm/runner.mjs", 'test "$(node --version)" = "v$ADM_NODE_VERSION"', "fnm --version >/dev/null", "claude --version >/dev/null", "command -v tmux >/dev/null", "curl --version >/dev/null", "test -x /usr/local/bin/adm-claude", "! command -v adm-browser-mcp >/dev/null 2>&1", `printf '%s' '{"id":"b","name":"b","role":"bot","environment":"pod","localRoot":"/workspace"}' > /tmp/bot.json && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ADM_WORKSPACE_CONFIG=/tmp/bot.json ADM_LIFECYCLE_URL=http://127.0.0.1:1 node /opt/adm/bot-mcp.mjs | grep -q promptAgent`].join(" && "));
 } else {
   await execute("docker", ["run", "--rm", image, "/usr/local/bin/adm-dev-entrypoint", "--check", "bot"]);
 }

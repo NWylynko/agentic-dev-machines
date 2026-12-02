@@ -22,6 +22,7 @@ COPY scripts/patch-pi-interactive.mjs scripts/patch-pi-interactive.mjs
 RUN npm ci --ignore-scripts && node scripts/patch-pi-interactive.mjs
 COPY packages/runner packages/runner
 RUN npx esbuild packages/runner/src/main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/runner.mjs \
+ && npx esbuild packages/runner/src/bot-mcp.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/bot-mcp.mjs \
  && npx esbuild packages/runner/src/provider-auth-main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/provider-auth.mjs \
  && npx esbuild packages/runner/src/remote-env-server.ts --bundle --platform=node --format=esm --outfile=/out/workspace-env.mjs \
  && npm prune --omit=dev --ignore-scripts
@@ -85,6 +86,7 @@ RUN git init /opt/adm/oh-my-zsh \
 COPY image/zshrc /usr/local/share/adm/zshrc
 COPY image/zsh-identity.zsh /usr/local/share/adm/zsh-identity.zsh
 COPY --from=js-build /out/runner.mjs /opt/adm/runner.mjs
+COPY --from=js-build /out/bot-mcp.mjs /opt/adm/bot-mcp.mjs
 COPY --from=js-build /out/workspace-env.mjs /opt/adm/workspace-env.mjs
 COPY --from=js-build /src/node_modules /opt/adm/node_modules
 COPY image/adm-dev-entrypoint /usr/local/bin/adm-dev-entrypoint

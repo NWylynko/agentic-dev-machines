@@ -88,7 +88,7 @@ test(
 );
 
 test(
-  "a bot's Claude is told about its folder under ~, not a browser or /repos",
+  "a bot's Claude is told about its folder under ~, not a browser or /repos, and gets its control tools",
   { timeout: 120000, skip: claude ? false : "claude is not on PATH" },
   async (t) => {
     const directory = await mkdtemp(join(tmpdir(), "adm-claude-diet-bot-"));
@@ -101,7 +101,9 @@ test(
     await new Promise((resolve) => model.server.listen(0, "127.0.0.1", resolve));
     const state = join(directory, "state");
     await mkdir(state);
-    await writeFile(join(state, "mcp.json"), '{"mcpServers":{}}\n');
+    // The bot server as adm-claude-mcp config writes it, run from source.
+    const botMcp = new URL("../packages/runner/src/bot-mcp.ts", import.meta.url).pathname;
+    await writeFile(join(state, "mcp.json"), JSON.stringify({ mcpServers: { bot: { type: "stdio", command: "node", args: [botMcp] } } }));
     const workspace = join(directory, "workspace.json");
     await writeFile(workspace, JSON.stringify({ name: "diet-bot", role: "bot", cwd: directory, repositories: false }));
     const child = spawn(admClaude, ["run", "-p", "hello"], {
@@ -114,6 +116,9 @@ test(
         ANTHROPIC_BASE_URL: `http://127.0.0.1:${model.server.address().port}`,
         ANTHROPIC_API_KEY: "sk-ant-fixture",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        // Offer MCP tools directly instead of behind ToolSearch.
+        ENABLE_TOOL_SEARCH: "false",
+        ADM_LIFECYCLE_URL: "http://127.0.0.1:1",
       },
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -128,5 +133,8 @@ test(
     assert.ok(sent.includes("own folder under ~"), "the storage note is in the prompt");
     assert.ok(!sent.includes("built-in browser"), "a bot has no browser");
     assert.ok(!sent.includes("kept on this machine's local disk"), "a bot has no /repos");
+    const tools = turn.tools.map((tool) => tool.name);
+    for (const name of ["mcp__bot__listAgents", "mcp__bot__promptAgent", "mcp__bot__createAgent"])
+      assert.ok(tools.includes(name), `${name} in ${tools}`);
   },
 );

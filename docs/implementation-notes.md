@@ -226,3 +226,10 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - `adm-claude` and `adm-claude-mcp config` read `role` from `workspace.json` (absent = coding) and give a bot no browser note and no `browser` server.
 - A bot's Claude has no control tools yet (createAgent etc.): next chunk.
 - Still to verify live: `adm update` an existing bot to the new image, then `adm claude BOT`.
+
+## 2026-12-02 — a bot's Claude drives coding agents
+
+- `adm-claude-mcp config` adds stdio server `bot` (`node /opt/adm/bot-mcp.mjs`) for `role: bot`. `bot-mcp.ts` builds `botExtension` with the runner's own `botAgentManagementFromEnvironment` and serves every tool except `sendMessage`/`saveProfile` over hand-rolled JSON-RPC, like `adm-claude-mcp manager`.
+- No Durable replay: `api.taskId` is a fresh UUID per call and `api.memo` returns its value, so a retried createAgent after a lost reply is a new operation.
+- Gap: an agent's `messageManager` report reaches the bot's Pi conversation, not its Claude. A Claude bot sees results by `monitorAgent`.
+- Still to verify live: `adm claude BOT`, then ask it to list and prompt an agent.

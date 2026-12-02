@@ -71,6 +71,11 @@
       ...(role === "coding"
         ? { browser: { type: "stdio", command: "adm-browser-mcp", args: [output] } }
         : {}),
+      // A bot drives coding agents with its Pi agent's tools
+      // (packages/runner/src/bot-mcp.ts, bundled beside the runner).
+      ...(role === "bot"
+        ? { bot: { type: "stdio", command: "node", args: [process.env.ADM_BOT_MCP || "/opt/adm/bot-mcp.mjs"] } }
+        : {}),
       ...(managed
         ? { manager: { type: "stdio", command: "adm-claude-mcp", args: ["manager"] } }
         : {}),
