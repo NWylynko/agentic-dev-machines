@@ -6,7 +6,14 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -424,5 +431,84 @@ test(
     );
     assert.equal(page.body.nextAfter, 4);
     assert.equal(page.body.hasMore, true);
+  },
+);
+
+test(
+  "a Claude whose turn ended with a background shell still running is reported as running, and takes prompts",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    const input = (message, requestId, whenBusy) =>
+      c.runner.request(`/v1/workspaces/${id}/input`, "POST", {
+        message,
+        requestId,
+        ...(whenBusy ? { whenBusy } : {}),
+      });
+    const sessions = join(c.state, "config", "sessions");
+    // Claude's own session record: "shell" is Claude Code's state for a
+    // finished turn with a background shell still running.
+    const recordUntil = (status, what) =>
+      c.within(
+        (async () => {
+          for (;;) {
+            for (const name of await readdir(sessions).catch(() => []))
+              if (name.endsWith(".json")) {
+                const text = await readFile(join(sessions, name), "utf8");
+                if (text && JSON.parse(text).status === status) return;
+              }
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+        })(),
+        what,
+      );
+    await c.admClaude(["start", "--task"], "warm up");
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "idle after the task",
+    );
+
+    // A background command that runs until the test writes to its FIFO.
+    const fifo = join(c.state, "release-fifo");
+    await run("mkfifo", [fifo]);
+    const command = JSON.stringify({
+      command: `cat ${fifo} >/dev/null`,
+      run_in_background: true,
+      description: "wait for the fifo",
+    });
+    assert.equal((await input(`go CALL:Bash ${command}`, "bot:1")).status, 202);
+    await recordUntil("shell", "the turn ends with the shell running");
+    const activity = await c.activity();
+    assert.equal(activity.status, "running", JSON.stringify(activity));
+    const status = await c.runner.request(`/v1/workspaces/${id}`);
+    assert.equal(status.body.status, "running", JSON.stringify(status.body));
+    assert.equal(status.body.backgroundShell, true);
+
+    // Abort has no turn to stop: no Escape, Claude still runs its shell.
+    const aborted = await c.runner.request(
+      `/v1/workspaces/${id}/abort`,
+      "POST",
+      {},
+    );
+    assert.equal(aborted.status, 200, JSON.stringify(aborted.body));
+    assert.equal(aborted.body.status, "running");
+    await recordUntil("shell", "the shell still runs after abort");
+
+    // Claude's prompt is open: a prompt starts a turn now, even with reject.
+    const prompted = await input("while it waits", "bot:2", "reject");
+    assert.equal(prompted.status, 202, JSON.stringify(prompted.body));
+    assert.equal(prompted.body.queued, false);
+    await c.within(
+      c.api.waitFor((line) => line.text === "while it waits"),
+      "the prompt reaches the model",
+    );
+
+    // The shell ends: Claude takes its result and finishes idle.
+    await recordUntil("shell", "the prompt's turn ends");
+    await writeFile(fifo, "done\n");
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "idle once the background shell ended",
+    );
   },
 );

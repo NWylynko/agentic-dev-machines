@@ -244,3 +244,10 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - `ClaudeCodeSession.input` creates Claude's transcript directory before watching it: a bot's Claude may have no conversation yet (coding Claude agents always start with a task, so they never hit this).
 - The bot's Claude prompt says its agents report to it as `[agent NAME ID] …`.
 - Still to verify live: bot Claude → createAgent (claude or pi harness) → the agent's messageManager lands in `adm claude BOT`.
+
+## 2026-12-03 — Claude's `shell` session status
+
+- Live: workspace `clubhouse-feedback` (Claude 2.1.316) showed agent `error: session record has status "shell"` while Claude waited on a background test run. The binary's enum is `["busy","shell","idle","waiting"]`; `shell` = turn ended with a background shell running, and Claude starts a turn itself when it ends. Never hit before because no test ended a turn with a background command.
+- Now activity `running` with `backgroundShell: true` (Nick: a manager must not see it as done). `/input` treats it like idle (Claude's prompt is open: no `AGENT_BUSY`, `queued: false`); `/abort` sends no Escape (it does not stop a background shell, and a second one opens the rewind menu) and returns `running`.
+- Test: `packages/runner/test/claude-agent.test.mjs` "…background shell still running…" (real Claude runs `cat FIFO` with `run_in_background` via the fake's `CALL:Bash`; the test writes the FIFO to end it). Passed on the host's 2.1.334; the live record proves 2.1.316 writes `shell`.
+- Still to verify live: `adm update` clubhouse-feedback, then `adm status` during a background shell.

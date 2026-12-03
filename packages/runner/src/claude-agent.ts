@@ -47,7 +47,9 @@ type ClaudeSessionRecord = {
   pid: number;
   sessionId: string;
   cwd: string;
-  status: "idle" | "busy" | "waiting";
+  /** shell: the turn ended, but a background shell runs on, and Claude
+   * starts a turn of its own when it ends (seen live on 2.1.316). */
+  status: "idle" | "busy" | "shell" | "waiting";
   waitingFor?: string;
 };
 
@@ -56,6 +58,9 @@ export type ClaudeAgentStatus = {
   status: "idle" | "running" | "waiting" | "unavailable" | "error";
   error?: string;
   waitingFor?: string;
+  /** running only because of a background shell: no turn is in progress, so
+   * a prompt starts one and abort has nothing to stop. */
+  backgroundShell?: true;
   sessionId?: string;
 };
 
@@ -218,9 +223,12 @@ export class ClaudeCodeSession {
       }
       return { status: "error", error: error.slice(0, 2000) };
     }
-    const activity = { idle: "idle", busy: "running", waiting: "waiting" }[
-      record.status
-    ] as ClaudeAgentStatus["status"] | undefined;
+    const activity = {
+      idle: "idle",
+      busy: "running",
+      shell: "running",
+      waiting: "waiting",
+    }[record.status] as ClaudeAgentStatus["status"] | undefined;
     if (!activity)
       return {
         status: "error",
@@ -229,6 +237,7 @@ export class ClaudeCodeSession {
     return {
       status: activity,
       ...(record.waitingFor ? { waitingFor: record.waitingFor } : {}),
+      ...(record.status === "shell" ? { backgroundShell: true as const } : {}),
       sessionId: record.sessionId,
     };
   }
@@ -264,7 +273,8 @@ export class ClaudeCodeSession {
         "CLAUDE_CODE_NOT_READY",
         `Claude Code cannot take a prompt: ${status.error ?? "it has not started yet"}`,
       );
-    if (status.status === "running" && whenBusy === "reject")
+    const inTurn = status.status === "running" && !status.backgroundShell;
+    if (inTurn && whenBusy === "reject")
       throw new ApiError(
         409,
         "AGENT_BUSY",
@@ -355,7 +365,7 @@ export class ClaudeCodeSession {
     );
     const result = {
       status: "admitted",
-      queued: status.status === "running",
+      queued: inTurn,
     };
     if (requestId) {
       this.deliveredInputs.set(requestId, result);
@@ -370,8 +380,12 @@ export class ClaudeCodeSession {
   async abort() {
     const before = await this.status();
     // Escape when idle does nothing useful, and two in a row open Claude's
-    // rewind menu: press it only while Claude works or asks.
-    if (before.status !== "running" && before.status !== "waiting")
+    // rewind menu: press it only while Claude works or asks. A background
+    // shell is no turn: Escape does not stop it.
+    if (
+      (before.status !== "running" && before.status !== "waiting") ||
+      before.backgroundShell
+    )
       return before;
     // Claude ignores answers to a question for its first 250 ms
     // (`answerGraceMs`/`ignoreAnswersWithinMs` = 250 in 2.1.316 and 2.1.326),
