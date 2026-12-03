@@ -70,3 +70,11 @@ test("Claude Code comes back by itself after its workspace Pod restarts", async 
   await restartPod("ci-claude");
   await eventually("Claude running after a restart", claudeRunning);
 });
+
+test("a coding workspace runs Docker containers through its own rootless Docker", async () => {
+  await adm("create", "ci-docker", ...small);
+  await eventually("Docker answering in the workspace", async () =>
+    assert.match(await inWorkspace("ci-docker", "docker info --format '{{.ServerVersion}}'"), /^\d+\.\d+/),
+  );
+  assert.equal((await inWorkspace("ci-docker", "docker run --rm busybox:1.37 echo from-a-container")).trim(), "from-a-container");
+});

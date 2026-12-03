@@ -28,6 +28,19 @@ sudo apt-get update -qq
 sudo apt-get install -y -qq open-iscsi nfs-common
 sudo systemctl enable --now iscsid
 
+step "match homelab's Debian nodes: unprivileged user namespaces allowed"
+# Ubuntu 24.04 (the runner) restricts them through AppArmor and Debian does
+# not; each coding workspace's rootless Docker needs them.
+sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+step "pull ADM's images from ghcr.io as this job (GHCR_USER/GHCR_TOKEN)"
+# Anonymous ghcr.io tokens from shared runners were refused (403) for minutes
+# at a time, so k3s pulls with the job's read-only package token.
+: "${GHCR_USER:?set GHCR_USER and GHCR_TOKEN (the job's GITHUB_TOKEN)}" "${GHCR_TOKEN:?}"
+sudo mkdir -p /etc/rancher/k3s
+printf 'configs:\n  ghcr.io:\n    auth:\n      username: "%s"\n      password: "%s"\n' "$GHCR_USER" "$GHCR_TOKEN" |
+  sudo tee /etc/rancher/k3s/registries.yaml >/dev/null
+
 step "k3s $K3S_VERSION"
 curl -sfL https://get.k3s.io |
   INSTALL_K3S_VERSION=$K3S_VERSION INSTALL_K3S_EXEC="--disable traefik --write-kubeconfig-mode 644" sh -

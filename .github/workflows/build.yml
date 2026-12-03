@@ -270,6 +270,9 @@ jobs:
     needs: [promote, binaries]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v7
 
@@ -286,6 +289,9 @@ jobs:
         run: python3 -m http.server 8765 --bind 127.0.0.1 --directory dist >/dev/null 2>&1 &
 
       - name: Bring up k3s, Longhorn and ADM
+        env:
+          GHCR_USER: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: tests/cluster/up.sh --base-url http://127.0.0.1:8765
 
       - name: Real workspaces
