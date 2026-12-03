@@ -125,6 +125,10 @@ pub struct Workspace {
     pub last_error: Option<String>,
 }
 
+/// GitHub's and Anthropic's base URLs. Set only in the CI cluster, from the
+/// optional ConfigMap adm-outside-services (deploy/lifecycle/control-plane.yaml).
+const OUTSIDE_SERVICE_ENDPOINTS: [&str; 2] = ["ADM_GITHUB_API_URL", "ANTHROPIC_BASE_URL"];
+
 /// The CSI volume behind the lifecycle's `adm-repository-bases` claim.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RepositoryBasesVolume {
@@ -1657,6 +1661,16 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
             .as_array_mut()
             .unwrap()
             .push(json!({"name":"TZ","value":timezone}));
+    }
+    // Outside-service endpoints the lifecycle was given (only the CI cluster's
+    // fakes, tests/cluster): the workspace's helpers and Claude follow them.
+    for name in OUTSIDE_SERVICE_ENDPOINTS {
+        if let Ok(value) = std::env::var(name) {
+            dev["env"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"name":name,"value":value}));
+        }
     }
     if w.role == "coding" {
         let env = dev["env"].as_array_mut().unwrap();

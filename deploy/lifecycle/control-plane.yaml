@@ -172,6 +172,12 @@ spec:
           imagePullPolicy: IfNotPresent
           command: ["adm"]
           args: ["--state-dir", "/var/lib/adm/lifecycle", "--lifecycle-token-file", "/var/run/adm-secret/token", "lifecycle-serve", "--host", "0.0.0.0", "--port", "7433"]
+          # Outside-service endpoints, only in the CI cluster (tests/cluster/up.sh);
+          # never present in a real install.
+          envFrom:
+            - configMapRef:
+                name: adm-outside-services
+                optional: true
           env:
             - name: KUBECONFIG
               value: /etc/adm/config
@@ -230,6 +236,12 @@ spec:
           imagePullPolicy: IfNotPresent
           command: ["node", "/opt/adm/provider-auth.mjs"]
           args: ["--probe-port", "7435"]
+          # Outside-service endpoints, only in the CI cluster (tests/cluster/up.sh);
+          # never present in a real install.
+          envFrom:
+            - configMapRef:
+                name: adm-outside-services
+                optional: true
           ports:
             - name: provider-auth
               containerPort: 7434

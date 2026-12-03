@@ -19,6 +19,12 @@ const { values } = parseArgs({
 });
 const authority = await createProviderAuthAuthority({
   authPath: values["auth-path"]!,
+  // Only the CI cluster's fake Anthropic sets this (tests/cluster).
+  ...(process.env.ANTHROPIC_BASE_URL
+    ? {
+        claudeProfileUrl: `${process.env.ANTHROPIC_BASE_URL.replace(/\/$/, "")}/api/oauth/profile`,
+      }
+    : {}),
   ownerGuard: createOwnerEpochGuard(
     async () => {
       try {
@@ -26,7 +32,9 @@ const authority = await createProviderAuthAuthority({
         // failing; a 503 for a lost Lease names none.
         const response = await fetch(`${values["lifecycle-url"]}/health`);
         const health = (await response.json()) as { ownerEpoch?: unknown };
-        return typeof health.ownerEpoch === "number" ? health.ownerEpoch : undefined;
+        return typeof health.ownerEpoch === "number"
+          ? health.ownerEpoch
+          : undefined;
       } catch {
         return undefined;
       }
@@ -34,7 +42,9 @@ const authority = await createProviderAuthAuthority({
     // This authority can never serve again, and its liveness probe stays green,
     // so exit: kubelet restarts the container against the current owner.
     () => {
-      console.error("provider-auth exiting: the lifecycle owner changed or stopped answering");
+      console.error(
+        "provider-auth exiting: the lifecycle owner changed or stopped answering",
+      );
       process.exit(1);
     },
   ),
@@ -47,10 +57,14 @@ authority.server.listen(Number(values.port), values.host);
 const providerAuthLivenessServer = createServer((request, response) => {
   const live = request.method === "GET" && request.url === "/health";
   response.writeHead(live ? 200 : 404, { "content-type": "application/json" });
-  response.end(JSON.stringify(live ? { status: "live" } : { status: "not_found" }));
+  response.end(
+    JSON.stringify(live ? { status: "live" } : { status: "not_found" }),
+  );
 });
 providerAuthLivenessServer.listen(Number(values["probe-port"]), "0.0.0.0", () =>
-  console.log(`provider-auth liveness listening on 0.0.0.0:${values["probe-port"]}`),
+  console.log(
+    `provider-auth liveness listening on 0.0.0.0:${values["probe-port"]}`,
+  ),
 );
 for (const signal of ["SIGINT", "SIGTERM"] as const)
   process.once(signal, () => {
