@@ -2087,16 +2087,19 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
     let previous_holder = cli
         .store()?
         .revoke_runtime_lease_for_update(workspace_id, operation_id)?;
-    let resources = manifest(&workspace)?;
+    // The whole current manifest, as create applies it, not only the
+    // Deployment: a runtime ConfigMap from an older release (a bot without
+    // localRoot) crash-loops the new runner, and the Docker engine's settings
+    // would never reach existing workspaces.
+    let mut resources = manifest(&workspace)?;
     let deployment = resources["items"]
-        .as_array()
+        .as_array_mut()
         .context("workspace manifest is not a Kubernetes List")?
-        .iter()
+        .iter_mut()
         .find(|resource| {
             resource["kind"] == "Deployment" && resource["metadata"]["name"] == "workspace"
         })
         .context("workspace manifest has no workspace Deployment")?;
-    let mut deployment = deployment.clone();
     // A fresh pull Secret from the current GitHub login, or none when logged out.
     match crate::registry_pull::registry_pull_secret(&workspace)? {
         Some(secret) => {
@@ -2106,7 +2109,7 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
                 Some(&serde_json::to_vec(&secret)?),
             )
             .context("apply workspace image pull Secret")?;
-            crate::registry_pull::use_registry_pull_secret(&mut deployment);
+            crate::registry_pull::use_registry_pull_secret(deployment);
         }
         None => {
             kubectl(
@@ -2139,9 +2142,9 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
     kubectl(
         cli,
         &["apply", "-f", "-"],
-        Some(&serde_json::to_vec(&deployment)?),
+        Some(&serde_json::to_vec(&resources)?),
     )
-    .context("apply selected workspace Deployment image update")?;
+    .context("apply selected workspace resources for the image update")?;
     kubectl(
         cli,
         &[

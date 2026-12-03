@@ -310,6 +310,8 @@ jobs:
         run: tests/cluster/up.sh --base-url http://127.0.0.1:8765
 
       - name: Real workspaces
+        env:
+          ADM_RELEASE_BASE_URL: http://127.0.0.1:8765
         run: node --test --test-concurrency=1 tests/cluster/cluster.test.mjs
 
       - name: Diagnose

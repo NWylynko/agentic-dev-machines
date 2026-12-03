@@ -78,3 +78,26 @@ test("a coding workspace runs Docker containers through its own rootless Docker"
   );
   assert.equal((await inWorkspace("ci-docker", "docker run --rm busybox:1.37 echo from-a-container")).trim(), "from-a-container");
 });
+
+// Live 2026-12-03: a bot made before bots had a working folder kept its old
+// runtime config through `adm update`, and the new runner crash-looped on it.
+test("adm update brings a bot made by an older release up to date instead of crash-looping it", async () => {
+  const base = process.env.ADM_RELEASE_BASE_URL;
+  assert.ok(base, "ADM_RELEASE_BASE_URL must point at this build's release assets");
+  await adm("create", "ci-old-bot", "--role", "bot", "--no-attach", "--storage-size", "2Gi", "--cpu", "1", "--memory", "2Gi");
+  const namespace = await namespaceOf("ci-old-bot");
+  const config = JSON.parse(
+    await kubectl("-n", namespace, "get", "configmap", "workspace-runtime", "-o", "jsonpath={.data.workspace\\.json}"),
+  );
+  // What releases before bots had ~ wrote: no localRoot, no cwd.
+  delete config.localRoot;
+  delete config.cwd;
+  await kubectl("-n", namespace, "patch", "configmap", "workspace-runtime", "--type", "merge", "-p",
+    JSON.stringify({ data: { "workspace.json": JSON.stringify(config) } }));
+  await adm("update", "--base-url", base, "--workspace", "ci-old-bot");
+  const updated = JSON.parse(
+    await kubectl("-n", namespace, "get", "configmap", "workspace-runtime", "-o", "jsonpath={.data.workspace\\.json}"),
+  );
+  assert.equal(updated.localRoot, "/workspace");
+  assert.match(await adm("status", "ci-old-bot"), /ci-old-bot\s+bot\s+ready\s+\S+\s+Ready/);
+});

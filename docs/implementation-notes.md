@@ -268,3 +268,9 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Production change for the fakes: optional ConfigMap `adm-outside-services` (envFrom, lifecycle and provider-auth), lifecycle copies `ADM_GITHUB_API_URL`/`ANTHROPIC_BASE_URL` into new workspace containers, provider-auth's Claude profile URL follows `ANTHROPIC_BASE_URL`.
 - Not yet covered: the Claude test only checks Claude runs in tmux, not that it reached the fake API; `/repos` (FUSE sidecar) workspaces; bots; `adm update`. The restart test was not shown failing against the old entrypoint (written after that fix).
 - Next idea (Nick): a prebuilt `adm-testcluster` image (k3s + Longhorn images baked in) for local reproduction; Longhorn's iSCSI/NFS inside a container is the risk.
+
+## 2026-12-03 — adm update applies the whole workspace manifest
+
+- Live: `adm update --workspace toronto-events` (a bot made on sha-cf55502d0ac7, before bots had `~`) crash-looped the new runner: "Local and pod workspaces require an explicit absolute localRoot". The update applied only the workspace Deployment (and pull Secret), so the runtime ConfigMap, the Docker engine (its subid ranges: updated workspaces still had `rootless:1001:64535`) and NetworkPolicies stayed as first created.
+- `upgrade_persisted` now applies the whole `manifest()` List, like create, with the update-attempt annotation and pull Secret on its Deployment. Tests: `tests/lifecycle.rs` update case (asserts runtime ConfigMap with localRoot and docker-engine-ids in the applied List), `tests/cluster/cluster.test.mjs` "adm update brings a bot made by an older release up to date" (rewrites a bot's runtime config to the old shape, real `adm update --base-url`).
+- toronto-events was left crash-looping on sha-a87fced377da (hand-patching its ConfigMap was refused as a live-state edit); resuming its update operation on the next release fixes it.

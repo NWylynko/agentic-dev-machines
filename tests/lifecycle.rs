@@ -318,6 +318,18 @@ fn wait_for<T>(mut read: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+/// The workspace Deployment in the last List the fake kubectl applied.
+fn applied_workspace_deployment(root: &Path) -> Value {
+    let applied: Value = serde_json::from_slice(&fs::read(root.join("applied")).unwrap()).unwrap();
+    applied["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("the last apply was not a List: {applied}"))
+        .iter()
+        .find(|item| item["kind"] == "Deployment" && item["metadata"]["name"] == "workspace")
+        .unwrap_or_else(|| panic!("the last apply had no workspace Deployment: {applied}"))
+        .clone()
+}
+
 const FAKE_KUBECTL: &str = r##"#!/usr/bin/env python3
 import base64, contextlib, datetime, fcntl, json, os, pathlib, re, sys, time, urllib.request, uuid
 root=pathlib.Path(__file__).parent
@@ -2465,9 +2477,35 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         200,
         "the old Pod lease must stay fenced after its planned extension"
     );
-    let applied_update: Value =
+    // An update applies the workspace's whole current manifest, not only its
+    // Deployment: a bot made before bots had localRoot crash-looped on the new
+    // runner with its old runtime ConfigMap, and the Docker engine's ID ranges
+    // never reached existing workspaces (2026-12-03).
+    let applied_list: Value =
         serde_json::from_slice(&fs::read(root.path().join("applied")).unwrap()).unwrap();
-    assert_eq!(applied_update["kind"], "Deployment");
+    assert_eq!(applied_list["kind"], "List");
+    let applied_item = |kind: &str, name: &str| -> Value {
+        applied_list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["kind"] == kind && item["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("the update did not apply {kind} {name}: {applied_list}"))
+            .clone()
+    };
+    let runtime_config: Value = serde_json::from_str(
+        applied_item("ConfigMap", "workspace-runtime")["data"]["workspace.json"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(runtime_config["id"], runtime_workspace["id"]);
+    assert!(runtime_config["localRoot"].is_string(), "{runtime_config}");
+    assert_eq!(
+        applied_item("ConfigMap", "docker-engine-ids")["data"]["subid"],
+        "rootless:1001:64535\nrootless:1:999\n"
+    );
+    let applied_update = applied_item("Deployment", "workspace");
     assert_eq!(
         applied_update["spec"]["template"]["spec"]["volumes"]
             .as_array()
@@ -2620,8 +2658,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             .unwrap()
             .contains("injected workspace rollout readiness failure")
     );
-    let first_attempt_after_apply: Value =
-        serde_json::from_slice(&fs::read(root.path().join("applied")).unwrap()).unwrap();
+    let first_attempt_after_apply = applied_workspace_deployment(root.path());
     let first_attempt_after_apply = first_attempt_after_apply["spec"]["template"]["metadata"]
         ["annotations"]["adm.dev/update-attempt"]
         .as_str()
@@ -2651,8 +2688,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .filter(|receipt| receipt["status"] == "completed")
     });
     assert_eq!(replayed_after_apply["workspaceId"], runtime_id);
-    let second_attempt_after_apply: Value =
-        serde_json::from_slice(&fs::read(root.path().join("applied")).unwrap()).unwrap();
+    let second_attempt_after_apply = applied_workspace_deployment(root.path());
     assert_ne!(
         first_attempt_after_apply,
         second_attempt_after_apply["spec"]["template"]["metadata"]["annotations"]["adm.dev/update-attempt"]
