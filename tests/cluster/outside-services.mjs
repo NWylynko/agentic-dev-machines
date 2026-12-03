@@ -8,9 +8,12 @@
 import { createServer } from "node:http";
 import { startTuiFake } from "./claude-tui-fake-api.mjs";
 
-export const CI_GITHUB_TOKEN = "gho_adm-ci-cluster-login";
-export const CI_GITHUB_USER = { login: "adm-ci", id: 424242, name: "ADM CI" };
-export const CI_CLAUDE_ACCESS = "sk-ant-oat01-adm-ci-cluster";
+// The cluster's GitHub login: the CI job's real GITHUB_TOKEN, which ghcr.io
+// accepts for image pulls; this fake answers GitHub's REST API for it.
+const CI_GITHUB_TOKEN = process.env.CLUSTER_GITHUB_TOKEN;
+if (!CI_GITHUB_TOKEN) throw new Error("CLUSTER_GITHUB_TOKEN is required");
+const CI_GITHUB_USER = { login: "adm-ci", id: 424242, name: "ADM CI" };
+const CI_CLAUDE_ACCESS = "sk-ant-oat01-adm-ci-cluster";
 
 const anthropic = startTuiFake();
 const send = (response, status, value) =>

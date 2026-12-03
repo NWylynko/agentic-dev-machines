@@ -33,13 +33,10 @@ step "match homelab's Debian nodes: unprivileged user namespaces allowed"
 # not; each coding workspace's rootless Docker needs them.
 sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
-step "pull ADM's images from ghcr.io as this job (GHCR_USER/GHCR_TOKEN)"
-# Anonymous ghcr.io tokens from shared runners were refused (403) for minutes
-# at a time, so k3s pulls with the job's read-only package token.
-: "${GHCR_USER:?set GHCR_USER and GHCR_TOKEN (the job's GITHUB_TOKEN)}" "${GHCR_TOKEN:?}"
-sudo mkdir -p /etc/rancher/k3s
-printf 'configs:\n  ghcr.io:\n    auth:\n      username: "%s"\n      password: "%s"\n' "$GHCR_USER" "$GHCR_TOKEN" |
-  sudo tee /etc/rancher/k3s/registries.yaml >/dev/null
+# The cluster's GitHub login is this job's GITHUB_TOKEN (read:packages): ADM
+# also pulls private images with that login (src/registry_pull.rs), so ghcr.io
+# stays real while the fake answers GitHub's REST API for the same token.
+: "${CLUSTER_GITHUB_TOKEN:?set CLUSTER_GITHUB_TOKEN to the job's GITHUB_TOKEN}"
 
 step "k3s $K3S_VERSION"
 curl -sfL https://get.k3s.io |
@@ -82,6 +79,7 @@ YAML
 
 step "fake GitHub and Anthropic (namespace adm-ci)"
 kubectl create namespace adm-ci
+kubectl -n adm-ci create secret generic outside-services --from-literal=CLUSTER_GITHUB_TOKEN="$CLUSTER_GITHUB_TOKEN"
 kubectl -n adm-ci create configmap outside-services \
   --from-file="$here/outside-services.mjs" --from-file="$here/../../image/claude-tui-fake-api.mjs"
 kubectl apply -f - <<'YAML'
@@ -97,6 +95,7 @@ spec:
         - name: fake
           image: node:24.18.0-slim
           command: ["node", "/app/outside-services.mjs"]
+          envFrom: [{ secretRef: { name: outside-services } }]
           ports: [{ containerPort: 8080 }]
           readinessProbe: { tcpSocket: { port: 8080 }, periodSeconds: 1 }
           volumeMounts: [{ name: app, mountPath: /app }]
@@ -123,10 +122,10 @@ fake=http://outside-services.adm-ci.svc.cluster.local:8080
 kubectl -n adm-system create configmap adm-outside-services \
   --from-literal=ADM_GITHUB_API_URL="$fake/github" \
   --from-literal=ANTHROPIC_BASE_URL="$fake"
-kubectl -n adm-system exec deploy/adm-lifecycle -c provider-auth -- node --input-type=module -e "
+kubectl -n adm-system exec deploy/adm-lifecycle -c provider-auth -- env CLUSTER_GITHUB_TOKEN="$CLUSTER_GITHUB_TOKEN" node --input-type=module -e "
   import { readFileSync, writeFileSync } from 'node:fs';
   const dir = '/var/lib/adm/provider-auth';
-  writeFileSync(dir + '/github.json', JSON.stringify({ token: 'gho_adm-ci-cluster-login', account: 'adm-ci', loggedInAt: new Date().toISOString() }), { mode: 0o600 });
+  writeFileSync(dir + '/github.json', JSON.stringify({ token: process.env.CLUSTER_GITHUB_TOKEN, account: 'adm-ci', loggedInAt: new Date().toISOString() }), { mode: 0o600 });
   let auth = {};
   try { auth = JSON.parse(readFileSync(dir + '/auth.json', 'utf8')); } catch {}
   auth.claude = { type: 'oauth', access: 'sk-ant-oat01-adm-ci-cluster', refresh: 'adm-ci-refresh', expires: Date.now() + 30 * 86400000 };

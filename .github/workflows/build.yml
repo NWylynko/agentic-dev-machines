@@ -290,8 +290,7 @@ jobs:
 
       - name: Bring up k3s, Longhorn and ADM
         env:
-          GHCR_USER: ${{ github.actor }}
-          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLUSTER_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: tests/cluster/up.sh --base-url http://127.0.0.1:8765
 
       - name: Real workspaces
