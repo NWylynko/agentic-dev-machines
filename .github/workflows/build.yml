@@ -83,7 +83,7 @@ jobs:
       contents: read
       packages: write
     outputs:
-      metadata: ${{ steps.push.outputs.metadata }}
+      digests: ${{ steps.digests.outputs.digests }}
     steps:
       - uses: actions/checkout@v7
 
@@ -139,6 +139,22 @@ jobs:
           files: image/docker-bake.hcl
           vars: PUSH_REPO=${{ env.IMAGE_REPO }}
 
+      # The bake metadata carries the push event, every commit message once per
+      # role: a 9-commit push made it too large for an environment variable
+      # ("Argument list too long"), so it goes through a file and promote gets
+      # only the digests.
+      - name: Record pushed digests
+        id: digests
+        if: github.event_name != 'pull_request'
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/bake-metadata.json" <<'ADM_BAKE_METADATA'
+          ${{ steps.push.outputs.metadata }}
+          ADM_BAKE_METADATA
+          digests=$(jq -ce 'with_entries(.value |= .["containerimage.digest"])' "$RUNNER_TEMP/bake-metadata.json")
+          echo "$digests"
+          echo "digests=$digests" >> "$GITHUB_OUTPUT"
+
   promote:
     if: github.event_name != 'pull_request'
     needs: [verify, image]
@@ -156,7 +172,7 @@ jobs:
 
       - name: Tag tested role images
         env:
-          METADATA: ${{ needs.image.outputs.metadata }}
+          DIGESTS: ${{ needs.image.outputs.digests }}
         run: |
           set -eu
           repo="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
@@ -168,7 +184,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           for role in adm-control adm-repositories adm-workspace adm-code adm-bot adm-dev; do
             image="$repo/$role"
-            digest=$(jq -er --arg role "$role" '.[$role]["containerimage.digest"]' <<<"$METADATA")
+            digest=$(jq -er --arg role "$role" '.[$role]' <<<"$DIGESTS")
             args=""
             for tag in $tags; do
               args="$args --tag $image:$tag"
