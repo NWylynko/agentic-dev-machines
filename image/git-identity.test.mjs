@@ -103,6 +103,8 @@ test("without a GitHub login the previous identity is kept and the failure expla
   const result = await run(env);
   assert.equal(result.code, 1);
   assert.match(result.stderr, /run adm repos login github/);
-  assert.match(result.stderr, /adm-git-identity: no GitHub login for this workspace/);
+  // adm-github-token says why (not logged in, or refused before the runner
+  // holds its lease); this line must not guess.
+  assert.match(result.stderr, /adm-git-identity: cannot get this workspace's GitHub token \(adm-github-token said why above\)/);
   assert.equal(await readFile(identity, "utf8"), "[user]\n\tname = Earlier\n");
 });

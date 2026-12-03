@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Default Git author for a coding workspace: the GitHub account its pushes
 // already authenticate as (a workspace GH_TOKEN Secret, else the cluster
-// login from `adm repos login github`). Run in the background at Pod start by
-// adm-dev-entrypoint. Writes user.name and user.email to
+// login from `adm repos login github`). Run at Pod start by adm-after-lease,
+// once the runner holds its lease. Writes user.name and user.email to
 // /workspace/.adm/gitconfig, which /etc/gitconfig includes at system scope, so
 // `git config --global` or a repository's own config still wins. The email is
 // GitHub's noreply address, which links commits to the account without
@@ -25,7 +25,7 @@
         stdio: ["ignore", "pipe", "inherit"],
       }).trim();
     } catch {
-      fail("no GitHub login for this workspace");
+      fail("cannot get this workspace's GitHub token (adm-github-token said why above)");
     }
   }
   let user;
