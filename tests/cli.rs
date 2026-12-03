@@ -5104,9 +5104,11 @@ fn manifest_runs_docker_in_a_separate_user_namespaced_engine_pod() {
             "repository-bases"
         );
     }
-    // A user-namespaced Pod maps only 65536 IDs, so the rootless range must fit.
+    // A user-namespaced Pod maps only 65536 IDs (0-65535), and rootless (1000)
+    // is container root: 1001-65535 then 1-999 give container UIDs up to
+    // 65534 (nobody), and the Pod's root is never mapped.
     let ids = find("ConfigMap", "docker-engine-ids");
-    assert_eq!(ids["data"]["subid"], "rootless:1001:64535\n");
+    assert_eq!(ids["data"]["subid"], "rootless:1001:64535\nrootless:1:999\n");
 
     // The workspace Pod prefers the engine's node so the RWO volume follows.
     let preferred = &workspace["spec"]["template"]["spec"]["affinity"]["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]

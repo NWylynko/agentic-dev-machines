@@ -1547,6 +1547,13 @@ fn docker_engine_labels(w: &Workspace) -> Value {
     json!({"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/docker-engine-of":w.id})
 }
 
+/// Subordinate IDs of the engine's `rootless` user (1000, container root). A
+/// user-namespaced Pod has exactly IDs 0-65535: 1001-65535, then 1-999, map
+/// container UIDs 1-65534, so images with files owned by nobody (65534) unpack;
+/// the Pod's root (0) is never mapped. One range stopped at UID 64535 and every
+/// such image failed with "failed to Lchown ... invalid argument" (2026-12-03).
+const DOCKER_ENGINE_SUBIDS: &str = "rootless:1001:64535\nrootless:1:999\n";
+
 /// The Docker engine of a coding workspace: rootless dockerd in its own
 /// user-namespaced Pod (`hostUsers: false`), so its privilege, and anything a
 /// container breaks out to, maps to an unprivileged range on the node. It has
@@ -1557,7 +1564,7 @@ fn docker_engine_labels(w: &Workspace) -> Value {
 fn docker_engine_items(w: &Workspace) -> Vec<Value> {
     let labels = docker_engine_labels(w);
     let workspace_selector = json!({"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/workspace-id":w.id,"adm.dev/role":"coding"});
-    let ids = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"docker-engine-ids","namespace":w.namespace,"labels":labels},"data":{"subid":"rootless:1001:64535\n"}});
+    let ids = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"docker-engine-ids","namespace":w.namespace,"labels":labels},"data":{"subid":DOCKER_ENGINE_SUBIDS}});
     let socket_check = json!({"exec":{"command":["docker",format!("--host={DOCKER_SOCKET}"),"version"]},"periodSeconds":5});
     let prepare = json!({"name":"prepare","image":DOCKER_ENGINE_IMAGE,"imagePullPolicy":"IfNotPresent","command":["sh","-euc","mkdir -p /workspace/.adm/docker && chown 1000:1000 /workspace/.adm/docker"],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"}]});
     let docker = json!({"name":"docker","image":DOCKER_ENGINE_IMAGE,"imagePullPolicy":"IfNotPresent",
