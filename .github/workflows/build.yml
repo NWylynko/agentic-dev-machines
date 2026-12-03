@@ -1,6 +1,8 @@
 # Verifies the CLI, runner, and terminal while building the linux/amd64
-# management-host distribution and the ADM role images in parallel; only a
-# fully green build tags the images and publishes the GitHub release.
+# management-host distribution and the ADM role images in parallel, then
+# installs that build on a throwaway k3s + Longhorn cluster and runs real
+# workspaces (tests/cluster); only a fully green build tags the images latest
+# and publishes the GitHub release.
 # Markdown-only pushes and pull requests do not run this workflow. FUSE
 # repository tests stay local: this runner does not provide a usable /dev/fuse mount.
 
@@ -158,13 +160,8 @@ jobs:
         run: |
           set -eu
           repo="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          # latest and version tags wait for the cluster tests (release job).
           tags="sha-${GITHUB_SHA::12}"
-          if [ "$GITHUB_REF" = "refs/heads/main" ]; then
-            tags="$tags latest"
-          fi
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            tags="$tags ${GITHUB_REF_NAME#v} $GITHUB_REF_NAME latest"
-          fi
           {
             echo "## ADM role images"
             echo
@@ -266,14 +263,70 @@ jobs:
           path: dist/${{ matrix.platform }}
           if-no-files-found: error
 
+  # This build's own release assets and sha- images, installed with install.sh
+  # on a throwaway single-node k3s + Longhorn cluster (tests/cluster/up.sh).
+  cluster:
+    if: github.event_name != 'pull_request'
+    needs: [promote, binaries]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.18.0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: adm-linux-amd64
+          path: dist
+
+      - name: Serve this build's release assets
+        run: python3 -m http.server 8765 --bind 127.0.0.1 --directory dist >/dev/null 2>&1 &
+
+      - name: Bring up k3s, Longhorn and ADM
+        run: tests/cluster/up.sh --base-url http://127.0.0.1:8765
+
+      - name: Real workspaces
+        run: node --test --test-concurrency=1 tests/cluster/cluster.test.mjs
+
+      - name: Diagnose
+        if: failure()
+        run: tests/cluster/diagnose.sh
+
   release:
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [promote, binaries]
+    needs: [promote, binaries, cluster]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      packages: write
     steps:
       - uses: actions/checkout@v7
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag cluster-tested role images latest
+        run: |
+          set -eu
+          repo="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          tags="latest"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            tags="$tags ${GITHUB_REF_NAME#v} $GITHUB_REF_NAME"
+          fi
+          for role in adm-control adm-repositories adm-workspace adm-code adm-bot adm-dev; do
+            image="$repo/$role"
+            args=""
+            for tag in $tags; do args="$args --tag $image:$tag"; done
+            docker buildx imagetools create $args "$image:sha-${GITHUB_SHA::12}"
+            echo "tagged $image:sha-${GITHUB_SHA::12} as $tags"
+          done
 
       - uses: actions/setup-node@v7
         with:
