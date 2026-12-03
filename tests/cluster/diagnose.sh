@@ -18,3 +18,4 @@ done
 section "events"; kubectl get events -A --sort-by=.lastTimestamp | tail -80
 section "adm system-log"; "$adm" system-log 2>&1 | tail -200
 section "adm list"; "$adm" list 2>&1
+section "outside services (fake GitHub and Anthropic)"; tail -100 /tmp/outside-services.log

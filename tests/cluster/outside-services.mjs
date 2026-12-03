@@ -1,12 +1,13 @@
 // The outside services a real ADM install talks to, faked inside the
-// throwaway CI cluster (Service outside-services.adm-ci:8080). Everything of
+// throwaway CI cluster, run on the runner host (port 8080, the node's IP) the
+// way the real ones are outside the cluster. Everything of
 // ADM's own is real; only GitHub and Anthropic are stand-ins:
 //   /github/...            GitHub's REST API (ADM_GITHUB_API_URL)
 //   /api/oauth/profile     Anthropic's OAuth profile (ANTHROPIC_BASE_URL)
 //   everything else        Anthropic's Messages API: image/claude-tui-fake-api.mjs
 // GET /requests lists what the Anthropic fake saw, for tests to assert on.
 import { createServer } from "node:http";
-import { startTuiFake } from "./claude-tui-fake-api.mjs";
+import { startTuiFake } from "../../image/claude-tui-fake-api.mjs";
 
 // The cluster's GitHub login: the CI job's real GITHUB_TOKEN, which ghcr.io
 // accepts for image pulls; this fake answers GitHub's REST API for it.
