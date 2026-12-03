@@ -920,6 +920,16 @@ impl WorkspaceStore {
             )
             .optional()?)
     }
+    /// Every unexpired runtime lease as (workspace ID, holder Pod UID).
+    pub fn active_runtime_leases(&self) -> Result<Vec<(String, String)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT workspace_id,holder FROM runtime_leases WHERE expires_at>?1 ORDER BY workspace_id",
+        )?;
+        let leases = statement
+            .query_map([now() as i64], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(leases)
+    }
     /// Revokes `holder`'s lease only if it is still the current holder, so a
     /// claim that raced in between is never revoked (TASK-91). Returns whether
     /// it revoked.

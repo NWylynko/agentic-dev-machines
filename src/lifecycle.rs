@@ -949,6 +949,7 @@ fn route(
             request.duration_seconds <= UPDATE_MAINTENANCE_SECONDS,
             "controller update maintenance cannot exceed {UPDATE_MAINTENANCE_SECONDS} seconds"
         );
+        revoke_leases_of_gone_pods(cli, &mut store)?;
         let (expires_at, workspace_ids) =
             store.extend_runtime_leases(&request.maintenance_id, request.duration_seconds)?;
         notify_runtime_maintenance_changed();
@@ -1941,6 +1942,29 @@ fn revoke_lease_of_moved_workspace(
     let Some(old_holder) = store.runtime_lease_holder(workspace_id)? else {
         return Ok(());
     };
+    if revoke_lease_if_holder_pod_gone(
+        cli,
+        store,
+        workspace_id,
+        &old_holder,
+        &format!("moved-to:{new_holder}"),
+    )? {
+        eprintln!(
+            "adm lifecycle: revoked runtime lease of workspace {workspace_id} holder {old_holder}: its Pod is gone; Pod {new_holder} takes over"
+        );
+    }
+    Ok(())
+}
+
+/// Revokes `holder`'s lease when its Pod no longer exists: nothing is left to
+/// fence or to acknowledge. Returns whether it revoked.
+fn revoke_lease_if_holder_pod_gone(
+    cli: &crate::Cli,
+    store: &mut WorkspaceStore,
+    workspace_id: &str,
+    holder: &str,
+    reason: &str,
+) -> Result<bool> {
     let workspace = store.find(workspace_id)?;
     let pods: Value = serde_json::from_slice(&crate::workspaces::kubectl(
         cli,
@@ -1961,18 +1985,24 @@ fn revoke_lease_of_moved_workspace(
         .as_array()
         .into_iter()
         .flatten()
-        .any(|pod| pod["metadata"]["uid"] == old_holder.as_str());
+        .any(|pod| pod["metadata"]["uid"] == holder);
     if holder_pod_exists {
-        return Ok(());
+        return Ok(false);
     }
-    if store.revoke_runtime_lease_of_holder(
-        workspace_id,
-        &old_holder,
-        &format!("moved-to:{new_holder}"),
-    )? {
-        eprintln!(
-            "adm lifecycle: revoked runtime lease of workspace {workspace_id} holder {old_holder}: its Pod is gone; Pod {new_holder} takes over"
-        );
+    store.revoke_runtime_lease_of_holder(workspace_id, holder, reason)
+}
+
+/// Before a controller update waits for every leased runtime to acknowledge,
+/// release the leases whose Pod is gone (a crash loop or a dead node): they
+/// can never acknowledge, and they blocked `adm update` for up to a lease's
+/// 300 s, including the update that would fix that workspace (2026-12-03).
+fn revoke_leases_of_gone_pods(cli: &crate::Cli, store: &mut WorkspaceStore) -> Result<()> {
+    for (workspace_id, holder) in store.active_runtime_leases()? {
+        if revoke_lease_if_holder_pod_gone(cli, store, &workspace_id, &holder, "holder-pod-gone")? {
+            eprintln!(
+                "adm lifecycle: revoked runtime lease of workspace {workspace_id} holder {holder}: its Pod is gone, so it cannot acknowledge controller maintenance"
+            );
+        }
     }
     Ok(())
 }
