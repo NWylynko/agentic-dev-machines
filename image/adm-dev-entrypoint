@@ -9,6 +9,7 @@ if [ "${1:-}" = "--check" ]; then
   test -f /opt/adm/runner.mjs
   test -d /opt/adm/node_modules/@earendil-works/pi-durable
   test -x /usr/local/bin/adm-init-workspace
+  test -x /usr/local/bin/adm-after-lease
   test -x /usr/bin/zsh
   test -f /usr/local/share/adm/zshrc
   test -f /usr/local/share/adm/zsh-identity.zsh
@@ -39,18 +40,6 @@ fi
 if [ "$#" -gt 0 ]; then
   exec "$@"
 fi
-# Default Git author from the workspace's GitHub account. In the background:
-# GitHub being slow or the cluster not logged in must not hold up the runner.
-# The subshell hands it to Tini, which reaps it; the exec'd runner would not.
-if command -v adm-git-identity >/dev/null 2>&1; then
-  (adm-git-identity &)
-fi
-# Bring back the Claude Code session of a workspace that ran `adm claude`
-# (TASK-90). A failure is logged and left for the next `adm claude`, which
-# shows it; the Pi agent still starts.
-if command -v adm-claude >/dev/null 2>&1; then
-  adm-claude boot || echo "adm-claude: Claude Code did not start; run adm claude NAME to see why" >&2
-fi
 # The runner is I/O-bound, so trade JIT speed and a big young generation for
 # memory: measured on the bundled runner after five turns, private memory
 # drops from ~111 MB to ~72 MB (docs/implementation-notes.md, "Workspace
@@ -62,4 +51,5 @@ exec node --max-semi-space-size=1 --optimize-for-size /opt/adm/runner.mjs \
   --workspace-config /run/adm/workspace.json \
   --token-file /var/run/secrets/kubernetes.io/serviceaccount/token \
   --lifecycle-url "${ADM_LIFECYCLE_URL:?ADM_LIFECYCLE_URL must be set}" \
-  --pod-uid "${ADM_POD_UID:?ADM_POD_UID must be set}"
+  --pod-uid "${ADM_POD_UID:?ADM_POD_UID must be set}" \
+  --after-lease-command /usr/local/bin/adm-after-lease

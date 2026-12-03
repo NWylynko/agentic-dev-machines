@@ -1,0 +1,22 @@
+#!/bin/sh
+# Run by the runner once it holds its lifecycle lease (--after-lease-command):
+# these helpers call the lifecycle as this Pod, which refuses the Pod until
+# then. Run from the entrypoint before the runner, both were refused after
+# every Pod restart (2026-12-03).
+# Default Git author from the workspace's GitHub account, in the background:
+# GitHub being slow must not hold up Claude.
+if command -v adm-git-identity >/dev/null 2>&1; then
+  adm-git-identity &
+fi
+# Bring back the Claude Code session of a workspace that ran `adm claude`
+# (TASK-90). A failure is logged and left for the next `adm claude`, which
+# shows it; the Pi agent runs regardless.
+status=0
+if command -v adm-claude >/dev/null 2>&1; then
+  adm-claude boot || {
+    status=$?
+    echo "adm-claude: Claude Code did not start; run adm claude NAME to see why" >&2
+  }
+fi
+wait
+exit "$status"

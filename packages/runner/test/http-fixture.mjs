@@ -27,6 +27,7 @@ async function startRunner(
     workspaceConfigFile,
     lifecycleUrl,
     podUid,
+    afterLeaseCommand,
   } = {},
 ) {
   const child = spawn(
@@ -45,6 +46,9 @@ async function startRunner(
         : []),
       ...(lifecycleUrl ? ["--lifecycle-url", lifecycleUrl] : []),
       ...(podUid ? ["--pod-uid", podUid] : []),
+      ...(afterLeaseCommand
+        ? ["--after-lease-command", afterLeaseCommand]
+        : []),
       ...(useFaux
         ? ["--provider", "faux", ...(defaultModel ? ["--model", "faux-1"] : [])]
         : ["--auth-path", join(directory, "empty-auth.json")]),

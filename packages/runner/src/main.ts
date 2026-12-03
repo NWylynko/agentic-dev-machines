@@ -18,6 +18,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { timingSafeEqual } from "node:crypto";
 import { parseArgs } from "node:util";
+import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { Workspace } from "./workspace.ts";
@@ -65,6 +66,7 @@ const { values } = parseArgs({
     "workspace-config": { type: "string" },
     "lifecycle-url": { type: "string" },
     "pod-uid": { type: "string" },
+    "after-lease-command": { type: "string" },
     "events-keepalive-ms": { type: "string", default: "15000" },
   },
 });
@@ -597,6 +599,28 @@ function runtimeStartingError() {
       ? `Workspace runtime is waiting for its lifecycle lease: ${runtimeLeaseWait.message}`
       : "Workspace runtime is starting",
   );
+}
+// The Pod's helpers that call the lifecycle as this Pod (git identity,
+// Claude's boot) are refused until this runtime holds its lease, so the
+// entrypoint hands them here instead of running them first. Not awaited: a
+// slow helper must not hold up serving; a failure is logged, and the helper
+// itself says what to run.
+function runAfterLeaseCommand() {
+  const command = values["after-lease-command"];
+  if (!command) return;
+  // stdout carries the runner's ready line; the helper's output goes to stderr.
+  const child = spawn(command, [], { stdio: ["ignore", 2, 2] });
+  child.once("error", (error) =>
+    process.stderr.write(
+      `${JSON.stringify({ level: "error", event: "after_lease_command_failed", command, error: error.message })}\n`,
+    ),
+  );
+  child.once("exit", (code, signal) => {
+    if (code !== 0)
+      process.stderr.write(
+        `${JSON.stringify({ level: "error", event: "after_lease_command_failed", command, code, signal })}\n`,
+      );
+  });
 }
 // A slow or unreachable lifecycle at startup is waited out, as renewal does,
 // rather than exiting into Kubernetes restart backoff. Rejections still exit.
@@ -2485,6 +2509,7 @@ if (!stopping) {
     await openWorkspace(config, await isDeleted(config.id));
   if (lifecycleUrl) startRuntimeLeaseRenewal();
   runtimeServing = true;
+  runAfterLeaseCommand();
   const address = server.address();
   if (address && typeof address !== "string")
     console.log(

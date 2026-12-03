@@ -2524,6 +2524,22 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             .unwrap()
             .contains("injected deployment admission failure")
     );
+    let failed_workspace: Value = request_with_token(
+        &url,
+        "GET",
+        &format!("/v1/workspaces/{runtime_id}"),
+        None,
+        Some("synthetic-lifecycle-token"),
+    )
+    .unwrap()
+    .json()
+    .unwrap();
+    assert!(
+        failed_workspace["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("injected deployment admission failure")
+    );
     fs::remove_file(root.path().join("fail-apply")).unwrap();
     request_with_token(
         &url,
@@ -2564,6 +2580,10 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
     );
     assert_eq!(final_workspace["id"], runtime_workspace["id"]);
     assert_eq!(final_workspace["cwd"], runtime_workspace["cwd"]);
+    // Retrying the same failed operation clears its failure, as a new
+    // operation does: live, `adm status` kept showing a resumed update's
+    // first failure after it succeeded (2026-12-03).
+    assert_eq!(final_workspace["last_error"], Value::Null);
     let replay_operation = "0149f752-b4b1-4d4d-a37e-83ee93ed29ac";
     let replay_request = json!({
         "operationId":replay_operation,

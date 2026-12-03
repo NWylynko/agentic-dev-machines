@@ -586,6 +586,12 @@ impl WorkspaceStore {
                     "UPDATE lifecycle_operations SET status='accepted',stage='accepted',last_error=NULL,updated_at=?2,timings='{}',fencing_token=?3 WHERE operation_id=?1 AND fencing_token<=?3",
                     params![operation_id, now() as i64, self.fencing_token as i64],
                 )?;
+                // A retry clears the workspace's failure, as a new operation
+                // does, or status keeps showing it after the retry succeeds.
+                transaction.execute(
+                    "UPDATE workspaces SET spec=json_set(spec,'$.last_error',json('null')),fencing_token=?2 WHERE id=?1 AND fencing_token<=?2",
+                    params![receipt.workspace_id, self.fencing_token as i64],
+                )?;
             }
             let receipt = lifecycle_receipt(&transaction, operation_id)?;
             transaction.commit()?;

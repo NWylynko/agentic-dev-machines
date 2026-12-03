@@ -90,10 +90,11 @@ COPY --from=js-build /out/bot-mcp.mjs /opt/adm/bot-mcp.mjs
 COPY --from=js-build /out/workspace-env.mjs /opt/adm/workspace-env.mjs
 COPY --from=js-build /src/node_modules /opt/adm/node_modules
 COPY image/adm-dev-entrypoint /usr/local/bin/adm-dev-entrypoint
+COPY image/adm-after-lease /usr/local/bin/adm-after-lease
 COPY image/adm-init-workspace /usr/local/bin/adm-init-workspace
 COPY image/adm-shell-session /usr/local/bin/adm-shell-session
-RUN chown root:root /usr/local/bin/adm-dev-entrypoint /usr/local/bin/adm-init-workspace /usr/local/bin/adm-shell-session /usr/local/share/adm/zshrc /usr/local/share/adm/zsh-identity.zsh \
- && chmod 755 /usr/local/bin/adm-dev-entrypoint /usr/local/bin/adm-init-workspace /usr/local/bin/adm-shell-session \
+RUN chown root:root /usr/local/bin/adm-dev-entrypoint /usr/local/bin/adm-after-lease /usr/local/bin/adm-init-workspace /usr/local/bin/adm-shell-session /usr/local/share/adm/zshrc /usr/local/share/adm/zsh-identity.zsh \
+ && chmod 755 /usr/local/bin/adm-dev-entrypoint /usr/local/bin/adm-after-lease /usr/local/bin/adm-init-workspace /usr/local/bin/adm-shell-session \
  && ln -sfn /workspace/.adm/catalog /repos \
  && ln -sfn /workspace/.adm/zsh/.zshrc /home/node/.zshrc \
  && printf '\n# ADM interactive workspace shells.\n. /usr/local/share/adm/zsh-identity.zsh\n' >> /etc/zsh/zshrc
