@@ -58,6 +58,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y dtach zsh /tmp/chrome.deb
           test -x /usr/bin/google-chrome-stable
+          # The runner's first Chromium launch reads it from a cold disk: 9 s to
+          # 40 s measured (2026-12-03), then 0.5 s. The browser tests' first MCP
+          # call starts Chromium inside a 30 s limit and failed when the launch
+          # ran long, so pay that once here. Workspace Pods start it in ~0.8 s.
+          time chromium --headless --no-sandbox --user-data-dir="$(mktemp -d)" --dump-dom about:blank >/dev/null
           zsh --version
 
       - run: npm ci
