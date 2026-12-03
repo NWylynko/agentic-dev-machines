@@ -1,0 +1,46 @@
+# Real ADM on a throwaway single-node k3s + Longhorn cluster on the runner:
+# install.sh, adm setup, and real workspaces, instead of fake lifecycles.
+# Only GitHub and Anthropic, the outside services, are faked (in the cluster).
+
+name: Cluster
+
+on:
+  push:
+    branches: [cluster-ci]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to install (sha-...)
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  cluster:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TAG: ${{ inputs.tag || 'sha-21702912f344' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.18.0
+
+      - name: Bring up k3s, Longhorn and ADM
+        run: tests/cluster/up.sh "$TAG"
+
+      - name: Spike - one coding workspace
+        run: |
+          set -eux
+          ls -l /dev/fuse || true
+          adm="$HOME/.local/bin/adm"
+          "$adm" create ci-coding --no-attach --no-repositories --storage-size 2Gi --cpu 1 --memory 2Gi
+          "$adm" status ci-coding
+          "$adm" exec ci-coding -- sh -c 'id; git config --get user.name || echo no-git-author'
+
+      - name: Diagnose
+        if: failure()
+        run: tests/cluster/diagnose.sh
