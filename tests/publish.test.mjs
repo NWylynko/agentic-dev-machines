@@ -188,14 +188,23 @@ else:
   };
 }
 
-test("main and version builds publish only after verify, the image and binaries succeed", () => {
+test("main and version builds publish only after verify, the image, the binaries and the cluster tests succeed", () => {
   const release = workflow.jobs.release;
   const eligible = new Function("github", "startsWith", `return (${release.if});`);
   const startsWith = (value, prefix) => value.startsWith(prefix);
   // Image and binaries build alongside verify; promote, which tags the tested
-  // image digests, waits for verify, and release waits for promote.
-  assert.deepEqual(release.needs, ["promote", "binaries"]);
+  // image digests sha-*, waits for verify; the cluster job installs that build
+  // on a real cluster; release, the only job that tags images latest, waits
+  // for all of them.
+  assert.deepEqual(release.needs, ["promote", "binaries", "cluster"]);
   assert.deepEqual(workflow.jobs.promote.needs, ["verify", "image"]);
+  assert.deepEqual(workflow.jobs.cluster.needs, ["promote", "binaries"]);
+  const promoteScript = workflow.jobs.promote.steps.map((entry) => entry.run ?? "").join("\n");
+  assert.doesNotMatch(promoteScript, /tags=.*latest/, "only a cluster-tested build is tagged latest");
+  const releaseSteps = release.steps.map((entry) => entry.name);
+  assert.ok(
+    releaseSteps.indexOf("Tag cluster-tested role images latest") < releaseSteps.indexOf("Publish GitHub release"),
+  );
   assert.equal(workflow.jobs.promote.if, "github.event_name != 'pull_request'");
   const imageSteps = workflow.jobs.image.steps.map((entry) => entry.name);
   assert.ok(
