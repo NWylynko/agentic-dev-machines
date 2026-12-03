@@ -556,20 +556,28 @@ if (values["workspace-config"]) {
   ) as WorkspaceConfig;
   const config = validateConfig(workspaceConfig.id, workspaceConfig);
   const previous = configs.get(config.id);
-  const persistedIdentity = previous && { ...previous };
-  if (persistedIdentity) delete persistedIdentity.onboardingRequired;
+  // Identity is the workspace ID (the key), its role and its environment.
+  // Everything else is the lifecycle's to change: adm update rewrites the
+  // mounted config (an old bot gains localRoot and cwd), and the runner takes it.
   if (
-    persistedIdentity &&
-    JSON.stringify(persistedIdentity) !== JSON.stringify(config)
+    previous &&
+    (previous.role !== config.role ||
+      previous.environment !== config.environment)
   )
     throw new Error(
-      "Mounted workspace configuration conflicts with persisted runtime identity",
+      `Mounted workspace configuration conflicts with persisted runtime identity: role ${previous.role}/${config.role}, environment ${previous.environment}/${config.environment}`,
     );
-  if (!previous) {
-    const registration = {
-      ...config,
-      ...(config.role === "bot" ? { onboardingRequired: true } : {}),
-    };
+  const registration = {
+    ...config,
+    ...(previous
+      ? previous.onboardingRequired
+        ? { onboardingRequired: true }
+        : {}
+      : config.role === "bot"
+        ? { onboardingRequired: true }
+        : {}),
+  };
+  if (JSON.stringify(previous) !== JSON.stringify(registration)) {
     configs.set(config.id, registration);
     await atomicJson(registryPath, [...configs.values()]);
   }

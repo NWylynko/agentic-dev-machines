@@ -80,24 +80,29 @@ test("a coding workspace runs Docker containers through its own rootless Docker"
 });
 
 // Live 2026-12-03: a bot made before bots had a working folder kept its old
-// runtime config through `adm update`, and the new runner crash-looped on it.
+// runtime config through `adm update` and crash-looped on the new runner; once
+// update rewrote the config, the runner refused it as a different identity.
 test("adm update brings a bot made by an older release up to date instead of crash-looping it", async () => {
   const base = process.env.ADM_RELEASE_BASE_URL;
   assert.ok(base, "ADM_RELEASE_BASE_URL must point at this build's release assets");
   await adm("create", "ci-old-bot", "--role", "bot", "--no-attach", "--storage-size", "2Gi", "--cpu", "1", "--memory", "2Gi");
   const namespace = await namespaceOf("ci-old-bot");
-  const config = JSON.parse(
-    await kubectl("-n", namespace, "get", "configmap", "workspace-runtime", "-o", "jsonpath={.data.workspace\\.json}"),
-  );
-  // What releases before bots had ~ wrote: no localRoot, no cwd.
-  delete config.localRoot;
-  delete config.cwd;
+  const runtimeConfig = async () =>
+    JSON.parse(await kubectl("-n", namespace, "get", "configmap", "workspace-runtime", "-o", "jsonpath={.data.workspace\\.json}"));
+  // Recreate what an older release left: no localRoot or cwd in the mounted
+  // config or in the runner's own saved registry on the volume.
+  const old = await runtimeConfig();
+  delete old.localRoot;
+  delete old.cwd;
   await kubectl("-n", namespace, "patch", "configmap", "workspace-runtime", "--type", "merge", "-p",
-    JSON.stringify({ data: { "workspace.json": JSON.stringify(config) } }));
+    JSON.stringify({ data: { "workspace.json": JSON.stringify(old) } }));
+  await inWorkspace("ci-old-bot", `node -e '
+    const fs = require("fs"), path = "/workspace/.adm/runtime/workspaces.json";
+    const saved = JSON.parse(fs.readFileSync(path, "utf8")).map(({ localRoot, cwd, ...rest }) => rest);
+    fs.writeFileSync(path, JSON.stringify(saved));'`);
+  // Its next start crash-loops on the new runner, as toronto-events did.
+  await kubectl("-n", namespace, "delete", "pods", "-l", "app.kubernetes.io/managed-by=adm", "--wait=true");
   await adm("update", "--base-url", base, "--workspace", "ci-old-bot");
-  const updated = JSON.parse(
-    await kubectl("-n", namespace, "get", "configmap", "workspace-runtime", "-o", "jsonpath={.data.workspace\\.json}"),
-  );
-  assert.equal(updated.localRoot, "/workspace");
+  assert.equal((await runtimeConfig()).localRoot, "/workspace");
   assert.match(await adm("status", "ci-old-bot"), /ci-old-bot\s+bot\s+ready\s+\S+\s+Ready/);
 });

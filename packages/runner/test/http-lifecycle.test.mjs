@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
-import { access, mkdtemp, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -92,6 +92,46 @@ test("a mounted bot runtime keeps its identity when the Pod restarts", async (t)
   assert.equal(
     (await runner.request("/v1/workspaces/mounted-bot-restart")).status,
     200,
+  );
+});
+
+// Live 2026-12-03: adm update rewrote an old bot's runtime config (adding
+// localRoot and cwd), and the runner refused to start because the mounted
+// config differed from the one it saved when the bot was first created.
+test("a mounted runtime takes the lifecycle's current configuration over the one an older release saved", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "adm-runner-mounted-config-update-"));
+  const stateDirectory = join(directory, "state");
+  await mkdir(stateDirectory, { recursive: true });
+  // What a release from before bots had a folder saved for this bot.
+  await writeFile(
+    join(stateDirectory, "workspaces.json"),
+    JSON.stringify([
+      { id: "mounted-config-update", name: "old-bot", role: "bot", environment: "pod", onboardingRequired: true },
+    ]),
+  );
+  const localRoot = join(directory, "volume");
+  const current = {
+    id: "mounted-config-update",
+    name: "old-bot",
+    role: "bot",
+    environment: "pod",
+    localRoot,
+    cwd: join(localRoot, "home"),
+  };
+  const configPath = join(directory, "workspace.json");
+  await writeFile(configPath, JSON.stringify(current));
+  const runner = await startRunner(stateDirectory, {}, { workspaceConfigFile: configPath, defaultModel: false });
+  t.after(() => runner.stop());
+  assert.equal((await runner.request("/v1/workspaces/mounted-config-update")).status, 200);
+  const saved = JSON.parse(await readFile(join(stateDirectory, "workspaces.json"), "utf8"));
+  assert.deepEqual(saved, [{ ...current, onboardingRequired: true }], "the current config is saved, onboarding state kept");
+  await runner.stop();
+
+  // A different role for the same workspace ID is still a conflict.
+  await writeFile(configPath, JSON.stringify({ ...current, role: "coding" }));
+  await assert.rejects(
+    startRunner(stateDirectory, {}, { workspaceConfigFile: configPath, defaultModel: false }),
+    /conflicts with persisted runtime identity/,
   );
 });
 
