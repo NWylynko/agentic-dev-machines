@@ -6,11 +6,11 @@
 import { defineExtension } from "@earendil-works/pi-durable";
 
 export const WORKSPACE_STORAGE_NOTE =
-  "Your home directory (~) and your work in /repos are on this workspace's volume: they survive crashes, restarts and moves to another node, including tools you install under ~ (~/.local, Node versions from fnm). Caches (package downloads, build caches, node_modules) are on a scratch disk that is wiped when this workspace moves to a fresh machine, so keep setup reproducible (lockfiles). The rest of this machine's filesystem outside ~ and /workspace (/tmp, /usr, /opt, anything installed with apt or sudo) is reset whenever this workspace's container restarts. Put work that is not in a repository checkout in its own folder under ~ (for example ~/promo-video).";
+  "Your home directory (~) and your work in /repos are on this workspace's volume: they survive crashes, restarts and moves to another node, including tools you install under ~ (~/.local, Node versions from fnm). Caches (package downloads, build caches, node_modules) are on a scratch disk that is wiped whenever this workspace restarts on a new Pod (an update or a move to another machine), so keep setup reproducible (lockfiles). The rest of this machine's filesystem outside ~ and /workspace (/tmp, /usr, /opt, anything installed with apt or sudo) is reset whenever this workspace's container restarts. Put work that is not in a repository checkout in its own folder under ~ (for example ~/promo-video).";
 
 // Coding workspaces only: bots have no Docker.
 export const WORKSPACE_DOCKER_STORAGE_NOTE =
-  "Docker's state (containers, images, volumes and any database in them) is on a scratch disk too: it is wiped when this workspace moves, so keep databases seeded from scripts.";
+  "Docker's state (containers, images, volumes and any database in them) is on its own scratch disk: it survives updates but is wiped when this workspace moves to another machine, so keep databases seeded from scripts.";
 
 export const workspaceStorageExtension = (role: string) =>
   defineExtension({

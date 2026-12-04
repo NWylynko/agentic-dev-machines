@@ -2652,7 +2652,11 @@ fn list_and_status_render_the_same_core_workspace_observation() {
         serde_json::json!({"items":[
             {"status":{"kubernetesStatus":{"namespace":workspace["namespace"],"pvcName":"work"},"actualSize":gib}},
             {"status":{"kubernetesStatus":{"namespace":workspace["namespace"],"pvcName":"workspace-abc-scratch"},"actualSize":gib / 2}},
-            {"status":{"kubernetesStatus":{"namespace":"outline","pvcName":"data"},"actualSize":9 * gib}}
+            {"status":{"kubernetesStatus":{"namespace":"outline","pvcName":"data"},"actualSize":9 * gib}},
+            // The shared repository bases volume: Longhorn names whichever
+            // workspace last mounted it, through its read-only claim. It is
+            // everyone's, not this workspace's (homelab, 2026-12-04).
+            {"status":{"kubernetesStatus":{"namespace":workspace["namespace"],"pvcName":"repository-bases"},"actualSize":7 * gib}}
         ]})
         .to_string(),
     )

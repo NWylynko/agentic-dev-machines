@@ -229,7 +229,16 @@ fn namespace_disk_use_with(cli: &Cli, kubectl: Kubectl) -> Result<Vec<(String, u
     .context("decode Longhorn volumes")?;
     let mut totals: std::collections::BTreeMap<String, u64> = Default::default();
     for volume in volumes["items"].as_array().into_iter().flatten() {
-        if let Some(namespace) = volume["status"]["kubernetesStatus"]["namespace"].as_str() {
+        let claim = &volume["status"]["kubernetesStatus"];
+        // The shared repository bases volume shows up under whichever
+        // workspace last mounted it through its read-only claim; it belongs
+        // to the whole installation.
+        let namespace = if claim["pvcName"] == "repository-bases" {
+            Some("adm-system")
+        } else {
+            claim["namespace"].as_str()
+        };
+        if let Some(namespace) = namespace {
             *totals.entry(namespace.to_owned()).or_default() +=
                 volume["status"]["actualSize"].as_u64().unwrap_or(0);
         }
