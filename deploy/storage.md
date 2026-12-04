@@ -2,22 +2,11 @@
 
 `adm create` looks up a Kubernetes StorageClass before it records a coding workspace. The default name is `adm-replicated`. A class whose provisioner is `rancher.io/local-path` is refused unless you pass `--allow-node-local-storage`, because a volume stuck on one node cannot come back on another.
 
-ADM requires Longhorn (`driver.longhorn.io`, v1 data engine; homelab and the CI cluster run v1.13.0). `adm-replicated` is a Longhorn class you create with 3 replicas; the class has to honor the filesystem the workspace uses: the repository catalog mounts FUSE, and the runner keeps agent history in SQLite with WAL enabled. The loss window after a node dies has not been measured; do not describe the volume as crash-proof.
+ADM requires Longhorn (`driver.longhorn.io`, v1 data engine; homelab and the CI cluster run v1.13.0), and `adm setup`/`adm update` create and maintain both of its StorageClasses (`src/longhorn_storage.rs`). `adm-replicated` holds important data with a copy on up to 3 nodes (1 on a single-node cluster); it has to honor the filesystem the workspace uses: the repository catalog mounts FUSE, and the runner keeps agent history in SQLite with WAL enabled. The loss window after a node dies has not been measured; do not describe the volume as crash-proof.
 
-```yaml
-apiVersion: storage.k8s.io/v1
-kind: StorageClass
-metadata:
-  name: adm-replicated
-provisioner: driver.longhorn.io
-reclaimPolicy: Delete
-volumeBindingMode: WaitForFirstConsumer
-allowVolumeExpansion: true
-parameters:
-  numberOfReplicas: "3"
-  dataLocality: disabled
-  fsType: ext4
-```
+Both classes format ext4 with a 16MiB journal (`mkfsParams: "-J size=16"`) and mount it with `noinit_itable`. Longhorn counts every block ever written, and a blank 16Gi ext4 volume stored 388Mi: the kernel zeroes the inode tables after mount and mkfs writes a 128MiB journal. With these options it stored 26Mi with the default inode count and 20,000 files (homelab probe, 2026-12-04); an 8Gi work volume went from about 198Mi to about 20Mi per copy. `noinit_itable` is safe because ext4 tracks which inode tables are uninitialised. Fewer inodes (`-i 65536`) saved little more and risks running out of inodes on a large `node_modules`, which shows as "no space left on device" with free space left.
+
+StorageClass parameters can't change in place, so setup deletes and recreates a class that differs from ADM's. Volumes already bound keep working with the filesystem they were made with; only new volumes get the new options.
 
 Point `adm create --storage-class` at a different class when the default name is wrong. Destroying a workspace deletes its namespace and claim; it does not delete the StorageClass.
 

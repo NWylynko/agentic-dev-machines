@@ -255,6 +255,8 @@ case "$*" in
     [ ! -f ${JSON.stringify(applied)} ] || image=$(cut -d= -f2 ${JSON.stringify(applied)})
     printf '{"metadata":{"name":"adm-lifecycle","namespace":"adm-system"},"spec":{"selector":{"matchLabels":{"app.kubernetes.io/name":"adm-lifecycle"}},"template":{"spec":{"serviceAccountName":"adm-lifecycle","volumes":[{"name":"state","persistentVolumeClaim":{"claimName":"adm-lifecycle-state"}}],"initContainers":[{"image":"%s"}],"containers":[{"image":"%s"}]}}}}\\n' "$image" "$image"
     ;;
+  *"get storageclass"*"--ignore-not-found"*) ;;
+  *"get nodes.longhorn.io"*) printf '{"items":[{"metadata":{"name":"node-a"},"status":{"diskStatus":{}}}]}\\n' ;;
   *"get storageclass"*) printf '{"provisioner":"rook-ceph.rbd.csi.ceph.com"}\\n' ;;
   *"get configmap longhorn-default-setting"*) printf '{"data":{"default-setting.yaml":"default-replica-count: 3"}}\\n' ;;
   *"patch configmap longhorn-default-setting"*|*"patch settings.longhorn.io"*) ;;

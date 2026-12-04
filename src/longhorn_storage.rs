@@ -36,16 +36,90 @@ pub const ADM_LONGHORN_SETTINGS: [(&str, &str); 3] = [
     ("remove-snapshots-during-filesystem-trim", "true"),
 ];
 
-pub fn scratch_storage_class() -> Value {
+pub const REPLICATED_STORAGE_CLASS: &str = "adm-replicated";
+
+/// A blank 16Gi ext4 Longhorn volume stored 388Mi: the kernel zeroes the
+/// inode tables after mount and mkfs writes a 128MiB journal, and Longhorn
+/// counts every written block. `noinit_itable` (safe: ext4 tracks
+/// uninitialised tables) and a 16MiB journal took it to 26Mi with the default
+/// inode count and 20,000 files (homelab probe, 2026-12-04).
+fn adm_storage_class(name: &str, parameters: Value) -> Value {
+    let mut parameters = parameters;
+    parameters["fsType"] = json!("ext4");
+    parameters["dataEngine"] = json!("v1");
+    parameters["mkfsParams"] = json!("-J size=16");
     json!({
         "apiVersion":"storage.k8s.io/v1","kind":"StorageClass",
-        "metadata":{"name":SCRATCH_STORAGE_CLASS,"labels":{"app.kubernetes.io/managed-by":"adm"}},
+        "metadata":{"name":name,"labels":{"app.kubernetes.io/managed-by":"adm"}},
         "provisioner":"driver.longhorn.io",
         "reclaimPolicy":"Delete",
         "volumeBindingMode":"WaitForFirstConsumer",
         "allowVolumeExpansion":true,
-        "parameters":{"numberOfReplicas":"1","dataLocality":"strict-local","fsType":"ext4","dataEngine":"v1"},
+        "mountOptions":["noinit_itable"],
+        "parameters":parameters,
     })
+}
+
+/// One copy on the Pod's own node, for data that can be rebuilt.
+pub fn scratch_storage_class() -> Value {
+    adm_storage_class(
+        SCRATCH_STORAGE_CLASS,
+        json!({"numberOfReplicas":"1","dataLocality":"strict-local"}),
+    )
+}
+
+/// Important data: a copy on up to 3 nodes (1 on a single-node cluster).
+pub fn replicated_storage_class(nodes: usize) -> Value {
+    adm_storage_class(
+        REPLICATED_STORAGE_CLASS,
+        json!({"numberOfReplicas":nodes.clamp(1, 3).to_string(),"dataLocality":"disabled","disableRevisionCounter":"false","replicaSoftAntiAffinity":"disabled"}),
+    )
+}
+
+/// Whether an existing class already is what ADM applies. Parameters,
+/// mount options and binding cannot change in place.
+fn storage_class_matches(existing: &Value, wanted: &Value) -> bool {
+    [
+        "provisioner",
+        "parameters",
+        "mountOptions",
+        "reclaimPolicy",
+        "volumeBindingMode",
+    ]
+    .iter()
+    .all(|key| existing[key] == wanted[key])
+}
+
+/// Creates the class, or replaces it when it differs. Volumes already bound
+/// to the old class keep working; only new volumes get the new options.
+fn ensure_storage_class(cli: &Cli, wanted: &Value) -> Result<()> {
+    let name = wanted["metadata"]["name"]
+        .as_str()
+        .context("StorageClass without a name")?;
+    let existing = workspaces::kubectl(
+        cli,
+        &[
+            "get",
+            "storageclass",
+            name,
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ],
+        None,
+    )?;
+    if !existing.iter().all(u8::is_ascii_whitespace) {
+        let existing: Value = serde_json::from_slice(&existing).context("decode StorageClass")?;
+        if storage_class_matches(&existing, wanted) {
+            return Ok(());
+        }
+        eprintln!(
+            "adm: setup: replacing StorageClass {name} with ADM's (volumes already created keep their settings)"
+        );
+        workspaces::kubectl(cli, &["delete", "storageclass", name], None)
+            .with_context(|| format!("replace StorageClass {name}"))?;
+    }
+    Ok(())
 }
 
 /// Applies the scratch StorageClass, the trim job and the settings. Fails
@@ -71,13 +145,19 @@ pub fn configure_longhorn_for_adm(cli: &Cli) -> Result<()> {
         // Group "default" covers every volume that has no recurring jobs of its own.
         "spec":{"name":FILESYSTEM_TRIM_JOB,"task":"filesystem-trim","cron":"0 4 * * *","groups":["default"],"retain":0,"concurrency":2,"labels":{}},
     });
-    let list = json!({"apiVersion":"v1","kind":"List","items":[scratch_storage_class(),trim]});
+    let nodes = node_disks(cli).context("count Longhorn nodes")?.len();
+    let classes = [scratch_storage_class(), replicated_storage_class(nodes)];
+    for class in &classes {
+        ensure_storage_class(cli, class)?;
+    }
+    let [scratch, replicated] = classes;
+    let list = json!({"apiVersion":"v1","kind":"List","items":[scratch,replicated,trim]});
     workspaces::kubectl(
         cli,
         &["apply", "-f", "-"],
         Some(&serde_json::to_vec(&list)?),
     )
-    .context("apply the adm-scratch StorageClass and the Longhorn trim job")?;
+    .context("apply the adm-scratch and adm-replicated StorageClasses and the Longhorn trim job")?;
     let current = defaults["data"]["default-setting.yaml"]
         .as_str()
         .unwrap_or("");
@@ -428,24 +508,21 @@ pub fn disk_report(cli: &Cli, workspace_name: impl Fn(&str) -> Option<String>) -
     {
         drift.push(format!("Longhorn RecurringJob {FILESYSTEM_TRIM_JOB} is missing, so deleted files never free disk"));
     }
-    let wanted = scratch_storage_class();
-    match workspaces::kubectl(
-        cli,
-        &["get", "storageclass", SCRATCH_STORAGE_CLASS, "-o", "json"],
-        None,
-    )
-    .ok()
-    .and_then(|class| serde_json::from_slice::<Value>(&class).ok())
-    {
-        Some(class)
-            if class["provisioner"] == wanted["provisioner"]
-                && class["parameters"] == wanted["parameters"] => {}
-        Some(_) => drift.push(format!(
-            "StorageClass {SCRATCH_STORAGE_CLASS} differs from what ADM applies"
-        )),
-        None => drift.push(format!(
-            "StorageClass {SCRATCH_STORAGE_CLASS} is missing, so no workspace can start"
-        )),
+    for wanted in [
+        scratch_storage_class(),
+        replicated_storage_class(disks.len()),
+    ] {
+        let name = wanted["metadata"]["name"].as_str().unwrap_or_default();
+        match workspaces::kubectl(cli, &["get", "storageclass", name, "-o", "json"], None)
+            .ok()
+            .and_then(|class| serde_json::from_slice::<Value>(&class).ok())
+        {
+            Some(class) if storage_class_matches(&class, &wanted) => {}
+            Some(_) => drift.push(format!("StorageClass {name} differs from what ADM applies")),
+            None => drift.push(format!(
+                "StorageClass {name} is missing, so no workspace can start"
+            )),
+        }
     }
     json!({"status":"available","nodes":nodes,"problems":problems,"biggestWorkspaces":biggest,"drift":drift})
 }

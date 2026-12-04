@@ -426,6 +426,8 @@ elif args[:3] == ['create','--raw','/apis/authentication.k8s.io/v1/tokenreviews'
         print(json.dumps({'status':{'authenticated':False,'audiences':['adm-lifecycle']}}))
 elif args[:2] == ['create','--raw'] and args[2].endswith('/serviceaccounts/adm-runtime/token'):
     sys.exit('runtime status collection must not mint a Pod token per workspace')
+elif args[:2] == ['get','storageclass'] and '--ignore-not-found' in args:
+    pass  # ADM's own classes (TASK-87) do not exist yet; setup creates them
 elif args[:2] == ['get','storageclass']:
     entered=root/'storage-entered'; entered.write_text('yes')
     while not (root/'storage-release').exists(): time.sleep(.01)

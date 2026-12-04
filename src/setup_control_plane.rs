@@ -19,6 +19,9 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
         })
         .transpose()?;
 
+    // First, so ADM's own adm-replicated exists before the lifecycle's class
+    // is checked on a fresh cluster (TASK-87).
+    crate::longhorn_storage::configure_longhorn_for_adm(cli)?;
     eprintln!("adm: setup: checking StorageClass {storage_class}");
     let storage: Value = serde_json::from_slice(&workspaces::kubectl(
         cli,
@@ -33,8 +36,6 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
         provisioner != "rancher.io/local-path",
         "automatic setup requires portable lifecycle storage; StorageClass {storage_class} uses node-local rancher.io/local-path"
     );
-
-    crate::longhorn_storage::configure_longhorn_for_adm(cli)?;
 
     let path = cli.project_dir.join("deploy/lifecycle/control-plane.yaml");
     let manifest_bytes = workspaces::kubectl(

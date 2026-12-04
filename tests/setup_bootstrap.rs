@@ -82,13 +82,30 @@ import json,pathlib,sys
 root=pathlib.Path(__file__).parent.parent
 args=sys.argv[1:]
 with (root/'kubectl.log').open('a') as log: log.write(json.dumps(args)+'\n')
-if args[:2]==['get','storageclass']:
+classes_path=root/'classes.json'
+if not classes_path.exists():
+ # As on homelab before ADM owned them: no ext4 options (TASK-87).
+ longhorn={'numberOfReplicas':'3','dataLocality':'disabled','fsType':'ext4','dataEngine':'v1','disableRevisionCounter':'false','replicaSoftAntiAffinity':'disabled'}
+ classes_path.write_text(json.dumps({'adm-replicated':{'metadata':{'name':'adm-replicated'},'provisioner':'driver.longhorn.io','reclaimPolicy':'Delete','volumeBindingMode':'WaitForFirstConsumer','allowVolumeExpansion':True,'parameters':longhorn},'adm-scratch':{'metadata':{'name':'adm-scratch'},'provisioner':'driver.longhorn.io','reclaimPolicy':'Delete','volumeBindingMode':'WaitForFirstConsumer','allowVolumeExpansion':True,'parameters':{'numberOfReplicas':'1','dataLocality':'strict-local','fsType':'ext4','dataEngine':'v1'}}}))
+classes=json.loads(classes_path.read_text())
+if args[:2]==['get','storageclass'] and args[2] in classes:
+ print(json.dumps(classes[args[2]]))
+elif args[:2]==['get','storageclass'] and '--ignore-not-found' in args: pass
+elif args[:2]==['get','storageclass']:
  print(json.dumps({'metadata':{'name':args[2]},'provisioner':'driver.longhorn.io'}))
+elif args[:2]==['delete','storageclass']:
+ del classes[args[2]]; classes_path.write_text(json.dumps(classes)); print('storageclass deleted')
+elif args[:2]==['get','nodes.longhorn.io']:
+ print(json.dumps({'items':[{'metadata':{'name':'node-'+str(i)},'status':{'diskStatus':{}}} for i in range(3)]}))
 elif args[:2]==['create','--dry-run=client']:
  for item in json.loads((root/'manifest.json').read_text())['items']: print(json.dumps(item))
 elif args[:3]==['apply','-f','-']:
  value=json.load(sys.stdin)
- if value['kind']=='List' and any(i['kind']=='StorageClass' for i in value['items']): (root/'storage-applied.json').write_text(json.dumps(value))
+ if value['kind']=='List' and any(i['kind']=='StorageClass' for i in value['items']):
+  (root/'storage-applied.json').write_text(json.dumps(value))
+  for i in value['items']:
+   if i['kind']=='StorageClass': classes[i['metadata']['name']]=i
+  classes_path.write_text(json.dumps(classes))
  elif value['kind']=='List': (root/'applied.json').write_text(json.dumps(value))
  print('configured')
 elif args[:5]==['-n','longhorn-system','get','configmap','longhorn-default-setting']:
@@ -210,19 +227,42 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         serde_json::from_slice(&fs::read(root.path().join("storage-applied.json")).unwrap())
             .unwrap();
     let storage = storage["items"].as_array().unwrap();
-    let scratch = storage
-        .iter()
-        .find(|item| item["kind"] == "StorageClass")
-        .unwrap();
-    assert_eq!(scratch["metadata"]["name"], "adm-scratch");
+    let class = |name: &str| {
+        storage
+            .iter()
+            .find(|item| item["kind"] == "StorageClass" && item["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("setup applies StorageClass {name}"))
+            .clone()
+    };
+    let scratch = class("adm-scratch");
     assert_eq!(scratch["provisioner"], "driver.longhorn.io");
     assert_eq!(scratch["reclaimPolicy"], "Delete");
     assert_eq!(scratch["volumeBindingMode"], "WaitForFirstConsumer");
+    // A blank 16Gi ext4 volume stored 388Mi (inode tables zeroed after mount
+    // plus a 128MiB journal); with these, 26Mi (homelab probe, 2026-12-04).
     assert_eq!(
         scratch["parameters"],
-        json!({"numberOfReplicas":"1","dataLocality":"strict-local","fsType":"ext4","dataEngine":"v1"}),
+        json!({"numberOfReplicas":"1","dataLocality":"strict-local","fsType":"ext4","dataEngine":"v1","mkfsParams":"-J size=16"}),
         "scratch is one copy on the Pod's own node"
     );
+    assert_eq!(scratch["mountOptions"], json!(["noinit_itable"]));
+    // ADM owns its replicated class too: a copy on up to 3 nodes.
+    let replicated = class("adm-replicated");
+    assert_eq!(
+        replicated["parameters"],
+        json!({"numberOfReplicas":"3","dataLocality":"disabled","fsType":"ext4","dataEngine":"v1","disableRevisionCounter":"false","replicaSoftAntiAffinity":"disabled","mkfsParams":"-J size=16"})
+    );
+    assert_eq!(replicated["mountOptions"], json!(["noinit_itable"]));
+    assert_eq!(replicated["allowVolumeExpansion"], true);
+    // Parameters cannot change in place: a class that differs is replaced
+    // (bound volumes keep working), and one that matches is left alone.
+    let deletes = |log: &str| {
+        log.lines()
+            .filter(|line| line.starts_with("[\"delete\", \"storageclass\""))
+            .count()
+    };
+    let log = fs::read_to_string(root.path().join("kubectl.log")).unwrap();
+    assert_eq!(deletes(&log), 2, "{log}");
     let trim = storage
         .iter()
         .find(|item| item["kind"] == "RecurringJob")
@@ -257,6 +297,12 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         json!([])
     );
     assert_ok(invoke(root.path(), &arguments, "\n\n\n\n\n\n"));
+    let log = fs::read_to_string(root.path().join("kubectl.log")).unwrap();
+    assert_eq!(
+        deletes(&log),
+        2,
+        "a second setup leaves matching classes alone"
+    );
     fs::write(root.path().join("client-token"), &token).unwrap();
     let explicit_arguments = [
         "--kubectl",
