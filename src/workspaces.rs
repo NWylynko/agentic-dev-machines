@@ -1573,20 +1573,36 @@ const DOCKER_ENGINE_SUBIDS: &str = "rootless:1001:64535\nrootless:1:999\n";
 /// the private work volume, on the workspace Pod's node (RWO), and serves the
 /// dev container over a socket on that volume. The workspace Pod itself
 /// cannot be user-namespaced: the NFS repository bases refuse idmapped mounts.
+/// Where a Pod's scratch disk is mounted: one Longhorn copy on the Pod's own
+/// node, created and deleted with the Pod, for data that can be rebuilt
+/// (TASK-87). Full is an ordinary ENOSPC, never an eviction.
+pub const SCRATCH_MOUNT: &str = "/var/lib/adm-scratch";
+const SCRATCH_SIZE: &str = "16Gi";
+const DOCKER_DATA_ROOT: &str = "/var/lib/adm-scratch/docker";
+/// BuildKit's own GC keeps build cache well under the 16Gi scratch disk.
+const DOCKER_ENGINE_CONFIG: &str = r#"{"builder":{"gc":{"enabled":true,"defaultReservedSpace":"2GB","defaultMaxUsedSpace":"8GB","defaultMinFreeSpace":"2GB"}}}"#;
+
+fn scratch_volume(labels: &Value) -> Value {
+    json!({"name":"scratch","ephemeral":{"volumeClaimTemplate":{"metadata":{"labels":labels},"spec":{"accessModes":["ReadWriteOnce"],"storageClassName":crate::longhorn_storage::SCRATCH_STORAGE_CLASS,"resources":{"requests":{"storage":SCRATCH_SIZE}}}}}})
+}
+
 fn docker_engine_items(w: &Workspace) -> Vec<Value> {
     let labels = docker_engine_labels(w);
     let workspace_selector = json!({"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/workspace-id":w.id,"adm.dev/role":"coding"});
-    let ids = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"docker-engine-ids","namespace":w.namespace,"labels":labels},"data":{"subid":DOCKER_ENGINE_SUBIDS}});
+    let ids = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"docker-engine-ids","namespace":w.namespace,"labels":labels},"data":{"subid":DOCKER_ENGINE_SUBIDS,"daemon.json":DOCKER_ENGINE_CONFIG}});
     let socket_check = json!({"exec":{"command":["docker",format!("--host={DOCKER_SOCKET}"),"version"]},"periodSeconds":5});
-    let prepare = json!({"name":"prepare","image":DOCKER_ENGINE_IMAGE,"imagePullPolicy":"IfNotPresent","command":["sh","-euc","mkdir -p /workspace/.adm/docker && chown 1000:1000 /workspace/.adm/docker"],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"}]});
+    // A fresh scratch filesystem is owned by root; rootless dockerd is 1000.
+    let prepare = json!({"name":"prepare","image":DOCKER_ENGINE_IMAGE,"imagePullPolicy":"IfNotPresent","command":["sh","-euc",format!("mkdir -p /workspace/.adm/docker {DOCKER_DATA_ROOT} && chown 1000:1000 /workspace/.adm/docker {DOCKER_DATA_ROOT}")],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"},{"name":"scratch","mountPath":SCRATCH_MOUNT}]});
     let docker = json!({"name":"docker","image":DOCKER_ENGINE_IMAGE,"imagePullPolicy":"IfNotPresent",
-        "args":["dockerd",format!("--host={DOCKER_SOCKET}"),"--data-root=/workspace/.adm/docker/data"],
+        "args":["dockerd",format!("--host={DOCKER_SOCKET}"),format!("--data-root={DOCKER_DATA_ROOT}"),"--config-file=/etc/adm-docker/daemon.json"],
         "env":[{"name":"DOCKER_TLS_CERTDIR","value":""}],
         "securityContext":{"privileged":true,"procMount":"Unmasked","runAsUser":1000,"runAsGroup":1000},
         "resources":{"requests":{"cpu":"50m","memory":"128Mi"},"limits":{"cpu":w.cpu,"memory":w.memory}},
         "readinessProbe":socket_check,
         "volumeMounts":[
             {"name":"work","mountPath":"/workspace"},
+            {"name":"scratch","mountPath":SCRATCH_MOUNT},
+            {"name":"ids","mountPath":"/etc/adm-docker/daemon.json","subPath":"daemon.json","readOnly":true},
             {"name":"ids","mountPath":"/etc/subuid","subPath":"subid","readOnly":true},
             {"name":"ids","mountPath":"/etc/subgid","subPath":"subid","readOnly":true},
             {"name":"home","mountPath":"/home/rootless"}]});
@@ -1594,7 +1610,7 @@ fn docker_engine_items(w: &Workspace) -> Vec<Value> {
         "hostUsers":false,"automountServiceAccountToken":false,"enableServiceLinks":false,"terminationGracePeriodSeconds":30,
         "affinity":{"podAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"labelSelector":{"matchLabels":workspace_selector},"topologyKey":"kubernetes.io/hostname"}]}},
         "initContainers":[prepare],"containers":[docker],
-        "volumes":[{"name":"work","persistentVolumeClaim":{"claimName":"work"}},{"name":"ids","configMap":{"name":"docker-engine-ids"}},{"name":"home","emptyDir":{}}]}}}});
+        "volumes":[{"name":"work","persistentVolumeClaim":{"claimName":"work"}},scratch_volume(&labels),{"name":"ids","configMap":{"name":"docker-engine-ids"}},{"name":"home","emptyDir":{}}]}}}});
     // Headless, so docker:PORT reaches any port a container publishes.
     let service = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"docker","namespace":w.namespace,"labels":labels},"spec":{"clusterIP":"None","selector":labels}});
     let ingress = json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":{"name":"docker-engine","namespace":w.namespace,"labels":labels},"spec":{"podSelector":{"matchLabels":labels},"policyTypes":["Ingress"],"ingress":[{"from":[{"podSelector":{"matchLabels":workspace_selector}}]}]}});

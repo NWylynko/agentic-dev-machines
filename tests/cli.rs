@@ -5079,10 +5079,52 @@ fn manifest_runs_docker_in_a_separate_user_namespaced_engine_pod() {
         args.iter()
             .any(|a| a == "--host=unix:///workspace/.adm/docker/docker.sock")
     );
+    // TASK-87: Docker state is disposable, so it lives on the engine's own
+    // scratch disk (one Longhorn copy on this node, deleted with the Pod),
+    // not on the replicated work volume. Only the socket stays on `work`.
     assert!(
         args.iter()
-            .any(|a| a == "--data-root=/workspace/.adm/docker/data")
+            .any(|a| a == "--data-root=/var/lib/adm-scratch/docker"),
+        "{args:?}"
     );
+    let scratch = pod["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["name"] == "scratch")
+        .expect("engine scratch volume");
+    let claim = &scratch["ephemeral"]["volumeClaimTemplate"]["spec"];
+    assert_eq!(claim["storageClassName"], "adm-scratch");
+    assert_eq!(claim["accessModes"], serde_json::json!(["ReadWriteOnce"]));
+    assert_eq!(claim["resources"]["requests"]["storage"], "16Gi");
+    assert!(
+        docker["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["name"] == "scratch" && m["mountPath"] == "/var/lib/adm-scratch")
+    );
+    let prepare = &pod["initContainers"][0];
+    let prepare_script = prepare["command"][2].as_str().unwrap();
+    assert!(
+        prepare_script.contains("/var/lib/adm-scratch/docker"),
+        "a fresh scratch filesystem is owned by root; rootless dockerd needs its data root: {prepare_script}"
+    );
+    // BuildKit's own GC keeps build cache from filling scratch; nothing of
+    // ours restarts or prunes the engine.
+    assert!(
+        args.iter()
+            .any(|a| a == "--config-file=/etc/adm-docker/daemon.json"),
+        "{args:?}"
+    );
+    let config: Value = serde_json::from_str(
+        find("ConfigMap", "docker-engine-ids")["data"]["daemon.json"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(config["builder"]["gc"]["enabled"], true);
+    assert!(config["builder"]["gc"]["defaultMaxUsedSpace"].is_string());
     let mounts = docker["volumeMounts"].as_array().unwrap();
     assert!(
         mounts
