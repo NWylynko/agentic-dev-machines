@@ -79,6 +79,33 @@ test("a coding workspace runs Docker containers through its own rootless Docker"
   assert.equal((await inWorkspace("ci-docker", "docker run --rm busybox:1.37 echo from-a-container")).trim(), "from-a-container");
 });
 
+// TASK-171: Docker Hub pulls go through the cluster image cache, so a second
+// workspace's pull of the same image is served from the cache's copy.
+test("a second workspace's Docker Hub pull comes from the cluster image cache", async () => {
+  await adm("create", "ci-cache-a", ...small);
+  await adm("create", "ci-cache-b", ...small);
+  for (const name of ["ci-cache-a", "ci-cache-b"]) {
+    await eventually(`Docker answering in ${name}`, async () =>
+      assert.match(await inWorkspace(name, "docker info --format '{{.ServerVersion}}'"), /^\d+\.\d+/),
+    );
+  }
+  const cacheLog = () => kubectl("-n", "adm-system", "logs", "deploy/adm-image-cache", "-c", "registry");
+  await inWorkspace("ci-cache-a", "docker pull -q busybox:1.36");
+  const first = await cacheLog();
+  assert.match(first, /\/v2\/library\/busybox\/blobs\//, "the first pull went through the cache");
+  await inWorkspace("ci-cache-b", "docker pull -q busybox:1.36");
+  const second = (await cacheLog()).slice(first.length);
+  assert.match(second, /\/v2\/library\/busybox\/blobs\//, "the second pull was served by the cache");
+  assert.doesNotMatch(second, /Challenge established with upstream/, "the cache did not go back to Docker Hub");
+  const listed = JSON.parse(await adm("images", "list", "--json"));
+  const busybox = listed.images.find((image) => image.image === "busybox:1.36");
+  assert.ok(busybox?.cached, JSON.stringify(listed));
+  assert.deepEqual(busybox.workspaces.map((w) => w.name).sort(), ["ci-cache-a", "ci-cache-b"]);
+  const pruned = JSON.parse(await adm("images", "prune", "--workspaces", "--json"));
+  assert.ok(pruned.freedBytes > 0, JSON.stringify(pruned));
+  assert.ok(!JSON.parse(await adm("images", "list", "--json")).images.some((image) => image.image === "busybox:1.36"));
+});
+
 // Live 2026-12-03: a bot made before bots had a working folder kept its old
 // runtime config through `adm update` and crash-looped on the new runner; once
 // update rewrote the config, the runner refused it as a different identity.

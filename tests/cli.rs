@@ -370,6 +370,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
         "stop",
         "doctor",
         "storage",
+        "images",
         "system-log",
         "herdr",
         "completions",
@@ -627,6 +628,28 @@ elif args[0] == 'wait':
         # The workspace Pod is Ready only once its runner holds the lifecycle lease.
         pathlib.Path(__file__).parent.joinpath('runtime-lease-' + args[args.index('-n') + 1]).write_text('held')
     print('condition met')
+elif args and args[0] == 'exec' and 'deployment/docker' in args:
+    # A workspace's Docker engine (TASK-171): images in docker-images-NS.json.
+    namespace=args[args.index('-n')+1]
+    images_file=pathlib.Path(__file__).parent / ('docker-images-'+namespace+'.json')
+    images=json.loads(images_file.read_text()) if images_file.exists() else []
+    script=args[-1]
+    if 'image prune' in script:
+        kept=[i for i in images if i.get('inUse')]
+        images_file.write_text(json.dumps(kept))
+        print('Total reclaimed space: whatever')
+    else:
+        for i in images: print(i['Id'], i['Size'], json.dumps(i['RepoTags']))
+elif args[:2] == ['get','--raw'] and '/services/adm-image-cache:5000/proxy/v2/_catalog' in args[2]:
+    catalog=pathlib.Path(__file__).parent / 'cache-catalog.json'
+    print(catalog.read_text() if catalog.exists() else json.dumps({'repositories':[]}))
+elif args[:3] == ['-n','adm-system','delete'] and 'app.kubernetes.io/name=adm-image-cache' in args:
+    (pathlib.Path(__file__).parent / 'cache-catalog.json').write_text(json.dumps({'repositories':[]}))
+    volumes=pathlib.Path(__file__).parent / 'longhorn-volumes.json'
+    if volumes.exists():
+        items=[v for v in json.loads(volumes.read_text())['items'] if not v['status']['kubernetesStatus']['pvcName'].startswith('adm-image-cache-')]
+        volumes.write_text(json.dumps({'items':items}))
+    print('pod "adm-image-cache-6d5f9-x7k2q" deleted')
 elif args and args[0] == 'exec':
     (pathlib.Path(__file__).parent / 'exec-args.json').write_text(json.dumps(args))
     exec_root = os.environ.get('ADM_TEST_EXEC_ROOT') or str(pathlib.Path(__file__).parent / 'pv')
@@ -5243,6 +5266,20 @@ fn manifest_runs_docker_in_a_separate_user_namespaced_engine_pod() {
     .unwrap();
     assert_eq!(config["builder"]["gc"]["enabled"], true);
     assert!(config["builder"]["gc"]["defaultMaxUsedSpace"].is_string());
+    // TASK-171: Docker Hub pulls go through the cluster image cache, so an
+    // image is downloaded from Docker Hub once and copied over the LAN.
+    let cache = "adm-image-cache.adm-system.svc.cluster.local:5000";
+    assert_eq!(
+        config["registry-mirrors"],
+        json!([format!("http://{cache}")])
+    );
+    assert_eq!(config["insecure-registries"], json!([cache]));
+    let isolation = find("NetworkPolicy", "workspace-isolation");
+    assert!(
+        isolation["spec"]["egress"].as_array().unwrap().iter().any(|rule| rule
+            == &json!({"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"adm-system"}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":"adm-image-cache"}}}],"ports":[{"protocol":"TCP","port":5000}]})),
+        "the engine reaches the image cache: {isolation}"
+    );
     let mounts = docker["volumeMounts"].as_array().unwrap();
     assert!(
         mounts
@@ -5752,6 +5789,8 @@ fn storage_shows_each_nodes_room_what_uses_it_and_what_can_be_removed() {
             volume("v-small-work", &small["namespace"], "work", gib),
             volume("v-bases", &json!("adm-system"), "adm-repository-bases", 2 * gib),
             volume("v-state", &json!("adm-system"), "adm-lifecycle-state", gib / 2),
+            // The image cache's disk is named after its Pod, one copy.
+            volume("v-cache", &json!("adm-system"), "adm-image-cache-6d5f9-x7k2q-cache", 3 * gib),
             volume("v-outline", &json!("outline"), "data", 6 * gib),
         ]})
         .to_string(),
@@ -5770,6 +5809,7 @@ fn storage_shows_each_nodes_room_what_uses_it_and_what_can_be_removed() {
             replicas.push(replica(volume, node));
         }
     }
+    replicas.push(replica("v-cache", "node-a"));
     replicas.push(replica("v-big-scratch", "node-b"));
     replicas.push(replica("v-big-docker", "node-b"));
     fs::write(
@@ -5810,6 +5850,7 @@ fn storage_shows_each_nodes_room_what_uses_it_and_what_can_be_removed() {
     let a = &nodes[0];
     assert_eq!(a["roomBytes"], 45 * gib);
     assert_eq!(a["usedBy"]["workspaces"], 4 * gib);
+    assert_eq!(a["usedBy"]["imageCache"], 3 * gib);
     assert_eq!(nodes[2]["usedBy"]["containerImages"], Value::Null);
     // Work volumes and the bases have a copy on every node: the fullest
     // node sets how much more of them fits.
@@ -5886,6 +5927,111 @@ fn human_bytes(bytes: u64) -> String {
         b if b >= 1 << 10 => format!("{:.1}Ki", b as f64 / (1u64 << 10) as f64),
         b => format!("{b} B"),
     }
+}
+
+/// TASK-171: `adm images list` shows the image cache and every image a
+/// workspace's Docker holds, with its size and the workspaces and nodes
+/// holding it; `adm images prune` empties the cache, or with `--workspaces`
+/// removes images no container uses, and says how much it freed.
+#[test]
+fn images_lists_cached_and_unpacked_images_and_prune_frees_them() {
+    let root = fixture();
+    let gib = 1u64 << 30;
+    let mib = 1u64 << 20;
+    let a = assert_ok(adm(root.path(), &["create", "alpha", "--no-repositories"]));
+    let b = assert_ok(adm(root.path(), &["create", "beta", "--no-repositories"]));
+    assert_ok(adm(root.path(), &["create", "bot", "--role", "bot"]));
+    let image = |id: &str, size: u64, tags: &[&str], in_use: bool| json!({"Id":id,"Size":size,"RepoTags":tags,"inUse":in_use});
+    fs::write(
+        root.path().join(format!(
+            "docker-images-{}.json",
+            a["namespace"].as_str().unwrap()
+        )),
+        json!([
+            image("sha256:pg", 600 * mib, &["postgres:17"], true),
+            image("sha256:bb", 4 * mib, &["busybox:1.36"], false),
+            image("sha256:gh", 50 * mib, &["ghcr.io/owner/tool:1"], false),
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join(format!(
+            "docker-images-{}.json",
+            b["namespace"].as_str().unwrap()
+        )),
+        json!([image("sha256:pg", 600 * mib, &["postgres:17"], false)]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("cache-catalog.json"),
+        json!({"repositories":["library/busybox","library/postgres"]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("longhorn-volumes.json"),
+        json!({"items":[{"metadata":{"name":"v-cache"},"status":{"kubernetesStatus":{"namespace":"adm-system","pvcName":"adm-image-cache-6d5f9-x7k2q-cache"},"actualSize":2 * gib}}]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("longhorn-replicas.json"),
+        json!({"items":[{"spec":{"volumeName":"v-cache","nodeID":"node-c"}}]}).to_string(),
+    )
+    .unwrap();
+
+    let listed = assert_ok(adm(root.path(), &["images", "list", "--json"]));
+    assert_eq!(listed["cache"]["bytes"], 2 * gib);
+    assert_eq!(listed["cache"]["nodes"], json!(["node-c"]));
+    assert_eq!(
+        listed["cache"]["repositories"],
+        json!(["library/busybox", "library/postgres"])
+    );
+    let images = listed["images"].as_array().unwrap();
+    assert_eq!(images[0]["image"], "postgres:17");
+    assert_eq!(images[0]["bytes"], 600 * mib);
+    assert_eq!(images[0]["cached"], true);
+    assert_eq!(
+        images[0]["workspaces"],
+        json!([{"name":"alpha","node":"node-a"},{"name":"beta","node":"node-a"}])
+    );
+    let tool = images
+        .iter()
+        .find(|i| i["image"] == "ghcr.io/owner/tool:1")
+        .unwrap();
+    assert_eq!(
+        tool["cached"], false,
+        "only Docker Hub images go through the cache"
+    );
+    let text = assert_ok_text(adm(root.path(), &["images", "list"]));
+    for expected in [
+        "Image cache: 2.0Gi on node-c, 2 repositories (adm images prune empties it)",
+        "postgres:17  600.0Mi  cached  alpha (node-a), beta (node-a)",
+        "busybox:1.36  4.0Mi  cached  alpha (node-a)",
+        "ghcr.io/owner/tool:1  50.0Mi  -  alpha (node-a)",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+
+    let pruned = assert_ok(adm(
+        root.path(),
+        &["images", "prune", "--workspaces", "--json"],
+    ));
+    assert_eq!(pruned["freedBytes"], 54 * mib + 600 * mib);
+    let listed = assert_ok(adm(root.path(), &["images", "list", "--json"]));
+    assert_eq!(listed["images"].as_array().unwrap().len(), 1, "{listed}");
+    assert_eq!(
+        listed["cache"]["bytes"],
+        2 * gib,
+        "--workspaces leaves the cache"
+    );
+
+    let text = assert_ok_text(adm(root.path(), &["images", "prune"]));
+    assert!(
+        text.contains("Emptied the image cache: freed 2.0Gi"),
+        "{text}"
+    );
+    let listed = assert_ok(adm(root.path(), &["images", "list", "--json"]));
+    assert_eq!(listed["cache"]["repositories"], json!([]));
 }
 
 #[test]

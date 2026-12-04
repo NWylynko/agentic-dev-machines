@@ -12,8 +12,6 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-/// The lifecycle's claim for the cluster image cache (TASK-171).
-pub const IMAGE_CACHE_CLAIM: &str = "adm-image-cache";
 /// A work volume, the repository bases and the lifecycle state have a copy
 /// on up to this many nodes (`adm-replicated`).
 const REPLICATED_COPIES: usize = 3;
@@ -92,7 +90,11 @@ fn storage_volumes(cli: &Cli) -> Result<Vec<StorageVolume>> {
                 || (namespace == lifecycle_namespace && claim_name == "adm-repository-bases")
             {
                 StorageUser::RepositoryBases
-            } else if namespace == lifecycle_namespace && claim_name == IMAGE_CACHE_CLAIM {
+            } else if namespace == lifecycle_namespace
+                && claim_name.starts_with(&format!("{}-", workspaces::IMAGE_CACHE_NAME))
+                && claim_name.ends_with("-cache")
+            {
+                // The cache's disk is named after its Pod: adm-image-cache-<pod>-cache.
                 StorageUser::ImageCache
             } else if namespace == lifecycle_namespace {
                 StorageUser::AdmSystem
@@ -458,4 +460,13 @@ pub fn print_workspace_disk(disk: &Value) {
         size("caches"),
         size("other"),
     );
+}
+
+/// The image cache's real bytes and the node holding its one copy; `None`
+/// when it has no disk (its Pod is starting or was just replaced).
+pub fn image_cache_disk(cli: &Cli) -> Result<Option<(u64, Vec<String>)>> {
+    Ok(storage_volumes(cli)?
+        .into_iter()
+        .find(|volume| volume.user == StorageUser::ImageCache)
+        .map(|volume| (volume.bytes, volume.nodes)))
 }

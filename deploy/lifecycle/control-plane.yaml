@@ -411,3 +411,101 @@ spec:
         - name: kubeconfig
           configMap:
             name: adm-lifecycle-kubeconfig
+---
+# Cluster image cache (TASK-171): a Docker Hub pull-through registry, so an
+# image is downloaded from Docker Hub once (every node shares one IP against
+# its anonymous pull limit) and then copied over the LAN. Every workspace's
+# Docker Engine lists it as its Docker Hub mirror (`registry-mirrors` in
+# ConfigMap docker-engine-ids). One Longhorn copy, created and deleted with
+# the Pod: images can always be downloaded again, so a moved cache starts
+# empty and refills.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: adm-image-cache
+  namespace: adm-system
+  labels:
+    app.kubernetes.io/managed-by: adm
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: adm-image-cache
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: adm-image-cache
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        runAsNonRoot: true
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: registry
+          image: docker.io/library/registry:3.1.3@sha256:29172d09b5bc18e830ee72cb587f969766f6305b479daacab52575e1bbc27469
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: REGISTRY_PROXY_REMOTEURL
+              value: https://registry-1.docker.io
+            # Lets the proxy expire what it cached after its TTL.
+            - name: REGISTRY_STORAGE_DELETE_ENABLED
+              value: "true"
+            - name: OTEL_TRACES_EXPORTER
+              value: none
+          ports:
+            - name: registry
+              containerPort: 5000
+          readinessProbe:
+            httpGet:
+              path: /v2/
+              port: registry
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: cache
+              mountPath: /var/lib/registry
+      volumes:
+        - name: cache
+          ephemeral:
+            volumeClaimTemplate:
+              metadata:
+                labels:
+                  app.kubernetes.io/name: adm-image-cache
+              spec:
+                accessModes: ["ReadWriteOnce"]
+                storageClassName: adm-scratch
+                resources:
+                  requests:
+                    storage: 64Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: adm-image-cache
+  namespace: adm-system
+  labels:
+    app.kubernetes.io/managed-by: adm
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: adm-image-cache
+  ports:
+    - name: registry
+      port: 5000
+      targetPort: registry

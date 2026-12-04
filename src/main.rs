@@ -5,6 +5,7 @@ mod connectors;
 mod diagnostics;
 mod failover;
 mod herdr;
+mod images;
 mod infisical;
 mod lease;
 mod lifecycle;
@@ -238,6 +239,11 @@ pub enum Action {
         /// Print the report as JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// The cluster image cache and the images in each workspace's Docker.
+    Images {
+        #[command(subcommand)]
+        command: images::ImagesAction,
     },
     /// Print the logs of the cluster-owned ADM services, merged in time order.
     SystemLog {
@@ -1566,6 +1572,7 @@ fn run(cli: &Cli) -> Result<()> {
             json,
         } => diagnostics::doctor(cli, storage_class, *json),
         Action::Storage { json } => storage_report::run_storage(cli, *json),
+        Action::Images { command } => images::run_images(cli, command),
         Action::SystemLog {
             service,
             since,

@@ -1579,17 +1579,33 @@ const DOCKER_ENGINE_SUBIDS: &str = "rootless:1001:64535\nrootless:1:999\n";
 pub const SCRATCH_MOUNT: &str = "/var/lib/adm-scratch";
 const SCRATCH_SIZE: &str = "16Gi";
 const DOCKER_DATA_ROOT: &str = "/var/lib/adm-scratch/docker";
+/// The cluster image cache (TASK-171), a Docker Hub pull-through registry in
+/// the lifecycle namespace (`deploy/lifecycle/control-plane.yaml`).
+pub const IMAGE_CACHE_NAME: &str = "adm-image-cache";
+const IMAGE_CACHE_PORT: u16 = 5000;
+
 /// BuildKit's own GC keeps build cache well under the 16Gi scratch disk.
-const DOCKER_ENGINE_CONFIG: &str = r#"{"builder":{"gc":{"enabled":true,"defaultReservedSpace":"2GB","defaultMaxUsedSpace":"8GB","defaultMinFreeSpace":"2GB"}}}"#;
+/// Docker Hub pulls go through the cluster image cache (plain HTTP inside the
+/// cluster, so it is also an insecure registry).
+fn docker_engine_config(lifecycle_namespace: &str) -> String {
+    let cache =
+        format!("{IMAGE_CACHE_NAME}.{lifecycle_namespace}.svc.cluster.local:{IMAGE_CACHE_PORT}");
+    json!({
+        "builder":{"gc":{"enabled":true,"defaultReservedSpace":"2GB","defaultMaxUsedSpace":"8GB","defaultMinFreeSpace":"2GB"}},
+        "registry-mirrors":[format!("http://{cache}")],
+        "insecure-registries":[cache],
+    })
+    .to_string()
+}
 
 fn scratch_volume(labels: &Value) -> Value {
     json!({"name":"scratch","ephemeral":{"volumeClaimTemplate":{"metadata":{"labels":labels},"spec":{"accessModes":["ReadWriteOnce"],"storageClassName":crate::longhorn_storage::SCRATCH_STORAGE_CLASS,"resources":{"requests":{"storage":SCRATCH_SIZE}}}}}})
 }
 
-fn docker_engine_items(w: &Workspace) -> Vec<Value> {
+fn docker_engine_items(w: &Workspace, lifecycle_namespace: &str) -> Vec<Value> {
     let labels = docker_engine_labels(w);
     let workspace_selector = json!({"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/workspace-id":w.id,"adm.dev/role":"coding"});
-    let ids = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"docker-engine-ids","namespace":w.namespace,"labels":labels},"data":{"subid":DOCKER_ENGINE_SUBIDS,"daemon.json":DOCKER_ENGINE_CONFIG}});
+    let ids = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"docker-engine-ids","namespace":w.namespace,"labels":labels},"data":{"subid":DOCKER_ENGINE_SUBIDS,"daemon.json":docker_engine_config(lifecycle_namespace)}});
     let socket_check = json!({"exec":{"command":["docker",format!("--host={DOCKER_SOCKET}"),"version"]},"periodSeconds":5});
     // A fresh scratch filesystem is owned by root; rootless dockerd is 1000.
     let prepare = json!({"name":"prepare","image":DOCKER_ENGINE_IMAGE,"imagePullPolicy":"IfNotPresent","command":["sh","-euc",format!("mkdir -p /workspace/.adm/docker {DOCKER_DATA_ROOT} && chown 1000:1000 /workspace/.adm/docker {DOCKER_DATA_ROOT}")],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"},{"name":"scratch","mountPath":SCRATCH_MOUNT}]});
@@ -1775,6 +1791,8 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
         json!({"to":[{"ipBlock":{"cidr":"0.0.0.0/0","except":["10.42.0.0/16","10.43.0.0/16","169.254.0.0/16"]}}]}),
     ];
     if w.role == "coding" {
+        // The Docker engine pulls Docker Hub images through the image cache.
+        egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":lifecycle_namespace}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":IMAGE_CACHE_NAME}}}],"ports":[{"protocol":"TCP","port":IMAGE_CACHE_PORT}]}));
         ingress.push(json!({"from":[{"namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"bot"}},"podSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"bot"}}}],"ports":[{"protocol":"TCP","port":7432}]}));
     } else {
         egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}},"podSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}}}],"ports":[{"protocol":"TCP","port":7432}]}));
@@ -1784,7 +1802,7 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
     items.extend(bases_items);
     items.extend([service, deployment, network]);
     if w.role == "coding" {
-        items.extend(docker_engine_items(w));
+        items.extend(docker_engine_items(w, &lifecycle_namespace));
     }
     Ok(json!({"apiVersion":"v1","kind":"List","items":items}))
 }

@@ -257,3 +257,30 @@ test("adm-failover is a stateless two-replica Deployment on separate nodes with 
     { kind: "ServiceAccount", name: "adm-failover", namespace: "adm-system" },
   ]);
 });
+
+// TASK-171: one pull-through cache for Docker Hub in adm-system. One Longhorn
+// copy deleted with its Pod: images can always be downloaded again, so a
+// moved cache starts empty.
+test("the control plane runs a pinned Docker Hub pull-through cache on a scratch disk", async () => {
+  const documents = YAML.parseAllDocuments(
+    await readFile(new URL("../deploy/lifecycle/control-plane.yaml", import.meta.url), "utf8"),
+  ).map((document) => document.toJSON());
+  const deployment = documents.find((d) => d.kind === "Deployment" && d.metadata.name === "adm-image-cache");
+  assert.ok(deployment, "adm-image-cache Deployment");
+  assert.equal(deployment.metadata.namespace, "adm-system");
+  const pod = deployment.spec.template.spec;
+  const [registry] = pod.containers;
+  assert.match(registry.image, /^docker\.io\/library\/registry:3\.\d+\.\d+@sha256:[0-9a-f]{64}$/);
+  const env = Object.fromEntries(registry.env.map(({ name, value }) => [name, value]));
+  assert.equal(env.REGISTRY_PROXY_REMOTEURL, "https://registry-1.docker.io");
+  assert.equal(env.REGISTRY_STORAGE_DELETE_ENABLED, "true");
+  const volume = pod.volumes.find((v) => v.name === "cache");
+  const claim = volume.ephemeral.volumeClaimTemplate.spec;
+  assert.equal(claim.storageClassName, "adm-scratch");
+  assert.ok(registry.volumeMounts.some((m) => m.name === "cache" && m.mountPath === "/var/lib/registry"));
+  const service = documents.find((d) => d.kind === "Service" && d.metadata.name === "adm-image-cache");
+  assert.equal(service.metadata.namespace, "adm-system");
+  assert.deepEqual(service.spec.selector, deployment.spec.selector.matchLabels);
+  assert.equal(service.spec.ports[0].port, 5000);
+  assert.equal(deployment.spec.selector.matchLabels["app.kubernetes.io/name"], "adm-image-cache");
+});
