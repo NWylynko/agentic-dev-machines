@@ -5845,6 +5845,16 @@ fn claude_creates_a_missing_workspace_then_attaches_and_reuses_an_existing_one()
         "4Gi",
         "coding workspaces default to 4Gi: Claude, the runner and a JS install OOMed at 2Gi"
     );
+    let work = manifest["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "PersistentVolumeClaim" && item["metadata"]["name"] == "work")
+        .unwrap();
+    assert_eq!(
+        work["spec"]["resources"]["requests"]["storage"], "8Gi",
+        "the work volume holds only important files; 8Gi is a tripwire, thin so blank costs nothing (TASK-87)"
+    );
     let exec = exec_command(root.path());
     assert!(exec.contains(&"-it".to_owned()), "{exec:?}");
     assert!(

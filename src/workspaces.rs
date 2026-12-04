@@ -218,7 +218,9 @@ pub struct CreateOptions {
     /// StorageClass; otherwise use the configured default or adm-replicated.
     #[arg(long, default_value = "adm-replicated", hide_default_value = true)]
     pub storage_class: String,
-    #[arg(long, default_value = "4Gi")]
+    /// Size of the replicated work volume (home, agent history, /repos edits). Thin: blank costs
+    /// nothing; Docker, caches and node_modules live on the scratch disk (TASK-87).
+    #[arg(long, default_value = "8Gi")]
     pub storage_size: String,
     #[arg(long, default_value = "2")]
     pub cpu: String,
