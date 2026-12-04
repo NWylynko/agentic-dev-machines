@@ -101,13 +101,16 @@ RUN chown root:root /usr/local/bin/adm-dev-entrypoint /usr/local/bin/adm-after-l
 # TASK-87: caches go on the Pod's scratch disk (/var/lib/adm-scratch, one Longhorn copy on the
 # Pod's node, deleted with the Pod); installed tools (fnm's Node versions, ~/.local) stay on the
 # replicated work volume. The directory is in the image too, so tools work without the mount.
-RUN install -d -o 1000 -g 1000 -m 0755 /var/lib/adm-scratch /var/lib/adm-scratch/cache
+# pnpm 11 reads pnpm_config_store_dir (below); pnpm 8-10 only this rc, seeded into a new workspace's
+# ~. Not npm_config_store_dir or an npmrc: npm warns about store-dir on every command.
+RUN install -d -o 1000 -g 1000 -m 0755 /var/lib/adm-scratch /var/lib/adm-scratch/cache /home/node/.config /home/node/.config/pnpm \
+ && printf 'store-dir=/var/lib/adm-scratch/cache/pnpm-store\n' > /home/node/.config/pnpm/rc \
+ && chown 1000:1000 /home/node/.config/pnpm/rc
 ENV NODE_PATH=/opt/adm/node_modules \
     ADM_NODE_VERSION=${NODE_VERSION} \
     FNM_DIR=/workspace/.adm/fnm \
     XDG_CACHE_HOME=/var/lib/adm-scratch/cache \
     npm_config_cache=/var/lib/adm-scratch/cache/npm \
-    npm_config_store_dir=/var/lib/adm-scratch/cache/pnpm-store \
     pnpm_config_store_dir=/var/lib/adm-scratch/cache/pnpm-store \
     COREPACK_HOME=/var/lib/adm-scratch/cache/corepack \
     LANG=C.UTF-8

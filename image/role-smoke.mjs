@@ -302,7 +302,12 @@ const smokeCachesGoToScratch = async () => {
   }
   // pnpm must not guess: on a different filesystem from the project it puts .pnpm-store at that
   // filesystem's root (an agent's /workspace/.pnpm-store on homelab, 2026-12-04).
-  await user('cd /tmp && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm store path | grep -q "^/var/lib/adm-scratch/cache/pnpm-store"');
+  // pnpm 11 reads pnpm_config_store_dir; pnpm 8-10 read ~/.config/pnpm/rc. npm must stay quiet:
+  // npm_config_store_dir or store-dir in an npmrc made npm warn on every command (homelab, 2026-12-04).
+  for (const version of ["9.15.0", "10.12.1", ""])
+    await user(`cd /tmp && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm${version && "@" + version} store path | grep -q "^/var/lib/adm-scratch/cache/pnpm-store"`);
+  const { stderr } = await execute("docker", ["run", "--rm", "--user", "1000:1000", "--entrypoint", "/bin/sh", image, "-ec", "npm config get cache"]);
+  if (stderr.includes("warn")) throw new Error(`npm warns about the image's configuration:\n${stderr}`);
 };
 
 if (role === "adm-dev") {
