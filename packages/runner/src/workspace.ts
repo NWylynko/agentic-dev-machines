@@ -74,6 +74,7 @@ import { WorkspaceBrowser } from "./browser.ts";
 import { ignoredFilesExtension } from "./ignored-files.ts";
 import { workspaceStorageExtension } from "./workspace-storage.ts";
 import { dockerResetExtension } from "./docker-reset.ts";
+import { diskFullExtension } from "./disk-full.ts";
 import { managerMessageExtension } from "./manager-messages.ts";
 import { ClaudeCodeSession } from "./claude-agent.ts";
 import { WorkspaceConnectors, type ConnectorLifecycle } from "./connectors.ts";
@@ -478,6 +479,8 @@ export class Workspace {
       }
       if (config.environment === "pod" && !passive)
         registry.install(workspaceStorageExtension(config.role));
+      if (config.environment === "pod" && !passive)
+        registry.install(diskFullExtension());
       if (
         config.environment === "pod" &&
         !passive &&
