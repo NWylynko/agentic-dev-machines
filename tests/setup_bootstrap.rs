@@ -246,11 +246,14 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         "scratch is one copy on the Pod's own node"
     );
     assert_eq!(scratch["mountOptions"], json!(["noinit_itable"]));
-    // ADM owns its replicated class too: a copy on up to 3 nodes.
+    // ADM owns its replicated class too: a copy on up to 3 nodes. No small
+    // journal: the repository bases volume is shared over NFS, and with
+    // `-J size=16` Longhorn's share manager never served it, so a fresh
+    // cluster's lifecycle never became ready (CI build 8a71751).
     let replicated = class("adm-replicated");
     assert_eq!(
         replicated["parameters"],
-        json!({"numberOfReplicas":"3","dataLocality":"disabled","fsType":"ext4","dataEngine":"v1","disableRevisionCounter":"false","replicaSoftAntiAffinity":"disabled","mkfsParams":"-J size=16"})
+        json!({"numberOfReplicas":"3","dataLocality":"disabled","fsType":"ext4","dataEngine":"v1","disableRevisionCounter":"false","replicaSoftAntiAffinity":"disabled"})
     );
     assert_eq!(replicated["mountOptions"], json!(["noinit_itable"]));
     assert_eq!(replicated["allowVolumeExpansion"], true);

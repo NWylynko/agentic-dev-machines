@@ -47,7 +47,6 @@ fn adm_storage_class(name: &str, parameters: Value) -> Value {
     let mut parameters = parameters;
     parameters["fsType"] = json!("ext4");
     parameters["dataEngine"] = json!("v1");
-    parameters["mkfsParams"] = json!("-J size=16");
     json!({
         "apiVersion":"storage.k8s.io/v1","kind":"StorageClass",
         "metadata":{"name":name,"labels":{"app.kubernetes.io/managed-by":"adm"}},
@@ -60,15 +59,19 @@ fn adm_storage_class(name: &str, parameters: Value) -> Value {
     })
 }
 
-/// One copy on the Pod's own node, for data that can be rebuilt.
+/// One copy on the Pod's own node, for data that can be rebuilt. Never shared
+/// over NFS, so it gets the 16MiB journal too.
 pub fn scratch_storage_class() -> Value {
     adm_storage_class(
         SCRATCH_STORAGE_CLASS,
-        json!({"numberOfReplicas":"1","dataLocality":"strict-local"}),
+        json!({"numberOfReplicas":"1","dataLocality":"strict-local","mkfsParams":"-J size=16"}),
     )
 }
 
 /// Important data: a copy on up to 3 nodes (1 on a single-node cluster).
+/// Default journal: the repository bases volume is shared over NFS, and with
+/// `-J size=16` Longhorn's share manager never served it, so a fresh
+/// cluster's lifecycle never became ready (CI build 8a71751, 2026-12-04).
 pub fn replicated_storage_class(nodes: usize) -> Value {
     adm_storage_class(
         REPLICATED_STORAGE_CLASS,
