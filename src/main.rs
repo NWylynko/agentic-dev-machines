@@ -20,6 +20,7 @@ mod setup;
 mod setup_connection;
 mod setup_control_plane;
 mod shell_sessions;
+mod storage_report;
 mod system_log;
 mod update;
 mod workspaces;
@@ -229,6 +230,12 @@ pub enum Action {
         #[arg(long, default_value = "adm-replicated", hide_default_value = true)]
         storage_class: String,
         /// Print the complete diagnostic report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show each node's disk room, what uses it, and what can be removed.
+    Storage {
+        /// Print the report as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -1549,6 +1556,7 @@ fn run(cli: &Cli) -> Result<()> {
             storage_class,
             json,
         } => diagnostics::doctor(cli, storage_class, *json),
+        Action::Storage { json } => storage_report::run_storage(cli, *json),
         Action::SystemLog {
             service,
             since,

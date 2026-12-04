@@ -16,6 +16,8 @@ Setup creates the internal lifecycle credential in Kubernetes only when its Secr
 
 `adm doctor` shows whether lifecycle access used the selected explicit URL or a command-scoped port-forward, and reports the actual loopback endpoint for the current invocation. The lifecycle controller continues admitted operations and workspace agents after the client exits.
 
+`adm storage` (`--json`) shows each node's room up to Longhorn's 85% line and what uses it (workspaces, repository bases, image cache, ADM system, container images, other), then the workspaces and repositories that can be removed, biggest first, with the command for each. It only reads. A workspace's size counts each of its volumes once: its work volume has a copy on every node, its scratch disks one copy on the node named.
+
 Make sure `$HOME/.local/bin` is on your shell's PATH. `adm doctor` reports local tools, cluster readiness, the default StorageClass, and the selected CLI state directory. Use `adm doctor --storage-class NAME` to inspect another class; node-local storage is labeled explicitly. Diagnostics do not allocate a workspace or install missing prerequisites.
 
 `adm system-log` prints the last hour of logs from the cluster-owned ADM services (`lifecycle` and `provider-auth`), merged in time order with each line prefixed by its service. It reads them with `kubectl logs` through your kubeconfig and needs no lifecycle connection. `--service NAME` limits it to one service, `--since 6h` reads further back, and `--follow` keeps streaming (lines then appear in arrival order). provider-auth logs one JSON line per login, logout, refresh and error, never a token, so `adm system-log --service provider-auth` is the first place to look when agents can't authenticate.
@@ -144,7 +146,7 @@ Register repositories once for the whole installation; every coding workspace th
 
 ```sh
 adm repos clone OWNER/REPO [--ref BRANCH]   # register; checks the cluster GitHub login can reach it
-adm repos list                              # registered repos, the workspaces using each, GitHub login status
+adm repos list                              # registered repos, each base's size, the workspaces using each, GitHub login status
 adm repos remove OWNER/REPO                 # unregister
 ```
 

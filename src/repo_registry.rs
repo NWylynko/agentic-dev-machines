@@ -267,7 +267,8 @@ fn list(store: &WorkspaceStore) -> Result<(u16, Value)> {
                 .into_iter()
                 .map(|(name, id)| json!({"name":name,"id":id}))
                 .collect::<Vec<_>>();
-            Ok(json!({"repo":registered.repo,"branch":registered.branch,"addedAt":registered.added_at,"workspaces":workspaces}))
+            let size = repository_base_bytes(&registered.repo);
+            Ok(json!({"repo":registered.repo,"branch":registered.branch,"addedAt":registered.added_at,"workspaces":workspaces,"sizeBytes":size}))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((200, json!({"repositories":repositories})))
@@ -501,6 +502,24 @@ fn repository_bases_dir() -> Result<PathBuf> {
 
 fn base_path(bases: &Path, repo: &str) -> PathBuf {
     bases.join(format!("{repo}.git"))
+}
+
+/// Bytes of the files in a repository's shared base (what GNU `du -sb` 9.x
+/// reports: directories count 0), or
+/// `None` when it has no base yet or this lifecycle has no bases volume.
+fn repository_base_bytes(repo: &str) -> Option<u64> {
+    fn walk(path: &Path) -> std::io::Result<u64> {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.is_dir() {
+            return Ok(metadata.len());
+        }
+        let mut total = 0;
+        for entry in std::fs::read_dir(path)? {
+            total += walk(&entry?.path())?;
+        }
+        Ok(total)
+    }
+    walk(&base_path(&repository_bases_dir().ok()?, repo)).ok()
 }
 
 /// Clones the base for a registered repository, or fetches its branch into an

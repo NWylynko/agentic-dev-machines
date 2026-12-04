@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
@@ -369,6 +369,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
         "lifecycle-forward",
         "stop",
         "doctor",
+        "storage",
         "system-log",
         "herdr",
         "completions",
@@ -517,6 +518,7 @@ args = sys.argv[1:]
 args = [arg for arg in args if not arg.startswith('--request-timeout=')]
 if args[:2] == ['get','pods']:
     with open(pathlib.Path(__file__).parent / 'kubectl-pod-calls', 'a') as calls: calls.write(json.dumps(args)+'\n')
+with open(pathlib.Path(__file__).parent / 'kubectl-all-calls', 'a') as calls: calls.write(json.dumps(args)+'\n')
 def wait_for_release(stage):
     if not (pathlib.Path(__file__).parent / ('delay-'+stage)).exists(): return
     entered=pathlib.Path(__file__).parent / ('entered-'+stage)
@@ -572,7 +574,17 @@ elif args[:2] == ['get', 'storageclass']:
     print(json.dumps({'provisioner':'driver.longhorn.io','metadata':{'name':args[2]}}))
 elif args[:2] == ['get','nodes.longhorn.io']:
     # Three nodes with room: create checks Longhorn's 85% line first (TASK-87).
-    print(json.dumps({'items':[{'metadata':{'name':'node-'+str(i)},'status':{'diskStatus':{'d':{'storageMaximum':100*2**30,'storageAvailable':80*2**30}}}} for i in range(3)]}))
+    nodes=pathlib.Path(__file__).parent / 'longhorn-nodes.json'
+    print(nodes.read_text() if nodes.exists() else json.dumps({'items':[{'metadata':{'name':'node-'+str(i)},'status':{'diskStatus':{'d':{'storageMaximum':100*2**30,'storageAvailable':80*2**30}}}} for i in range(3)]}))
+elif args[:2] == ['get','replicas.longhorn.io']:
+    replicas=pathlib.Path(__file__).parent / 'longhorn-replicas.json'
+    print(replicas.read_text() if replicas.exists() else json.dumps({'items':[]}))
+elif args[:2] == ['get','--raw'] and args[2].endswith('/proxy/stats/summary'):
+    images=pathlib.Path(__file__).parent / 'node-images.json'
+    node=args[2].split('/')[4]
+    sizes=json.loads(images.read_text()) if images.exists() else {}
+    if node not in sizes: print('Error from server (ServiceUnavailable): node '+node+' unreachable',file=sys.stderr);sys.exit(1)
+    print(json.dumps({'node':{'runtime':{'imageFs':{'usedBytes':sizes[node]}}}}))
 elif args[:2] == ['get','volumes.longhorn.io']:
     volumes=pathlib.Path(__file__).parent / 'longhorn-volumes.json'
     print(volumes.read_text() if volumes.exists() else json.dumps({'items':[]}))
@@ -5628,6 +5640,194 @@ fn repos_clone_registers_once_and_list_and_remove_manage_the_cluster_registry() 
     let missing = adm(root.path(), &["repos", "remove", "owner/second"]);
     assert!(!missing.status.success());
     assert!(String::from_utf8_lossy(&missing.stderr).contains("owner/second is not registered"));
+}
+
+/// TASK-171: `adm storage` shows each node's room up to Longhorn's line,
+/// what uses it, and what can be removed, biggest first, with the command
+/// that removes each. It only reads.
+#[test]
+fn storage_shows_each_nodes_room_what_uses_it_and_what_can_be_removed() {
+    let root = fixture();
+    let gib = 1u64 << 30;
+    fake_github_repository(root.path(), "owner/small", &["trunk"]);
+    fake_github_repository(root.path(), "owner/large", &["trunk"]);
+    // A bigger history makes owner/large's base bigger than owner/small's.
+    let seed = root.path().join("seed-owner-large");
+    let noise: String = (0..200_000).map(|i| format!("{i:x}")).collect();
+    fs::write(seed.join("data.txt"), noise).unwrap();
+    repository_git(&seed, &["add", "data.txt"]);
+    repository_git(
+        &seed,
+        &[
+            "-c",
+            "user.name=F",
+            "-c",
+            "user.email=f@example.invalid",
+            "commit",
+            "-m",
+            "data",
+        ],
+    );
+    let upstream = root.path().join("upstreams/owner/large.git");
+    repository_git(
+        &seed,
+        &["push", upstream.to_str().unwrap(), "HEAD:refs/heads/trunk"],
+    );
+    assert_ok_text(adm(root.path(), &["repos", "clone", "owner/small"]));
+    assert_ok_text(adm(root.path(), &["repos", "clone", "owner/large"]));
+    let big = assert_ok(adm(root.path(), &["create", "big", "--no-repositories"]));
+    let small = assert_ok(adm(root.path(), &["create", "small", "--no-repositories"]));
+
+    let node = |name: &str, used: u64| json!({"metadata":{"name":name},"status":{"diskStatus":{"d":{"storageMaximum":100 * gib,"storageAvailable":(100 - used) * gib}}}});
+    fs::write(
+        root.path().join("longhorn-nodes.json"),
+        json!({"items":[node("node-a", 40), node("node-b", 86), node("node-c", 30)]}).to_string(),
+    )
+    .unwrap();
+    let volume = |name: &str, namespace: &Value, pvc: &str, size: u64| json!({"metadata":{"name":name},"status":{"kubernetesStatus":{"namespace":namespace,"pvcName":pvc},"actualSize":size}});
+    fs::write(
+        root.path().join("longhorn-volumes.json"),
+        json!({"items":[
+            volume("v-big-work", &big["namespace"], "work", 3 * gib),
+            volume("v-big-scratch", &big["namespace"], "workspace-abc-scratch", 5 * gib),
+            volume("v-big-docker", &big["namespace"], "docker-abc-scratch", 4 * gib),
+            volume("v-small-work", &small["namespace"], "work", gib),
+            volume("v-bases", &json!("adm-system"), "adm-repository-bases", 2 * gib),
+            volume("v-state", &json!("adm-system"), "adm-lifecycle-state", gib / 2),
+            volume("v-outline", &json!("outline"), "data", 6 * gib),
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let replica = |volume: &str, node: &str| json!({"spec":{"volumeName":volume,"nodeID":node}});
+    let mut replicas = Vec::new();
+    for volume in [
+        "v-big-work",
+        "v-small-work",
+        "v-bases",
+        "v-state",
+        "v-outline",
+    ] {
+        for node in ["node-a", "node-b", "node-c"] {
+            replicas.push(replica(volume, node));
+        }
+    }
+    replicas.push(replica("v-big-scratch", "node-b"));
+    replicas.push(replica("v-big-docker", "node-b"));
+    fs::write(
+        root.path().join("longhorn-replicas.json"),
+        json!({"items":replicas}).to_string(),
+    )
+    .unwrap();
+    // node-c's kubelet is unreachable: its images are unknown, not zero.
+    fs::write(
+        root.path().join("node-images.json"),
+        json!({"node-a":20 * gib,"node-b":25 * gib}).to_string(),
+    )
+    .unwrap();
+    fs::remove_file(root.path().join("kubectl-all-calls")).ok();
+
+    let report = assert_ok(adm(root.path(), &["storage", "--json"]));
+    let nodes = report["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 3);
+    let b = &nodes[1];
+    assert_eq!(b["node"], "node-b");
+    assert_eq!(b["usedPercent"], 86);
+    assert_eq!(b["level"], "warning");
+    assert_eq!(b["usedBytes"], 86 * gib);
+    assert_eq!(b["lineBytes"], 85 * gib);
+    assert_eq!(b["roomBytes"], 0);
+    // Workspaces: both work volumes' copies here plus big's two scratch disks.
+    assert_eq!(
+        b["usedBy"],
+        json!({
+            "workspaces": 13 * gib,
+            "repositoryBases": 2 * gib,
+            "imageCache": 0,
+            "admSystem": gib / 2,
+            "containerImages": 25 * gib,
+            "other": 86 * gib - 13 * gib - 2 * gib - gib / 2 - 25 * gib,
+        })
+    );
+    let a = &nodes[0];
+    assert_eq!(a["roomBytes"], 45 * gib);
+    assert_eq!(a["usedBy"]["workspaces"], 4 * gib);
+    assert_eq!(nodes[2]["usedBy"]["containerImages"], Value::Null);
+    // Work volumes and the bases have a copy on every node: the fullest
+    // node sets how much more of them fits.
+    assert_eq!(report["replicatedRoomBytes"], 0);
+
+    let workspaces = report["workspaces"].as_array().unwrap();
+    assert_eq!(workspaces[0]["name"], "big");
+    assert_eq!(workspaces[0]["bytes"], 12 * gib);
+    assert_eq!(workspaces[0]["workBytes"], 3 * gib);
+    assert_eq!(workspaces[0]["scratchBytes"], 9 * gib);
+    assert_eq!(workspaces[0]["scratchNodes"], json!(["node-b"]));
+    assert_eq!(workspaces[0]["remove"], "adm destroy big");
+    assert_eq!(workspaces[1]["name"], "small");
+    assert_eq!(workspaces[1]["bytes"], gib);
+
+    // The bytes of every file in the base on disk.
+    let du = |repo: &str| {
+        let output = Command::new("find")
+            .arg(root.path().join("bases").join(format!("{repo}.git")))
+            .args(["-type", "f", "-printf", "%s\\n"])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|size| size.parse::<u64>().unwrap())
+            .sum::<u64>()
+    };
+    let repositories = report["repositories"].as_array().unwrap();
+    assert_eq!(repositories[0]["repo"], "owner/large");
+    assert_eq!(repositories[0]["bytes"], du("owner/large"));
+    assert_eq!(repositories[0]["remove"], "adm repos remove owner/large");
+    assert_eq!(repositories[1]["repo"], "owner/small");
+    assert_eq!(repositories[1]["bytes"], du("owner/small"));
+    assert!(du("owner/large") > du("owner/small"));
+
+    let text = assert_ok_text(adm(root.path(), &["storage"]));
+    for expected in [
+        "node-b  86.0Gi used of 85.0Gi allowed (86%), 0 B left",
+        "workspaces 13.0Gi, repository bases 2.0Gi, image cache 0 B, ADM system 512.0Mi, container images 25.0Gi, other 45.5Gi",
+        "Warning: node-b is 86% used: Longhorn refuses new workspaces above 85% and the kubelet is deleting unused images.",
+        "container images unknown",
+        "big  12.0Gi  (work 3.0Gi on every node, scratch 9.0Gi on node-b)",
+        "Workspaces (remove with adm destroy NAME):",
+        "Repositories (remove with adm repos remove OWNER/REPO):",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    assert!(!text.contains("×3"), "{text}");
+    assert!(
+        text.contains(&format!("owner/large  {}", human_bytes(du("owner/large")))),
+        "{text}"
+    );
+    let listed = assert_ok_text(adm(root.path(), &["repos", "list"]));
+    assert!(
+        listed.contains(&format!("owner/small  {}", human_bytes(du("owner/small")))),
+        "{listed}"
+    );
+
+    let calls = fs::read_to_string(root.path().join("kubectl-all-calls")).unwrap();
+    for call in calls.lines() {
+        let call: Vec<String> = serde_json::from_str(call).unwrap();
+        let verb = if call[0] == "-n" { &call[2] } else { &call[0] };
+        assert!(
+            matches!(verb.as_str(), "get" | "port-forward"),
+            "adm storage must only read: {call:?}"
+        );
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => format!("{:.1}Gi", b as f64 / (1u64 << 30) as f64),
+        b if b >= 1 << 20 => format!("{:.1}Mi", b as f64 / (1u64 << 20) as f64),
+        b if b >= 1 << 10 => format!("{:.1}Ki", b as f64 / (1u64 << 10) as f64),
+        b => format!("{b} B"),
+    }
 }
 
 #[test]

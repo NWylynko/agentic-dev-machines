@@ -134,8 +134,12 @@ fn list_repositories(cli: &Cli, as_json: bool) -> Result<()> {
             .flatten()
             .filter_map(|workspace| workspace["name"].as_str())
             .collect::<Vec<_>>();
+        let size = repository["sizeBytes"]
+            .as_u64()
+            .map(crate::longhorn_storage::human_bytes)
+            .unwrap_or_else(|| "size unknown".to_owned());
         println!(
-            "{}  branch {}  used by: {}",
+            "{}  {size}  branch {}  used by: {}",
             repository["repo"].as_str().unwrap_or("?"),
             repository["branch"].as_str().unwrap_or("?"),
             if users.is_empty() {

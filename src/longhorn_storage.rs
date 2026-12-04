@@ -370,6 +370,41 @@ pub fn gib(bytes: u64) -> String {
     format!("{:.1}Gi", bytes as f64 / 1073741824.0)
 }
 
+/// Sizes that may be small (repository bases, images): 0 B, 12.0Ki, 3.4Mi, 1.2Gi.
+pub fn human_bytes(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 => gib(b),
+        b if b >= 1 << 20 => format!("{:.1}Mi", b as f64 / 1048576.0),
+        b if b >= 1 << 10 => format!("{:.1}Ki", b as f64 / 1024.0),
+        b => format!("{b} B"),
+    }
+}
+
+/// A node's disk level against Longhorn's line and k3s eviction, with the
+/// message `adm doctor` and `adm storage` both print.
+pub fn node_disk_level(disk: &NodeDisk) -> (&'static str, Option<String>) {
+    let percent = disk.used_percent();
+    if percent >= EVICTION_NEAR_PERCENT {
+        (
+            "error",
+            Some(format!(
+                "{} is {percent}% used: k3s evicts Pods at 95%.",
+                disk.node
+            )),
+        )
+    } else if percent >= REFUSES_NEW_VOLUMES_PERCENT {
+        (
+            "warning",
+            Some(format!(
+                "{} is {percent}% used: Longhorn refuses new workspaces above {REFUSES_NEW_VOLUMES_PERCENT}% and the kubelet is deleting unused images.",
+                disk.node
+            )),
+        )
+    } else {
+        ("ok", None)
+    }
+}
+
 /// Fails with the full nodes and the biggest workspaces when fewer nodes are
 /// under Longhorn's line than a work volume has copies (3, on 3 nodes).
 pub fn ensure_room_for_workspace(
@@ -435,15 +470,10 @@ pub fn disk_report(cli: &Cli, workspace_name: impl Fn(&str) -> Option<String>) -
         .iter()
         .map(|disk| {
             let percent = disk.used_percent();
-            let level = if percent >= EVICTION_NEAR_PERCENT {
-                problems.push(json!({"level":"error","message":format!("{} is {percent}% used: k3s evicts Pods at 95%.", disk.node)}));
-                "error"
-            } else if percent >= REFUSES_NEW_VOLUMES_PERCENT {
-                problems.push(json!({"level":"warning","message":format!("{} is {percent}% used: Longhorn refuses new workspaces above {REFUSES_NEW_VOLUMES_PERCENT}% and the kubelet is deleting unused images.", disk.node)}));
-                "warning"
-            } else {
-                "ok"
-            };
+            let (level, problem) = node_disk_level(disk);
+            if let Some(message) = problem {
+                problems.push(json!({"level":level,"message":message}));
+            }
             let images = workspaces::kubectl(cli, &["get", "--raw", &format!("/api/v1/nodes/{}/proxy/stats/summary", disk.node)], None)
                 .ok()
                 .and_then(|summary| serde_json::from_slice::<Value>(&summary).ok())
