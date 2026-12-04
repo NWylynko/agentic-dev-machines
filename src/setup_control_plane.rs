@@ -34,6 +34,8 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
         "automatic setup requires portable lifecycle storage; StorageClass {storage_class} uses node-local rancher.io/local-path"
     );
 
+    crate::longhorn_storage::configure_longhorn_for_adm(cli)?;
+
     let path = cli.project_dir.join("deploy/lifecycle/control-plane.yaml");
     let manifest_bytes = workspaces::kubectl(
         cli,

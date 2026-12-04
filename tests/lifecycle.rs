@@ -430,6 +430,10 @@ elif args[:2] == ['get','storageclass']:
     entered=root/'storage-entered'; entered.write_text('yes')
     while not (root/'storage-release').exists(): time.sleep(.01)
     print(json.dumps({'provisioner':'test.csi','metadata':{'name':args[2]}}))
+elif args[:2] == ['-n','longhorn-system'] and args[2:5] in (['get','configmap','longhorn-default-setting'],):
+    print(json.dumps({'data':{'default-setting.yaml':'default-replica-count: "3"'}}))
+elif args[:3] == ['-n','longhorn-system','patch']:
+    print('patched')
 elif args[:2] == ['get','pods']:
     count_path=root/'pod-list-requests'
     with locked():

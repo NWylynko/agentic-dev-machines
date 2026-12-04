@@ -2,24 +2,39 @@
 
 `adm create` looks up a Kubernetes StorageClass before it records a coding workspace. The default name is `adm-replicated`. A class whose provisioner is `rancher.io/local-path` is refused unless you pass `--allow-node-local-storage`, because a volume stuck on one node cannot come back on another.
 
-No storage backend is selected. Create a StorageClass with that name using a replicated provisioner you operate (Longhorn is one candidate, not a requirement). The class has to honor the filesystem the workspace actually uses: the repository catalog mounts FUSE, and the runner keeps agent history in SQLite with WAL enabled. Treat an arbitrary NFS mount as not ready for that WAL store. The loss window after a node dies has not been measured; do not describe the volume as crash-proof.
-
-Example shape, with the provisioner filled in for your cluster:
+ADM requires Longhorn (`driver.longhorn.io`, v1 data engine; homelab and the CI cluster run v1.13.0). `adm-replicated` is a Longhorn class you create with 3 replicas; the class has to honor the filesystem the workspace uses: the repository catalog mounts FUSE, and the runner keeps agent history in SQLite with WAL enabled. The loss window after a node dies has not been measured; do not describe the volume as crash-proof.
 
 ```yaml
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
   name: adm-replicated
-provisioner: example.provisioner.invalid
+provisioner: driver.longhorn.io
 reclaimPolicy: Delete
 volumeBindingMode: WaitForFirstConsumer
 allowVolumeExpansion: true
+parameters:
+  numberOfReplicas: "3"
+  dataLocality: disabled
+  fsType: ext4
 ```
 
 Point `adm create --storage-class` at a different class when the default name is wrong. Destroying a workspace deletes its namespace and claim; it does not delete the StorageClass.
 
-Size claims for what a provisioner reserves, not for what a workspace writes. Longhorn reserves a volume's full size on every replica's node, whatever has been written. With the default `storage-over-provisioning-percentage` of 100, a node refuses new replicas once its reserved sizes reach its schedulable disk. On homelab (3 nodes, ~116 GiB schedulable each, 3 replicas) four 16 GiB agents used up 105 GiB of reservations while writing 0.4–1.8 GiB each, and the next workspace failed with `precheck new replica failed: insufficient storage`. A typical agent writes ~1.5 GiB, most of it `node_modules`. Bot-created agents now default to 8Gi (`BOT_AGENT_DEFAULTS` in `packages/runner/src/bot.ts`), and homelab runs Longhorn at 150% over-provisioning. Longhorn reapplies the `longhorn-default-setting` ConfigMap over its `settings.longhorn.io` objects, so a hand patch of the setting alone does not last: 200% set on 2026-11-18 was back to 100% by 2026-12-03, after debian-k3s-2 restarted. On 2026-12-03 both the setting and `storage-over-provisioning-percentage` in that ConfigMap were set to 150. Longhorn was installed by hand, and no repo holds that ConfigMap. The cost is that nodes can run out of real disk if workspaces do fill their claims; watch `storageAvailable` in `kubectl -n longhorn-system get nodes.longhorn.io -o yaml`.
+## What `adm setup` and `adm update` configure in Longhorn (TASK-87)
+
+Each workspace keeps only files that can't be replaced on its replicated `work` volume (default 8Gi): home, agent history, `/repos` edits and commits. Docker state, caches and `node_modules` go on a **scratch disk**: one Longhorn copy on the Pod's own node, created and deleted with the Pod. Setup and update apply, every time (`src/longhorn_storage.rs`):
+
+- StorageClass `adm-scratch`: `numberOfReplicas: "1"`, `dataLocality: strict-local`, `WaitForFirstConsumer`, `reclaimPolicy: Delete`. Used as generic ephemeral volumes, so a full scratch disk is an ordinary `no space left on device`, never an eviction.
+- RecurringJob `longhorn-system/adm-filesystem-trim`: `filesystem-trim` daily at 04:00 for group `default` (every volume without recurring jobs of its own, so non-ADM volumes too). Longhorn volumes are thin, but blocks freed by deleting files stay allocated until the filesystem is trimmed.
+- Settings, written both to `settings.longhorn.io` and to the `longhorn-default-setting` ConfigMap, because Longhorn reapplies that ConfigMap over its settings when it restarts (200% set by hand on 2026-11-18 was back to 100% by 2026-12-03):
+  - `storage-minimal-available-percentage` 15: new volumes are refused at 85% used, the point where the kubelet's image GC (default high threshold 85%) starts deleting images. k3s evicts Pods at 95% used (`evictionHard` 5%).
+  - `storage-over-provisioning-percentage` 2500: Longhorn books a volume's full size on each replica's node whatever has been written. About 100 workspaces book ~19Gi each per node (8Gi on every node for the 3 work copies, plus two 16Gi scratch disks on one node) against ~87Gi schedulable on a 125Gi disk with the 30% reserve, so real free disk, not bookings, is the limit.
+  - `remove-snapshots-during-filesystem-trim` true: system snapshots (taken when a replica rebuilds) otherwise pin deleted blocks.
+
+These settings are cluster-wide and apply to non-ADM volumes on the cluster too. Setup stops with "ADM requires Longhorn" when `longhorn-system/longhorn-default-setting` is missing.
+
+The cost of booking far beyond disk is that nodes can run out of real disk if workspaces fill their claims; watch `storageAvailable` in `kubectl -n longhorn-system get nodes.longhorn.io -o yaml`. Homelab before TASK-87 (2026-12-04): 3 nodes with 125Gi disks, `work` volumes held Docker data and caches, and three 8Gi volumes were fully allocated on disk while their filesystems held 1–5Gi.
 
 Run `adm doctor` to inspect `adm-replicated`, or `adm doctor --storage-class local-path` to inspect the existing class without creating a workspace. A reported class is not proof of replication; the diagnostic names its provisioner and flags the known node-local provisioner explicitly.
 

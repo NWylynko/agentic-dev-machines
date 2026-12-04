@@ -8,6 +8,7 @@ mod herdr;
 mod infisical;
 mod lease;
 mod lifecycle;
+mod longhorn_storage;
 mod manager_messages;
 mod provider_auth;
 mod registry_pull;

@@ -69,6 +69,13 @@ fn setup_installs_connects_and_reuses_the_controller_without_manual_credentials(
         {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"adm-failover","namespace":"adm-system"},"spec":{"template":{"spec":{"containers":[{"name":"failover","image":"old-image"}]}}}}
     ]});
     fs::write(root.path().join("manifest.json"), manifest.to_string()).unwrap();
+    // Homelab's hand-installed Longhorn (2026-12-04), which setup and update
+    // now configure for ADM (TASK-87).
+    fs::write(
+        root.path().join("longhorn-default-setting.json"),
+        json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"longhorn-default-setting","namespace":"longhorn-system"},"data":{"default-setting.yaml":"priority-class: longhorn-critical\ndefault-replica-count: \"3\"\nstorage-over-provisioning-percentage: \"150\"\nstorage-reserved-percentage-for-default-disk: \"30\"\nstorage-minimal-available-percentage: \"25\""}}).to_string(),
+    )
+    .unwrap();
     let kubectl = root.path().join("bin/kubectl");
     fs::write(&kubectl, r#"#!/usr/bin/python3
 import json,pathlib,sys
@@ -81,8 +88,20 @@ elif args[:2]==['create','--dry-run=client']:
  for item in json.loads((root/'manifest.json').read_text())['items']: print(json.dumps(item))
 elif args[:3]==['apply','-f','-']:
  value=json.load(sys.stdin)
- if value['kind']=='List': (root/'applied.json').write_text(json.dumps(value))
+ if value['kind']=='List' and any(i['kind']=='StorageClass' for i in value['items']): (root/'storage-applied.json').write_text(json.dumps(value))
+ elif value['kind']=='List': (root/'applied.json').write_text(json.dumps(value))
  print('configured')
+elif args[:5]==['-n','longhorn-system','get','configmap','longhorn-default-setting']:
+ cm=root/'longhorn-default-setting.json'
+ if not cm.exists(): print('Error from server (NotFound): namespaces \"longhorn-system\" not found',file=sys.stderr);sys.exit(1)
+ print(cm.read_text())
+elif args[:5]==['-n','longhorn-system','patch','configmap','longhorn-default-setting']:
+ cm=root/'longhorn-default-setting.json';value=json.loads(cm.read_text());value['data'].update(json.loads(args[args.index('-p')+1])['data']);cm.write_text(json.dumps(value))
+ print('configmap/longhorn-default-setting patched')
+elif args[:4]==['-n','longhorn-system','patch','settings.longhorn.io']:
+ settings=root/'longhorn-settings.json';values=json.loads(settings.read_text()) if settings.exists() else {}
+ values[args[4]]=json.loads(args[args.index('-p')+1])['value'];settings.write_text(json.dumps(values))
+ print('setting.longhorn.io/'+args[4]+' patched')
 elif args[:5]==['-n','adm-system','get','secret','adm-lifecycle-token']:
  token=root/'controller-token'
  if '--ignore-not-found' in args:
@@ -186,6 +205,52 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
             .unwrap()["spec"]["storageClassName"],
         "replicated-work"
     );
+    // TASK-87: setup configures Longhorn for ADM's storage model.
+    let storage: Value =
+        serde_json::from_slice(&fs::read(root.path().join("storage-applied.json")).unwrap())
+            .unwrap();
+    let storage = storage["items"].as_array().unwrap();
+    let scratch = storage
+        .iter()
+        .find(|item| item["kind"] == "StorageClass")
+        .unwrap();
+    assert_eq!(scratch["metadata"]["name"], "adm-scratch");
+    assert_eq!(scratch["provisioner"], "driver.longhorn.io");
+    assert_eq!(scratch["reclaimPolicy"], "Delete");
+    assert_eq!(scratch["volumeBindingMode"], "WaitForFirstConsumer");
+    assert_eq!(
+        scratch["parameters"],
+        json!({"numberOfReplicas":"1","dataLocality":"strict-local","fsType":"ext4","dataEngine":"v1"}),
+        "scratch is one copy on the Pod's own node"
+    );
+    let trim = storage
+        .iter()
+        .find(|item| item["kind"] == "RecurringJob")
+        .unwrap();
+    assert_eq!(trim["metadata"]["namespace"], "longhorn-system");
+    assert_eq!(trim["spec"]["task"], "filesystem-trim");
+    assert_eq!(trim["spec"]["groups"], json!(["default"]));
+    let settings: Value =
+        serde_json::from_slice(&fs::read(root.path().join("longhorn-settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        settings,
+        json!({
+            "storage-minimal-available-percentage":"15",
+            "storage-over-provisioning-percentage":"2500",
+            "remove-snapshots-during-filesystem-trim":"true",
+        })
+    );
+    // Longhorn rewrites its settings from this ConfigMap when it restarts, so
+    // a patch of the settings alone is lost (deploy/storage.md).
+    let defaults: Value = serde_json::from_slice(
+        &fs::read(root.path().join("longhorn-default-setting.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        defaults["data"]["default-setting.yaml"],
+        "priority-class: longhorn-critical\ndefault-replica-count: \"3\"\nstorage-over-provisioning-percentage: \"2500\"\nstorage-reserved-percentage-for-default-disk: \"30\"\nstorage-minimal-available-percentage: \"15\"\nremove-snapshots-during-filesystem-trim: \"true\""
+    );
     let output = assert_ok(invoke(root.path(), &["list", "--json"], ""));
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout).unwrap(),
@@ -276,4 +341,22 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         token
     );
     assert_eq!(fs::read(&config_path).unwrap(), saved);
+    // Without Longhorn there is no scratch disk: setup stops before touching
+    // the control plane and names what is missing (TASK-87).
+    fs::write(root.path().join("client-token"), &token).unwrap();
+    fs::remove_file(root.path().join("longhorn-default-setting.json")).unwrap();
+    fs::remove_file(root.path().join("applied.json")).unwrap();
+    let output = invoke(root.path(), &explicit_arguments, "\n\n\n\n\n\n");
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("ADM requires Longhorn")
+            && error.contains("longhorn-default-setting")
+            && error.contains("deploy/storage.md"),
+        "{error}"
+    );
+    assert!(
+        !root.path().join("applied.json").exists(),
+        "the control plane is not applied without Longhorn"
+    );
 }
