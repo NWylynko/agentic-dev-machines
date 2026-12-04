@@ -256,9 +256,11 @@ case "$*" in
     printf '{"metadata":{"name":"adm-lifecycle","namespace":"adm-system"},"spec":{"selector":{"matchLabels":{"app.kubernetes.io/name":"adm-lifecycle"}},"template":{"spec":{"serviceAccountName":"adm-lifecycle","volumes":[{"name":"state","persistentVolumeClaim":{"claimName":"adm-lifecycle-state"}}],"initContainers":[{"image":"%s"}],"containers":[{"image":"%s"}]}}}}\\n' "$image" "$image"
     ;;
   *"get storageclass"*) printf '{"provisioner":"rook-ceph.rbd.csi.ceph.com"}\\n' ;;
+  *"get configmap longhorn-default-setting"*) printf '{"data":{"default-setting.yaml":"default-replica-count: 3"}}\\n' ;;
+  *"patch configmap longhorn-default-setting"*|*"patch settings.longhorn.io"*) ;;
   *"create --dry-run=client"*) cat ${JSON.stringify(resourcesFile)} ;;
   *"get secret adm-lifecycle-token"*) exit 0 ;;
-  *"apply -f -"*) manifest=$(cat); printf '%s' "$manifest" > ${JSON.stringify(applied)}.manifest; printf 'image=${targetControlImage}\\n' > ${JSON.stringify(applied)} ;;
+  *"apply -f -"*) manifest=$(cat); case "$manifest" in *'"StorageClass"'*) exit 0 ;; esac; printf '%s' "$manifest" > ${JSON.stringify(applied)}.manifest; printf 'image=${targetControlImage}\\n' > ${JSON.stringify(applied)} ;;
   *"rollout status deployment/adm-lifecycle"*) exit 0 ;;
   *"create secret generic adm-lifecycle-token"*) cat >/dev/null ;;
   *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
@@ -432,8 +434,8 @@ esac
       .filter((call) => call.startsWith("apply "));
     assert.equal(
       appliedCalls.length,
-      2,
-      "default update applies only the controller namespace and resources",
+      3,
+      "default update applies only ADM's Longhorn storage (TASK-87), the controller namespace and resources, never a workspace",
     );
     const appliedManifest = await readFile(`${applied}.manifest`, "utf8");
     assert.match(appliedManifest, /installed-lifecycle-class/);

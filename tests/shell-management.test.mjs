@@ -198,6 +198,8 @@ if (args[0] === "get" && args[1] === "lease") {
   await writeFile(leasePath, input);
   process.stdout.write("lease saved\\n");
 } else if (args[0] === "get" && args[1] === "storageclass") process.stdout.write(JSON.stringify({provisioner:"driver.longhorn.io"}));
+else if (args[0] === "get" && args[1] === "nodes.longhorn.io") process.stdout.write(JSON.stringify({items:[0,1,2].map((i)=>({metadata:{name:"node-"+i},status:{diskStatus:{d:{storageMaximum:100*2**30,storageAvailable:80*2**30}}}}))}));
+else if (args[0] === "get" && args[1] === "volumes.longhorn.io") process.stdout.write(JSON.stringify({items:[]}));
 else if (args[0] === "get" && args[1] === "pods") process.stdout.write(JSON.stringify({items: pods}));
 else if (args[0] === "get" && args[1] === "pod") process.stdout.write(JSON.stringify(pod));
 else if (args[0] === "create" && args[1] === "--raw") {

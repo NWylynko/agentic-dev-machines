@@ -434,6 +434,15 @@ elif args[:2] == ['-n','longhorn-system'] and args[2:5] in (['get','configmap','
     print(json.dumps({'data':{'default-setting.yaml':'default-replica-count: "3"'}}))
 elif args[:3] == ['-n','longhorn-system','patch']:
     print('patched')
+elif args[:2] == ['get','nodes.longhorn.io']:
+    nodes=root/'longhorn-nodes.json'
+    if nodes.exists(): print(nodes.read_text())
+    else:
+        disk=lambda: {'d':{'storageMaximum':100*2**30,'storageAvailable':80*2**30}}
+        print(json.dumps({'items':[{'metadata':{'name':'node-'+str(i)},'status':{'diskStatus':disk()}} for i in range(3)]}))
+elif args[:2] == ['get','volumes.longhorn.io']:
+    volumes=root/'longhorn-volumes.json'
+    print(volumes.read_text() if volumes.exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','pods']:
     count_path=root/'pod-list-requests'
     with locked():
@@ -802,6 +811,147 @@ fn create_retries_recover_only_the_latest_failed_attempt_after_restart() {
         "restart must not run superseded create attempts"
     );
     restarted.crash();
+    stop_http_stub(runner_port, runner_server);
+}
+
+/// TASK-87: a create that Longhorn cannot place says why straight away,
+/// naming the full node, instead of a 180 s readiness timeout.
+#[test]
+fn create_names_a_full_node_at_once_and_quotes_longhorn_when_a_volume_cannot_be_placed() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (runner_url, runner_port, runner_server) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "continue").unwrap();
+    let gib = 1u64 << 30;
+    fs::write(
+        root.path().join("longhorn-nodes.json"),
+        json!({"items":[
+            {"metadata":{"name":"debian-k3s-1"},"status":{"diskStatus":{"d":{"storageMaximum":125*gib,"storageAvailable":17*gib}}}},
+            {"metadata":{"name":"debian-k3s-2"},"status":{"diskStatus":{"d":{"storageMaximum":125*gib,"storageAvailable":90*gib}}}},
+            {"metadata":{"name":"debian-k3s-3"},"status":{"diskStatus":{"d":{"storageMaximum":125*gib,"storageAvailable":85*gib}}}}
+        ]}).to_string(),
+    )
+    .unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let mut service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let create = |operation_id: &str, name: &str| -> Value {
+        let body = json!({"operationId":operation_id,"kind":"create","spec":workspace_spec(name)});
+        request_with_token(
+            &url,
+            "POST",
+            "/v1/operations",
+            Some(&body),
+            Some("synthetic-lifecycle-token"),
+        )
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+        wait_for(|| {
+            request_with_token(
+                &url,
+                "GET",
+                &format!("/v1/operations/{operation_id}"),
+                None,
+                Some("synthetic-lifecycle-token"),
+            )
+            .ok()?
+            .json::<Value>()
+            .ok()
+            .filter(|receipt| receipt["status"] == "failed")
+        })
+    };
+    let started = std::time::Instant::now();
+    let full = create("6a7d0c4e-35c1-4d0b-9a9c-1f3e2b7a8d01", "no-room").to_string();
+    assert!(
+        full.contains("no room for a new workspace")
+            && full.contains("debian-k3s-1 is 86% used (108.0Gi of 125.0Gi)")
+            && full.contains("85%"),
+        "{full}"
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    assert!(
+        !kubectl_invocations(root.path())
+            .iter()
+            .any(|args| args.first().is_some_and(|a| a == "apply")),
+        "nothing is applied for a workspace that cannot be placed"
+    );
+
+    // Room on every node, but Longhorn still cannot place a volume (booking
+    // limit, a race): the readiness failure quotes Longhorn's reason.
+    fs::remove_file(root.path().join("longhorn-nodes.json")).unwrap();
+    fs::write(root.path().join("fail-wait"), "fail").unwrap();
+    let namespace_volumes = |namespace: &str| {
+        json!({"items":[{"status":{"kubernetesStatus":{"namespace":namespace,"pvcName":"work"},"conditions":[
+            {"type":"Scheduled","status":"False","reason":"ReplicaSchedulingFailure","message":"precheck new replica failed: insufficient storage"}
+        ]}}]})
+    };
+    // Any adm- namespace: the fake answers for whichever the lifecycle picks.
+    fs::write(
+        root.path().join("longhorn-volumes.json"),
+        namespace_volumes("PLACEHOLDER").to_string(),
+    )
+    .unwrap();
+    let operation = "0f1e2d3c-4b5a-4968-8776-655443322110";
+    let body = json!({"operationId":operation,"kind":"create","spec":workspace_spec("unplaced")});
+    let receipt: Value = request_with_token(
+        &url,
+        "POST",
+        "/v1/operations",
+        Some(&body),
+        Some("synthetic-lifecycle-token"),
+    )
+    .unwrap()
+    .json()
+    .unwrap();
+    let workspace: Value = request_with_token(
+        &url,
+        "GET",
+        &format!(
+            "/v1/workspaces/{}",
+            receipt["workspaceId"].as_str().unwrap()
+        ),
+        None,
+        Some("synthetic-lifecycle-token"),
+    )
+    .unwrap()
+    .json()
+    .unwrap();
+    let namespace = workspace["namespace"].as_str().unwrap().to_owned();
+    fs::write(
+        root.path().join("longhorn-volumes.json"),
+        namespace_volumes(&namespace).to_string(),
+    )
+    .unwrap();
+    let failed = wait_for(|| {
+        request_with_token(
+            &url,
+            "GET",
+            &format!("/v1/operations/{operation}"),
+            None,
+            Some("synthetic-lifecycle-token"),
+        )
+        .ok()?
+        .json::<Value>()
+        .ok()
+        .filter(|receipt| receipt["status"] == "failed")
+    })
+    .to_string();
+    assert!(
+        failed.contains("Longhorn could not place this workspace's storage")
+            && failed.contains("precheck new replica failed: insufficient storage"),
+        "{failed}"
+    );
+    service.crash();
     stop_http_stub(runner_port, runner_server);
 }
 

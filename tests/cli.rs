@@ -570,6 +570,11 @@ elif args[:2] == ['get', 'storageclass']:
     if (pathlib.Path(__file__).parent / 'missing-storage').exists():
         print('Error from server (NotFound): storageclass adm-replicated not found',file=sys.stderr);sys.exit(1)
     print(json.dumps({'provisioner':'driver.longhorn.io','metadata':{'name':args[2]}}))
+elif args[:2] == ['get','nodes.longhorn.io']:
+    # Three nodes with room: create checks Longhorn's 85% line first (TASK-87).
+    print(json.dumps({'items':[{'metadata':{'name':'node-'+str(i)},'status':{'diskStatus':{'d':{'storageMaximum':100*2**30,'storageAvailable':80*2**30}}}} for i in range(3)]}))
+elif args[:2] == ['get','volumes.longhorn.io']:
+    print(json.dumps({'items':[]}))
 elif args[:3] == ['get','pvc','adm-repository-bases']:
     print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
 elif args[:3] == ['get','pv','pvc-bases']:

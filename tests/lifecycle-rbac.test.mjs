@@ -72,11 +72,18 @@ test("lifecycle may request tokens only for workspace runtime service accounts",
   assert.ok(
     role.rules.every(
       (rule) =>
-        !rule.resources.includes("nodes") &&
+        !(rule.apiGroups.includes("") && rule.resources.includes("nodes")) &&
         !rule.resources.includes("volumeattachments") &&
         !(rule.resources.includes("pods") && rule.verbs.includes("delete")),
     ),
     "node failover belongs to adm-failover, not the lifecycle (TASK-91)",
+  );
+  // TASK-87: real disk use and volume scheduling, read-only.
+  assert.deepEqual(
+    role.rules
+      .filter((rule) => rule.apiGroups.includes("longhorn.io"))
+      .map(({ resources, verbs }) => ({ resources, verbs })),
+    [{ resources: ["nodes", "volumes"], verbs: ["get", "list"] }],
   );
 });
 

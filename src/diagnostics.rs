@@ -80,7 +80,30 @@ pub fn doctor(cli: &Cli, storage_class: &str, json_output: bool) -> Result<()> {
     } else {
         json!({"status":"unavailable","error":"the lifecycle service is unreachable"})
     };
-    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"lifecycle":lifecycle,"providers":providers,"infisical":infisical,"state":cli.state_path()});
+    // Fetched only when a node has a problem and its biggest workspaces are named.
+    let names = std::cell::OnceCell::<std::collections::HashMap<String, String>>::new();
+    let workspace_name = |namespace: &str| {
+        names
+            .get_or_init(|| {
+                lifecycle_reachable
+                    .then(|| cli.request_lifecycle("GET", "/v1/workspaces", None).ok())
+                    .flatten()
+                    .and_then(|list| list.as_array().cloned())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|w| {
+                        Some((
+                            w["namespace"].as_str()?.to_owned(),
+                            w["name"].as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect()
+            })
+            .get(namespace)
+            .cloned()
+    };
+    let disk = crate::longhorn_storage::disk_report(cli, workspace_name);
+    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"lifecycle":lifecycle,"providers":providers,"infisical":infisical,"state":cli.state_path()});
     if json_output {
         print_json(&report)
     } else {
@@ -143,6 +166,8 @@ fn print_doctor_report(report: &Value) {
     if let Some(action) = storage["action"].as_str() {
         println!("  Next: {action}");
     }
+
+    crate::longhorn_storage::print_disk_report(&report["disk"]);
 
     println!("Lifecycle service:");
     println!(

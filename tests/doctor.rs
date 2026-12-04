@@ -501,3 +501,103 @@ else: sys.exit(2)
     assert!(list.contains("adm login xai"), "{list}");
     drop(server);
 }
+
+/// TASK-87: the operator sees each node's real disk use, warnings before
+/// Longhorn refuses new workspaces (85%) and before k3s evicts Pods (95%),
+/// the biggest workspaces, and drift in the Longhorn settings ADM applies.
+#[test]
+fn doctor_reports_node_disk_against_longhorn_and_eviction_lines_and_longhorn_drift() {
+    let root = tempfile::tempdir().unwrap();
+    let kubectl = root.path().join("kubectl");
+    fs::write(
+        &kubectl,
+        r#"#!/usr/bin/python3
+import json,sys
+G=2**30
+a=sys.argv[1:]
+node=lambda n,used: {'metadata':{'name':n},'status':{'diskStatus':{'d':{'storageMaximum':100*G,'storageAvailable':(100-used)*G}}}}
+if a[:2]==['get','nodes']:
+ print(json.dumps({'items':[{'metadata':{'name':n},'status':{'conditions':[{'type':'Ready','status':'True'}]}} for n in ['k1','k2','k3']]}))
+elif a[:3]==['get','storageclass','adm-scratch']:
+ print(json.dumps({'metadata':{'name':'adm-scratch'},'provisioner':'driver.longhorn.io','parameters':{'numberOfReplicas':'1','dataLocality':'strict-local','fsType':'ext4','dataEngine':'v1'}}))
+elif a[:2]==['get','storageclass']:
+ print(json.dumps({'metadata':{'name':a[2]},'provisioner':'driver.longhorn.io'}))
+elif a[:2]==['get','nodes.longhorn.io']:
+ print(json.dumps({'items':[node('k1',50),node('k2',86),node('k3',91)]}))
+elif a[:2]==['get','volumes.longhorn.io']:
+ v=lambda ns,size: {'status':{'kubernetesStatus':{'namespace':ns,'pvcName':'work'},'actualSize':size}}
+ print(json.dumps({'items':[v('adm-bbbb',1*G),v('adm-aaaa',3*G),v('adm-aaaa',1*G),v('outline',2*G)]}))
+elif a[:2]==['get','settings.longhorn.io']:
+ s=lambda n,v: {'metadata':{'name':n},'value':v}
+ print(json.dumps({'items':[s('storage-minimal-available-percentage','25'),s('storage-over-provisioning-percentage','2500'),s('remove-snapshots-during-filesystem-trim','true')]}))
+elif a[:2]==['get','recurringjobs.longhorn.io']:
+ print('Error from server (NotFound): recurringjobs.longhorn.io "adm-filesystem-trim" not found',file=sys.stderr); sys.exit(1)
+elif a[:2]==['get','--raw'] and a[2].endswith('/proxy/stats/summary'):
+ print(json.dumps({'node':{'runtime':{'imageFs':{'usedBytes':30*G}}}}))
+else: print('unexpected '+repr(a),file=sys.stderr); sys.exit(2)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let invoke = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_adm"))
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env_remove("ADM_LIFECYCLE_TOKEN_FILE")
+            .args(["--state-dir"])
+            .arg(root.path().join("state"))
+            .args(["--kubectl"])
+            .arg(&kubectl)
+            .args(["--lifecycle-url", &url, "--lifecycle-namespace", "adm-test"])
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let output = invoke(&["doctor", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let disk = &report["disk"];
+    let levels: Vec<_> = disk["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|node| {
+            (
+                node["node"].as_str().unwrap(),
+                node["usedPercent"].as_u64().unwrap(),
+                node["level"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        levels,
+        [("k1", 50, "ok"), ("k2", 86, "warning"), ("k3", 91, "error")]
+    );
+    assert_eq!(disk["nodes"][0]["imagesBytes"], json!(30u64 << 30));
+
+    let output = invoke(&["doctor"]);
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "Disk:",
+        "k1: 50% used (50.0Gi of 100.0Gi), images 30.0Gi",
+        "Warning: k2 is 86% used: Longhorn refuses new workspaces above 85% and the kubelet is deleting unused images.",
+        "Error: k3 is 91% used: k3s evicts Pods at 95%.",
+        "Biggest workspaces: adm-aaaa 4.0Gi, adm-bbbb 1.0Gi",
+        "Warning: Longhorn setting storage-minimal-available-percentage is 25, ADM sets 15",
+        "Warning: Longhorn RecurringJob adm-filesystem-trim is missing",
+        "Next: run `adm update` to reapply ADM's Longhorn settings",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in:\n{text}");
+    }
+    assert!(
+        !text.contains("outline"),
+        "only ADM workspaces are named: {text}"
+    );
+}

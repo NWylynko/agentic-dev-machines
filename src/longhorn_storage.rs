@@ -15,7 +15,7 @@
 //! Longhorn rewrites its settings from the `longhorn-default-setting`
 //! ConfigMap when it restarts, so each setting goes in both places.
 use crate::{Cli, workspaces};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 pub const SCRATCH_STORAGE_CLASS: &str = "adm-scratch";
@@ -136,4 +136,361 @@ fn with_adm_settings(current: &str) -> String {
         }
     }
     lines.join("\n")
+}
+
+/// Longhorn refuses new volumes on a node above this much disk used
+/// (100 - `storage-minimal-available-percentage`); the kubelet starts
+/// deleting images at the same point (image GC high threshold 85%).
+pub const REFUSES_NEW_VOLUMES_PERCENT: u64 = 85;
+/// k3s evicts Pods at 95% used (`evictionHard` 5%); this leaves room to act.
+pub const EVICTION_NEAR_PERCENT: u64 = 90;
+
+/// One node's real disk, as Longhorn sees its disks (the node's filesystem).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeDisk {
+    pub node: String,
+    pub maximum: u64,
+    pub available: u64,
+}
+
+impl NodeDisk {
+    pub fn used(&self) -> u64 {
+        self.maximum.saturating_sub(self.available)
+    }
+    pub fn used_percent(&self) -> u64 {
+        (self.used() * 100).checked_div(self.maximum).unwrap_or(0)
+    }
+}
+
+pub fn node_disks(cli: &Cli) -> Result<Vec<NodeDisk>> {
+    let nodes: Value = serde_json::from_slice(&workspaces::kubectl(
+        cli,
+        &[
+            "get",
+            "nodes.longhorn.io",
+            "-n",
+            LONGHORN_NAMESPACE,
+            "-o",
+            "json",
+        ],
+        None,
+    )?)
+    .context("decode Longhorn nodes")?;
+    let mut disks = Vec::new();
+    for node in nodes["items"].as_array().into_iter().flatten() {
+        let name = node["metadata"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let (mut maximum, mut available) = (0, 0);
+        for disk in node["status"]["diskStatus"]
+            .as_object()
+            .into_iter()
+            .flat_map(|d| d.values())
+        {
+            maximum += disk["storageMaximum"].as_u64().unwrap_or(0);
+            available += disk["storageAvailable"].as_u64().unwrap_or(0);
+        }
+        disks.push(NodeDisk {
+            node: name,
+            maximum,
+            available,
+        });
+    }
+    disks.sort_by(|a, b| a.node.cmp(&b.node));
+    Ok(disks)
+}
+
+/// Real bytes each namespace's Longhorn volumes hold (per copy), largest first.
+pub fn namespace_disk_use(cli: &Cli) -> Result<Vec<(String, u64)>> {
+    let volumes: Value = serde_json::from_slice(&workspaces::kubectl(
+        cli,
+        &[
+            "get",
+            "volumes.longhorn.io",
+            "-n",
+            LONGHORN_NAMESPACE,
+            "-o",
+            "json",
+        ],
+        None,
+    )?)
+    .context("decode Longhorn volumes")?;
+    let mut totals: std::collections::BTreeMap<String, u64> = Default::default();
+    for volume in volumes["items"].as_array().into_iter().flatten() {
+        if let Some(namespace) = volume["status"]["kubernetesStatus"]["namespace"].as_str() {
+            *totals.entry(namespace.to_owned()).or_default() +=
+                volume["status"]["actualSize"].as_u64().unwrap_or(0);
+        }
+    }
+    let mut totals: Vec<_> = totals.into_iter().collect();
+    totals.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(totals)
+}
+
+/// Why Longhorn could not place a namespace's volumes, from each volume's
+/// `Scheduled` condition, e.g. "precheck new replica failed: insufficient storage".
+pub fn unscheduled_volumes(cli: &Cli, namespace: &str) -> Result<Vec<String>> {
+    let volumes: Value = serde_json::from_slice(&workspaces::kubectl(
+        cli,
+        &[
+            "get",
+            "volumes.longhorn.io",
+            "-n",
+            LONGHORN_NAMESPACE,
+            "-o",
+            "json",
+        ],
+        None,
+    )?)
+    .context("decode Longhorn volumes")?;
+    Ok(volumes["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|volume| volume["status"]["kubernetesStatus"]["namespace"] == namespace)
+        .filter_map(|volume| {
+            let condition = volume["status"]["conditions"]
+                .as_array()?
+                .iter()
+                .find(|c| c["type"] == "Scheduled" && c["status"] == "False")?;
+            Some(format!(
+                "volume {} ({}): {}",
+                volume["status"]["kubernetesStatus"]["pvcName"]
+                    .as_str()
+                    .unwrap_or("?"),
+                condition["reason"].as_str().unwrap_or(""),
+                condition["message"].as_str().unwrap_or("")
+            ))
+        })
+        .collect())
+}
+
+pub fn gib(bytes: u64) -> String {
+    format!("{:.1}Gi", bytes as f64 / 1073741824.0)
+}
+
+/// Fails with the full nodes and the biggest workspaces when fewer nodes are
+/// under Longhorn's line than a work volume has copies (3, on 3 nodes).
+pub fn ensure_room_for_workspace(
+    cli: &Cli,
+    workspace_name: impl Fn(&str) -> Option<String>,
+) -> Result<()> {
+    const WORK_VOLUME_COPIES: usize = 3;
+    let disks = node_disks(cli).context("read node disk use from Longhorn")?;
+    ensure!(
+        !disks.is_empty(),
+        "Longhorn reports no nodes, so no workspace storage can be placed; check `kubectl -n longhorn-system get nodes.longhorn.io`"
+    );
+    let full: Vec<&NodeDisk> = disks
+        .iter()
+        .filter(|disk| disk.used_percent() >= REFUSES_NEW_VOLUMES_PERCENT)
+        .collect();
+    if disks.len() - full.len() >= WORK_VOLUME_COPIES.min(disks.len()) {
+        return Ok(());
+    }
+    let nodes = full
+        .iter()
+        .map(|disk| {
+            format!(
+                "{} is {}% used ({} of {})",
+                disk.node,
+                disk.used_percent(),
+                gib(disk.used()),
+                gib(disk.maximum)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let biggest = namespace_disk_use(cli)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(namespace, bytes)| {
+            Some(format!("{} {}", workspace_name(&namespace)?, gib(bytes)))
+        })
+        .take(3)
+        .collect::<Vec<_>>();
+    let biggest = if biggest.is_empty() {
+        String::new()
+    } else {
+        format!(" Biggest workspaces: {}.", biggest.join(", "))
+    };
+    bail!(
+        "no room for a new workspace: {nodes}. Longhorn refuses new volumes on a node above {REFUSES_NEW_VOLUMES_PERCENT}% disk used, and a workspace needs a copy on {WORK_VOLUME_COPIES} nodes.{biggest} Free space with `docker system prune` in a workspace, `adm destroy`, or `crictl rmi --prune` on the node."
+    )
+}
+
+/// `adm doctor`'s Disk section: real use per node against Longhorn's line
+/// (85%) and k3s eviction (95%), the biggest workspaces, and drift in the
+/// Longhorn configuration setup and update apply.
+pub fn disk_report(cli: &Cli, workspace_name: impl Fn(&str) -> Option<String>) -> Value {
+    let disks = match node_disks(cli) {
+        Ok(disks) => disks,
+        Err(error) => {
+            return json!({"status":"unavailable","error":format!("{error:#}"),"action":"ADM requires Longhorn, see deploy/storage.md"});
+        }
+    };
+    let mut problems = Vec::new();
+    let nodes: Vec<Value> = disks
+        .iter()
+        .map(|disk| {
+            let percent = disk.used_percent();
+            let level = if percent >= EVICTION_NEAR_PERCENT {
+                problems.push(json!({"level":"error","message":format!("{} is {percent}% used: k3s evicts Pods at 95%.", disk.node)}));
+                "error"
+            } else if percent >= REFUSES_NEW_VOLUMES_PERCENT {
+                problems.push(json!({"level":"warning","message":format!("{} is {percent}% used: Longhorn refuses new workspaces above {REFUSES_NEW_VOLUMES_PERCENT}% and the kubelet is deleting unused images.", disk.node)}));
+                "warning"
+            } else {
+                "ok"
+            };
+            let images = workspaces::kubectl(cli, &["get", "--raw", &format!("/api/v1/nodes/{}/proxy/stats/summary", disk.node)], None)
+                .ok()
+                .and_then(|summary| serde_json::from_slice::<Value>(&summary).ok())
+                .and_then(|summary| summary["node"]["runtime"]["imageFs"]["usedBytes"].as_u64());
+            json!({"node":disk.node,"usedPercent":percent,"usedBytes":disk.used(),"maximumBytes":disk.maximum,"imagesBytes":images,"level":level})
+        })
+        .collect();
+    let biggest: Vec<Value> = if problems.is_empty() { Vec::new() } else { namespace_disk_use(cli).unwrap_or_default() }
+        .into_iter()
+        .filter(|(namespace, _)| namespace.starts_with("adm-") && namespace != "adm-system")
+        .take(3)
+        .map(|(namespace, bytes)| json!({"workspace":workspace_name(&namespace).unwrap_or(namespace),"bytes":bytes}))
+        .collect();
+    let mut drift = Vec::new();
+    match workspaces::kubectl(
+        cli,
+        &[
+            "get",
+            "settings.longhorn.io",
+            "-n",
+            LONGHORN_NAMESPACE,
+            "-o",
+            "json",
+        ],
+        None,
+    )
+    .ok()
+    .and_then(|settings| serde_json::from_slice::<Value>(&settings).ok())
+    {
+        Some(settings) => {
+            for (name, wanted) in ADM_LONGHORN_SETTINGS {
+                let current = settings["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|setting| setting["metadata"]["name"] == name)
+                    .and_then(|setting| setting["value"].as_str())
+                    .unwrap_or("missing");
+                if current != wanted {
+                    drift.push(format!(
+                        "Longhorn setting {name} is {current}, ADM sets {wanted}"
+                    ));
+                }
+            }
+        }
+        None => drift.push("Longhorn settings could not be read".to_owned()),
+    }
+    if workspaces::kubectl(
+        cli,
+        &[
+            "get",
+            "recurringjobs.longhorn.io",
+            FILESYSTEM_TRIM_JOB,
+            "-n",
+            LONGHORN_NAMESPACE,
+            "-o",
+            "json",
+        ],
+        None,
+    )
+    .is_err()
+    {
+        drift.push(format!("Longhorn RecurringJob {FILESYSTEM_TRIM_JOB} is missing, so deleted files never free disk"));
+    }
+    let wanted = scratch_storage_class();
+    match workspaces::kubectl(
+        cli,
+        &["get", "storageclass", SCRATCH_STORAGE_CLASS, "-o", "json"],
+        None,
+    )
+    .ok()
+    .and_then(|class| serde_json::from_slice::<Value>(&class).ok())
+    {
+        Some(class)
+            if class["provisioner"] == wanted["provisioner"]
+                && class["parameters"] == wanted["parameters"] => {}
+        Some(_) => drift.push(format!(
+            "StorageClass {SCRATCH_STORAGE_CLASS} differs from what ADM applies"
+        )),
+        None => drift.push(format!(
+            "StorageClass {SCRATCH_STORAGE_CLASS} is missing, so no workspace can start"
+        )),
+    }
+    json!({"status":"available","nodes":nodes,"problems":problems,"biggestWorkspaces":biggest,"drift":drift})
+}
+
+pub fn print_disk_report(disk: &Value) {
+    println!("Disk:");
+    if let Some(error) = disk["error"].as_str() {
+        println!("  unavailable: {error}");
+        if let Some(action) = disk["action"].as_str() {
+            println!("  Next: {action}");
+        }
+        return;
+    }
+    for node in disk["nodes"].as_array().into_iter().flatten() {
+        let images = node["imagesBytes"]
+            .as_u64()
+            .map(|bytes| format!(", images {}", gib(bytes)))
+            .unwrap_or_default();
+        println!(
+            "  {}: {}% used ({} of {}){images}",
+            node["node"].as_str().unwrap_or("?"),
+            node["usedPercent"],
+            gib(node["usedBytes"].as_u64().unwrap_or(0)),
+            gib(node["maximumBytes"].as_u64().unwrap_or(0)),
+        );
+    }
+    let problems = disk["problems"].as_array().cloned().unwrap_or_default();
+    for problem in &problems {
+        let label = if problem["level"] == "error" {
+            "Error"
+        } else {
+            "Warning"
+        };
+        println!("  {label}: {}", problem["message"].as_str().unwrap_or(""));
+    }
+    let biggest: Vec<String> = disk["biggestWorkspaces"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|w| {
+            format!(
+                "{} {}",
+                w["workspace"].as_str().unwrap_or("?"),
+                gib(w["bytes"].as_u64().unwrap_or(0))
+            )
+        })
+        .collect();
+    if !problems.is_empty() && !biggest.is_empty() {
+        println!("  Biggest workspaces: {}", biggest.join(", "));
+        println!(
+            "  Next: free space with `docker system prune` in a workspace, `adm destroy`, or `crictl rmi --prune` on the node."
+        );
+    }
+    let drift: Vec<&str> = disk["drift"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    for message in &drift {
+        println!("  Warning: {message}");
+    }
+    if !drift.is_empty() {
+        println!(
+            "  Next: run `adm update` to reapply ADM's Longhorn settings (deploy/storage.md)."
+        );
+    }
 }

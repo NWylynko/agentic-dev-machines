@@ -46,6 +46,11 @@ rules:
   - apiGroups: ["storage.k8s.io"]
     resources: ["storageclasses"]
     verbs: ["get", "list"]
+  # Real node disk use and why a volume could not be placed, so a create that
+  # cannot fit says so at once (TASK-87). Read-only.
+  - apiGroups: ["longhorn.io"]
+    resources: ["nodes", "volumes"]
+    verbs: ["get", "list"]
   # Each coding workspace gets a read-only PersistentVolume onto the shared
   # repository bases volume, since a claim cannot cross namespaces (TASK-113).
   - apiGroups: [""]
