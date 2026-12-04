@@ -34,6 +34,11 @@ Each workspace keeps only files that can't be replaced on its replicated `work` 
 
 These settings are cluster-wide and apply to non-ADM volumes on the cluster too. Setup stops with "ADM requires Longhorn" when `longhorn-system/longhorn-default-setting` is missing.
 
+## Who hears about disk
+
+- **Operators.** `adm doctor`'s Disk section shows each node's real use (Longhorn's view of the node filesystem) and its container images, warns at 85% (Longhorn refuses new workspaces; the kubelet is deleting unused images) and errors at 90% (k3s evicts Pods at 95%), naming the biggest workspaces, and flags drift from the settings above. `adm create` checks the same line before recording anything and fails at once with the full node, instead of a readiness timeout; if readiness still fails, the error quotes the Longhorn volume's `Scheduled` condition.
+- **Agents.** Only what they can act on inside their workspace: the one rule (~ and /repos are safe, Docker and caches can reset), a "Docker was reset at TIME" note after the engine Pod is replaced, and a note while their work volume or scratch disk is at 90% or more, with its largest folders. Node disk never reaches an agent.
+
 The cost of booking far beyond disk is that nodes can run out of real disk if workspaces fill their claims; watch `storageAvailable` in `kubectl -n longhorn-system get nodes.longhorn.io -o yaml`. Homelab before TASK-87 (2026-12-04): 3 nodes with 125Gi disks, `work` volumes held Docker data and caches, and three 8Gi volumes were fully allocated on disk while their filesystems held 1–5Gi.
 
 Run `adm doctor` to inspect `adm-replicated`, or `adm doctor --storage-class local-path` to inspect the existing class without creating a workspace. A reported class is not proof of replication; the diagnostic names its provisioner and flags the known node-local provisioner explicitly.
