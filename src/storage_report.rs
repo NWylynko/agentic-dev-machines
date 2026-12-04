@@ -30,6 +30,7 @@ enum StorageUser {
 struct StorageVolume {
     user: StorageUser,
     namespace: String,
+    claim: String,
     scratch: bool,
     bytes: u64,
     nodes: Vec<String>,
@@ -104,6 +105,7 @@ fn storage_volumes(cli: &Cli) -> Result<Vec<StorageVolume>> {
             StorageVolume {
                 user,
                 namespace: namespace.to_owned(),
+                claim: claim_name.to_owned(),
                 scratch: claim_name.ends_with("-scratch"),
                 bytes: volume["status"]["actualSize"].as_u64().unwrap_or(0),
                 nodes: nodes_of
@@ -378,4 +380,82 @@ fn print_storage_report(report: &Value) {
             size(&repository["bytes"])
         );
     }
+}
+
+/// Bytes of files per folder of the work volume's `.adm`, from the workspace
+/// container. `-xdev` skips the `/repos` FUSE mounts under `catalog`/`views`.
+const WORK_VOLUME_FOLDERS_SCRIPT: &str = r#"cd /workspace/.adm 2>/dev/null || exit 0
+for d in repositories git views runtime pi claude; do
+  [ -d "$d" ] && printf '%s %s\n' "$d" "$(find "$d" -xdev -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')"
+done
+exit 0"#;
+
+/// `adm status NAME`'s disk breakdown. The total is the DISK column (Longhorn's
+/// real bytes per copy): the work volume split into repos (the sidecar's
+/// checkout state), agent history (runner, Pi and Claude state) and other
+/// (home, installed tools, deleted blocks not yet trimmed), plus the Docker
+/// engine's scratch disk and the workspace's cache scratch disk.
+pub fn workspace_disk(cli: &Cli, workspace: &workspaces::Workspace) -> Result<Value> {
+    let volumes: Vec<StorageVolume> = storage_volumes(cli)?
+        .into_iter()
+        .filter(|volume| volume.namespace == workspace.namespace)
+        .collect();
+    let sum = |keep: &dyn Fn(&StorageVolume) -> bool| -> u64 {
+        volumes.iter().filter(|v| keep(v)).map(|v| v.bytes).sum()
+    };
+    let work = sum(&|v| !v.scratch);
+    let docker = sum(&|v| v.scratch && v.claim.starts_with("docker-"));
+    let caches = sum(&|v| v.scratch && !v.claim.starts_with("docker-"));
+    let output = workspaces::kubectl(
+        cli,
+        &[
+            "exec",
+            "-n",
+            &workspace.namespace,
+            "deployment/workspace",
+            "-c",
+            workspaces::workspace_container_name(&workspace.role),
+            "--",
+            "sh",
+            "-c",
+            WORK_VOLUME_FOLDERS_SCRIPT,
+        ],
+        None,
+    )
+    .context("measure the work volume's folders in the workspace container")?;
+    let folders: HashMap<String, u64> = String::from_utf8_lossy(&output)
+        .lines()
+        .filter_map(|line| {
+            let (folder, bytes) = line.split_once(' ')?;
+            Some((folder.to_owned(), bytes.trim().parse().ok()?))
+        })
+        .collect();
+    let folder = |names: &[&str]| -> u64 { names.iter().filter_map(|n| folders.get(*n)).sum() };
+    let repos = folder(&["repositories", "git", "views"]);
+    let history = folder(&["runtime", "pi", "claude"]);
+    Ok(json!({
+        "totalBytes": work + docker + caches,
+        "repos": repos,
+        "agentHistory": history,
+        "docker": docker,
+        "caches": caches,
+        "other": work.saturating_sub(repos + history),
+    }))
+}
+
+pub fn print_workspace_disk(disk: &Value) {
+    if let Some(error) = disk["error"].as_str() {
+        println!("Disk breakdown unavailable: {error}");
+        return;
+    }
+    let size = |key: &str| human_bytes(disk[key].as_u64().unwrap_or(0));
+    println!(
+        "Disk {}: repos {}, agent history {}, Docker {}, caches {}, other {}",
+        size("totalBytes"),
+        size("repos"),
+        size("agentHistory"),
+        size("docker"),
+        size("caches"),
+        size("other"),
+    );
 }

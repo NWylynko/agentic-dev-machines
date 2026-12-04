@@ -16,7 +16,7 @@ Setup creates the internal lifecycle credential in Kubernetes only when its Secr
 
 `adm doctor` shows whether lifecycle access used the selected explicit URL or a command-scoped port-forward, and reports the actual loopback endpoint for the current invocation. The lifecycle controller continues admitted operations and workspace agents after the client exits.
 
-`adm storage` (`--json`) shows each node's room up to Longhorn's 85% line and what uses it (workspaces, repository bases, image cache, ADM system, container images, other), then the workspaces and repositories that can be removed, biggest first, with the command for each. It only reads. A workspace's size counts each of its volumes once: its work volume has a copy on every node, its scratch disks one copy on the node named.
+`adm storage` (`--json`) shows each node's room up to Longhorn's 85% line and what uses it (workspaces, repository bases, image cache, ADM system, container images, other), then the workspaces and repositories that can be removed, biggest first, with the command for each. It only reads. `adm status NAME` splits one workspace's disk into repos, agent history, Docker, caches and other. A workspace's size counts each of its volumes once: its work volume has a copy on every node, its scratch disks one copy on the node named.
 
 Make sure `$HOME/.local/bin` is on your shell's PATH. `adm doctor` reports local tools, cluster readiness, the default StorageClass, and the selected CLI state directory. Use `adm doctor --storage-class NAME` to inspect another class; node-local storage is labeled explicitly. Diagnostics do not allocate a workspace or install missing prerequisites.
 

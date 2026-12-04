@@ -650,6 +650,9 @@ elif args and args[0] == 'exec':
             print("fatal: could not read Username for 'https://github.com': No such device or address", file=sys.stderr)
             sys.exit(128)
         command = [item.replace('/repos', str(repos)) for item in command]
+        if command[:2] == ['sh','-c'] and 'cd /workspace/.adm' in command[2]:
+            # `adm status` measures the work volume from the dev container.
+            command[2] = command[2].replace('/workspace', str(pathlib.Path(exec_root) / namespace / 'workspace'))
         if command[:2] == ['node', '/opt/adm/browser.mjs']:
             # Stands in for Chromium. A failed screenshot write still exits 0,
             # and dbus/zygote noise is printed, matching the real browser.
@@ -2745,6 +2748,61 @@ fn list_and_status_render_the_same_core_workspace_observation() {
         "the shared summary must use the lifecycle directory observation"
     );
     assert_eq!(details["agent"]["status"], "unavailable");
+}
+
+/// TASK-171 (TASK-114's remaining part): `adm status NAME` splits a
+/// workspace's disk into repos, agent history, Docker, caches and other.
+/// The parts add up to the DISK column.
+#[test]
+fn status_splits_a_workspaces_disk_into_what_uses_it() {
+    let root = fixture();
+    let workspace = assert_ok(adm(root.path(), &["create", "demo", "--no-repositories"]));
+    let namespace = workspace["namespace"].as_str().unwrap();
+    let gib = 1u64 << 30;
+    fs::write(
+        root.path().join("longhorn-volumes.json"),
+        json!({"items":[
+            {"metadata":{"name":"v-work"},"status":{"kubernetesStatus":{"namespace":namespace,"pvcName":"work"},"actualSize":gib}},
+            {"metadata":{"name":"v-scratch"},"status":{"kubernetesStatus":{"namespace":namespace,"pvcName":"workspace-abc-scratch"},"actualSize":gib / 2}},
+            {"metadata":{"name":"v-docker"},"status":{"kubernetesStatus":{"namespace":namespace,"pvcName":"docker-abc-scratch"},"actualSize":2 * gib}},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let adm_dir = root
+        .path()
+        .join("pv")
+        .join(namespace)
+        .join("workspace/.adm");
+    for (path, bytes) in [
+        ("repositories/owner/project/state", 300),
+        ("git/owner/project/objects", 200),
+        ("runtime/conversations/one.jsonl", 100),
+        ("claude/config/projects/x.jsonl", 50),
+        ("zsh/.zsh_history", 1000),
+    ] {
+        let path = adm_dir.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, vec![b'x'; bytes]).unwrap();
+    }
+
+    let status = assert_ok(adm(root.path(), &["status", "demo", "--json"]));
+    assert_eq!(
+        status["disk"],
+        json!({
+            "totalBytes": 3 * gib + gib / 2,
+            "repos": 500,
+            "agentHistory": 150,
+            "docker": 2 * gib,
+            "caches": gib / 2,
+            "other": gib - 650,
+        })
+    );
+    let text = assert_ok_text(adm(root.path(), &["status", "demo"]));
+    assert!(
+        text.contains("Disk 3.5Gi: repos 500 B, agent history 150 B, Docker 2.0Gi, caches 512.0Mi, other 1024.0Mi"),
+        "{text}"
+    );
 }
 
 #[test]

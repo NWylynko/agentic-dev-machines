@@ -871,8 +871,14 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
         Err(error) => json!({"status":"unavailable","error":format!("{error:#}")}),
     };
     let github = repos::github_status(cli);
+    let disk = if workspace.phase == "deleted" {
+        Value::Null
+    } else {
+        storage_report::workspace_disk(cli, &workspace)
+            .unwrap_or_else(|error| json!({"error":format!("{error:#}")}))
+    };
     Ok(
-        json!({"workspace":workspace,"cluster":cluster,"agent":agent,"activity":activity,"providers":providers,"github":github}),
+        json!({"workspace":workspace,"cluster":cluster,"agent":agent,"activity":activity,"providers":providers,"github":github,"disk":disk}),
     )
 }
 
@@ -929,6 +935,9 @@ fn print_status(status: &Value) {
         );
     }
     print_summary_errors(status);
+    if !status["disk"].is_null() {
+        storage_report::print_workspace_disk(&status["disk"]);
+    }
     if let Some(error) = status["cluster"]["error"].as_str() {
         println!("Cluster details unavailable: {error}");
     }
