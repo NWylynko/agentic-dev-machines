@@ -574,7 +574,8 @@ elif args[:2] == ['get','nodes.longhorn.io']:
     # Three nodes with room: create checks Longhorn's 85% line first (TASK-87).
     print(json.dumps({'items':[{'metadata':{'name':'node-'+str(i)},'status':{'diskStatus':{'d':{'storageMaximum':100*2**30,'storageAvailable':80*2**30}}}} for i in range(3)]}))
 elif args[:2] == ['get','volumes.longhorn.io']:
-    print(json.dumps({'items':[]}))
+    volumes=pathlib.Path(__file__).parent / 'longhorn-volumes.json'
+    print(volumes.read_text() if volumes.exists() else json.dumps({'items':[]}))
 elif args[:3] == ['get','pvc','adm-repository-bases']:
     print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
 elif args[:3] == ['get','pv','pvc-bases']:
@@ -2644,6 +2645,18 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
 fn list_and_status_render_the_same_core_workspace_observation() {
     let root = fixture();
     let workspace = assert_ok(adm(root.path(), &["create", "demo", "--no-repositories"]));
+    // TASK-87/TASK-114: real bytes on disk from Longhorn, work + scratch.
+    let gib = 1u64 << 30;
+    fs::write(
+        root.path().join("longhorn-volumes.json"),
+        serde_json::json!({"items":[
+            {"status":{"kubernetesStatus":{"namespace":workspace["namespace"],"pvcName":"work"},"actualSize":gib}},
+            {"status":{"kubernetesStatus":{"namespace":workspace["namespace"],"pvcName":"workspace-abc-scratch"},"actualSize":gib / 2}},
+            {"status":{"kubernetesStatus":{"namespace":"outline","pvcName":"data"},"actualSize":9 * gib}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
 
     let list = adm(root.path(), &["list"]);
     assert!(list.status.success(), "{list:?}");
@@ -2659,6 +2672,7 @@ fn list_and_status_render_the_same_core_workspace_observation() {
         "AGENT CONFIG",
         "RUNTIME",
         "ACTIVITY",
+        "DISK",
         "NODE",
         "ID",
     ];
@@ -2700,8 +2714,11 @@ fn list_and_status_render_the_same_core_workspace_observation() {
     assert_eq!(list_row[3], "enabled");
     assert_eq!(list_row[4], "Ready");
     assert_eq!(list_row[5], "unavailable");
-    assert_eq!(list_row[6], "node-a");
-    assert_eq!(list_row[7], workspace["id"]);
+    assert_eq!(list_row[6], "1.5Gi");
+    assert_eq!(list_row[7], "node-a");
+    assert_eq!(list_row[8], workspace["id"]);
+    let listed = assert_ok(adm(root.path(), &["list", "--json"]));
+    assert_eq!(listed[0]["runtime_status"]["diskBytes"], gib + gib / 2);
     assert!(status.contains("workspace Pod has no valid IP address"));
 
     let details = assert_ok(adm(root.path(), &["status", "demo", "--json"]));

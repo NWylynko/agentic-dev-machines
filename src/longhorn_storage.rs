@@ -203,7 +203,18 @@ pub fn node_disks(cli: &Cli) -> Result<Vec<NodeDisk>> {
 
 /// Real bytes each namespace's Longhorn volumes hold (per copy), largest first.
 pub fn namespace_disk_use(cli: &Cli) -> Result<Vec<(String, u64)>> {
-    let volumes: Value = serde_json::from_slice(&workspaces::kubectl(
+    namespace_disk_use_with(cli, workspaces::kubectl)
+}
+
+/// For `adm list`, inside the lifecycle's 1 s runtime-status bound.
+pub fn namespace_disk_use_bounded(cli: &Cli) -> Result<Vec<(String, u64)>> {
+    namespace_disk_use_with(cli, workspaces::kubectl_bounded)
+}
+
+type Kubectl = fn(&Cli, &[&str], Option<&[u8]>) -> Result<Vec<u8>>;
+
+fn namespace_disk_use_with(cli: &Cli, kubectl: Kubectl) -> Result<Vec<(String, u64)>> {
+    let volumes: Value = serde_json::from_slice(&kubectl(
         cli,
         &[
             "get",

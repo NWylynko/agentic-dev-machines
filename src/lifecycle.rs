@@ -1571,6 +1571,37 @@ fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Resu
     {
         return Ok(());
     }
+    // Real bytes on disk per workspace (work + scratch, per copy) from
+    // Longhorn, read alongside the Pods and runtimes (TASK-87, TASK-114).
+    let (result, disk) = thread::scope(|scope| {
+        let disk = scope.spawn(|| crate::longhorn_storage::namespace_disk_use_bounded(cli));
+        let result = enrich_pods_and_runtimes(cli, workspaces);
+        (result, disk.join())
+    });
+    let disk = disk.unwrap_or_else(|_| Err(anyhow::anyhow!("Longhorn disk read panicked")));
+    for workspace in workspaces
+        .iter_mut()
+        .filter(|workspace| workspace.phase != "deleted")
+    {
+        let status = workspace
+            .runtime_status
+            .get_or_insert_with(|| serde_json::json!({}));
+        match &disk {
+            Ok(totals) => {
+                status["diskBytes"] = serde_json::json!(
+                    totals
+                        .iter()
+                        .find(|(namespace, _)| *namespace == workspace.namespace)
+                        .map_or(0, |(_, bytes)| *bytes)
+                );
+            }
+            Err(error) => status["diskError"] = serde_json::json!(format!("{error:#}")),
+        }
+    }
+    result
+}
+
+fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Result<()> {
     let deadline = Instant::now() + RUNTIME_STATUS_TIMEOUT;
     let pods = crate::workspaces::kubectl_bounded(
         cli,

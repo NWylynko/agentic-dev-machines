@@ -710,18 +710,19 @@ fn workspace_list_value(workspace: &workspaces::Workspace) -> Result<Value> {
     Ok(value)
 }
 
-const WORKSPACE_SUMMARY_HEADERS: [&str; 8] = [
+const WORKSPACE_SUMMARY_HEADERS: [&str; 9] = [
     "NAME",
     "ROLE",
     "PHASE",
     "AGENT CONFIG",
     "RUNTIME",
     "ACTIVITY",
+    "DISK",
     "NODE",
     "ID",
 ];
 
-fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 8] {
+fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 9] {
     let phase = workspace["phase"].as_str().unwrap_or("unknown");
     let runtime = workspace.get("runtime_status").unwrap_or(&Value::Null);
     let (runtime_readiness, node) = if phase == "deleted" {
@@ -763,13 +764,19 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 8] {
             .as_str()
             .unwrap_or("unavailable")
             .to_owned(),
+        // Real bytes Longhorn stores for the workspace (work + scratch, per copy).
+        match workspace["runtime_status"]["diskBytes"].as_u64() {
+            _ if phase == "deleted" => "—".to_owned(),
+            Some(bytes) => longhorn_storage::gib(bytes),
+            None => "unknown".to_owned(),
+        },
         node,
         workspace["id"].as_str().unwrap_or("unknown").to_owned(),
     ]
 }
 
-fn print_workspace_summaries(summaries: &[[String; 8]]) {
-    let widths = std::array::from_fn::<_, 8, _>(|column| {
+fn print_workspace_summaries(summaries: &[[String; 9]]) {
+    let widths = std::array::from_fn::<_, 9, _>(|column| {
         summaries
             .iter()
             .map(|row| row[column].len())
