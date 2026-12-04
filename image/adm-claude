@@ -19,8 +19,11 @@ case "$action" in
   start | attach | boot) ;;
   run)
     shift
-    prompt="Your home directory (~) is on this workspace's volume: it survives crashes, restarts and moves to another node. The rest of this machine's filesystem outside ~ and /workspace (/tmp, /usr, /opt, anything installed with apt or sudo) is reset whenever this workspace's container restarts. Put work that is not in a repository checkout in its own folder under ~ (for example ~/promo-video), and install tools you want to keep under ~/.local."
+    prompt="Your home directory (~) and your work in /repos are on this workspace's volume: they survive crashes, restarts and moves to another node, including tools you install under ~ (~/.local, Node versions from fnm). Caches (package downloads, build caches, node_modules) are on a scratch disk that is wiped when this workspace moves to a fresh machine, so keep setup reproducible (lockfiles). The rest of this machine's filesystem outside ~ and /workspace (/tmp, /usr, /opt, anything installed with apt or sudo) is reset whenever this workspace's container restarts. Put work that is not in a repository checkout in its own folder under ~ (for example ~/promo-video)."
     role=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).role ?? "coding"' "$config")
+    if [ "$role" = coding ]; then
+      prompt="$prompt Docker's state (containers, images, volumes and any database in them) is on a scratch disk too: it is wiped when this workspace moves, so keep databases seeded from scripts."
+    fi
     if [ "$role" = bot ]; then
       # Agent reports reach this Claude (packages/runner/src/main.ts
       # agent-messages) only for agents it created itself.

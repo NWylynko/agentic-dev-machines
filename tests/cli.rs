@@ -4505,20 +4505,47 @@ fn repository_sidecar_runs_as_the_development_user_and_catalog_is_the_repos_view
     assert!(command.iter().any(|part| part == "/workspace/.adm/catalog"));
     assert!(command.iter().any(|part| part == "--uid"));
     assert!(command.iter().any(|part| part == "1000"));
-    // Paths git ignores live on an 8Gi node-local emptyDir that only the
-    // sidecar mounts; the dev container reaches them through /repos (TASK-81).
+    // Paths git ignores live on the Pod's scratch disk (TASK-87; an emptyDir
+    // with a sizeLimit before, which evicted the Pod when it filled), in a
+    // folder only the sidecar mounts; the dev container reaches them through
+    // /repos (TASK-81).
     let ignored_flag = command
         .iter()
         .position(|part| part == "--ignored")
         .expect("--ignored");
     assert_eq!(command[ignored_flag + 1], "/var/lib/adm-ignored");
-    let volume = pod["volumes"]
-        .as_array()
-        .unwrap()
+    let volumes = pod["volumes"].as_array().unwrap();
+    assert!(
+        !volumes
+            .iter()
+            .any(|volume| !volume["emptyDir"]["sizeLimit"].is_null()
+                && volume["emptyDir"]["medium"] != "Memory"),
+        "a disk emptyDir with a sizeLimit evicts the whole Pod when it fills"
+    );
+    let scratch = volumes
         .iter()
-        .find(|volume| volume["name"] == "ignored")
-        .expect("ignored volume");
-    assert_eq!(volume["emptyDir"]["sizeLimit"], "8Gi");
+        .find(|volume| volume["name"] == "scratch")
+        .expect("scratch volume");
+    let claim = &scratch["ephemeral"]["volumeClaimTemplate"]["spec"];
+    assert_eq!(claim["storageClassName"], "adm-scratch");
+    assert_eq!(claim["resources"]["requests"]["storage"], "16Gi");
+    // Caches (XDG_CACHE_HOME and friends, set in the image) need it in the dev
+    // container; a fresh filesystem is owned by root, so the root init
+    // container makes the folders UID 1000's.
+    assert!(dev["volumeMounts"].as_array().unwrap().iter().any(|mount| {
+        mount["name"] == "scratch" && mount["mountPath"] == "/var/lib/adm-scratch"
+    }));
+    let initialize = &pod["initContainers"][0];
+    assert_eq!(initialize["name"], "initialize");
+    assert!(
+        initialize["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mount| {
+                mount["name"] == "scratch" && mount["mountPath"] == "/var/lib/adm-scratch"
+            })
+    );
     // The agents are told about it, so the runtime config says /repos is on.
     let runtime: Value = serde_json::from_str(
         items
@@ -4538,15 +4565,10 @@ fn repository_sidecar_runs_as_the_development_user_and_catalog_is_the_repos_view
             .unwrap()
             .iter()
             .any(|mount| {
-                mount["name"] == "ignored" && mount["mountPath"] == "/var/lib/adm-ignored"
+                mount["name"] == "scratch"
+                    && mount["mountPath"] == "/var/lib/adm-ignored"
+                    && mount["subPath"] == "ignored"
             })
-    );
-    assert!(
-        !dev["volumeMounts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|mount| mount["name"] == "ignored")
     );
     // The sidecar opens private repositories with the cluster GitHub login,
     // fetched from the lifecycle controller with the Pod identity (TASK-111).
@@ -5202,6 +5224,21 @@ fn bots_get_no_docker_engine() {
     let manifest = assert_ok(adm(root.path(), &["manifest", "helper", "--role", "bot"]));
     let text = manifest.to_string();
     assert!(!text.contains("docker"), "{text}");
+    // The cache paths are set in the shared base image, so a bot gets the
+    // scratch disk too (TASK-87), and no /repos sidecar.
+    let pod = &manifest["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "Deployment")
+        .unwrap()["spec"]["template"]["spec"];
+    assert!(pod["volumes"].as_array().unwrap().iter().any(
+        |v| v["ephemeral"]["volumeClaimTemplate"]["spec"]["storageClassName"] == "adm-scratch"
+    ));
+    let bot = &pod["containers"][0];
+    assert!(bot["volumeMounts"].as_array().unwrap().iter().any(|mount| {
+        mount["name"] == "scratch" && mount["mountPath"] == "/var/lib/adm-scratch"
+    }));
 }
 
 #[test]

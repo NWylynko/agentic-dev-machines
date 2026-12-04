@@ -19,3 +19,9 @@ chmod 755 /workspace /workspace/.adm /workspace/.adm/catalog /workspace/.adm/git
 chmod 700 /workspace/.adm/repositories /workspace/.adm/views
 chmod 700 /workspace/.adm/zsh /workspace/.adm/zsh/custom /workspace/.adm/zsh/cache
 chmod 600 /workspace/.adm/zsh/.zsh_history
+# The Pod's scratch disk (TASK-87) starts as an empty root-owned filesystem: caches
+# (XDG_CACHE_HOME and friends) and the sidecar's ignored /repos paths need UID 1000's folders.
+if [ -d /var/lib/adm-scratch ]; then
+  mkdir -p /var/lib/adm-scratch/cache /var/lib/adm-scratch/ignored
+  chown 1000:1000 /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-scratch/ignored
+fi

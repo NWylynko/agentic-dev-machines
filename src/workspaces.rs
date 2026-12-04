@@ -1676,9 +1676,11 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
         json!({"name":"shm","mountPath":"/dev/shm"}),
         json!({"name":"runtime-config","mountPath":"/run/adm","readOnly":true}),
         json!({"name":"runtime-token","mountPath":"/var/run/secrets/kubernetes.io/serviceaccount","readOnly":true}),
+        json!({"name":"scratch","mountPath":SCRATCH_MOUNT}),
     ];
     let volumes = vec![
         json!({"name":"work","persistentVolumeClaim":{"claimName":"work"}}),
+        scratch_volume(&labels),
         json!({"name":"shm","emptyDir":{"medium":"Memory","sizeLimit":"256Mi"}}),
         json!({"name":"runtime-config","configMap":{"name":"workspace-runtime","items":[{"key":"workspace.json","path":"workspace.json"}]}}),
         json!({"name":"runtime-token","projected":{"sources":[{"serviceAccountToken":{"audience":"adm-lifecycle","expirationSeconds":3600,"path":"token"}}]}}),
@@ -1739,12 +1741,13 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
     let mut containers = vec![dev];
     if w.repositories {
         // Paths git ignores in /repos checkouts (node_modules, build output,
-        // .env) live on node-local disk, wiped with the Pod (TASK-81).
-        volumes.push(json!({"name":"ignored","emptyDir":{"sizeLimit":IGNORED_PATHS_SIZE_LIMIT}}));
-        sidecar_mounts.push(json!({"name":"ignored","mountPath":IGNORED_PATHS_MOUNT}));
+        // .env) live on the scratch disk, wiped with the Pod (TASK-81,
+        // TASK-87). adm-init-workspace makes the folder UID 1000's.
+        sidecar_mounts
+            .push(json!({"name":"scratch","mountPath":IGNORED_PATHS_MOUNT,"subPath":"ignored"}));
         containers.push(json!({"name":"repositories","image":w.repositories_image,"imagePullPolicy":"IfNotPresent","command":["/usr/local/bin/adm-repositories","serve","--state","/workspace/.adm/repositories","--git-root","/workspace/.adm/git","--views","/workspace/.adm/views","--mount","/workspace/.adm/catalog","--ignored",IGNORED_PATHS_MOUNT,"--uid","1000","--gid","1000","--artifact-fs","/usr/local/bin/artifact-fs"],"securityContext":{"privileged":true,"runAsUser":1000,"runAsGroup":1000,"runAsNonRoot":true},"env":[{"name":"ADM_LIFECYCLE_URL","value":lifecycle_url}],"resources":{"requests":{"cpu":"50m","memory":"128Mi"},"limits":{"memory":"512Mi"}},"volumeMounts":sidecar_mounts}));
     }
-    let init = json!({"name":"initialize","image":w.workspace_image,"imagePullPolicy":"IfNotPresent","command":["/usr/local/bin/adm-init-workspace",if w.repositories{"repositories"}else{"plain"}],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"}]});
+    let init = json!({"name":"initialize","image":w.workspace_image,"imagePullPolicy":"IfNotPresent","command":["/usr/local/bin/adm-init-workspace",if w.repositories{"repositories"}else{"plain"}],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"},{"name":"scratch","mountPath":SCRATCH_MOUNT}]});
     // ~ lives on the volume, so an agent's work outside /repos (a bot's, all
     // of it) survives a container restart. The first start copies the image's
     // own home (dotfiles, the .zshrc link, a custom image's additions) there,
@@ -1787,7 +1790,6 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
 }
 
 const IGNORED_PATHS_MOUNT: &str = "/var/lib/adm-ignored";
-const IGNORED_PATHS_SIZE_LIMIT: &str = "8Gi";
 /// The workspace user's home, mounted from `home` on the volume.
 const WORKSPACE_HOME: &str = "/home/node";
 const WORKSPACE_HOME_SEED: &str = "if [ ! -d /workspace/home ]; then rm -rf /workspace/.adm/home-seed; cp -a /home/node /workspace/.adm/home-seed; mv /workspace/.adm/home-seed /workspace/home; fi";

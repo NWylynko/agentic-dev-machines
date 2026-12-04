@@ -266,11 +266,43 @@ const smokeDevToolchainsBuildOnTheVolume = async () => {
       "cargo clippy --version >/dev/null && cargo fmt --version >/dev/null && kubectl version --client >/dev/null",
       "cd /workspace && cargo new -q hello && cd hello && cargo build -q && ./target/debug/hello | grep -q 'Hello, world!'",
       "mkdir /workspace/gohello && cd /workspace/gohello && go mod init example.com/gohello >/dev/null 2>&1 && printf 'package main\\nfunc main() { println(\"go ok\") }\\n' > main.go && go build && ./gohello 2>&1 | grep -q 'go ok'",
-      'test "$(go env GOPATH)" = /workspace/.adm/go && test "$CARGO_HOME" = /workspace/.adm/cargo && test -d /workspace/.adm/go/pkg && test -d /workspace/.adm/cargo',
+      // TASK-87: installed tools stay on the work volume; caches go to scratch.
+      'test "$(go env GOPATH)" = /workspace/.adm/go && test "$CARGO_INSTALL_ROOT" = /workspace/.adm/cargo',
+      'test "$(go env GOMODCACHE)" = /var/lib/adm-scratch/cache/go-mod && test "$(go env GOCACHE)" = /var/lib/adm-scratch/cache/go-build && test "$CARGO_HOME" = /var/lib/adm-scratch/cache/cargo',
+      "test -d /var/lib/adm-scratch/cache/go-mod && ! test -e /workspace/.adm/go/pkg/mod && ! test -e /workspace/.adm/cargo/registry",
+      "cargo install -q --path /workspace/hello && test -x /workspace/.adm/cargo/bin/hello",
     ].join(" && "));
   } finally {
     await execute("docker", ["volume", "rm", "-f", volume]).catch(() => {});
   }
+};
+
+// TASK-87: caches live on the Pod's scratch disk, so the replicated work volume keeps only
+// files that can't be replaced. The directory is in the image too, owned by 1000, so tools still
+// work where no scratch disk is mounted. Nothing in ~ points into scratch.
+const smokeCachesGoToScratch = async () => {
+  const user = (script) => execute("docker", ["run", "--rm", "--user", "1000:1000", "--entrypoint", "/bin/sh", image, "-ec", script], { maxBuffer: 4 * 1024 * 1024 });
+  await user([
+    'test "$XDG_CACHE_HOME" = /var/lib/adm-scratch/cache',
+    'test "$(stat -c %u /var/lib/adm-scratch)" = 1000',
+    'test "$(npm config get cache)" = /var/lib/adm-scratch/cache/npm',
+    'test "$COREPACK_HOME" = /var/lib/adm-scratch/cache/corepack',
+    'test "$FNM_DIR" = /workspace/.adm/fnm',
+    '! find /home/node -type l -lname "/var/lib/adm-scratch*" | grep -q .',
+  ].join(" && "));
+  // A fresh scratch disk is an empty root-owned filesystem; the root init container hands it to 1000.
+  const volume = `adm-scratch-${process.pid}`;
+  await execute("docker", ["volume", "create", volume]);
+  try {
+    const { stdout } = await execute("docker", ["run", "--rm", "--network", "none", "--user", "0", "--mount", `type=volume,src=${volume},dst=/var/lib/adm-scratch,volume-nocopy`, "--entrypoint", "/bin/sh", image, "-ec", "test $(stat -c %u /var/lib/adm-scratch) = 0 && /usr/local/bin/adm-init-workspace repositories >/dev/null && stat -c '%n %u:%g' /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-scratch/ignored"]);
+    const expected = "/var/lib/adm-scratch 1000:1000\n/var/lib/adm-scratch/cache 1000:1000\n/var/lib/adm-scratch/ignored 1000:1000\n";
+    if (stdout !== expected) throw new Error(`scratch after adm-init-workspace:\n${stdout}expected:\n${expected}`);
+  } finally {
+    await execute("docker", ["volume", "rm", "-f", volume]).catch(() => {});
+  }
+  // pnpm must not guess: on a different filesystem from the project it puts .pnpm-store at that
+  // filesystem's root (an agent's /workspace/.pnpm-store on homelab, 2026-12-04).
+  await user('cd /tmp && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm store path | grep -q "^/var/lib/adm-scratch/cache/pnpm-store"');
 };
 
 if (role === "adm-dev") {
@@ -298,8 +330,10 @@ if (role === "adm-dev") {
   await smokeFnmSwitchesNodePerProject();
   await smokeDockerCliDrivesTheEngine();
   await smokeInitLeavesDockerDataAlone();
+  await smokeCachesGoToScratch();
 } else if (role === "adm-bot") {
   await run(["test -x /usr/local/bin/adm-dev-entrypoint", 'test "$(locale charmap)" = UTF-8', "! command -v gh >/dev/null 2>&1", "! command -v chromium >/dev/null 2>&1", "test -x /usr/bin/zsh", "test -f /opt/adm/runner.mjs", 'test "$(node --version)" = "v$ADM_NODE_VERSION"', "fnm --version >/dev/null", "claude --version >/dev/null", "command -v tmux >/dev/null", "curl --version >/dev/null", "test -x /usr/local/bin/adm-claude", "! command -v adm-browser-mcp >/dev/null 2>&1", `printf '%s' '{"id":"b","name":"b","role":"bot","environment":"pod","localRoot":"/workspace"}' > /tmp/bot.json && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ADM_WORKSPACE_CONFIG=/tmp/bot.json ADM_LIFECYCLE_URL=http://127.0.0.1:1 node /opt/adm/bot-mcp.mjs | grep -q promptAgent`].join(" && "));
+  await smokeCachesGoToScratch();
 } else {
   await execute("docker", ["run", "--rm", image, "/usr/local/bin/adm-dev-entrypoint", "--check", "bot"]);
 }

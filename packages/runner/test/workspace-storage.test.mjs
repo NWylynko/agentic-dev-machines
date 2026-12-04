@@ -11,7 +11,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { startPodLifecycle, startPodRunner } from "./pod-fixture.ts";
-import { WORKSPACE_STORAGE_NOTE } from "../src/workspace-storage.ts";
+import {
+  WORKSPACE_DOCKER_STORAGE_NOTE,
+  WORKSPACE_STORAGE_NOTE,
+} from "../src/workspace-storage.ts";
 import { IGNORED_FILES_NOTE } from "../src/ignored-files.ts";
 
 const systemPrompt = async (runner) => {
@@ -35,6 +38,7 @@ test(
     t.after(async () => {
       await holder.withRepos?.stop();
       await holder.plain?.stop();
+      await holder.bot?.stop();
       await holder.lifecycle?.close();
       holder.authority?.close();
       if (holder.directory) await rm(holder.directory, { recursive: true });
@@ -62,15 +66,27 @@ test(
       name: "plain",
       role: "coding",
     });
+    holder.bot = await startPodRunner(holder.directory, holder.lifecycle, {
+      id: "bot",
+      name: "bot",
+      role: "bot",
+    });
     const withRepos = await systemPrompt(holder.withRepos);
     const plain = await systemPrompt(holder.plain);
-    for (const prompt of [withRepos, plain]) {
+    const bot = await systemPrompt(holder.bot);
+    for (const prompt of [withRepos, plain, bot]) {
       assert.match(prompt, /own folder under ~/);
       assert.match(
         prompt,
         /reset whenever this workspace's container restarts/,
       );
+      // TASK-87: one rule, ~ and /repos are safe; caches can reset.
+      assert.match(prompt, /Caches .* are on a scratch disk/);
     }
+    // Only coding workspaces have Docker, so only they hear about its reset.
+    for (const prompt of [withRepos, plain])
+      assert.ok(prompt.includes(WORKSPACE_DOCKER_STORAGE_NOTE));
+    assert.ok(!bot.includes("Docker"), bot);
     assert.match(
       withRepos,
       /\/repos only holds checkouts of registered repositories/,
@@ -88,5 +104,6 @@ test("Claude Code gets the same storage note as Pi agents", async () => {
     launcher.includes(WORKSPACE_STORAGE_NOTE),
     "image/adm-claude's storage note differs from packages/runner/src/workspace-storage.ts",
   );
+  assert.ok(launcher.includes(WORKSPACE_DOCKER_STORAGE_NOTE));
   assert.ok(launcher.includes(IGNORED_FILES_NOTE));
 });

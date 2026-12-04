@@ -98,9 +98,18 @@ RUN chown root:root /usr/local/bin/adm-dev-entrypoint /usr/local/bin/adm-after-l
  && ln -sfn /workspace/.adm/catalog /repos \
  && ln -sfn /workspace/.adm/zsh/.zshrc /home/node/.zshrc \
  && printf '\n# ADM interactive workspace shells.\n. /usr/local/share/adm/zsh-identity.zsh\n' >> /etc/zsh/zshrc
+# TASK-87: caches go on the Pod's scratch disk (/var/lib/adm-scratch, one Longhorn copy on the
+# Pod's node, deleted with the Pod); installed tools (fnm's Node versions, ~/.local) stay on the
+# replicated work volume. The directory is in the image too, so tools work without the mount.
+RUN install -d -o 1000 -g 1000 -m 0755 /var/lib/adm-scratch /var/lib/adm-scratch/cache
 ENV NODE_PATH=/opt/adm/node_modules \
     ADM_NODE_VERSION=${NODE_VERSION} \
     FNM_DIR=/workspace/.adm/fnm \
+    XDG_CACHE_HOME=/var/lib/adm-scratch/cache \
+    npm_config_cache=/var/lib/adm-scratch/cache/npm \
+    npm_config_store_dir=/var/lib/adm-scratch/cache/pnpm-store \
+    pnpm_config_store_dir=/var/lib/adm-scratch/cache/pnpm-store \
+    COREPACK_HOME=/var/lib/adm-scratch/cache/corepack \
     LANG=C.UTF-8
 WORKDIR /
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/adm-dev-entrypoint"]
@@ -166,15 +175,18 @@ RUN find /usr/local/go/src \( -name testdata -type d -o -name '*_test.go' \) -pr
  && rm /usr/local/go/src/crypto/x509/platform_root_key.pem
 
 # A coding workspace for working on ADM itself: `adm create --role coding --image .../adm-dev:<tag>`.
-# Rust tracks stable like CI; the cargo registry and Go module caches live on the work volume.
+# Rust tracks stable like CI; registry and module caches live on scratch (TASK-87).
 FROM adm-code AS adm-dev
 COPY --from=rust:1-bookworm /usr/local/rustup /usr/local/rustup
 COPY --from=rust:1-bookworm /usr/local/cargo/bin /usr/local/cargo/bin
 COPY --from=go-toolchain /usr/local/go /usr/local/go
 COPY --from=kubectl-build /usr/local/bin/kubectl /usr/local/bin/kubectl
+# Registry and module caches on scratch; `cargo install`/`go install` binaries on the work volume.
 ENV RUSTUP_HOME=/usr/local/rustup \
-    CARGO_HOME=/workspace/.adm/cargo \
+    CARGO_HOME=/var/lib/adm-scratch/cache/cargo \
+    CARGO_INSTALL_ROOT=/workspace/.adm/cargo \
     GOPATH=/workspace/.adm/go \
+    GOMODCACHE=/var/lib/adm-scratch/cache/go-mod \
     PATH=/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:$PATH
 RUN rustup component add clippy rustfmt && cargo --version && cargo clippy --version && go version && kubectl version --client
 

@@ -73,6 +73,7 @@ import type { BotAgentManagement } from "./bot-management.ts";
 import { WorkspaceBrowser } from "./browser.ts";
 import { ignoredFilesExtension } from "./ignored-files.ts";
 import { workspaceStorageExtension } from "./workspace-storage.ts";
+import { dockerResetExtension } from "./docker-reset.ts";
 import { managerMessageExtension } from "./manager-messages.ts";
 import { ClaudeCodeSession } from "./claude-agent.ts";
 import { WorkspaceConnectors, type ConnectorLifecycle } from "./connectors.ts";
@@ -476,7 +477,14 @@ export class Workspace {
         if (config.repositories) registry.install(ignoredFilesExtension);
       }
       if (config.environment === "pod" && !passive)
-        registry.install(workspaceStorageExtension);
+        registry.install(workspaceStorageExtension(config.role));
+      if (
+        config.environment === "pod" &&
+        !passive &&
+        config.role === "coding" &&
+        process.env.DOCKER_HOST
+      )
+        registry.install(dockerResetExtension(process.env.DOCKER_HOST));
       if (config.role === "coding" && config.manager && !passive) {
         if (!connectorLifecycle)
           throw new Error(
