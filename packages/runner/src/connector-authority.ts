@@ -25,7 +25,13 @@ type ConnectorRecord = {
   /** Why the connector stopped being signed in, when it was not a logout. */
   error?: string;
   oauth?: McpOAuthState;
+  /**
+   * An OAuth client registered by hand with the server's authorization
+   * server, for servers without dynamic client registration (GitHub).
+   */
+  client?: ConnectorClient;
 };
+type ConnectorClient = { client_id: string; client_secret?: string };
 type ConnectorState = { connectors: Record<string, ConnectorRecord> };
 type PendingSignIn = {
   state: string;
@@ -39,6 +45,8 @@ type PendingSignIn = {
 const ACCESS_TOKEN_MARGIN_MS = 60_000;
 const CONNECTOR_NAME = /^[a-z][a-z0-9-]{0,31}$/;
 const CLIENT_METADATA = { client_name: "ADM agentic dev machines" };
+/** What a hand-registered OAuth app must name as its callback; any port is used. */
+const REGISTERED_CLIENT_CALLBACK = "http://127.0.0.1/callback";
 
 class ConnectorError extends Error {
   status: number;
@@ -78,6 +86,41 @@ function validConnectorUrl(value: unknown): string {
   return String(url);
 }
 
+function validConnectorClient(value: any): ConnectorClient | undefined {
+  if (value.clientId === undefined) return undefined;
+  if (typeof value.clientId !== "string" || !value.clientId.trim())
+    throw new ConnectorError(
+      400,
+      "INVALID_CONNECTOR",
+      "clientId must be a non-empty string",
+    );
+  if (
+    value.clientSecret !== undefined &&
+    typeof value.clientSecret !== "string"
+  )
+    throw new ConnectorError(
+      400,
+      "INVALID_CONNECTOR",
+      "clientSecret must be a string",
+    );
+  return {
+    client_id: value.clientId.trim(),
+    ...(value.clientSecret ? { client_secret: value.clientSecret } : {}),
+  };
+}
+
+/** The provider options that use a connector's hand-registered client. */
+function registeredClientOptions(connector: ConnectorRecord) {
+  return connector.client
+    ? {
+        clientId: connector.client.client_id,
+        ...(connector.client.client_secret
+          ? { clientSecret: connector.client.client_secret }
+          : {}),
+      }
+    : {};
+}
+
 function publicConnector(name: string, record: ConnectorRecord) {
   return {
     name,
@@ -85,6 +128,7 @@ function publicConnector(name: string, record: ConnectorRecord) {
     revision: record.revision,
     signedIn: Boolean(record.oauth?.tokens),
     addedAt: record.addedAt,
+    ...(record.client ? { clientId: record.client.client_id } : {}),
     ...(record.signedInAt ? { signedInAt: record.signedInAt } : {}),
     ...(record.error ? { error: record.error } : {}),
   };
@@ -227,15 +271,34 @@ export async function createConnectorAuthority({
       serverUrl: connector.url,
       redirectUrl: String(redirect),
       clientMetadata: CLIENT_METADATA,
+      ...registeredClientOptions(connector),
       store,
       onRedirect: (url) => {
         authorizationUrl = url;
       },
     });
-    const result = await authorizeMcp(provider, {
-      serverUrl: connector.url,
-      skipRefresh: true,
-    });
+    let result: Awaited<ReturnType<typeof authorizeMcp>>;
+    try {
+      result = await authorizeMcp(provider, {
+        serverUrl: connector.url,
+        skipRefresh: true,
+      });
+    } catch (error) {
+      const discovery = store.load()?.discovery;
+      if (
+        !connector.client &&
+        discovery &&
+        !discovery.authorizationServerMetadata?.registration_endpoint
+      )
+        throw new ConnectorError(
+          400,
+          "CLIENT_REGISTRATION_REQUIRED",
+          `MCP connector ${name} signs in through ${discovery.authorizationServerUrl}, which does not support automatic client registration. ` +
+            `Register an OAuth app there with the callback URL ${REGISTERED_CLIENT_CALLBACK}, then run ` +
+            `adm mcp add ${name} ${connector.url} --client-id CLIENT_ID (adm asks for the client secret).`,
+        );
+      throw error;
+    }
     if (result !== "REDIRECT" || !authorizationUrl)
       throw new Error(`MCP connector ${name} did not request authorization`);
     const signIn = {
@@ -298,6 +361,7 @@ export async function createConnectorAuthority({
       serverUrl: connector.url,
       redirectUrl: connector.redirectUrl ?? "http://127.0.0.1/callback",
       clientMetadata: CLIENT_METADATA,
+      ...registeredClientOptions(connector),
       store: connectorOAuthStore(name),
       onRedirect: () => {},
     });
@@ -415,6 +479,7 @@ export async function createConnectorAuthority({
             "Connector names use 1-32 lowercase letters, digits or hyphens and start with a letter",
           );
         const connectorUrl = validConnectorUrl(value.url);
+        const client = validConnectorClient(value);
         const existing = state.connectors[value.name];
         if (existing) {
           if (existing.url !== connectorUrl)
@@ -423,7 +488,23 @@ export async function createConnectorAuthority({
               "CONNECTOR_EXISTS",
               `MCP connector ${value.name} already uses ${existing.url}; remove it first`,
             );
-          return send(response, 200, publicConnector(value.name, existing));
+          // Adding again with a client replaces it; a grant belongs to the
+          // client that obtained it, so a different client signs in afresh.
+          if (
+            client &&
+            JSON.stringify(client) !== JSON.stringify(existing.client)
+          )
+            await persist((draft) => {
+              const target = draft.connectors[value.name]!;
+              target.client = client;
+              delete target.oauth;
+              delete target.error;
+            });
+          return send(
+            response,
+            200,
+            publicConnector(value.name, state.connectors[value.name]!),
+          );
         }
         const prefix = connectorToolPrefix(value.name);
         const clash = Object.keys(state.connectors).find(
@@ -440,6 +521,7 @@ export async function createConnectorAuthority({
             url: connectorUrl,
             addedAt: Date.now(),
             revision: 0,
+            ...(client ? { client } : {}),
           };
         });
         return send(

@@ -3,6 +3,9 @@
 // authorization codes, rotating refresh tokens and Streamable HTTP JSON-RPC.
 // The authorization endpoint approves immediately, standing in for the user's
 // browser consent, and redirects to the registered loopback callback.
+// `dynamicRegistration: false` makes it shaped like GitHub's instead: no
+// registration endpoint, one pre-registered confidential client (`client`)
+// whose callback is http://127.0.0.1/callback on any port.
 import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -15,15 +18,40 @@ type FixtureEvent = {
   redirectUris?: string[];
 };
 
+const PREREGISTERED_CLIENT = {
+  client_id: "preregistered-client",
+  client_secret: "preregistered-client-secret",
+};
+
 export async function startMcpOAuthServer({
   accessTokenSeconds = 3600,
+  dynamicRegistration = true,
   onWait,
 }: {
   accessTokenSeconds?: number;
+  dynamicRegistration?: boolean;
   /** Offer a `wait` tool whose call holds until the test releases it. */
   onWait?: (release: (text: string) => void) => void;
 } = {}) {
-  const clients = new Map<string, { redirect_uris: string[] }>();
+  const clients = new Map<
+    string,
+    { redirect_uris?: string[]; client_secret?: string }
+  >();
+  if (!dynamicRegistration)
+    clients.set(PREREGISTERED_CLIENT.client_id, {
+      client_secret: PREREGISTERED_CLIENT.client_secret,
+    });
+  const redirectAllowed = (
+    client: { redirect_uris?: string[] },
+    redirect: string,
+  ) => {
+    if (client.redirect_uris) return client.redirect_uris.includes(redirect);
+    const url = URL.canParse(redirect) ? new URL(redirect) : null;
+    return (
+      url?.origin.startsWith("http://127.0.0.1:") === true &&
+      url.pathname === "/callback"
+    );
+  };
   const codes = new Map<
     string,
     { clientId: string | null; redirect: string; challenge: string | null }
@@ -63,13 +91,21 @@ export async function startMcpOAuthServer({
         issuer: base,
         authorization_endpoint: `${base}/authorize`,
         token_endpoint: `${base}/token`,
-        registration_endpoint: `${base}/register`,
+        ...(dynamicRegistration
+          ? {
+              registration_endpoint: `${base}/register`,
+              token_endpoint_auth_methods_supported: ["none"],
+            }
+          : {}),
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code", "refresh_token"],
         code_challenge_methods_supported: ["S256"],
-        token_endpoint_auth_methods_supported: ["none"],
       });
-    if (request.method === "POST" && url.pathname === "/register") {
+    if (
+      dynamicRegistration &&
+      request.method === "POST" &&
+      url.pathname === "/register"
+    ) {
       const metadata = JSON.parse(raw);
       const clientId = `client-${++sequence}`;
       clients.set(clientId, metadata);
@@ -80,7 +116,7 @@ export async function startMcpOAuthServer({
       const clientId = url.searchParams.get("client_id");
       const client = clients.get(clientId ?? "");
       const redirect = url.searchParams.get("redirect_uri") ?? "";
-      if (!client || !client.redirect_uris.includes(redirect))
+      if (!client || !redirectAllowed(client, redirect))
         return json(400, { error: "invalid_request" });
       const code = `code-${++sequence}`;
       codes.set(code, {
@@ -96,6 +132,20 @@ export async function startMcpOAuthServer({
     }
     if (request.method === "POST" && url.pathname === "/token") {
       const form = new URLSearchParams(raw);
+      // Client authentication: HTTP Basic or the form, as GitHub accepts both.
+      const basic = /^Basic (.+)$/.exec(request.headers.authorization ?? "");
+      const [clientId, clientSecret] = basic
+        ? Buffer.from(basic[1]!, "base64").toString().split(":")
+        : [form.get("client_id"), form.get("client_secret")];
+      const client = clients.get(clientId ?? "");
+      if (
+        !client ||
+        (client.client_secret !== undefined &&
+          client.client_secret !== clientSecret)
+      ) {
+        events.push({ type: "client-rejected" });
+        return json(401, { error: "invalid_client" });
+      }
       let grant: string | undefined;
       if (form.get("grant_type") === "authorization_code") {
         const issued = codes.get(form.get("code") ?? "");
@@ -107,7 +157,7 @@ export async function startMcpOAuthServer({
           !issued ||
           issued.challenge !== challenge ||
           issued.redirect !== form.get("redirect_uri") ||
-          issued.clientId !== form.get("client_id")
+          issued.clientId !== clientId
         )
           return json(400, { error: "invalid_grant" });
         grant = issued.clientId!;
@@ -227,6 +277,8 @@ export async function startMcpOAuthServer({
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
   return {
     url: `${base}/mcp`,
+    /** The pre-registered client when dynamic registration is off. */
+    client: dynamicRegistration ? null : PREREGISTERED_CLIENT,
     events,
     issuedTokens,
     accessTokens,

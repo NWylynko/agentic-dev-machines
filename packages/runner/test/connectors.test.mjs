@@ -584,3 +584,129 @@ test(
     assert.notEqual(completed.status, 200, await completed.text());
   },
 );
+
+test(
+  "a server without dynamic client registration signs in with a pre-registered OAuth client",
+  { timeout: 60000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "adm-connectors-client-"));
+    const fixture = await startMcpOAuthServer({ dynamicRegistration: false });
+    const authority = await createProviderAuthAuthority({
+      authPath: join(directory, "authority", "auth.json"),
+    });
+    await new Promise((resolve) =>
+      authority.server.listen(0, "127.0.0.1", resolve),
+    );
+    const authorityUrl = `http://127.0.0.1:${authority.server.address().port}`;
+    const tokenFile = join(directory, "lifecycle-token");
+    await writeFile(tokenFile, "operator-lifecycle-token\n", { mode: 0o600 });
+    const lifecycle = await startPodLifecycle({ authorityUrl });
+    const coding = await startPodRunner(directory, lifecycle, {
+      id: "coding-agent",
+      name: "coding agent",
+      role: "coding",
+    });
+    t.after(async () => {
+      await coding.stop();
+      await lifecycle.close();
+      await authority.close();
+      await fixture.close();
+      await rm(directory, { recursive: true });
+    });
+    // The real CLI; `input` is its stdin (the client secret), and its
+    // "browser" follows the printed authorization URL to the loopback callback.
+    const adm = async (args, input = "") => {
+      const child = spawn(
+        admBinary,
+        [
+          ...args,
+          "--lifecycle-url",
+          authorityUrl,
+          "--lifecycle-token-file",
+          tokenFile,
+        ],
+        { stdio: ["pipe", "pipe", "pipe"], env: admCommandEnv(directory) },
+      );
+      child.stdin.end(input);
+      let stdout = "";
+      let stderr = "";
+      let browser;
+      child.stderr.on("data", (chunk) => (stderr += chunk));
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+        const link = /^(http\S+authorize\S+)$/m.exec(stdout);
+        if (link && !browser)
+          browser = fixture
+            .approve(link[1])
+            .then((callback) => fetch(callback))
+            .then((page) => page.text());
+      });
+      const [code] = await once(child, "exit");
+      return { code, stdout, stderr, page: await browser };
+    };
+
+    // Without a client the user is told what to register and how to pass it.
+    const refused = await adm(["mcp", "add", "linear", fixture.url]);
+    assert.notEqual(refused.code, 0, refused.stdout);
+    assert.match(
+      refused.stderr,
+      /does not support automatic client registration/,
+    );
+    assert.match(refused.stderr, /http:\/\/127\.0\.0\.1\/callback/);
+    assert.match(
+      refused.stderr,
+      new RegExp(
+        `adm mcp add linear ${fixture.url.replace(/[.]/g, "\\.")} --client-id`,
+      ),
+    );
+
+    // The same command with the app's client ID; the secret comes on stdin.
+    const added = await adm(
+      ["mcp", "add", "linear", fixture.url, "--client-id", fixture.client.client_id],
+      `${fixture.client.client_secret}\n`,
+    );
+    assert.equal(added.code, 0, `${added.stdout}${added.stderr}`);
+    assert.equal(added.page, "Signed in to linear. You can close this tab.");
+    assert.match(
+      added.stdout,
+      /Signed in to linear\. Every ADM agent can use its tools: lookup, hang/,
+    );
+    const listed = await adm(["mcp", "list", "--json"]);
+    const [record] = JSON.parse(listed.stdout);
+    assert.equal(record.signedIn, true);
+    assert.equal(record.clientId, fixture.client.client_id);
+    assert.ok(!listed.stdout.includes(fixture.client.client_secret));
+
+    // Agents use it, and the authority refreshes with the client's secret.
+    fixture.expireAccessTokens();
+    await coding.request("/input", "POST", {
+      message: plan([
+        { tool: "mcp_linear_lookup", args: { query: "with-client" } },
+      ]),
+      requestId: "lookup-with-client",
+    });
+    const lookup = await coding.event(
+      (event) =>
+        event.kind === "tool" && event.data.name === "mcp_linear_lookup",
+    );
+    assert.equal(lookup.data.isError, false, lookup.data.text);
+    assert.match(lookup.data.text, /issue with-client: fixture backlog item/);
+    assert.ok(
+      fixture.events.some(
+        (event) => event.type === "token" && event.grant === "refresh_token",
+      ),
+    );
+    assert.ok(!fixture.events.some((event) => event.type === "client-rejected"));
+
+    // Signing in again keeps using the stored client: no secret asked.
+    const again = await adm(["mcp", "login", "linear"]);
+    assert.equal(again.code, 0, `${again.stdout}${again.stderr}`);
+    assert.match(again.stdout, /Signed in to linear\./);
+
+    const workspaceData = [
+      await filesUnder(coding.directory),
+      coding.errors,
+    ].join("\n");
+    assert.ok(!workspaceData.includes(fixture.client.client_secret));
+  },
+);

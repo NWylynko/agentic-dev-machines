@@ -17,7 +17,17 @@ use std::thread;
 #[derive(Subcommand)]
 pub enum McpAction {
     /// Add a remote MCP server for every agent, then sign in to it in the browser.
-    Add { name: String, url: String },
+    Add {
+        name: String,
+        url: String,
+        /// Client ID of an OAuth app registered by hand with the server's
+        /// authorization server (callback http://127.0.0.1/callback), for
+        /// servers without automatic client registration such as GitHub's.
+        /// The client secret is read from a hidden prompt, or stdin's first
+        /// line when it is not a terminal.
+        #[arg(long)]
+        client_id: Option<String>,
+    },
     /// Sign in to an added connector again.
     Login { name: String },
     /// Sign out of a connector; every agent loses its tools.
@@ -34,13 +44,18 @@ pub enum McpAction {
 
 pub fn run(cli: &Cli, action: &McpAction) -> Result<()> {
     match action {
-        McpAction::Add { name, url } => {
+        McpAction::Add {
+            name,
+            url,
+            client_id,
+        } => {
             validate_connector_name(name)?;
-            cli.request_lifecycle(
-                "POST",
-                "/v1/connectors",
-                Some(&json!({"name":name,"url":url})),
-            )?;
+            let mut body = json!({"name":name,"url":url});
+            if let Some(client_id) = client_id {
+                body["clientId"] = Value::String(client_id.clone());
+                body["clientSecret"] = Value::String(read_client_secret(name)?);
+            }
+            cli.request_lifecycle("POST", "/v1/connectors", Some(&body))?;
             sign_in(cli, name)
         }
         McpAction::Login { name } => {
@@ -89,6 +104,29 @@ pub fn run(cli: &Cli, action: &McpAction) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// The OAuth app's client secret: a hidden prompt on a terminal, else the
+/// first line of stdin. Empty is a public client.
+fn read_client_secret(name: &str) -> Result<String> {
+    let terminal = std::io::stdin().is_terminal();
+    if terminal {
+        print!("Client secret for {name} (empty for a public client): ");
+        std::io::stdout().flush()?;
+    }
+    let echo = if terminal {
+        Some(crate::provider_auth::SecretEcho::hide()?)
+    } else {
+        None
+    };
+    let mut line = String::new();
+    let read = std::io::stdin().read_line(&mut line);
+    drop(echo);
+    if terminal {
+        println!();
+    }
+    read.context("read the client secret")?;
+    Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 fn validate_connector_name(name: &str) -> Result<()> {
