@@ -287,3 +287,10 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Verified against real GitHub: the error names `https://github.com/login/oauth` and the callback; with a client ID the authorize URL is `github.com/login/oauth/authorize` with PKCE, the loopback redirect and GitHub's full scope list. GitHub's token endpoint accepts HTTP Basic client auth (pi-mcp's default with a secret and no `token_endpoint_auth_methods_supported`), probed with a wrong secret → `incorrect_client_credentials`.
 - Still to verify live: a full sign-in with a real GitHub OAuth app. GitHub OAuth app tokens have no expiry or refresh token, so a revoked token shows `needs sign-in` on the next call.
 - Test: `packages/runner/test/connectors.test.mjs` "a server without dynamic client registration signs in with a pre-registered OAuth client".
+
+## 2026-12-08 — bots schedule their own next check-in (TASK-225)
+
+- Nick wanted bots that feel active, like Claude Code's `/loop` without an interval. Research (strings of the claude 2.1.334 binary): dynamic `/loop` is the `ScheduleWakeup({delaySeconds, reason, prompt, noop, stop})` tool; the model picks the delay every turn from prompt guidance, the runtime clamps it to 60–3600 s (prompt-cache lifetime), one pending wakeup per session, not re-arming ends the loop, and a `Monitor` watcher can wake it earlier (our equivalent is agent reports via `messageManager`). Its timer lives in the Claude process and dies with it.
+- Claude bots had no loop at all: the Claude diet (`image/adm-claude`) removes bundled skills (`/loop`) and every scheduling tool. We built our own durable tool for both harnesses instead of re-enabling Claude's.
+- Out-of-range delays are refused, not clamped, so the model sees the error. `noop` was not copied (no terminal to collapse).
+- Still to verify live: a Pi bot and a Claude bot each pacing themselves over a few hours, and a wakeup surviving `adm update` of the bot.

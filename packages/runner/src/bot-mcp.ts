@@ -3,15 +3,21 @@
 // createAgent, ...), served as a stdio MCP server that `adm-claude-mcp bot`
 // starts. It acts on the bot Pod's identity, like the runner. sendMessage and
 // saveProfile are Pi-only: Claude talks to the user in its own terminal.
-// Test: test/bot-mcp.test.mjs.
+// scheduleWakeup arms this Claude's own next check-in on the bot's runner
+// (TASK-225). Tests: test/bot-mcp.test.mjs, test/bot-wakeup.test.mjs.
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { createInterface } from "node:readline";
 import { botAgentManagementFromEnvironment } from "./bot-management.ts";
 import { botExtension } from "./bot.ts";
 import { claudeCreatedAgentFile } from "./claude-agent.ts";
+import {
+  maximumWakeupDelaySeconds,
+  minimumWakeupDelaySeconds,
+  scheduleWakeupDescription,
+} from "./schedule.ts";
 import type { WorkspaceConfig } from "./types.ts";
 
 const PI_ONLY_BOT_TOOLS = new Set(["sendMessage", "saveProfile"]);
@@ -44,10 +50,80 @@ const agents = botAgentManagementFromEnvironment({
 const extension = botExtension(config, async () => {}, agents) as unknown as {
   tools: BotTool[];
 };
+const tokenFile =
+  process.env.ADM_LIFECYCLE_TOKEN_FILE ??
+  "/var/run/secrets/kubernetes.io/serviceaccount/token";
+const runtimePort = process.env.ADM_RUNTIME_PORT ?? "7432";
+
+// Arms (or stops) this bot's wakeup for its Claude Code on the runner beside
+// it, in the same Pod: the runner keeps it durable and types it into Claude
+// when due. The lifecycle lets a Pod act on its own workspace.
+const scheduleClaudeWakeup: BotTool = {
+  name: "scheduleWakeup",
+  description: scheduleWakeupDescription,
+  parameters: {
+    type: "object",
+    properties: {
+      delaySeconds: {
+        type: "integer",
+        minimum: minimumWakeupDelaySeconds,
+        maximum: maximumWakeupDelaySeconds,
+      },
+      reason: { type: "string", minLength: 1, maxLength: 1000 },
+      prompt: { type: "string", minLength: 1, maxLength: 100000 },
+      stop: { type: "boolean" },
+    },
+  },
+  execute: async (args) => {
+    const input = (args ?? {}) as Record<string, unknown>;
+    const value =
+      input.stop === true
+        ? { stop: true }
+        : {
+            delaySeconds: input.delaySeconds,
+            reason: input.reason,
+            prompt: input.prompt,
+            target: "claude",
+          };
+    const response = await fetch(
+      `http://127.0.0.1:${runtimePort}/v1/workspaces/${encodeURIComponent(config.id)}/wakeup`,
+      {
+        method: "POST",
+        signal: AbortSignal.timeout(15000),
+        headers: {
+          authorization: `Bearer ${(await readFile(tokenFile, "utf8")).trim()}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({ value, requestId: randomUUID() }),
+      },
+    );
+    const text = await response.text();
+    if (!response.ok)
+      throw new Error(
+        `scheduleWakeup failed with HTTP ${response.status}: ${text}`,
+      );
+    const wakeup = JSON.parse(text);
+    return {
+      output: [
+        {
+          type: "text",
+          text: wakeup
+            ? JSON.stringify({
+                ...wakeup,
+                scheduledFor: new Date(wakeup.at).toISOString(),
+              })
+            : "Stopped: no wakeup is pending.",
+        },
+      ],
+    };
+  },
+};
+
 const tools = new Map(
-  extension.tools
-    .filter((tool) => !PI_ONLY_BOT_TOOLS.has(tool.name))
-    .map((tool) => [tool.name, tool]),
+  [
+    ...extension.tools.filter((tool) => !PI_ONLY_BOT_TOOLS.has(tool.name)),
+    scheduleClaudeWakeup,
+  ].map((tool) => [tool.name, tool]),
 );
 
 const reply = (message: Record<string, unknown>) =>

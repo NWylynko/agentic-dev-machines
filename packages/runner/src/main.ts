@@ -32,7 +32,6 @@ import {
 } from "./lifecycle-availability.ts";
 import { botAgentManagementFromEnvironment } from "./bot-management.ts";
 import {
-  ClaudeCodeSession,
   claudeAgentUnsupported,
   claudeAgentUnsupportedActions,
   claudeCreatedAgentFile,
@@ -253,8 +252,6 @@ try {
   if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 }
 const workspaces = new Map<string, Workspace>();
-/** A bot's own Claude Code (adm claude on a bot), for its agents' reports. */
-const botClaudeSessions = new Map<string, ClaudeCodeSession>();
 async function isDeleted(id: string) {
   try {
     await access(join(stateDirectory, "tombstones", `${id}.json`));
@@ -435,7 +432,7 @@ function runtimeAction(method: string, pathname: string): string {
   if (endpoint === "abort") return "abort";
   if (endpoint === "resume" || endpoint === "retry") return "resume";
   if (endpoint === "goals") return "goal";
-  if (endpoint === "loops") return "loop";
+  if (endpoint === "loops" || endpoint === "wakeup") return "loop";
   if (endpoint === "queue/clear") return "prompt";
   return "read";
 }
@@ -1321,7 +1318,7 @@ const server = createServer(async (request, response) => {
         ),
       });
     const match =
-      /^\/v1\/workspaces\/([^/]+)(?:\/(input|agent-messages|abort|events|entries|history|goals|loops|resume|retry|kubernetes-connection|model|models|branches|branch|tree|new|import|compact|reset|settings|queue\/clear|queue|tools|resources\/reload|resources|trust|extensions(?:\/.*)?|bash(?:\/[^/]+(?:\/events|\/abort)?)?))?$/.exec(
+      /^\/v1\/workspaces\/([^/]+)(?:\/(input|agent-messages|abort|events|entries|history|goals|loops|wakeup|resume|retry|kubernetes-connection|model|models|branches|branch|tree|new|import|compact|reset|settings|queue\/clear|queue|tools|resources\/reload|resources|trust|extensions(?:\/.*)?|bash(?:\/[^/]+(?:\/events|\/abort)?)?))?$/.exec(
         url.pathname,
       );
     if (!match) throw new ApiError(404, "NOT_FOUND", "Unknown endpoint");
@@ -1369,15 +1366,10 @@ const server = createServer(async (request, response) => {
       return await serialized(async () => {
         await assertActive(id, requestSignal);
         if (toClaude) {
-          let session = botClaudeSessions.get(id);
-          if (!session) {
-            session = new ClaudeCodeSession(workspace.config);
-            botClaudeSessions.set(id, session);
-          }
           return json(
             response,
             202,
-            await session.input(content, requestId, "followUp"),
+            await workspace.botClaude().input(content, requestId, "followUp"),
           );
         }
         return json(
@@ -2149,6 +2141,22 @@ const server = createServer(async (request, response) => {
           response,
           200,
           await workspace.saveGoal(
+            "value" in data ? data.value : data,
+            typeof data.requestId === "string" ? data.requestId : undefined,
+          ),
+        );
+      });
+    }
+    // A bot's own next check-in (TASK-225), also armed by its Claude Code
+    // through the bot MCP server with target claude.
+    if (request.method === "POST" && action === "wakeup") {
+      const data = await body(request);
+      return await serialized(async () => {
+        await assertActive(id, requestSignal);
+        return json(
+          response,
+          200,
+          await workspace.saveWakeup(
             "value" in data ? data.value : data,
             typeof data.requestId === "string" ? data.requestId : undefined,
           ),

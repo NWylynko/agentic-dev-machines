@@ -84,6 +84,8 @@ import {
   createScheduleExtension,
   publicSchedule,
   scheduleDocument,
+  applyWakeup,
+  type WakeupRecord,
 } from "./schedule.ts";
 import { ApiError, type RunnerEvent, type WorkspaceConfig } from "./types.ts";
 import {
@@ -213,6 +215,11 @@ export class Workspace {
   private readonly loopTask: ReturnType<
     typeof createScheduleExtension
   >["loopTask"];
+  private readonly wakeupTask: ReturnType<
+    typeof createScheduleExtension
+  >["wakeupTask"];
+  /** A bot's own Claude Code (adm claude on a bot), for agent reports and wakeups. */
+  private botClaudeSession?: ClaudeCodeSession;
   private commitObservation: { detach(): void };
   private sandbox?: CodemodeSandbox;
   private connectors?: WorkspaceConnectors;
@@ -229,6 +236,7 @@ export class Workspace {
     registry: ReturnType<typeof createRegistry>,
     assertActive: (signal?: AbortSignal) => Promise<void>,
     loopTask: Workspace["loopTask"],
+    wakeupTask: Workspace["wakeupTask"],
     connectors?: WorkspaceConnectors,
   ) {
     this.config = config;
@@ -242,6 +250,7 @@ export class Workspace {
     this.registry = registry;
     this.assertActive = assertActive;
     this.loopTask = loopTask;
+    this.wakeupTask = wakeupTask;
     this.connectors = connectors;
     this.commitObservation = harness.observeCommits({
       advance: (publication) => this.cacheWarming.observeCommit(publication),
@@ -424,6 +433,11 @@ export class Workspace {
           conversationId,
           call,
         );
+      },
+      (wakeup, conversationId, call) => {
+        if (!openedWorkspace)
+          throw new Error("Workspace is not ready to admit a wakeup");
+        return openedWorkspace.admitWakeupInput(wakeup, conversationId, call);
       },
     );
     registry.install(schedule.extension);
@@ -661,6 +675,7 @@ export class Workspace {
         registry,
         assertActive,
         schedule.loopTask,
+        schedule.wakeupTask,
         connectors,
       );
       openedWorkspace = workspace;
@@ -771,6 +786,7 @@ export class Workspace {
       status,
       goals: schedule.goals,
       loops: schedule.loops,
+      wakeup: schedule.wakeup,
       tasks: inspection.tasks,
       error,
       connectors: this.connectors?.status() ?? [],
@@ -1016,6 +1032,69 @@ export class Workspace {
     return this.withAdmission(() =>
       applyLoop(this.conversation, input, this.loopTask, requestId),
     );
+  }
+
+  saveWakeup(input: unknown, requestId?: string) {
+    return this.withAdmission(() =>
+      applyWakeup(this.conversation, input, this.wakeupTask, requestId),
+    );
+  }
+
+  /** The Claude Code a bot runs beside its Pi agent (adm claude on a bot). */
+  botClaude() {
+    if (this.config.role !== "bot")
+      throw new Error(`${this.config.id} is not a bot`);
+    this.botClaudeSession ??= new ClaudeCodeSession(this.config);
+    return this.botClaudeSession;
+  }
+
+  /**
+   * Delivers a due wakeup (TASK-225) once: typed into the bot's Claude Code,
+   * or a Pi follow-up turn. Throws when it cannot, which the wakeup task
+   * records as failed; logged here so it is never only in the status.
+   */
+  async admitWakeupInput(
+    wakeup: WakeupRecord,
+    conversationId: ConversationId,
+    call: Context,
+  ) {
+    const requestId = wakeup.pendingRequestId;
+    try {
+      if (wakeup.target === "claude") {
+        await this.botClaude().input(wakeup.prompt, requestId, "followUp");
+        return;
+      }
+      await this.connectors?.reconcile();
+      await this.withAdmission(async () => {
+        const schedule = await this.harness.snapshot(
+          scheduleDocument,
+          conversationId,
+          call,
+        );
+        if (
+          schedule?.wakeup?.id !== wakeup.id ||
+          schedule.wakeup.pendingRequestId !== requestId
+        )
+          return;
+        const owner = await this.harness.conversation(conversationId, call);
+        if (!owner)
+          throw new Error(`conversation ${conversationId} no longer exists`);
+        await owner.submit(
+          {
+            type: "input",
+            content: wakeup.prompt,
+            requestId,
+            whenBusy: "followUp",
+          },
+          call,
+        );
+      });
+    } catch (error) {
+      console.error(
+        `workspace ${this.config.id}: wakeup ${wakeup.id} for ${wakeup.target} could not be delivered: ${error instanceof Error ? error.message : String(error)}`,
+      );
+      throw error;
+    }
   }
 
   async admitLoopInput(
