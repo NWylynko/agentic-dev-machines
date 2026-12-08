@@ -370,6 +370,8 @@ test(
     assert.equal(createSpec.branch, "feature/bot-work");
     assert.equal(createSpec.base, "origin/release");
     assert.equal(createSpec.cwd, "/repos/owner/project");
+    // --repo checks out one repository; the lazy /repos catalog is off.
+    assert.equal(createSpec.repositories, false);
     // The lifecycle fills the image from the cluster's release.
     assert.equal("image" in createSpec, false);
     assert.equal("harness" in createSpec, false, "Pi is the default harness");
@@ -393,6 +395,11 @@ test(
     assert.equal(claudeSpec.harness, "claude");
     assert.equal(claudeSpec.prompt, "Fix issue #131 and open a PR.");
     assert.deepEqual(claudeSpec.model, { provider: "claude", id: "sonnet" });
+    // Without a repository the agent sees every registered repository in
+    // /repos, like `adm create` (2026-12-08: a bot-created agent found /repos
+    // empty and cloned both repos by hand).
+    assert.equal(claudeSpec.repositories, true);
+    assert.equal(claudeSpec.cwd, "/repos");
     // Resources the bot leaves out get the agent defaults (2026-11-18): a
     // bot that had to guess picked 16Gi disks, which filled Longhorn after
     // four agents, and 2Gi of memory, which a dev build ran out of.

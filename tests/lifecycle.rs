@@ -3143,7 +3143,9 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         );
     }
     let bot_create_id = "35fbadcf-82a1-49e1-8e8a-10cf8d5ae831";
-    let bot_create_spec = workspace_spec("bot-created");
+    let mut bot_create_spec = workspace_spec("bot-created");
+    // A bot's createAgent without a repository asks for the /repos catalog.
+    bot_create_spec["repositories"] = json!(true);
     let bot_create = json!({"operationId":bot_create_id,"kind":"create","spec":bot_create_spec});
     let bot_create_receipt: Value = request_with_token(
         &url,

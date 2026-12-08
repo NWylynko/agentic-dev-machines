@@ -374,7 +374,13 @@ export function botExtension(
               id: str({ minLength: 1 }),
             }),
           ),
-          repository: opt(str({ minLength: 1 })),
+          repository: opt(
+            str({
+              minLength: 1,
+              description:
+                "OWNER/REPO to check out as the agent's working directory, alone. Omit it to give the agent every repository registered with `adm repos clone` in /repos (opened lazily with `cd /repos/OWNER/REPO`), for work across several repositories.",
+            }),
+          ),
           branch: opt(
             str({
               minLength: 1,
@@ -408,7 +414,9 @@ export function botExtension(
             memory: args.memory ?? BOT_AGENT_DEFAULTS.memory,
             agent_enabled: true,
             allow_node_local_storage: false,
-            repositories: false,
+            // Like `adm create`: one --repo checkout, or else the lazy /repos
+            // catalog of every registered repository.
+            repositories: args.repository === undefined,
             repository: args.repository,
             branch: args.branch,
             base: args.base,
