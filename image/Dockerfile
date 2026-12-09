@@ -121,7 +121,7 @@ ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/adm-dev-entrypoint"]
 # for `adm claude` (TASK-90) in its tmux session, and curl for a bot's shell.
 FROM adm-workspace AS adm-agent
 # Pinned, since the Pod cannot auto-update a root-owned install.
-ARG CLAUDE_CODE_VERSION=2.1.316
+ARG CLAUDE_CODE_VERSION=2.1.337
 RUN apt-get update && apt-get install -y --no-install-recommends tmux curl \
  && rm -rf /var/lib/apt/lists/*
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force && claude --version

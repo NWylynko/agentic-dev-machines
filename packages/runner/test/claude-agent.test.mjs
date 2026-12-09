@@ -230,9 +230,16 @@ test(
         /not supported for Claude Code agents/,
       );
     }
-    assert.equal(
-      c.api.requests.filter((request) => request.text !== undefined).length,
-      1,
+    // Claude 2.1.337 also asks the model to title the session; that request
+    // quotes the task in <session> tags and is not a conversation turn.
+    assert.deepEqual(
+      c.api.requests
+        .filter(
+          (request) =>
+            request.text !== undefined && !request.text.startsWith("<session>"),
+        )
+        .map((request) => request.text),
+      ["first task HOLD"],
       "only Claude's own task reached the model",
     );
   },
