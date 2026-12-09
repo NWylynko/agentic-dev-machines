@@ -2,12 +2,7 @@
 
 Question: can the coding runner start `claude` in tmux unattended, paste prompts into it, tell idle/busy/waiting apart, abort it, and read back a small history, all without a person attached?
 
-Evidence: `research/claude-code/tui-driving.test.mjs` runs the real `claude` TUI in a private tmux server against `image/claude-tui-fake-api.mjs` (a fake Messages API that also collects hook calls, so hooks and model requests come in one ordered stream), with a scratch `HOME`/`CLAUDE_CONFIG_DIR`. All 16 tests pass on 2.1.326 (host). The image pins 2.1.316, which is not installed on this host. 2.1.314 gives the same results (`CLAUDE_BIN=~/.local/share/claude/versions/2.1.314`), except that a too-early paste fails even worse there (see 2).
-
-```
-node --test --test-concurrency=1 research/claude-code/tui-driving.test.mjs      # ~40 s
-CLAUDE_BIN=/path/to/claude node --test ...                                      # another build
-```
+Evidence: a spike test suite (deleted 2026-12-09, in git history as `research/claude-code/tui-driving.test.mjs`) ran the real `claude` TUI in a private tmux server against `image/claude-tui-fake-api.mjs`, with a scratch `HOME`/`CLAUDE_CONFIG_DIR`; all 16 tests passed on 2.1.326 and 2.1.314. It went stale once Claude wrapped pasted text in `<pasted_content>` tags (2.1.334). The behaviour it found is now guarded by the product tests, `packages/runner/test/claude-agent.test.mjs` and `image/claude-agent.test.mjs`, which `npm test` runs on the Claude version `image/Dockerfile` pins.
 
 ## 1. Unattended start: two config keys, no dialog
 
@@ -92,4 +87,4 @@ There was no dialog, and nothing on the screen blocked. Readiness, paste, hooks 
 3. `/input`: refuse while `waiting`; for `whenBusy: reject`, refuse while `busy`; otherwise `load-buffer -` + `paste-buffer -p -d` + `send-keys Enter`, and confirm with `UserPromptSubmit` (matching `prompt`) or `queue-operation`.
 4. `/abort`: `send-keys Escape`; done when the status is `idle`.
 5. `/history`: `transcriptHistory()` over the transcript jsonl. Prompts typed by Nick (attached or through the app) show up there too.
-6. Re-run this suite (or the image test) against the pinned version whenever `CLAUDE_CODE_VERSION` changes. The image pins 2.1.316, and this spike checked 2.1.314 and 2.1.326.
+6. Changing `CLAUDE_CODE_VERSION` is tested by `npm test`, which runs the Claude tests on the pinned version (`scripts/pinned-claude.mjs`).

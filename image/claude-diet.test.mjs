@@ -6,26 +6,24 @@
 // real subscription login to appear, so they are checked live with `/context`
 // (docs/operations.md), not here.
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
+import { claudeUnderTest } from "./claude-under-test.mjs";
 import { startFakeAnthropic } from "./fake-anthropic.mjs";
 
 const admClaude = new URL("./adm-claude", import.meta.url).pathname;
-const claude = await promisify(execFile)("sh", ["-c", "command -v claude"])
-  .then(({ stdout }) => stdout.trim())
-  .catch(() => "");
+const { skip } = await claudeUnderTest();
 
 // The built-in tools a workspace's Claude keeps (Nick, 2026-11-16).
 const kept = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "ToolSearch", "Skill", "AskUserQuestion"];
 
 test(
   "adm claude offers only the kept built-in tools, no bundled skills, and still the repo's own skills",
-  { timeout: 120000, skip: claude ? false : "claude is not on PATH" },
+  { timeout: 120000, skip },
   async (t) => {
     const directory = await mkdtemp(join(tmpdir(), "adm-claude-diet-"));
     const model = startFakeAnthropic(() => [{ type: "text", text: "done" }]);
@@ -89,7 +87,7 @@ test(
 
 test(
   "a bot's Claude is told about its folder under ~, not a browser or /repos, and gets its control tools",
-  { timeout: 120000, skip: claude ? false : "claude is not on PATH" },
+  { timeout: 120000, skip },
   async (t) => {
     const directory = await mkdtemp(join(tmpdir(), "adm-claude-diet-bot-"));
     const model = startFakeAnthropic(() => [{ type: "text", text: "done" }]);

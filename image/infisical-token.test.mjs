@@ -14,6 +14,7 @@ import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { promisify } from "node:util";
+import { claudeUnderTest } from "./claude-under-test.mjs";
 
 const imageDirectory = dirname(new URL(import.meta.url).pathname);
 const hook = join(imageDirectory, "adm-infisical-env.sh");
@@ -24,7 +25,7 @@ const which = (name) =>
     .catch(() => "");
 const zsh = await which("zsh");
 const infisicalCli = await which("infisical");
-const claude = await which("claude");
+const { claude, skip: noClaude } = await claudeUnderTest();
 
 // One server is both the lifecycle controller (runtime token route) and the
 // Infisical API (`GET /api/v4/secrets`, which only accepts tokens it issued).
@@ -227,7 +228,7 @@ test("Pi's bash tool (the workspace execution server) sees the token", async (t)
 
 test(
   "Claude Code's Bash tool sees the token",
-  { timeout: 120000, skip: claude ? false : "claude is not on PATH" },
+  { timeout: 120000, skip: noClaude },
   async (t) => {
     const { env, root } = await setup(t);
     const results = [];

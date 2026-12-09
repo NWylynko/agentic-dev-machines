@@ -21,18 +21,11 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { startTuiFake } from "../../../image/claude-tui-fake-api.mjs";
 import { startRunner } from "./http-fixture.mjs";
+import { claudeUnderTest } from "../../../image/claude-under-test.mjs";
 
 const run = promisify(execFile);
 const imageDir = new URL("../../../image/", import.meta.url).pathname;
-const onPath = (name) =>
-  run("sh", ["-c", `command -v ${name}`])
-    .then(({ stdout }) => stdout.trim())
-    .catch(() => "");
-const skip = !(await onPath("claude"))
-  ? "claude is not on PATH"
-  : !(await onPath("tmux"))
-    ? "tmux is not on PATH"
-    : false;
+const { skip } = await claudeUnderTest({ tmux: true });
 const id = "c1a0dec0de0000000000000000000001";
 
 // Fails loudly instead of hanging; only in the test.

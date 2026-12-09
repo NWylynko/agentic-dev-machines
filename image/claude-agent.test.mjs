@@ -17,18 +17,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { claudeUnderTest } from "./claude-under-test.mjs";
 import { startTuiFake } from "./claude-tui-fake-api.mjs";
 import { ClaudeCodeSession } from "../packages/runner/src/claude-agent.ts";
 
 const run = promisify(execFile);
 const imageDir = new URL(".", import.meta.url).pathname;
-const claude = await run("sh", ["-c", "command -v claude"])
-  .then(({ stdout }) => stdout.trim())
-  .catch(() => "");
-const tmux = await run("sh", ["-c", "command -v tmux"])
-  .then(({ stdout }) => stdout.trim())
-  .catch(() => "");
-const skip = !claude ? "claude is not on PATH" : !tmux ? "tmux is not on PATH" : false;
+const { skip } = await claudeUnderTest({ tmux: true });
 
 const botId = "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0";
 const agentId = "a9e1a9e1a9e1a9e1a9e1a9e1a9e1a9e1";

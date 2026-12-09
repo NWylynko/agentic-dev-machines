@@ -5,13 +5,13 @@
 // never holds a connector grant. Drives the real `claude` binary against a fake
 // Anthropic API that asks for one fixture tool call.
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
+import { claudeUnderTest } from "./claude-under-test.mjs";
 import { startFakeAnthropic } from "./fake-anthropic.mjs";
 import { createProviderAuthAuthority } from "../packages/runner/src/provider-auth-authority.ts";
 import {
@@ -20,9 +20,7 @@ import {
 } from "../packages/runner/test/mcp-oauth-fixture.ts";
 
 const helper = new URL("./adm-claude-mcp", import.meta.url).pathname;
-const claude = await promisify(execFile)("sh", ["-c", "command -v claude"])
-  .then(({ stdout }) => stdout.trim())
-  .catch(() => "");
+const { claude, skip } = await claudeUnderTest();
 
 // While the fixture tool has not answered, the model calls it; once a
 // tool_result comes back, it records it and finishes.
@@ -54,7 +52,7 @@ function run(command, args, env, cwd) {
 
 test(
   "Claude Code lists and calls an installation connector tool through short-lived tokens, and loses it on remove",
-  { timeout: 120000, skip: claude ? false : "claude is not on PATH" },
+  { timeout: 120000, skip },
   async (t) => {
     const directory = await mkdtemp(join(tmpdir(), "adm-claude-mcp-"));
     const fixture = await startMcpOAuthServer();

@@ -4,7 +4,7 @@
 // `adm-claude run`, `claude` and chromium against a fake Anthropic API that
 // opens a local page.
 import assert from "node:assert/strict";
-import { execFile, spawn, spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, globSync } from "node:fs";
 import { createServer } from "node:http";
@@ -12,23 +12,21 @@ import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
+import { claudeUnderTest } from "./claude-under-test.mjs";
 import { startFakeAnthropic } from "./fake-anthropic.mjs";
 import { createProviderAuthAuthority } from "../packages/runner/src/provider-auth-authority.ts";
 
 const imageDir = new URL(".", import.meta.url).pathname;
 const mcpCli = new URL("../node_modules/@playwright/mcp/cli.js", import.meta.url).pathname;
-const claude = await promisify(execFile)("sh", ["-c", "command -v claude"])
-  .then(({ stdout }) => stdout.trim())
-  .catch(() => "");
+const { claude, skip: noClaude } = await claudeUnderTest();
 const chromium =
   process.env.ADM_BROWSER_CHROMIUM ??
   spawnSync("which", ["chromium"], { encoding: "utf8" }).stdout.trim();
 const executable = existsSync(chromium)
   ? chromium
   : globSync(join(homedir(), ".cache/ms-playwright/chromium-*/chrome-linux64/chrome")).at(-1);
-const skip = !claude
-  ? "claude is not on PATH"
+const skip = noClaude
+  ? noClaude
   : !executable || !existsSync(mcpCli)
     ? "no chromium (set ADM_BROWSER_CHROMIUM) or no @playwright/mcp (npm ci) on this host"
     : false;

@@ -21,6 +21,7 @@ import {
   startPodRunner,
   startRunner,
 } from "./http-fixture.mjs";
+import { claudeUnderTest } from "../../../image/claude-under-test.mjs";
 
 async function startBot(t, name) {
   const directory = await mkdtemp(join(tmpdir(), `adm-runner-${name}-`));
@@ -228,15 +229,7 @@ test(
 const run = promisify(execFile);
 const imageDir = new URL("../../../image/", import.meta.url).pathname;
 const botMcp = new URL("../src/bot-mcp.ts", import.meta.url).pathname;
-const onPath = (name) =>
-  run("sh", ["-c", `command -v ${name}`])
-    .then(({ stdout }) => stdout.trim())
-    .catch(() => "");
-const noClaude = !(await onPath("claude"))
-  ? "claude is not on PATH"
-  : !(await onPath("tmux"))
-    ? "tmux is not on PATH"
-    : false;
+const { skip: noClaude } = await claudeUnderTest({ tmux: true });
 
 // Fails loudly instead of hanging; only in the test.
 const within = (promise, what, ms = 20000) =>

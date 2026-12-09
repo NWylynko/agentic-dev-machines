@@ -16,19 +16,12 @@ import { promisify } from "node:util";
 import { startTuiFake } from "../../../image/claude-tui-fake-api.mjs";
 import { unusedFixedPort } from "./fixed-port.mjs";
 import { startBotLifecycle, startPodRunner } from "./http-fixture.mjs";
+import { claudeUnderTest } from "../../../image/claude-under-test.mjs";
 
 const run = promisify(execFile);
 const imageDir = new URL("../../../image/", import.meta.url).pathname;
 const botMcp = new URL("../src/bot-mcp.ts", import.meta.url).pathname;
-const onPath = (name) =>
-  run("sh", ["-c", `command -v ${name}`])
-    .then(({ stdout }) => stdout.trim())
-    .catch(() => "");
-const skip = !(await onPath("claude"))
-  ? "claude is not on PATH"
-  : !(await onPath("tmux"))
-    ? "tmux is not on PATH"
-    : false;
+const { skip } = await claudeUnderTest({ tmux: true });
 
 // Fails loudly instead of hanging; only in the test.
 const within = (promise, what, ms = 20000) =>
