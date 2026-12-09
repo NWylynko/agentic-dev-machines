@@ -57,7 +57,7 @@ type ClaudeSessionRecord = {
 /**
  * Whether Claude's main conversation is still in Anthropic's prompt cache
  * (from the transcript: the last main-thread request's send time and the TTL
- * Claude asked for, `promptCacheRequested`). Cold means the next prompt
+ * on its cache breakpoints, `cacheControl`). Cold means the next prompt
  * re-sends the whole conversation uncached, at full price against the plan.
  * Subagents keep their own (5 min) caches and do not keep this one warm.
  */
@@ -577,23 +577,21 @@ export class ClaudeCodeSession {
       if (request && response) break;
     }
     if (!response) return { state: "empty" };
-    const ttlMs =
-      response.promptCacheRequested === "1h"
-        ? 3600_000
-        : response.promptCacheRequested === "5m"
-          ? 300_000
-          : undefined;
-    if (!ttlMs)
-      return {
-        state: "unknown",
-        error: `Claude's transcript asks for prompt cache ${JSON.stringify(response.promptCacheRequested)}, which this ADM release does not know: Claude changed its transcript`,
-      };
     const sentAt = Date.parse(request?.timestamp ?? "");
     if (!request || Number.isNaN(sentAt))
       return {
         state: "unknown",
         error:
           "Claude's transcript has a reply but no main-thread api-request entry with its send time: Claude changed its transcript",
+      };
+    // The conversation's newest cache breakpoint; no ttl is Anthropic's 5 min.
+    const marker = request.cacheControl?.at(-1)?.value;
+    const ttl = marker ? (marker.ttl ?? "5m") : undefined;
+    const ttlMs = ttl === "1h" ? 3600_000 : ttl === "5m" ? 300_000 : undefined;
+    if (!ttl || !ttlMs)
+      return {
+        state: "unknown",
+        error: `Claude's last request has cache marker ${JSON.stringify(marker ?? null)}, which this ADM release does not know: Claude changed its transcript`,
       };
     const usage = response.message!.usage!;
     const contextTokens =
@@ -604,7 +602,7 @@ export class ClaudeCodeSession {
     const expiresAt = sentAt + ttlMs;
     return {
       state: Date.now() < expiresAt ? "warm" : "cold",
-      ttl: response.promptCacheRequested!,
+      ttl,
       lastRequestAt: new Date(sentAt).toISOString(),
       expiresAt: new Date(expiresAt).toISOString(),
       contextTokens,
@@ -706,8 +704,11 @@ type TranscriptEntry = {
   timestamp?: string;
   /** api-request: which loop sent it; repl_main_thread is the conversation. */
   querySource?: string;
-  /** assistant: the prompt cache TTL Claude asked for ("1h" | "5m"). */
-  promptCacheRequested?: string;
+  /** api-request: the request's cache breakpoints; ttl "1h", or none for 5 min. */
+  cacheControl?: {
+    path?: unknown[];
+    value?: { type?: string; ttl?: string };
+  }[];
   operation?: string;
   content?: string;
   isMeta?: boolean;
