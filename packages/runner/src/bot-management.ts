@@ -20,8 +20,7 @@ export type BotAgentManagement = {
   status(id: string, signal?: AbortSignal): Promise<unknown>;
   history(
     id: string,
-    after: number,
-    limit: number,
+    page: { after: number; limit: number } | { last: number },
     signal?: AbortSignal,
   ): Promise<unknown>;
   prompt(
@@ -29,6 +28,7 @@ export type BotAgentManagement = {
     message: string,
     requestId: string,
     whenBusy: "steer" | "followUp" | "reject",
+    conversation: "continue" | "clear" | undefined,
     signal?: AbortSignal,
   ): Promise<unknown>;
   resume(id: string, signal?: AbortSignal): Promise<unknown>;
@@ -194,22 +194,27 @@ export function botAgentManagementFromEnvironment(config: {
       return value as RuntimeWorkspace[];
     },
     status: (id, signal) => target(id, "read", "", "GET", undefined, signal),
-    history: (id, after, limit, signal) =>
+    history: (id, page, signal) =>
       target(
         id,
         "read",
-        `/history?after=${after}&limit=${limit}&diagnostics=true`,
+        `/history?${"last" in page ? `last=${page.last}` : `after=${page.after}&limit=${page.limit}`}&diagnostics=true`,
         "GET",
         undefined,
         signal,
       ),
-    prompt: (id, message, requestId, whenBusy, signal) =>
+    prompt: (id, message, requestId, whenBusy, conversation, signal) =>
       target(
         id,
         "prompt",
         "/input",
         "POST",
-        { message, requestId, whenBusy },
+        {
+          message,
+          requestId,
+          whenBusy,
+          ...(conversation ? { conversation } : {}),
+        },
         signal,
       ),
     resume: (id, signal) => target(id, "resume", "/resume", "POST", {}, signal),

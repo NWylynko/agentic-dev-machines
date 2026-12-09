@@ -54,6 +54,34 @@ type ClaudeSessionRecord = {
   waitingFor?: string;
 };
 
+/**
+ * Whether Claude's main conversation is still in Anthropic's prompt cache
+ * (from the transcript: the last main-thread request's send time and the TTL
+ * Claude asked for, `promptCacheRequested`). Cold means the next prompt
+ * re-sends the whole conversation uncached, at full price against the plan.
+ * Subagents keep their own (5 min) caches and do not keep this one warm.
+ */
+export type ClaudePromptCache =
+  | { state: "empty" }
+  | {
+      state: "warm" | "cold";
+      ttl: string;
+      lastRequestAt: string;
+      expiresAt: string;
+      /** The last request's whole prompt plus its reply: what a reload resends. */
+      contextTokens: number;
+    }
+  | { state: "unknown"; error: string };
+
+/**
+ * A cold prompt this big is refused unless the bot chooses: a fresh Claude
+ * Code conversation (system prompt, tools, CLAUDE.md) is roughly 10-20k
+ * tokens, so reloading less than this costs about as much as clearing.
+ */
+export const CLAUDE_COLD_PROMPT_TOKENS = 30_000;
+
+export type ClaudeConversationChoice = "continue" | "clear";
+
 export type ClaudeAgentStatus = {
   /** runtime-status activity: idle | running | waiting | unavailable | error */
   status: "idle" | "running" | "waiting" | "unavailable" | "error";
@@ -254,6 +282,7 @@ export class ClaudeCodeSession {
     message: string,
     requestId: string | undefined,
     whenBusy: "steer" | "followUp" | "reject",
+    conversation?: ClaudeConversationChoice,
   ) {
     if (!message.trim())
       throw new ApiError(400, "INVALID_MESSAGE", "Input requires text");
@@ -261,6 +290,11 @@ export class ClaudeCodeSession {
       ? this.deliveredInputs.get(requestId)
       : undefined;
     if (delivered) return delivered;
+    // After /clear Claude names its new conversation before it creates the
+    // transcript: the prompt is confirmed in that file, from its start.
+    const clearedSession =
+      conversation === "clear" ? await this.clear() : undefined;
+    if (conversation === undefined) await this.refuseColdPrompt();
     const status = await this.status();
     if (status.status === "waiting")
       throw new ApiError(
@@ -281,7 +315,9 @@ export class ClaudeCodeSession {
         "AGENT_BUSY",
         "Claude Code is working on a turn; send with whenBusy steer or followUp to queue the prompt",
       );
-    const transcript = await this.transcriptFile();
+    const transcript = clearedSession
+      ? join(this.transcriptDirectory(), `${clearedSession}.jsonl`)
+      : await this.transcriptFile();
     const offset = transcript
       ? ((await stat(transcript).catch(() => undefined))?.size ?? 0)
       : 0;
@@ -316,14 +352,20 @@ export class ClaudeCodeSession {
       : this.transcriptDirectory();
     // A Claude with no conversation yet (a bot's, opened by adm claude) has
     // no transcript directory to watch; Claude creates the same one.
-    if (!transcript) await mkdir(directory, { recursive: true });
+    await mkdir(directory, { recursive: true });
     await whenDirectoryShows(
       directory,
       async () => {
         const file = transcript ?? (await this.transcriptFile());
         if (!file) return undefined;
         // offset counts bytes, and the transcript is not ASCII.
-        const lines = (await readFile(file))
+        const content = await readFile(file).catch((error) => {
+          // The cleared conversation's transcript is not written yet.
+          if (error.code === "ENOENT") return undefined;
+          throw error;
+        });
+        if (!content) return undefined;
+        const lines = content
           .subarray(transcript ? offset : 0)
           .toString("utf8")
           .split("\n");
@@ -425,14 +467,153 @@ export class ClaudeCodeSession {
   }
 
   /**
-   * The bot's view of the conversation (TASK-142): prompts (typed by anyone,
-   * including Nick attached with adm claude or the app) and the final reply
-   * of each turn, never tool calls or results, so the bot's context stays
-   * small. `seq` is the position in that list.
+   * Refuses a prompt that would reload a big conversation whose prompt cache
+   * expired: the bot must choose `conversation` "continue" (pay for it) or
+   * "clear" (start fresh from a briefing). Never decided for it.
    */
-  async history(after: number, limit: number) {
+  private async refuseColdPrompt() {
+    const cache = await this.promptCache();
+    if (cache.state === "unknown")
+      throw new ApiError(
+        409,
+        "CLAUDE_CODE_CACHE_UNKNOWN",
+        `Cannot tell whether Claude Code's prompt cache is warm (${cache.error}); send with conversation "continue" or "clear" to choose`,
+      );
+    if (
+      cache.state !== "cold" ||
+      cache.contextTokens < CLAUDE_COLD_PROMPT_TOKENS
+    )
+      return;
+    const idle = Date.now() - Date.parse(cache.lastRequestAt);
+    throw new ApiError(
+      409,
+      "CLAUDE_CODE_CACHE_COLD",
+      `${this.config.name}'s prompt cache is cold: its last request was ${formatDuration(idle)} ago and the cache lasts ${cache.ttl}. This prompt would reload its whole conversation, ${Math.round(cache.contextTokens / 1000)}k tokens, uncached, which uses a lot of the Claude plan. Prefer starting it fresh: read its last few messages (monitorAgent with last) and its ticket, then send a prompt that briefs it, with conversation "clear". The code and commits stay; only the conversation goes. Send with conversation "continue" only when it truly needs its whole history.`,
+    );
+  }
+
+  /**
+   * /clear, as a person would type it: Claude starts a new conversation
+   * (a new transcript and session ID) and the old one stays on disk. Only
+   * while idle: typed mid-turn it would queue behind the turn.
+   */
+  private async clear(): Promise<string> {
+    const status = await this.status();
+    if (status.status === "waiting")
+      throw new ApiError(
+        409,
+        "CLAUDE_CODE_WAITING",
+        `Claude Code is waiting for an answer to its own question (${status.waitingFor ?? "input needed"}): abort it before clearing its conversation`,
+      );
+    if (status.status !== "idle")
+      throw new ApiError(
+        409,
+        status.status === "running" ? "AGENT_BUSY" : "CLAUDE_CODE_NOT_READY",
+        status.status === "running"
+          ? `Claude Code is ${status.backgroundShell ? "running a background shell" : "working on a turn"}: clear its conversation once it is idle, or abort it first`
+          : `Claude Code cannot clear its conversation: ${status.error ?? "it has not started yet"}`,
+      );
+    const pane = await this.pane();
+    if (!pane) throw new Error("Claude Code's tmux session ended");
+    await this.tmux(
+      "send-keys",
+      "-t",
+      "=claude:",
+      "-l",
+      "/clear",
+      ";",
+      "send-keys",
+      "-t",
+      "=claude:",
+      "Enter",
+    );
+    const sessionId = await whenDirectoryShows(
+      join(this.configDir, "sessions"),
+      async () => {
+        const record = await this.record(pane.pid);
+        return record && record.sessionId !== status.sessionId
+          ? record.sessionId
+          : undefined;
+      },
+      async () => {
+        const screen = await this.screen().catch((error) => String(error));
+        return new ApiError(
+          504,
+          "CLAUDE_CODE_CLEAR_UNCONFIRMED",
+          `Claude Code did not start a new conversation within ${CLAUDE_INPUT_DEADLINE_MS / 1000} s of /clear; its screen:\n${screen}`.slice(
+            0,
+            2000,
+          ),
+        );
+      },
+      CLAUDE_INPUT_DEADLINE_MS,
+    );
+    process.stderr.write(
+      `${JSON.stringify({ level: "info", event: "claude_conversation_cleared", workspace: this.config.id, previousSessionId: status.sessionId, sessionId })}\n`,
+    );
+    return sessionId;
+  }
+
+  async promptCache(): Promise<ClaudePromptCache> {
+    const entries = await this.transcriptEntries();
+    let response: TranscriptEntry | undefined;
+    let request: TranscriptEntry | undefined;
+    for (let index = entries.length - 1; index >= 0; index--) {
+      const entry = entries[index]!;
+      if (entry.isSidechain) continue;
+      if (
+        !request &&
+        entry.type === "api-request" &&
+        entry.querySource === "repl_main_thread"
+      )
+        request = entry;
+      if (
+        !response &&
+        entry.type === "assistant" &&
+        entry.message?.usage &&
+        entry.message.model !== "<synthetic>"
+      )
+        response = entry;
+      if (request && response) break;
+    }
+    if (!response) return { state: "empty" };
+    const ttlMs =
+      response.promptCacheRequested === "1h"
+        ? 3600_000
+        : response.promptCacheRequested === "5m"
+          ? 300_000
+          : undefined;
+    if (!ttlMs)
+      return {
+        state: "unknown",
+        error: `Claude's transcript asks for prompt cache ${JSON.stringify(response.promptCacheRequested)}, which this ADM release does not know: Claude changed its transcript`,
+      };
+    const sentAt = Date.parse(request?.timestamp ?? "");
+    if (!request || Number.isNaN(sentAt))
+      return {
+        state: "unknown",
+        error:
+          "Claude's transcript has a reply but no main-thread api-request entry with its send time: Claude changed its transcript",
+      };
+    const usage = response.message!.usage!;
+    const contextTokens =
+      (usage.input_tokens ?? 0) +
+      (usage.cache_creation_input_tokens ?? 0) +
+      (usage.cache_read_input_tokens ?? 0) +
+      (usage.output_tokens ?? 0);
+    const expiresAt = sentAt + ttlMs;
+    return {
+      state: Date.now() < expiresAt ? "warm" : "cold",
+      ttl: response.promptCacheRequested!,
+      lastRequestAt: new Date(sentAt).toISOString(),
+      expiresAt: new Date(expiresAt).toISOString(),
+      contextTokens,
+    };
+  }
+
+  private async transcriptEntries() {
     const file = await this.transcriptFile();
-    const entries = file
+    return file
       ? (await readFile(file, "utf8"))
           .split("\n")
           .filter((line) => line.trim())
@@ -444,15 +625,37 @@ export class ClaudeCodeSession {
             }
           })
       : [];
-    const events = claudeTranscriptHistory(entries).map((event, index) => ({
-      seq: index + 1,
-      ...event,
-    }));
-    const page = events.slice(after, after + limit);
+  }
+
+  /**
+   * The bot's view of the conversation (TASK-142): prompts (typed by anyone,
+   * including Nick attached with adm claude or the app) and the final reply
+   * of each turn, never tool calls or results, so the bot's context stays
+   * small. `seq` is the position in that list.
+   */
+  async history(page: { after: number; limit: number } | { last: number }) {
+    const events = claudeTranscriptHistory(await this.transcriptEntries()).map(
+      (event, index) => ({
+        seq: index + 1,
+        ...event,
+      }),
+    );
+    if ("last" in page) {
+      const newest = events.slice(-page.last);
+      return {
+        harness: "claude",
+        events: newest,
+        nextAfter: newest.at(-1)?.seq ?? 0,
+        hasMore: false,
+        hasEarlier: newest.length < events.length,
+      };
+    }
+    const { after, limit } = page;
+    const slice = events.slice(after, after + limit);
     return {
       harness: "claude",
-      events: page,
-      nextAfter: page.at(-1)?.seq ?? after,
+      events: slice,
+      nextAfter: slice.at(-1)?.seq ?? after,
       hasMore: after + limit < events.length,
     };
   }
@@ -500,15 +703,34 @@ const CLAUDE_QUESTION_ANSWER_GRACE_MS = 300;
 
 type TranscriptEntry = {
   type?: string;
+  timestamp?: string;
+  /** api-request: which loop sent it; repl_main_thread is the conversation. */
+  querySource?: string;
+  /** assistant: the prompt cache TTL Claude asked for ("1h" | "5m"). */
+  promptCacheRequested?: string;
   operation?: string;
   content?: string;
   isMeta?: boolean;
   isSidechain?: boolean;
   attachment?: { type?: string; prompt?: string };
   message?: {
+    model?: string;
     content?: string | { type: string; text?: string }[];
+    usage?: {
+      input_tokens?: number;
+      cache_creation_input_tokens?: number;
+      cache_read_input_tokens?: number;
+      output_tokens?: number;
+    };
   };
 };
+
+function formatDuration(ms: number) {
+  const minutes = Math.floor(ms / 60_000);
+  return minutes < 60
+    ? `${minutes} min`
+    : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
+}
 
 /**
  * Claude Code 2.1.334 records a pasted multi-line prompt wrapped as
@@ -525,7 +747,21 @@ function withoutPastedContentTags(text: string) {
 
 function userText(entry: TranscriptEntry) {
   const text = userTranscriptText(entry);
-  return text === undefined ? undefined : withoutPastedContentTags(text);
+  return text === undefined
+    ? undefined
+    : slashCommand(withoutPastedContentTags(text));
+}
+
+/**
+ * A slash command (/clear, typed by a bot's clear or a person) is recorded as
+ * `<command-name>/clear</command-name>` markup; history shows what was typed.
+ */
+function slashCommand(text: string) {
+  const command =
+    /^<command-name>(\/[^<]+)<\/command-name>\s*<command-message>[^<]*<\/command-message>\s*<command-args>([^<]*)<\/command-args>\s*$/.exec(
+      text,
+    );
+  return command ? `${command[1]}${command[2] ? ` ${command[2]}` : ""}` : text;
 }
 
 function userTranscriptText(entry: TranscriptEntry) {

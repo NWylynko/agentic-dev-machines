@@ -1391,24 +1391,14 @@ const server = createServer(async (request, response) => {
           name: claudeCode.config.name,
           harness: "claude",
           ...(await claudeCode.status()),
+          promptCache: await claudeCode.promptCache(),
         });
-      if (request.method === "GET" && action === "history") {
-        const after = Number(url.searchParams.get("after") ?? 0);
-        const limit = Number(url.searchParams.get("limit") ?? 200);
-        if (
-          !Number.isSafeInteger(after) ||
-          after < 0 ||
-          !Number.isInteger(limit) ||
-          limit < 1 ||
-          limit > 1000
-        )
-          throw new ApiError(
-            400,
-            "INVALID_CURSOR",
-            "after must be nonnegative; limit must be 1..1000",
-          );
-        return json(response, 200, await claudeCode.history(after, limit));
-      }
+      if (request.method === "GET" && action === "history")
+        return json(
+          response,
+          200,
+          await claudeCode.history(historyPageQuery(url)),
+        );
       if (request.method === "POST" && action === "input") {
         const data = await body(request);
         if (typeof data.message !== "string" || data.images !== undefined)
@@ -1426,6 +1416,7 @@ const server = createServer(async (request, response) => {
         const whenBusy = data.whenBusy ?? "steer";
         if (!["steer", "followUp", "reject"].includes(whenBusy as string))
           throw new ApiError(400, "INVALID_QUEUE_MODE", "Invalid whenBusy");
+        const conversation = conversationChoice(data.conversation);
         return await serialized(async () => {
           await assertActive(id, requestSignal);
           return json(
@@ -1435,6 +1426,7 @@ const server = createServer(async (request, response) => {
               data.message as string,
               data.requestId as string | undefined,
               whenBusy as "steer" | "followUp" | "reject",
+              conversation,
             ),
           );
         });
@@ -1685,25 +1677,14 @@ const server = createServer(async (request, response) => {
       });
     }
     if (request.method === "GET" && action === "history") {
-      let after = Number(url.searchParams.get("after") ?? 0);
-      const limit = Number(url.searchParams.get("limit") ?? 200),
-        diagnostics = url.searchParams.get("diagnostics") === "true";
-      if (
-        !Number.isSafeInteger(after) ||
-        after < 0 ||
-        !Number.isInteger(limit) ||
-        limit < 1 ||
-        limit > 1000
-      )
-        throw new ApiError(
-          400,
-          "INVALID_CURSOR",
-          "after must be nonnegative; limit must be 1..1000",
-        );
+      const diagnostics = url.searchParams.get("diagnostics") === "true";
+      const page = historyPageQuery(url);
       return json(
         response,
         200,
-        await workspace.history(after, limit, diagnostics),
+        "last" in page
+          ? await workspace.newestHistory(page.last, diagnostics)
+          : await workspace.history(page.after, page.limit, diagnostics),
       );
     }
     await assertActive(id, requestSignal);
@@ -2292,12 +2273,19 @@ const server = createServer(async (request, response) => {
         whenBusy !== "reject"
       )
         throw new ApiError(400, "INVALID_QUEUE_MODE", "Invalid whenBusy");
+      const conversation = conversationChoice(data.conversation);
       return await serialized(async () => {
         await assertActive(id, requestSignal);
         return json(
           response,
           202,
-          await workspace.input(content, requestId, whenBusy),
+          conversation === "clear"
+            ? await workspace.inputInNewConversation(
+                content,
+                requestId,
+                whenBusy ?? "steer",
+              )
+            : await workspace.input(content, requestId, whenBusy),
         );
       });
     }
@@ -2535,4 +2523,53 @@ if (!stopping) {
         pid: process.pid,
       }),
     );
+}
+
+/**
+ * A history page: `after`/`limit` pages forward from a cursor; `last` is the
+ * newest N events, for a bot catching up without reading everything.
+ */
+function historyPageQuery(
+  url: URL,
+): { after: number; limit: number } | { last: number } {
+  const last = url.searchParams.get("last");
+  if (last !== null) {
+    const value = Number(last);
+    if (url.searchParams.has("after") || url.searchParams.has("limit"))
+      throw new ApiError(
+        400,
+        "INVALID_CURSOR",
+        "last cannot be combined with after or limit",
+      );
+    if (!Number.isInteger(value) || value < 1 || value > 1000)
+      throw new ApiError(400, "INVALID_CURSOR", "last must be 1..1000");
+    return { last: value };
+  }
+  const after = Number(url.searchParams.get("after") ?? 0);
+  const limit = Number(url.searchParams.get("limit") ?? 200);
+  if (
+    !Number.isSafeInteger(after) ||
+    after < 0 ||
+    !Number.isInteger(limit) ||
+    limit < 1 ||
+    limit > 1000
+  )
+    throw new ApiError(
+      400,
+      "INVALID_CURSOR",
+      "after must be nonnegative; limit must be 1..1000",
+    );
+  return { after, limit };
+}
+
+/** Input's `conversation`: keep it ("continue") or start fresh ("clear"). */
+function conversationChoice(value: unknown) {
+  if (value === undefined) return undefined;
+  if (value !== "continue" && value !== "clear")
+    throw new ApiError(
+      400,
+      "INVALID_CONVERSATION",
+      'conversation must be "continue" or "clear"',
+    );
+  return value;
 }

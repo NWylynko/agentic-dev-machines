@@ -302,6 +302,101 @@ test(
       0,
       targets.get("alpha").token,
     );
+
+    // Catching up reads the newest events, within a character budget.
+    const monitor = async (args, requestId) =>
+      JSON.parse((await call("monitorAgent", args, requestId)).text);
+    const newest = await monitor({ agentId: "alpha", last: 2 }, "last-2");
+    assert.equal(newest.history.events.length, 2);
+    assert.equal(newest.history.hasEarlier, true);
+    assert.equal(newest.history.events.at(-1).kind, "assistant");
+    assert.match(
+      newest.history.events.at(-1).data.text,
+      /Report your status\./,
+    );
+    const everything = await monitor(
+      { agentId: "alpha", last: 1000, maxChars: 1000000 },
+      "last-all",
+    );
+    const budgeted = await monitor(
+      { agentId: "alpha", last: 1000, maxChars: 1500 },
+      "budget",
+    );
+    assert.ok(
+      JSON.stringify(budgeted.history.events).length <= 1500,
+      JSON.stringify(budgeted.history),
+    );
+    assert.ok(budgeted.history.events.length >= 1);
+    assert.deepEqual(
+      budgeted.history.events.at(-1).seq,
+      everything.history.events.at(-1).seq,
+      "the newest event is kept",
+    );
+    assert.equal(
+      budgeted.history.omittedEvents,
+      everything.history.events.length - budgeted.history.events.length,
+    );
+    assert.match(budgeted.history.note, /maxChars/);
+    // One event bigger than the budget is cut, not dropped.
+    const tiny = await monitor(
+      { agentId: "alpha", last: 1, maxChars: 200 },
+      "tiny",
+    );
+    assert.equal(tiny.history.events.length, 1);
+    assert.ok(JSON.stringify(tiny.history.events).length <= 200);
+    assert.equal(
+      tiny.history.events[0].seq,
+      everything.history.events.at(-1).seq,
+    );
+    assert.equal(tiny.history.events[0].kind, "assistant");
+    assert.match(tiny.history.events[0].cut, /…$/);
+    // With no cursor, monitorAgent reads the newest events by default.
+    const defaults = await monitor({ agentId: "alpha" }, "default");
+    assert.equal(
+      defaults.history.events.at(-1).seq,
+      everything.history.events.at(-1).seq,
+    );
+
+    // conversation "clear": the agent starts a new conversation with this
+    // prompt as its first; its code and files stay.
+    const beforeClear = everything.history.activeConversationId;
+    const cleared = JSON.parse(
+      (
+        await call(
+          "promptAgent",
+          {
+            agentId: "alpha",
+            message: "Fresh start: pick up the ticket.",
+            conversation: "clear",
+          },
+          "prompt-clear",
+        )
+      ).text,
+    );
+    assert.equal(cleared.status, "admitted");
+    await nextEvent(
+      target,
+      "alpha",
+      (event) =>
+        event.kind === "assistant" &&
+        event.data.text.includes("Fresh start: pick up the ticket."),
+      0,
+      true,
+      0,
+      targets.get("alpha").token,
+    );
+    const afterClear = await monitor(
+      { agentId: "alpha", last: 1000 },
+      "after-clear",
+    );
+    assert.notEqual(afterClear.history.activeConversationId, beforeClear);
+    assert.equal(afterClear.history.hasEarlier, false);
+    const userTexts = afterClear.history.events
+      .filter((event) => event.kind === "user")
+      .map((event) => event.data.text);
+    assert.deepEqual(userTexts, ["Fresh start: pick up the ticket."]);
+    await access(join(directory, "tool.txt"));
+
     assert.equal(
       JSON.parse(
         (

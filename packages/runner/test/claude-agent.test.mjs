@@ -512,3 +512,204 @@ test(
     );
   },
 );
+
+test(
+  "a bot sees whether a Claude agent's prompt cache is warm, and must choose to reload or clear a cold one",
+  { skip, timeout: 180000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    const input = (message, requestId, extra = {}) =>
+      c.runner.request(`/v1/workspaces/${id}/input`, "POST", {
+        message,
+        requestId,
+        ...extra,
+      });
+    const idle = (what) =>
+      c.within(
+        c.activityUntil((a) => a.status === "idle"),
+        what,
+      );
+    const modelSaw = (text, what) =>
+      c.within(
+        c.api.waitFor((line) => line.text === text),
+        what,
+      );
+    const cache = async () => {
+      const status = await c.runner.request(`/v1/workspaces/${id}`);
+      assert.equal(status.status, 200, JSON.stringify(status.body));
+      return status.body.promptCache;
+    };
+    // The session record can say idle just before Claude writes its reply.
+    const cacheUntil = (test, what) =>
+      c.within(
+        (async () => {
+          for (;;) {
+            const value = await cache();
+            if (test(value)) return value;
+            await new Promise((resolve) => setTimeout(resolve, 50));
+          }
+        })(),
+        what,
+      );
+    // Time passes for Claude's cache: every request in the conversation
+    // happened two hours ago.
+    const twoHoursPass = async () => {
+      const projects = join(c.state, "config", "projects");
+      const [project] = await readdir(projects);
+      for (const name of await readdir(join(projects, project))) {
+        if (!name.endsWith(".jsonl")) continue;
+        const file = join(projects, project, name);
+        const text = await readFile(file, "utf8");
+        await writeFile(
+          file,
+          text.replace(
+            /"timestamp":"([^"]+)"/g,
+            (_, at) =>
+              `"timestamp":"${new Date(Date.parse(at) - 2 * 3600_000).toISOString()}"`,
+          ),
+        );
+      }
+    };
+
+    await c.admClaude(["start", "--task"], "warm up BIGCONTEXT");
+    await modelSaw("warm up BIGCONTEXT", "the task");
+    await idle("idle after the task");
+    const warm = await cacheUntil(
+      (value) => value?.state === "warm",
+      "the cache is warm after the task",
+    );
+    assert.equal(warm.ttl, "1h");
+    assert.ok(warm.contextTokens >= 150000, JSON.stringify(warm));
+    assert.equal(
+      Date.parse(warm.expiresAt) - Date.parse(warm.lastRequestAt),
+      3600_000,
+    );
+
+    // Warm: a prompt goes straight in.
+    assert.equal((await input("while warm", "bot:1")).status, 202);
+    await modelSaw("while warm", "the warm prompt");
+    await idle("idle after the warm prompt");
+
+    // Cold: the prompt is refused with what reloading costs and both ways on.
+    await twoHoursPass();
+    const cold = await cache();
+    assert.equal(cold.state, "cold", JSON.stringify(cold));
+    const refused = await input("after lunch", "bot:2");
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error.code, "CLAUDE_CODE_CACHE_COLD");
+    assert.match(refused.body.error.message, /150k tokens/);
+    assert.match(refused.body.error.message, /conversation "clear"/);
+    assert.match(refused.body.error.message, /conversation "continue"/);
+    assert.ok(
+      !c.api.requests.some((line) => line.text === "after lunch"),
+      "a refused prompt never reaches Claude",
+    );
+
+    // continue: the bot chose to pay; the whole conversation is resent.
+    const reloaded = await input("after lunch", "bot:3", {
+      conversation: "continue",
+    });
+    assert.equal(reloaded.status, 202, JSON.stringify(reloaded.body));
+    const resent = await modelSaw("after lunch", "the reloaded prompt");
+    assert.ok(resent.messages > 1, JSON.stringify(resent));
+    await idle("idle after the reload");
+
+    // clear: Claude starts a new conversation, and the prompt is its first.
+    await twoHoursPass();
+    const busy = await input("clear me HOLD", "bot:4", {
+      conversation: "continue",
+    });
+    assert.equal(busy.status, 202);
+    await modelSaw("clear me HOLD", "a long turn");
+    const clearWhileBusy = await input("fresh while busy", "bot:5", {
+      conversation: "clear",
+    });
+    assert.equal(clearWhileBusy.status, 409, JSON.stringify(clearWhileBusy));
+    assert.equal(clearWhileBusy.body.error.code, "AGENT_BUSY");
+    c.api.release();
+    await idle("idle after the long turn");
+    await twoHoursPass();
+    const before = (await c.runner.request(`/v1/workspaces/${id}`)).body
+      .sessionId;
+    const cleared = await input("start fresh on the ticket", "bot:6", {
+      conversation: "clear",
+    });
+    assert.equal(cleared.status, 202, JSON.stringify(cleared.body));
+    // Claude sends the /clear's local-command record with the first prompt.
+    const fresh = await c.within(
+      c.api.waitFor((line) => line.text?.endsWith("start fresh on the ticket")),
+      "the fresh prompt",
+    );
+    assert.equal(fresh.roles.replaceAll("s", ""), "u", JSON.stringify(fresh));
+    await idle("idle after the fresh prompt");
+    const after = (await c.runner.request(`/v1/workspaces/${id}`)).body;
+    assert.notEqual(after.sessionId, before);
+    await cacheUntil(
+      (value) => value?.state === "warm" && value.contextTokens < 150000,
+      "the new conversation's cache is warm and small",
+    );
+    const history = await c.runner.request(
+      `/v1/workspaces/${id}/history?after=0&limit=100`,
+    );
+    // The new conversation holds the /clear and the prompt; the fake echoes
+    // every block Claude sent, the /clear's local-command record too.
+    const events = history.body.events.map(({ kind, text }) => ({
+      kind,
+      text,
+    }));
+    assert.deepEqual(events.slice(0, 2), [
+      { kind: "user", text: "/clear" },
+      { kind: "user", text: "start fresh on the ticket" },
+    ]);
+    assert.equal(events.length, 3, JSON.stringify(events));
+    assert.match(events[2].text, /^ECHO: .*start fresh on the ticket$/s);
+  },
+);
+
+test(
+  "a Claude agent's history can be read from its newest events",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    await c.admClaude(["start", "--task"], "one");
+    await c.within(
+      c.api.waitFor((line) => line.text === "one"),
+      "the task",
+    );
+    for (const [index, text] of ["two", "three"].entries()) {
+      await c.within(
+        c.activityUntil((a) => a.status === "idle"),
+        "idle",
+      );
+      const sent = await c.runner.request(
+        `/v1/workspaces/${id}/input`,
+        "POST",
+        { message: text, requestId: `bot:${index}` },
+      );
+      assert.equal(sent.status, 202, JSON.stringify(sent.body));
+    }
+    const page = await c.within(
+      (async () => {
+        for (;;) {
+          const value = await c.runner.request(
+            `/v1/workspaces/${id}/history?last=3`,
+          );
+          if (value.body.events?.at(-1)?.text === "ECHO: three") return value;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      })(),
+      "the newest reply",
+    );
+    assert.deepEqual(
+      page.body.events.map(({ seq, kind, text }) => ({ seq, kind, text })),
+      [
+        { seq: 4, kind: "assistant", text: "ECHO: two" },
+        { seq: 5, kind: "user", text: "three" },
+        { seq: 6, kind: "assistant", text: "ECHO: three" },
+      ],
+    );
+    assert.equal(page.body.hasEarlier, true);
+    assert.equal(page.body.hasMore, false);
+    assert.equal(page.body.nextAfter, 6);
+  },
+);

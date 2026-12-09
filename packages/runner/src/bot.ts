@@ -54,6 +54,64 @@ export const BotProfileDocument = defineDoc<BotProfile>({
   }),
 });
 
+/** monitorAgent with no cursor: the newest events, enough to catch up. */
+const MONITOR_DEFAULT_LAST = 20;
+/** monitorAgent's default cap on the history it writes into the bot's context. */
+const MONITOR_DEFAULT_MAX_CHARS = 20_000;
+
+/**
+ * Keeps the newest events whose JSON fits in `maxChars` and leaves out older
+ * ones, saying how many. When even the newest event is bigger, its strings
+ * are cut so it fits: the bot always sees the latest state.
+ */
+export function withinCharacterBudget<T extends { events: unknown[] }>(
+  history: T,
+  maxChars: number,
+) {
+  const kept: unknown[] = [];
+  let used = 2; // []
+  for (let index = history.events.length - 1; index >= 0; index--) {
+    const size =
+      JSON.stringify(history.events[index]).length + (kept.length ? 1 : 0);
+    if (used + size > maxChars) break;
+    kept.unshift(history.events[index]);
+    used += size;
+  }
+  let cut = false;
+  if (!kept.length && history.events.length) {
+    kept.push(cutToFit(history.events.at(-1), maxChars - 2));
+    cut = true;
+  }
+  const omittedEvents = history.events.length - kept.length;
+  return {
+    ...history,
+    events: kept,
+    ...(omittedEvents || cut
+      ? {
+          omittedEvents,
+          note: `${omittedEvents ? `${omittedEvents} older events left out` : "The newest event was cut"} to stay within maxChars ${maxChars}; ask for fewer events or a larger maxChars if you need them.`,
+        }
+      : {}),
+  };
+}
+
+/**
+ * An event too big for the budget: its seq and kind, and the start of its
+ * JSON as `cut`.
+ */
+function cutToFit(event: unknown, maxChars: number): unknown {
+  const { seq, kind } = (event ?? {}) as { seq?: unknown; kind?: unknown };
+  const json = JSON.stringify(event);
+  const skeleton = { seq, kind, cut: "" };
+  const room = maxChars - JSON.stringify(skeleton).length - 1;
+  // JSON escaping can grow the cut text: shrink until it fits.
+  for (let length = Math.max(0, room); length >= 0; length -= 16) {
+    const value = { seq, kind, cut: `${json.slice(0, length)}…` };
+    if (JSON.stringify(value).length <= maxChars) return value;
+  }
+  return { seq, kind };
+}
+
 export function botExtension(
   config: WorkspaceConfig,
   assertActive: () => Promise<void>,
@@ -168,29 +226,48 @@ export function botExtension(
       defineTool({
         name: "monitorAgent",
         description:
-          "Inspect a coding agent's status and one cursor page of full history, including tool activity (a Claude Code agent's history holds only prompts and final replies; status waiting means it asks a question). Continue with after=nextAfter while hasMore is true.",
+          "Inspect a coding agent's status and its history, including tool activity (a Claude Code agent's history holds only prompts and final replies; status waiting means it asks a question). A Claude Code agent's status has promptCache: warm or cold, contextTokens, expiresAt. By default returns the newest 20 events; last picks how many newest events. To read from the start, pass after (0 for the beginning) and limit, then continue with after=nextAfter while hasMore is true. maxChars (default 20000) caps the events' size: older events past it are left out (omittedEvents) and an event bigger than it is cut to its start, so ask only for what you need.",
         parameters: obj({
           agentId: str(),
           after: opt(int({ minimum: 0 })),
           limit: opt(int({ minimum: 1, maximum: 1000 })),
+          last: opt(int({ minimum: 1, maximum: 1000 })),
+          maxChars: opt(int({ minimum: 200, maximum: 1000000 })),
         }),
         replay: "safe",
-        execute: async ({ agentId, after, limit }, _api, context) => {
+        execute: async (
+          { agentId, after, limit, last, maxChars },
+          _api,
+          context,
+        ) => {
           await assertActive();
+          if (
+            last !== undefined &&
+            (after !== undefined || limit !== undefined)
+          )
+            throw new Error(
+              "monitorAgent takes last, or after and limit, not both",
+            );
+          const page =
+            after === undefined && limit === undefined
+              ? { last: last ?? MONITOR_DEFAULT_LAST }
+              : { after: after ?? 0, limit: limit ?? 200 };
           const [status, history] = await Promise.all([
             agents.status(agentId, context.abortSignal),
-            agents.history(
-              agentId,
-              after ?? 0,
-              limit ?? 200,
-              context.abortSignal,
-            ),
+            agents.history(agentId, page, context.abortSignal),
           ]);
           return {
             output: [
               {
                 type: "text",
-                text: JSON.stringify({ id: agentId, status, history }),
+                text: JSON.stringify({
+                  id: agentId,
+                  status,
+                  history: withinCharacterBudget(
+                    history as { events: unknown[] },
+                    maxChars ?? MONITOR_DEFAULT_MAX_CHARS,
+                  ),
+                }),
               },
             ],
           };
@@ -199,20 +276,26 @@ export function botExtension(
       defineTool({
         name: "promptAgent",
         description:
-          "Prompt a coding agent, steering its current turn or queuing a follow-up. Delivery is deduplicated after a lost acknowledgement. A Claude Code agent takes steer and followUp alike (Claude decides when it reads the text) and refuses any prompt while it waits on its own question: abort first.",
+          'Prompt a coding agent, steering its current turn or queuing a follow-up. Delivery is deduplicated after a lost acknowledgement. A Claude Code agent takes steer and followUp alike (Claude decides when it reads the text) and refuses any prompt while it waits on its own question: abort first. conversation "clear" starts the agent on a new, empty conversation with this prompt as its first (only while it is idle): its code, commits and files stay, so brief it on the task, its Linear ticket and what its last messages said. A Claude Code agent whose prompt cache went cold refuses a prompt that would reload a big conversation, saying what it costs: then choose conversation "clear" (usually: cheap) or "continue" (reload the whole history at full cost, only when the agent truly needs it).',
         parameters: obj({
           agentId: str(),
           message: str({ minLength: 1, maxLength: 100000 }),
           whenBusy: opt(oneOf(["steer", "followUp", "reject"])),
+          conversation: opt(oneOf(["continue", "clear"])),
         }),
         replay: "safe",
-        execute: async ({ agentId, message, whenBusy }, api, context) => {
+        execute: async (
+          { agentId, message, whenBusy, conversation },
+          api,
+          context,
+        ) => {
           await assertActive();
           const result = await agents.prompt(
             agentId,
             message,
             `bot:${config.id}:${api.taskId}`,
             whenBusy ?? "steer",
+            conversation,
             context.abortSignal,
           );
           return { output: [{ type: "text", text: JSON.stringify(result) }] };

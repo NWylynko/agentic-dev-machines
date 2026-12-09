@@ -827,6 +827,34 @@ export class Workspace {
     });
   }
 
+  /**
+   * A bot's promptAgent with conversation "clear": the agent starts a new
+   * conversation (only while idle, like /new) and this prompt is its first.
+   * A retried request ID is not cleared and sent again (in memory only, like
+   * Claude Code agents' receipts).
+   */
+  async inputInNewConversation(
+    message: UserInput,
+    requestId: string | undefined,
+    whenBusy: "steer" | "followUp" | "reject",
+  ) {
+    const delivered = requestId ? this.clearedInputs.get(requestId) : undefined;
+    if (delivered) return delivered;
+    await this.newSession();
+    const result = await this.input(message, requestId, whenBusy);
+    if (requestId) {
+      this.clearedInputs.set(requestId, result);
+      if (this.clearedInputs.size > 256)
+        this.clearedInputs.delete(this.clearedInputs.keys().next().value!);
+    }
+    return result;
+  }
+
+  private clearedInputs = new Map<
+    string,
+    { submissionId: number; status: string }
+  >();
+
   // The conversation's own model; reads no catalogue and makes no provider
   // requests, so runtime status stays fast while the catalogue is slow.
   async conversationSelectedModel() {
@@ -1980,6 +2008,49 @@ export class Workspace {
         ),
       nextAfter: Number(page.items.at(-1)?.id ?? after),
       hasMore: page.next !== undefined,
+    };
+  }
+
+  /** The newest `last` events, oldest first, for a bot catching up. */
+  async newestHistory(last: number, diagnostics: boolean) {
+    const conversation = this.conversation;
+    const events: RunnerEvent[] = [];
+    let cursor: Parameters<typeof conversation.entries>[2];
+    let hasEarlier = false;
+    for (;;) {
+      const page = await conversation.entries(
+        { order: "descending" },
+        Math.min(1000, last * 2),
+        cursor,
+        context,
+      );
+      for (const entry of page.items) {
+        const event = entryEvent(this.config, entry);
+        if (
+          !event ||
+          !(
+            diagnostics ||
+            this.config.role !== "bot" ||
+            ["user", "message", "status"].includes(event.kind)
+          )
+        )
+          continue;
+        if (events.length === last) {
+          hasEarlier = true;
+          break;
+        }
+        events.push(event);
+      }
+      if (hasEarlier || page.next === undefined) break;
+      cursor = page.next;
+    }
+    events.reverse();
+    return {
+      activeConversationId: Number(conversation.id),
+      events,
+      nextAfter: events.at(-1)?.seq ?? 0,
+      hasMore: false,
+      hasEarlier,
     };
   }
 

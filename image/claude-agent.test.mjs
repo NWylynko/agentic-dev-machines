@@ -233,7 +233,7 @@ test(
     const history = await within(
       (async () => {
         for (;;) {
-          const page = await claudeCode.history(0, 100);
+          const page = await claudeCode.history({ after: 0, limit: 100 });
           if (page.events.at(-1)?.kind === "assistant") return page;
           await new Promise((resolve) => setTimeout(resolve, 50));
         }

@@ -6,7 +6,8 @@
 // "working... " and then holds the stream open until release() (or GET
 // /release). A prompt containing TOOL:<command> gets one Bash tool call,
 // CALL:<tool> <json input> one call of any tool (an MCP tool, say), and ASK
-// an AskUserQuestion. Every /v1/messages request is kept in `requests` (and
+// an AskUserQuestion. BIGCONTEXT anywhere in the conversation reports a
+// 150k-token cached prompt. Every /v1/messages request is kept in `requests` (and
 // appended to LOGFILE).
 import { createServer } from "node:http";
 import { appendFileSync } from "node:fs";
@@ -74,7 +75,14 @@ export function startTuiFake({ log } = {}) {
     const fresh = afterTool ? "" : text;
     note({ model: body.model, stream: !!body.stream, messages: body.messages.length, roles: body.messages.map((m) => m.role[0]).join(""), afterTool, text });
     const reply = `ECHO: ${text}`;
-    const start = { id: `msg_fake_${requests.length}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } };
+    // A prompt containing BIGCONTEXT reports a 150k-token prompt written to
+    // the one-hour cache, as a long conversation would: the size a bot must
+    // pay to reload once the cache expired.
+    const big = /BIGCONTEXT/.test(JSON.stringify(body.messages));
+    const usage = big
+      ? { input_tokens: 1, cache_creation_input_tokens: 150000, cache_read_input_tokens: 0, cache_creation: { ephemeral_1h_input_tokens: 150000, ephemeral_5m_input_tokens: 0 }, output_tokens: 1 }
+      : { input_tokens: 1, output_tokens: 1 };
+    const start = { id: `msg_fake_${requests.length}`, type: "message", role: "assistant", model: body.model, content: [], stop_reason: null, stop_sequence: null, usage };
     if (!body.stream) {
       res.writeHead(200, { "content-type": "application/json" });
       return res.end(JSON.stringify({ ...start, content: [{ type: "text", text: reply }], stop_reason: "end_turn" }));
