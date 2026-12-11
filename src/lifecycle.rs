@@ -295,6 +295,7 @@ impl CreateIntent {
             credential_env: self.credential_env,
             herdr_space: self.herdr_space,
             manager: self.manager,
+            previous_managers: Vec::new(),
             harness,
             prompt: self.prompt,
             connectors: self.connectors,
@@ -784,6 +785,7 @@ fn is_runtime_auth_route(method: &str, path: &str) -> bool {
         || (method == "POST" && path == "/v1/runtime/repos/rejected")
         || (method == "POST" && path.starts_with("/v1/runtime/repos/opened/"))
         || crate::manager_messages::is_agent_message_route(method, path)
+        || crate::manager_messages::is_adopt_agent_route(method, path)
         || (method == "POST"
             && path
                 .strip_prefix("/v1/workspaces/")
@@ -1032,6 +1034,11 @@ fn route(
         drop(store);
         return crate::manager_messages::deliver_agent_message(cli, path, body, authorization);
     }
+    if crate::manager_messages::is_adopt_agent_route(method, path) {
+        cli.check_lifecycle_fence()?;
+        drop(store);
+        return crate::manager_messages::adopt_agent(cli, path, authorization);
+    }
     if method == "GET" && path == "/v1/runtime/repos/registry" {
         let caller = authorize_runtime_caller(cli, &store, authorization)?;
         ensure!(
@@ -1178,6 +1185,7 @@ fn route(
                     "phase": workspace.phase,
                     "namespace": workspace.namespace,
                     "harness": workspace.harness.as_deref().unwrap_or("pi"),
+                    "manager": workspace.manager,
                     "runtime_status": workspace.runtime_status,
                 })
             })
@@ -1807,6 +1815,9 @@ fn collect_runtime_status(
                         if let Some(error) = report["activity"]["error"].as_str() {
                             activity["error"] = Value::String(error.chars().take(2000).collect());
                         }
+                        if let Some(questions) = report["activity"].get("pendingQuestions") {
+                            activity["pendingQuestions"] = questions.clone();
+                        }
                         status["activity"] = activity;
                         status["selectedModel"] = report.get("selectedModel")
                             .filter(|model| !model.is_null())
@@ -1867,7 +1878,7 @@ fn valid_runtime_status_report(report: &Value) -> bool {
     if !activity.as_object().is_some_and(|object| {
         object
             .keys()
-            .all(|key| ["status", "error"].contains(&key.as_str()))
+            .all(|key| ["status", "error", "pendingQuestions"].contains(&key.as_str()))
     }) || !status.is_some_and(|status| {
         // `waiting`: a Claude Code agent is asking a question (TASK-141).
         [
@@ -1885,6 +1896,13 @@ fn valid_runtime_status_report(report: &Value) -> bool {
     if activity["error"]
         .as_str()
         .is_some_and(|error| error.len() > 2000)
+    {
+        return false;
+    }
+    // A waiting Claude Code agent's AskUserQuestion (TASK-161).
+    if activity
+        .get("pendingQuestions")
+        .is_some_and(|questions| status != Some("waiting") || !questions.is_array())
     {
         return false;
     }

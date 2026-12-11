@@ -166,7 +166,9 @@ export function botExtension(
       defineTool({
         name: "listAgents",
         description:
-          "List live coding agents in this ADM installation, with immutable IDs, names, runtime phase, and agent activity.",
+          "List live coding agents in this ADM installation, with immutable IDs, names, runtime phase, agent activity, the bot that manages each (manager, an ID; yours is " +
+          config.id +
+          "), and, for a Claude Code agent waiting on its own question, pendingQuestions.",
         parameters: obj({}),
         replay: "safe",
         execute: async (_args, _api, context) => {
@@ -185,8 +187,15 @@ export function botExtension(
                       agent.runtime_status?.activity?.status ?? agent.phase,
                     phase: agent.phase,
                     ready: agent.runtime_status?.ready ?? false,
+                    manager: agent.manager ?? null,
                     ...(agent.runtime_status?.activity?.error
                       ? { error: agent.runtime_status.activity.error }
+                      : {}),
+                    ...(agent.runtime_status?.activity?.pendingQuestions
+                      ? {
+                          pendingQuestions:
+                            agent.runtime_status.activity.pendingQuestions,
+                        }
                       : {}),
                   })),
                   unavailable: directory
@@ -226,7 +235,7 @@ export function botExtension(
       defineTool({
         name: "monitorAgent",
         description:
-          "Inspect a coding agent's status and its history, including tool activity (a Claude Code agent's history holds only prompts and final replies; status waiting means it asks a question). A Claude Code agent's status has promptCache: warm or cold, contextTokens, expiresAt. By default returns the newest 20 events; last picks how many newest events. To read from the start, pass after (0 for the beginning) and limit, then continue with after=nextAfter while hasMore is true. maxChars (default 20000) caps the events' size: older events past it are left out (omittedEvents) and an event bigger than it is cut to its start, so ask only for what you need.",
+          "Inspect a coding agent's status and its history, including tool activity (a Claude Code agent's history holds only prompts and final replies; status waiting means it asks its own question, shown as pendingQuestions: it is not a message to you, and a prompt is refused until it is answered with adm claude or aborted). A Claude Code agent's status has promptCache: warm or cold, contextTokens, expiresAt. By default returns the newest 20 events; last picks how many newest events. To read from the start, pass after (0 for the beginning) and limit, then continue with after=nextAfter while hasMore is true. maxChars (default 20000) caps the events' size: older events past it are left out (omittedEvents) and an event bigger than it is cut to its start, so ask only for what you need.",
         parameters: obj({
           agentId: str(),
           after: opt(int({ minimum: 0 })),
@@ -539,6 +548,18 @@ export function botExtension(
             agentId,
             context.abortSignal,
           );
+          return { output: [{ type: "text", text: JSON.stringify(result) }] };
+        },
+      }),
+      defineTool({
+        name: "adoptAgent",
+        description:
+          "Become the manager of a coding agent whose manager bot was deleted: from then on its messageManager reports come to you instead of failing. Refused while its manager bot still exists.",
+        parameters: obj({ agentId: str() }),
+        replay: "safe",
+        execute: async ({ agentId }, _api, context) => {
+          await assertActive();
+          const result = await agents.adopt(agentId, context.abortSignal);
           return { output: [{ type: "text", text: JSON.stringify(result) }] };
         },
       }),

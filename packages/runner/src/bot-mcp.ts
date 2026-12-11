@@ -141,14 +141,15 @@ async function callBotTool(name: string, args: unknown) {
   const result = await tool.execute(args ?? {}, api, {
     abortSignal: new AbortController().signal,
   });
-  if (name === "createAgent") {
+  if (name === "createAgent" || name === "adoptAgent") {
     // Its reports (messageManager) come to this Claude, not the Pi agent.
     const receipt = JSON.parse(result.output[0]?.text ?? "{}");
-    if (typeof receipt.workspaceId !== "string")
+    const agentId = name === "createAgent" ? receipt.workspaceId : receipt.id;
+    if (typeof agentId !== "string")
       throw new Error(
-        `createAgent returned no workspaceId: ${result.output[0]?.text}`,
+        `${name} returned no agent workspace ID: ${result.output[0]?.text}`,
       );
-    const marker = claudeCreatedAgentFile(config, receipt.workspaceId);
+    const marker = claudeCreatedAgentFile(config, agentId);
     await mkdir(dirname(marker), { recursive: true });
     await writeFile(marker, "");
   }

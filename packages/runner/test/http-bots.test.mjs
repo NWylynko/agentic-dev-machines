@@ -439,6 +439,26 @@ test(
       false,
     );
 
+    // TASK-161: a Pi bot adopts an agent whose manager bot was deleted.
+    workspaces.push({
+      id: "deleted-boss",
+      name: "deleted-boss",
+      role: "bot",
+      phase: "deleted",
+      namespace: "fixture-deleted-boss",
+    });
+    workspaces.find((workspace) => workspace.id === "beta").manager =
+      "deleted-boss";
+    assert.deepEqual(
+      JSON.parse((await call("adoptAgent", { agentId: "beta" }, "adopt")).text),
+      {
+        id: "beta",
+        name: workspaces.find((workspace) => workspace.id === "beta").name,
+        manager: botId,
+        previousManagers: ["deleted-boss"],
+      },
+    );
+
     const created = JSON.parse(
       (
         await call(
@@ -722,6 +742,7 @@ test(
         status: "idle",
         phase: "ready",
         ready: true,
+        manager: null,
       },
     ]);
     const throughCodeMode = await call(

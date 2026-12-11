@@ -878,6 +878,7 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
         json!({
             "status": activity["status"],
             "error": activity["error"],
+            "pendingQuestions": activity.get("pendingQuestions"),
             "selectedModel": workspace.runtime_status.as_ref().and_then(|status| status.get("selectedModel")),
         })
     } else {
@@ -952,6 +953,9 @@ fn print_status(status: &Value) {
         );
     }
     print_summary_errors(status);
+    for line in pending_question_lines(&status["workspace"], &status["activity"]) {
+        println!("{line}");
+    }
     if !status["disk"].is_null() {
         storage_report::print_workspace_disk(&status["disk"]);
     }
@@ -971,6 +975,41 @@ fn print_status(status: &Value) {
     if status.get("github").is_some() {
         println!("{}", repos::status_text(&status["github"]));
     }
+}
+
+/// What a waiting Claude Code agent asks (TASK-161): its AskUserQuestion,
+/// read from Claude's transcript by the runner.
+fn pending_question_lines(workspace: &Value, activity: &Value) -> Vec<String> {
+    let Some(questions) = activity["pendingQuestions"].as_array() else {
+        return Vec::new();
+    };
+    let name = workspace["name"].as_str().unwrap_or("NAME");
+    let mut lines = vec![format!(
+        "Waiting on its own question (answer it with adm claude {name}):"
+    )];
+    for question in questions {
+        let header = question["header"]
+            .as_str()
+            .map(|header| format!("{header}: "))
+            .unwrap_or_default();
+        let multiple = if question["multiSelect"] == true {
+            " (choose any)"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "  {header}{}{multiple}",
+            question["question"].as_str().unwrap_or("")
+        ));
+        for option in question["options"].as_array().into_iter().flatten() {
+            let label = option["label"].as_str().unwrap_or("");
+            lines.push(match option["description"].as_str() {
+                Some(description) => format!("    - {label}: {description}"),
+                None => format!("    - {label}"),
+            });
+        }
+    }
+    lines
 }
 
 fn print_summary_errors(status: &Value) {

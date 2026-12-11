@@ -87,10 +87,22 @@ export type ClaudeAgentStatus = {
   status: "idle" | "running" | "waiting" | "unavailable" | "error";
   error?: string;
   waitingFor?: string;
+  /** waiting: the questions of Claude's unanswered AskUserQuestion (TASK-161). */
+  pendingQuestions?: ClaudePendingQuestion[];
+  /** waiting: the AskUserQuestion could not be read (Claude changed its transcript). */
+  pendingQuestionsError?: string;
   /** running only because of a background shell: no turn is in progress, so
    * a prompt starts one and abort has nothing to stop. */
   backgroundShell?: true;
   sessionId?: string;
+};
+
+/** One question of an AskUserQuestion call, as Claude shows it. */
+export type ClaudePendingQuestion = {
+  header?: string;
+  question: string;
+  multiSelect?: boolean;
+  options: { label: string; description?: string }[];
 };
 
 /** Claude's state, same default as image/adm-claude: the workspace volume. */
@@ -263,9 +275,20 @@ export class ClaudeCodeSession {
         status: "error",
         error: `Claude Code's session record has status ${JSON.stringify(record.status)}, which this ADM release does not know: Claude changed its session record`,
       };
+    // Only Claude's transcript has the question: read it while waiting.
+    const question =
+      activity === "waiting"
+        ? claudePendingQuestions(await this.transcriptEntries())
+        : undefined;
     return {
       status: activity,
       ...(record.waitingFor ? { waitingFor: record.waitingFor } : {}),
+      ...(question && "questions" in question
+        ? { pendingQuestions: question.questions }
+        : {}),
+      ...(question && "error" in question
+        ? { pendingQuestionsError: question.error }
+        : {}),
       ...(record.status === "shell" ? { backgroundShell: true as const } : {}),
       sessionId: record.sessionId,
     };
@@ -716,7 +739,18 @@ type TranscriptEntry = {
   attachment?: { type?: string; prompt?: string };
   message?: {
     model?: string;
-    content?: string | { type: string; text?: string }[];
+    content?:
+      | string
+      | {
+          type: string;
+          text?: string;
+          /** tool_use */
+          id?: string;
+          name?: string;
+          input?: unknown;
+          /** tool_result */
+          tool_use_id?: string;
+        }[];
     usage?: {
       input_tokens?: number;
       cache_creation_input_tokens?: number;
@@ -781,6 +815,72 @@ function userTranscriptText(entry: TranscriptEntry) {
     .filter((block) => block.type === "text")
     .map((block) => block.text)
     .join("\n");
+}
+
+/**
+ * The question Claude waits on (TASK-161): the newest main-thread
+ * AskUserQuestion tool_use, if no tool_result answers it yet. Undefined when
+ * the newest one is answered, or Claude asks for something else (a
+ * permission). `error` when its input is not the shape this release knows.
+ */
+export function claudePendingQuestions(
+  entries: TranscriptEntry[],
+): { questions: ClaudePendingQuestion[] } | { error: string } | undefined {
+  const answered = new Set<string>();
+  for (const entry of entries)
+    if (entry.type === "user" && Array.isArray(entry.message?.content))
+      for (const block of entry.message.content)
+        if (block.type === "tool_result" && block.tool_use_id)
+          answered.add(block.tool_use_id);
+  const asked = entries
+    .filter(
+      (entry) =>
+        entry.type === "assistant" &&
+        !entry.isSidechain &&
+        Array.isArray(entry.message?.content),
+    )
+    .flatMap((entry) => entry.message!.content as { type: string }[])
+    .findLast(
+      (block): block is { type: string; id?: string; input?: unknown } =>
+        block.type === "tool_use" &&
+        (block as { name?: string }).name === "AskUserQuestion",
+    );
+  if (!asked || (asked.id && answered.has(asked.id))) return undefined;
+  const questions = (asked.input as { questions?: unknown } | undefined)
+    ?.questions;
+  if (
+    !Array.isArray(questions) ||
+    !questions.every(
+      (question) =>
+        typeof question?.question === "string" &&
+        Array.isArray(question.options) &&
+        question.options.every(
+          (option: { label?: unknown }) => typeof option?.label === "string",
+        ),
+    )
+  )
+    return {
+      error: `Claude's AskUserQuestion input is not the shape this ADM release knows (questions with question and options): Claude changed its transcript. Read it with adm claude`,
+    };
+  return {
+    questions: questions.map(
+      (question: ClaudePendingQuestion): ClaudePendingQuestion => ({
+        ...(typeof question.header === "string"
+          ? { header: question.header }
+          : {}),
+        question: question.question,
+        ...(typeof question.multiSelect === "boolean"
+          ? { multiSelect: question.multiSelect }
+          : {}),
+        options: question.options.map((option) => ({
+          label: option.label,
+          ...(typeof option.description === "string"
+            ? { description: option.description }
+            : {}),
+        })),
+      }),
+    ),
+  };
 }
 
 /**

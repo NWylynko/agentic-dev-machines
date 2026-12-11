@@ -3,7 +3,7 @@
 // bot Pod's identity, against the lifecycle and the agents' runners.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, writeFile } from "node:fs/promises";
+import { access, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -111,6 +111,7 @@ test(
       "abortAgent",
       "createAgent",
       "destroyAgent",
+      "adoptAgent",
     ])
       assert.ok(names.includes(name), `${name} in ${names}`);
     // Claude talks to the user itself: no Pi-only message or profile tools.
@@ -141,6 +142,67 @@ test(
     assert.ok(
       JSON.stringify(history).includes("Ship the release notes."),
       JSON.stringify(history),
+    );
+
+    // TASK-161: adopting an agent whose manager bot is gone makes its
+    // reports come to this Claude (the same marker createAgent leaves).
+    workspaces.push({
+      id: "gone-bot",
+      name: "gone-bot",
+      role: "bot",
+      phase: "deleted",
+      namespace: "fixture-gone-bot",
+    });
+    const alpha = workspaces.find((workspace) => workspace.id === "alpha");
+    alpha.manager = "gone-bot";
+    const marker = join(
+      directory,
+      "bot-home",
+      ".adm",
+      "claude",
+      "agents",
+      "alpha",
+    );
+    await assert.rejects(access(marker), "no marker before adopting");
+    const adopted = await rpc("tools/call", {
+      name: "adoptAgent",
+      arguments: { agentId: "alpha" },
+    });
+    assert.equal(adopted.result.isError, false, JSON.stringify(adopted));
+    assert.deepEqual(JSON.parse(adopted.result.content[0].text), {
+      id: "alpha",
+      name: "project-albatross",
+      manager: "claude-bot",
+      previousManagers: ["gone-bot"],
+    });
+    await access(marker);
+    const listedAgain = await rpc("tools/call", {
+      name: "listAgents",
+      arguments: {},
+    });
+    assert.equal(
+      JSON.parse(listedAgain.result.content[0].text).agents.find(
+        (agent) => agent.id === "alpha",
+      ).manager,
+      "claude-bot",
+    );
+    // A live manager's agent is refused, with the reason.
+    workspaces.push({
+      id: "live-bot",
+      name: "live-bot",
+      role: "bot",
+      phase: "ready",
+      namespace: "fixture-live-bot",
+    });
+    alpha.manager = "live-bot";
+    const refused = await rpc("tools/call", {
+      name: "adoptAgent",
+      arguments: { agentId: "alpha" },
+    });
+    assert.equal(refused.result.isError, true, JSON.stringify(refused));
+    assert.match(
+      refused.result.content[0].text,
+      /HTTP 409: managed by bot live-bot/,
     );
 
     const unknown = await rpc("tools/call", {

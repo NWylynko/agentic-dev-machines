@@ -249,6 +249,63 @@ async function startBotLifecycle(
         );
       return;
     }
+    // A bot adopts an agent whose manager bot is deleted (TASK-161), like
+    // src/manager_messages.rs adopt_agent.
+    const adopt = /^\/v1\/workspaces\/([^/]+)\/runtime\/adopt$/.exec(
+      request.url ?? "",
+    );
+    if (request.method === "POST" && adopt) {
+      const agent = workspaces.find(
+        (workspace) => workspace.id === decodeURIComponent(adopt[1]),
+      );
+      const bot = workspaces.find((workspace) => workspace.id === sourceId);
+      const manager = workspaces.find(
+        (workspace) => workspace.id === agent?.manager,
+      );
+      const [status, reply] =
+        bot?.role !== "bot" || agent?.role !== "coding"
+          ? [403, { error: { message: "not authorized" } }]
+          : !manager
+            ? [
+                409,
+                {
+                  error: {
+                    code: "AGENT_HAS_NO_MANAGER",
+                    message: "no manager",
+                  },
+                },
+              ]
+            : manager.id !== bot.id &&
+                !["deleting", "deleted"].includes(manager.phase)
+              ? [
+                  409,
+                  {
+                    error: {
+                      code: "AGENT_MANAGER_ALIVE",
+                      message: `managed by bot ${manager.name}`,
+                    },
+                  },
+                ]
+              : [200, undefined];
+      if (status === 200 && manager.id !== bot.id) {
+        agent.previousManagers = [
+          ...(agent.previousManagers ?? []),
+          manager.id,
+        ];
+        agent.manager = bot.id;
+      }
+      response.writeHead(status, headers).end(
+        JSON.stringify(
+          reply ?? {
+            id: agent.id,
+            name: agent.name,
+            manager: agent.manager,
+            previousManagers: agent.previousManagers ?? [],
+          },
+        ),
+      );
+      return;
+    }
     const managerMessage = /^\/v1\/workspaces\/([^/]+)\/runtime\/message$/.exec(
       request.url ?? "",
     );

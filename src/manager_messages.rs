@@ -9,6 +9,13 @@
 //! The coding Pod's token never leaves the lifecycle: the bot runner gets a
 //! one-delivery bearer instead, which it presents to `runtime/authorize` with
 //! action `message` to learn which agent is speaking.
+//!
+//! A bot adopts an agent whose manager bot was deleted (TASK-161,
+//! `adopt_agent`): `POST /v1/workspaces/AGENT/runtime/adopt` with the bot's
+//! Pod token. The store keeps the old manager in `previous_managers`. The
+//! agent's Pod keeps the manager it started with in its messageManager path,
+//! so a message naming the current manager or a previous one is delivered to
+//! the current manager.
 
 use crate::workspaces::WorkspaceStore;
 use anyhow::{Context, Result, ensure};
@@ -97,9 +104,15 @@ pub(crate) fn deliver_agent_message(
     let store = cli.store()?;
     let agent = crate::lifecycle::authorize_runtime_caller(cli, &store, authorization)?;
     ensure!(
-        agent.role == "coding" && agent.manager.as_deref() == Some(manager_id),
+        agent.role == "coding"
+            && (agent.manager.as_deref() == Some(manager_id)
+                || agent.previous_managers.iter().any(|id| id == manager_id)),
         "runtime caller is not authorized for workspace {manager_id}: it is not this agent's manager"
     );
+    let manager_id = agent
+        .manager
+        .as_deref()
+        .context("agent has previous managers but no manager")?;
     let manager = store.find(manager_id)?;
     ensure!(
         manager.id == manager_id && manager.role == "bot",
@@ -237,5 +250,53 @@ pub(crate) fn authorize_agent_message_delivery(
         _ => Err(anyhow::anyhow!(
             "runtime caller is not authorized for workspace {target_id}: unknown or used agent message delivery"
         )),
+    })
+}
+
+pub(crate) fn is_adopt_agent_route(method: &str, path: &str) -> bool {
+    method == "POST" && adopted_agent_id(path).is_some()
+}
+
+fn adopted_agent_id(path: &str) -> Option<&str> {
+    path.strip_prefix("/v1/workspaces/")?
+        .strip_suffix("/runtime/adopt")
+        .filter(|id| !id.is_empty() && !id.contains('/'))
+}
+
+/// `POST /v1/workspaces/AGENT/runtime/adopt`, from a bot Pod (TASK-161): the
+/// bot becomes AGENT's manager if AGENT's manager bot is deleted.
+pub(crate) fn adopt_agent(
+    cli: &crate::Cli,
+    path: &str,
+    authorization: &str,
+) -> Result<(u16, Value)> {
+    let agent_id = adopted_agent_id(path).context("invalid adopt path")?;
+    let mut store = cli.store()?;
+    let bot = crate::lifecycle::authorize_runtime_caller(cli, &store, authorization)?;
+    ensure!(
+        bot.role == "bot",
+        "runtime caller is not authorized for workspace {agent_id}: only bots adopt agents"
+    );
+    Ok(match store.adopt_agent(agent_id, &bot.id)? {
+        crate::workspaces::AgentAdoption::Adopted(agent) => {
+            eprintln!(
+                "adm lifecycle: bot {} ({}) manages agent {} ({}); previous managers {:?}",
+                bot.name, bot.id, agent.name, agent.id, agent.previous_managers
+            );
+            (
+                200,
+                json!({
+                    "id": agent.id,
+                    "name": agent.name,
+                    "manager": agent.manager,
+                    "previousManagers": agent.previous_managers,
+                }),
+            )
+        }
+        crate::workspaces::AgentAdoption::Refused {
+            status,
+            code,
+            message,
+        } => (status, json!({"error":{"code":code,"message":message}})),
     })
 }

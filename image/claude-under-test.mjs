@@ -9,6 +9,15 @@ import { readFile } from "node:fs/promises";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
+
+// A test run inside tmux (an ADM Pod's Claude Code runs in tmux session
+// `claude`) inherits $TMUX, and tmux without -L/-S talks to the server named
+// there rather than $TMUX_TMPDIR's: the tests' `tmux kill-server` and their
+// session `claude` would then be the caller's own (TASK-161, which killed the
+// agent running the tests). Every Claude test imports this first, so they all
+// get a private tmux server.
+delete process.env.TMUX;
+delete process.env.TMUX_PANE;
 const onPath = (name) =>
   run("sh", ["-c", `command -v ${name}`])
     .then(({ stdout }) => stdout.trim())
