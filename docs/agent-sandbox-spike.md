@@ -79,7 +79,7 @@ Kept:
 - NetworkPolicy rendering. A bare Sandbox has no field for it, and the template-level `networkPolicy` is one shared policy per template.
 - The repository-bases static PV/PVC, the init container, the sidecar, and ServiceAccounts.
 - `node_failover_loop` / TASK-91 in full.
-- `adm update --workspace`: Sandbox pod-template changes don't touch a running Pod, so ADM would still have to delete the Pod (or suspend/resume) to roll images.
+- `adm update-workspace` (then `adm update --workspace`): Sandbox pod-template changes don't touch a running Pod, so ADM would still have to delete the Pod (or suspend/resume) to roll images.
 
 Added: a cluster-wide controller and four CRDs to install, upgrade and watch for each ADM install. Changes to them can break ADM; v1.0.9 alone has two "Action Required" notes. Net: less than ~20 lines of JSON deleted in exchange for a new dependency. Not worth it.
 

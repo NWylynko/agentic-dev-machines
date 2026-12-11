@@ -28,11 +28,7 @@ pub fn run(
     workspaces: &[String],
     operation_id: Option<&str>,
 ) -> Result<()> {
-    validate_selection(workspaces, operation_id)?;
-    let selected_ids = resolve_selected_workspaces(cli, workspaces)?;
-    let operation_id = operation_id
-        .map(str::to_owned)
-        .or_else(|| (selected_ids.len() == 1).then(|| uuid::Uuid::new_v4().to_string()));
+    refuse_workspace_selection(workspaces, operation_id)?;
     let old_client = env!("CARGO_PKG_VERSION");
     let mut installer = Command::new("sh");
     installer.args(["-s", "--", "--no-setup"]);
@@ -85,12 +81,6 @@ pub fn run(
         command.args(["--lifecycle-token-file", &token_file.to_string_lossy()]);
     }
     command.arg("__update-services");
-    for workspace_id in &selected_ids {
-        command.args(["--workspace", workspace_id]);
-    }
-    if let Some(operation_id) = &operation_id {
-        command.args(["--operation-id", operation_id]);
-    }
     let status = command
         .status()
         .context("invoke the newly activated managed ADM release")?;
@@ -99,34 +89,62 @@ pub fn run(
     if let Some(base_url) = base_url {
         retry.push_str(&format!(" --base-url {base_url}"));
     }
-    for workspace_id in &selected_ids {
-        retry.push_str(&format!(" --workspace {workspace_id}"));
-    }
-    if let Some(operation_id) = &operation_id {
-        retry.push_str(&format!(" --operation-id {operation_id}"));
-    }
     ensure!(
         status.success(),
-        "ADM client updated from {old_client}, but controller or selected workspace update failed; retry the same update with `{retry}`"
+        "ADM client updated from {old_client}, but the controller update failed; retry the same update with `{retry}`"
     );
     Ok(())
 }
 
-fn resolve_selected_workspaces(cli: &Cli, requested: &[String]) -> Result<Vec<String>> {
-    if requested.is_empty() {
-        return Ok(Vec::new());
+/// `adm update` updated workspaces with `--workspace` until TASK-226; that
+/// moved to `adm update-workspace`, which installs nothing.
+fn refuse_workspace_selection(workspaces: &[String], operation_id: Option<&str>) -> Result<()> {
+    if workspaces.is_empty() && operation_id.is_none() {
+        return Ok(());
     }
-    setup_connection::preflight(cli)?;
-    let mut connected = cli.clone_for_lifecycle();
-    let connection = if cli.lifecycle_forward {
-        let connection = setup_connection::connect(cli)
-            .context("connect to lifecycle service before resolving selected workspace IDs")?;
-        connected.lifecycle_url = connection.url.clone();
-        Some(connection)
-    } else {
-        None
-    };
-    let workspaces = connected.workspaces(false)?;
+    let mut retry = String::from("adm update-workspace");
+    if workspaces.is_empty() {
+        retry.push_str(" NAME");
+    }
+    for workspace in workspaces {
+        retry.push(' ');
+        retry.push_str(workspace);
+    }
+    if let Some(operation_id) = operation_id {
+        retry.push_str(&format!(" --operation-id {operation_id}"));
+    }
+    anyhow::bail!(
+        "adm update no longer updates workspaces: run `adm update` to update ADM and the controller, then `{retry}` to move workspaces to the installed release"
+    )
+}
+
+/// `adm update-workspace NAME|ID...` (TASK-226): moves each selected workspace
+/// to the installed release's images, in order. No installer, no maintenance
+/// window, no controller change. Every selector is resolved before the first
+/// update, so a typo updates nothing.
+pub fn update_workspaces(cli: &Cli, selected: &[String], operation_id: Option<&str>) -> Result<()> {
+    validate_selection(selected, operation_id)?;
+    let selected_ids = select_ready_workspaces(cli, selected)?;
+    upgrade_selected(
+        cli,
+        &selected_ids,
+        &release_workspace_images(cli)?,
+        operation_id,
+    )
+}
+
+fn release_workspace_images(cli: &Cli) -> Result<WorkspaceImages> {
+    Ok(WorkspaceImages {
+        code: packaged_value(cli, "CODE_IMAGE")?,
+        bot: packaged_value(cli, "BOT_IMAGE")?,
+        workspace: packaged_value(cli, "WORKSPACE_IMAGE")?,
+        repositories: packaged_value(cli, "REPOSITORIES_IMAGE")?,
+    })
+}
+
+/// Immutable IDs of `requested` (names or IDs), each of which must be ready.
+fn select_ready_workspaces(cli: &Cli, requested: &[String]) -> Result<Vec<String>> {
+    let workspaces = cli.workspaces(false)?;
     let mut selected_ids = Vec::with_capacity(requested.len());
     for selector in requested {
         let workspace = workspaces
@@ -141,7 +159,6 @@ fn resolve_selected_workspaces(cli: &Cli, requested: &[String]) -> Result<Vec<St
         );
         selected_ids.push(workspace.id.clone());
     }
-    drop(connection);
     Ok(selected_ids)
 }
 
@@ -222,14 +239,15 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
         }
     };
     advance_saved_release_images(cli)?;
+    // Only an older released client's `adm update --workspace` selects
+    // workspaces here; this release's `adm update` never does (TASK-226).
     if !selected.is_empty() {
-        let images = WorkspaceImages {
-            code: packaged_value(cli, "CODE_IMAGE")?,
-            bot: packaged_value(cli, "BOT_IMAGE")?,
-            workspace: packaged_value(cli, "WORKSPACE_IMAGE")?,
-            repositories: packaged_value(cli, "REPOSITORIES_IMAGE")?,
-        };
-        upgrade_selected(&connected, selected, &images, &target_version, operation_id)?;
+        upgrade_selected(
+            &connected,
+            selected,
+            &release_workspace_images(cli)?,
+            operation_id,
+        )?;
     }
     drop(connection);
     Ok(())
@@ -492,7 +510,7 @@ fn validate_selection(workspaces: &[String], operation_id: Option<&str>) -> Resu
     );
     ensure!(
         operation_id.is_none() || workspaces.len() == 1,
-        "--operation-id requires exactly one --workspace"
+        "--operation-id requires exactly one workspace"
     );
     Ok(())
 }
@@ -595,7 +613,6 @@ fn upgrade_selected(
     cli: &Cli,
     names: &[String],
     images: &WorkspaceImages,
-    version: &str,
     operation_id: Option<&str>,
 ) -> Result<()> {
     // The same timezone adm create would give a new workspace.
@@ -648,7 +665,7 @@ fn upgrade_selected(
             .wait_for_lifecycle_workspace(accepted_id, workspace_id, "update", &workspace.name)
             .with_context(|| {
                 format!(
-                    "workspace update operation {accepted_id} failed; resume it against immutable workspace ID {} with `adm update --version {version} --workspace {} --operation-id {accepted_id}`",
+                    "workspace update operation {accepted_id} failed; resume it against immutable workspace ID {} with `adm update-workspace {} --operation-id {accepted_id}`",
                     workspace.id,
                     workspace.id,
                 )

@@ -125,7 +125,8 @@ adm create my-project --repo OWNER/REPO --role coding --image registry.example.c
 
 Moving a workspace to a new build of your image:
 
-- Don't run `adm update --workspace NAME` on it. That command always applies the release's stock `adm-code` image, which drops your toolchains. Agent history and the volume are kept, but the next restart has no Rust, Go, etc.
+- Don't run `adm update-workspace NAME` on it. That command always applies the release's stock `adm-code` image, which drops your toolchains. Agent history and the volume are kept, but the next restart has no Rust, Go, etc.
+- `adm list` shows the release of the stock init and repositories containers (the `RELEASE` column), not your image's base, so a custom-image workspace looks current after it was created on the current release even if your image was built on an older one.
 - No command moves an existing workspace to a different custom image. Push the work, `adm destroy NAME` (this deletes the workspace's volume), then `adm create` it again with the new `--image`.
 
 ## Limits

@@ -1,6 +1,6 @@
 // Docker's state (images, containers, volumes and any database in them) lives
 // on the engine Pod's scratch disk (TASK-87), so it is gone whenever that Pod
-// is replaced: a move to another node, `adm update --workspace`. A coding
+// is replaced: a move to another node, `adm update-workspace`. A coding
 // agent is told once, in its own terms, so "No such container" makes sense.
 //
 // The engine's ID lives in its data root, so a new data root is a new ID. The

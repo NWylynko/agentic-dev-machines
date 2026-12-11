@@ -38,6 +38,8 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   connect: "blocked: local machine: it configures a client's connection",
   update:
     "blocked: self-update: it replaces the server answering this call; run adm update from a terminal",
+  // Rolls only workspaces to this release's images; the server keeps running.
+  "update-workspace": "exposed",
   completions: "blocked: local machine: it prints shell completions",
   login: "exposed",
   logout: "exposed",

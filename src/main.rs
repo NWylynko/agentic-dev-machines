@@ -262,7 +262,7 @@ pub enum Action {
     Setup,
     /// Connect this client to an already-installed cluster without changing it.
     Connect,
-    /// Update the managed CLI and controller, optionally upgrading selected workspaces.
+    /// Update the managed CLI and the cluster's controller; workspaces keep their images.
     Update {
         /// Install a specific published release tag.
         #[arg(long)]
@@ -270,10 +270,20 @@ pub enum Action {
         /// Use an explicit release asset directory.
         #[arg(long)]
         base_url: Option<String>,
-        /// Also upgrade this workspace runtime; repeat to select multiple workspaces.
-        #[arg(long = "workspace")]
+        /// Removed (TASK-226): refused with a pointer to `adm update-workspace`.
+        #[arg(long = "workspace", hide = true)]
         workspaces: Vec<String>,
-        /// Resume the same durable workspace update operation.
+        /// Removed with `--workspace`; accepted only to refuse it the same way.
+        #[arg(long, hide = true)]
+        operation_id: Option<String>,
+    },
+    /// Move workspaces to the installed ADM release's images, without updating ADM itself.
+    #[command(name = "update-workspace")]
+    UpdateWorkspace {
+        /// Workspace names or immutable IDs, updated one at a time in this order.
+        #[arg(required = true, value_name = "NAME|ID")]
+        workspaces: Vec<String>,
+        /// Resume the same durable workspace update operation (one workspace only).
         #[arg(long)]
         operation_id: Option<String>,
     },
@@ -730,7 +740,7 @@ fn workspace_list_value(workspace: &workspaces::Workspace) -> Result<Value> {
     Ok(value)
 }
 
-const WORKSPACE_SUMMARY_HEADERS: [&str; 9] = [
+const WORKSPACE_SUMMARY_HEADERS: [&str; 10] = [
     "NAME",
     "ROLE",
     "PHASE",
@@ -738,11 +748,23 @@ const WORKSPACE_SUMMARY_HEADERS: [&str; 9] = [
     "RUNTIME",
     "ACTIVITY",
     "DISK",
+    "RELEASE",
     "NODE",
     "ID",
 ];
 
-fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 9] {
+/// The ADM release a workspace runs (TASK-226): the tag of its
+/// `workspace_image`, which is always the release's stock `adm-workspace`
+/// image, even when the role image is custom. `None` for an untagged image.
+fn workspace_release(workspace_image: &str) -> Option<&str> {
+    let image = workspace_image
+        .split_once('@')
+        .map_or(workspace_image, |(name, _)| name);
+    let (name, tag) = image.rsplit_once(':')?;
+    (!tag.contains('/') && !name.is_empty() && !tag.is_empty()).then_some(tag)
+}
+
+fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 10] {
     let phase = workspace["phase"].as_str().unwrap_or("unknown");
     let runtime = workspace.get("runtime_status").unwrap_or(&Value::Null);
     let (runtime_readiness, node) = if phase == "deleted" {
@@ -790,13 +812,18 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 9] {
             Some(bytes) => longhorn_storage::gib(bytes),
             None => "unknown".to_owned(),
         },
+        workspace["workspace_image"]
+            .as_str()
+            .and_then(workspace_release)
+            .unwrap_or("—")
+            .to_owned(),
         node,
         workspace["id"].as_str().unwrap_or("unknown").to_owned(),
     ]
 }
 
-fn print_workspace_summaries(summaries: &[[String; 9]]) {
-    let widths = std::array::from_fn::<_, 9, _>(|column| {
+fn print_workspace_summaries(summaries: &[[String; 10]]) {
+    let widths = std::array::from_fn::<_, 10, _>(|column| {
         summaries
             .iter()
             .map(|row| row[column].len())
@@ -843,6 +870,7 @@ fn workspace_list_report(items: &[workspaces::Workspace]) -> Result<Vec<Value>> 
         .map(|workspace| {
             let mut report = serde_json::to_value(workspace)?;
             report["requested_model"] = report["model"].clone();
+            report["release"] = json!(workspace_release(&workspace.workspace_image));
             report["activity"] = workspace_activity(workspace);
             let selected_model = workspace
                 .runtime_status
@@ -1611,6 +1639,10 @@ fn run(cli: &Cli) -> Result<()> {
             workspaces,
             operation_id,
         } => update::update_services(cli, workspaces, operation_id.as_deref()),
+        Action::UpdateWorkspace {
+            workspaces,
+            operation_id,
+        } => update::update_workspaces(cli, workspaces, operation_id.as_deref()),
         Action::Completions { shell } => {
             let mut command = Cli::command();
             match shell {
