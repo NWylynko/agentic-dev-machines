@@ -369,7 +369,7 @@ def main(adm, root, workspace):
     old = shell()
     code = old.finish()
     check(code != 0, "a missing tool must fail")
-    check(f"adm update --workspace {workspace}" in old.output, f"no recovery command:\n{old.output}")
+    check(f"adm update-workspace {workspace}" in old.output, f"no recovery command:\n{old.output}")
     (root / "no-tool").unlink()
 
     # Sessions need a terminal; a script asking for one fails instead of hanging.

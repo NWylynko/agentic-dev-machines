@@ -2767,6 +2767,7 @@ fn list_and_status_render_the_same_core_workspace_observation() {
         "RUNTIME",
         "ACTIVITY",
         "DISK",
+        "RELEASE",
         "NODE",
         "ID",
     ];
@@ -2809,8 +2810,12 @@ fn list_and_status_render_the_same_core_workspace_observation() {
     assert_eq!(list_row[4], "Ready");
     assert_eq!(list_row[5], "unavailable");
     assert_eq!(list_row[6], "1.5Gi");
-    assert_eq!(list_row[7], "node-a");
-    assert_eq!(list_row[8], workspace["id"]);
+    assert_eq!(
+        list_row[7], "latest",
+        "the tag of the default workspace image"
+    );
+    assert_eq!(list_row[8], "node-a");
+    assert_eq!(list_row[9], workspace["id"]);
     let listed = assert_ok(adm(root.path(), &["list", "--json"]));
     assert_eq!(listed[0]["runtime_status"]["diskBytes"], gib + gib / 2);
     assert!(status.contains("workspace Pod has no valid IP address"));
@@ -3205,6 +3210,7 @@ fn overlapping_create_retries_report_the_in_progress_operation() {
         "activity",
         "effective_model",
         "requested_model",
+        "release",
     ] {
         spec.as_object_mut().unwrap().remove(field);
     }
@@ -4948,6 +4954,160 @@ fn create_applies_the_bot_and_coding_role_images_to_their_pod_containers() {
         pod["initContainers"][0]["image"],
         "registry.test/adm-workspace:v110"
     );
+}
+
+/// An installed release directory with its `VERSION` and role images, as
+/// `install.sh` lays one out.
+fn installed_release(root: &Path, version: &str) -> PathBuf {
+    let release = root.join(format!("release-{version}"));
+    fs::create_dir_all(&release).unwrap();
+    fs::write(release.join("VERSION"), format!("{version}\n")).unwrap();
+    for (filename, image) in [
+        ("CONTROL_IMAGE", "adm-control"),
+        ("CODE_IMAGE", "adm-code"),
+        ("BOT_IMAGE", "adm-bot"),
+        ("WORKSPACE_IMAGE", "adm-workspace"),
+        ("REPOSITORIES_IMAGE", "adm-repositories"),
+    ] {
+        fs::write(
+            release.join(filename),
+            format!("registry.test/{image}:{version}\n"),
+        )
+        .unwrap();
+    }
+    release
+}
+
+/// Runs `adm` from installed `release` with its own empty `HOME`, so a
+/// command that ran the managed installer would leave `HOME/.local` behind.
+fn adm_from_release(root: &Path, release: &Path, arguments: &[&str]) -> Output {
+    let home = root.join("update-home");
+    fs::create_dir_all(&home).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+    command
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .arg("--state-dir")
+        .arg(root.join("state"))
+        .arg("--kubectl")
+        .arg(root.join("kubectl"))
+        .args(["--runner-url", "http://127.0.0.1:1"])
+        .arg("--project-dir")
+        .arg(release);
+    configure_lifecycle(&mut command, root);
+    command.args(arguments).output().expect("run public CLI")
+}
+
+fn ran_managed_installer(root: &Path) -> bool {
+    root.join("update-home/.local").exists()
+}
+
+/// TASK-226: `adm list` shows which ADM release each workspace runs: the tag
+/// of its `workspace_image` (the release's stock `adm-workspace`, even under
+/// a custom role image), also as `release` in `--json`.
+#[test]
+fn list_shows_the_release_each_workspace_runs() {
+    let root = fixture();
+    let old = installed_release(root.path(), "sha-0ld0ld0ld0ld");
+    let new = installed_release(root.path(), "sha-n3wn3wn3wn3w");
+    assert_ok(adm_from_release(
+        root.path(),
+        &old,
+        &["create", "behind", "--no-repositories", "--no-attach"],
+    ));
+    assert_ok(adm_from_release(
+        root.path(),
+        &new,
+        &["create", "current", "--role", "bot", "--no-attach"],
+    ));
+    assert_ok(adm_from_release(
+        root.path(),
+        &new,
+        &[
+            "create",
+            "custom",
+            "--role",
+            "coding",
+            "--image",
+            "registry.test/my-project:main",
+            "--no-repositories",
+            "--no-attach",
+        ],
+    ));
+
+    let listed = assert_ok(adm(root.path(), &["list", "--json"]));
+    let releases = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|workspace| {
+            (
+                workspace["name"].as_str().unwrap(),
+                workspace["release"].as_str().unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        releases,
+        [
+            ("behind", "sha-0ld0ld0ld0ld"),
+            ("current", "sha-n3wn3wn3wn3w"),
+            ("custom", "sha-n3wn3wn3wn3w"),
+        ]
+    );
+
+    let table = adm(root.path(), &["list"]);
+    assert!(table.status.success(), "{table:?}");
+    let table = String::from_utf8_lossy(&table.stdout);
+    let headers = table
+        .lines()
+        .next()
+        .unwrap()
+        .split("  ")
+        .map(str::trim)
+        .filter(|column| !column.is_empty())
+        .collect::<Vec<_>>();
+    let release_column = headers
+        .iter()
+        .position(|header| *header == "RELEASE")
+        .unwrap_or_else(|| panic!("{table}"));
+    for (name, release) in releases {
+        let row = table
+            .lines()
+            .find(|line| line.starts_with(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{table}"))
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert_eq!(row[release_column], release, "{table}");
+    }
+}
+
+/// TASK-226: workspaces moved to `adm update-workspace`. `adm update
+/// --workspace` fails before installing anything and says what to run.
+#[test]
+fn update_with_workspace_points_at_update_workspace_and_installs_nothing() {
+    let root = tempfile::tempdir().unwrap();
+    let release = installed_release(root.path(), "sha-0ld0ld0ld0ld");
+    for arguments in [
+        vec!["update", "--workspace", "coding"],
+        vec![
+            "update",
+            "--workspace",
+            "coding",
+            "--operation-id",
+            "8d3c6f1e-2b4a-4c5d-9e7f-0a1b2c3d4e5f",
+        ],
+    ] {
+        let output = adm_from_release(root.path(), &release, &arguments);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{arguments:?}: {stderr}");
+        assert!(
+            stderr.contains("adm update no longer updates workspaces")
+                && stderr.contains("adm update-workspace coding"),
+            "{arguments:?}: {stderr}"
+        );
+        assert!(!ran_managed_installer(root.path()), "{arguments:?}");
+    }
 }
 
 #[test]

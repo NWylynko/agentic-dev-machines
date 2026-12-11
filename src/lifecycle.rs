@@ -1224,7 +1224,7 @@ fn route(
                 );
             }
             OperationRequest::Update { .. } => anyhow::bail!(
-                "runtime callers cannot update workspace images; use `adm update --workspace`"
+                "runtime callers cannot update workspace images; use `adm update-workspace`"
             ),
         }
         let operation_id = request.operation_id().to_owned();

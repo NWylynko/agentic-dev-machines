@@ -85,13 +85,13 @@ impl Connection<'_> {
         })
     }
 
-    /// A workspace keeps its image until `adm update --workspace`, so it can predate
+    /// A workspace keeps its image until `adm update-workspace`, so it can predate
     /// sessions. Falling back to a plain shell would quietly lose what this promises.
     fn ensure_tool(&self, code: Option<i32>, stderr: &str) -> Result<()> {
         if matches!(code, Some(126 | 127)) || stderr.contains("executable file not found") {
             let name = &self.workspace.name;
             bail!(
-                "workspace {name} runs an image without shell sessions. Run `adm update --workspace {name}` (this replaces its Pod and ends what is running in it), or open a shell that does not survive a disconnect with `adm shell {name} -- zsh -l`"
+                "workspace {name} runs an image without shell sessions. Run `adm update-workspace {name}` (this replaces its Pod and ends what is running in it), or open a shell that does not survive a disconnect with `adm shell {name} -- zsh -l`"
             );
         }
         Ok(())

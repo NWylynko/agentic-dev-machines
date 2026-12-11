@@ -109,9 +109,8 @@ test("a second workspace's Docker Hub pull comes from the cluster image cache", 
 // Live 2026-12-03: a bot made before bots had a working folder kept its old
 // runtime config through `adm update` and crash-looped on the new runner; once
 // update rewrote the config, the runner refused it as a different identity.
-test("adm update brings a bot made by an older release up to date instead of crash-looping it", async () => {
-  const base = process.env.ADM_RELEASE_BASE_URL;
-  assert.ok(base, "ADM_RELEASE_BASE_URL must point at this build's release assets");
+// Since TASK-226 workspaces are updated by `adm update-workspace`.
+test("adm update-workspace brings a bot made by an older release up to date instead of crash-looping it", async () => {
   await adm("create", "ci-old-bot", "--role", "bot", "--no-attach", "--storage-size", "2Gi", "--cpu", "1", "--memory", "2Gi");
   const namespace = await namespaceOf("ci-old-bot");
   const runtimeConfig = async () =>
@@ -129,7 +128,7 @@ test("adm update brings a bot made by an older release up to date instead of cra
     fs.writeFileSync(path, JSON.stringify(saved));'`);
   // Its next start crash-loops on the new runner, as toronto-events did.
   await kubectl("-n", namespace, "delete", "pods", "-l", "app.kubernetes.io/managed-by=adm", "--wait=true");
-  await adm("update", "--base-url", base, "--workspace", "ci-old-bot");
+  await adm("update-workspace", "ci-old-bot");
   assert.equal((await runtimeConfig()).localRoot, "/workspace");
   assert.match(await adm("status", "ci-old-bot"), /ci-old-bot\s+bot\s+ready\s+\S+\s+Ready/);
 });
