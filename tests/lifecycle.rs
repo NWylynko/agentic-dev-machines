@@ -6867,3 +6867,333 @@ fn workspace_pods_cannot_reach_the_external_mcp_routes() {
     .unwrap();
     assert_eq!(pending["status"], "pending", "{pending}");
 }
+
+/// Provider auth with installation MCP connectors (TASK-230): the operator
+/// list and the runtime catalog read `connectors.json` (an array of names), a
+/// token request answers `token-for-NAME` and is logged to `token-requests`.
+fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()>) {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = root.to_owned();
+    let server = thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            let header_end = loop {
+                let count = stream.read(&mut chunk).unwrap();
+                if count == 0 {
+                    break None;
+                }
+                request.extend_from_slice(&chunk[..count]);
+                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break Some(end + 4);
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+            let length = headers
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                })
+                .unwrap_or(0);
+            while request.len() < header_end + length {
+                let count = stream.read(&mut chunk).unwrap();
+                if count == 0 {
+                    break;
+                }
+                request.extend_from_slice(&chunk[..count]);
+            }
+            let first_line = headers.lines().next().unwrap_or("").to_owned();
+            if first_line.starts_with("GET /shutdown ") {
+                break;
+            }
+            let names: Vec<String> =
+                serde_json::from_str(&fs::read_to_string(root.join("connectors.json")).unwrap())
+                    .unwrap();
+            let catalog = Value::Array(
+                names
+                    .iter()
+                    .map(|name| json!({"name":name,"url":format!("https://{name}.example/mcp"),"revision":1,"signedIn":true,"addedAt":1}))
+                    .collect(),
+            );
+            let (status, body) = if first_line.starts_with("GET /v1/connectors ")
+                || first_line.starts_with("POST /v1/runtime/connectors/catalog ")
+            {
+                ("200 OK", catalog)
+            } else if first_line.starts_with("POST /v1/runtime/connectors/token ") {
+                let body: Value = serde_json::from_slice(&request[header_end..]).unwrap();
+                let name = body["name"].as_str().unwrap().to_owned();
+                let mut log = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join("token-requests"))
+                    .unwrap();
+                writeln!(log, "{name}").unwrap();
+                ("200 OK", json!({"accessToken":format!("token-for-{name}")}))
+            } else if first_line.starts_with("GET /v1/runtime/repos/token ") {
+                (
+                    "409 Conflict",
+                    json!({"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"not logged in"}}),
+                )
+            } else {
+                ("404 Not Found", json!({"error":{"code":"NOT_FOUND"}}))
+            };
+            let body = body.to_string();
+            write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), port, server)
+}
+
+// TASK-230: `adm create --mcp a` gives the workspace only connector a. The
+// lifecycle enforces it from the calling Pod's identity: the runtime catalog
+// lists only a, a token for any other connector is 403 (coding and bot Pods
+// alike), and Claude Code's `adm-claude-mcp config` writes only a plus the
+// built-in browser. Without --mcp a workspace sees every connector.
+#[test]
+fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("connectors.json"), r#"["a","b"]"#).unwrap();
+    let (authority_url, authority_port, authority) = start_connector_authority(root.path());
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    // The real CLI, as an operator runs it.
+    let adm = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_adm"))
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let created = |arguments: &[&str]| -> Value {
+        let output = adm(arguments);
+        assert!(
+            output.status.success(),
+            "adm {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    let only_a = created(&["create", "only-a", "--no-repositories", "--mcp", "a"]);
+    assert_eq!(only_a["connectors"], json!(["a"]), "{only_a}");
+    let both = created(&["create", "both", "--no-repositories"]);
+    assert!(
+        both.get("connectors").is_none(),
+        "omitted --mcp means every connector: {both}"
+    );
+    let bot = created(&[
+        "create",
+        "only-b-bot",
+        "--role",
+        "bot",
+        "--image",
+        "test-image",
+        "--mcp",
+        "b",
+    ]);
+    assert_eq!(bot["connectors"], json!(["b"]), "{bot}");
+
+    // An unknown name fails the create, names the known connectors, and
+    // creates nothing.
+    let refused = adm(&["create", "typo", "--no-repositories", "--mcp", "a,nope"]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("unknown MCP connector nope") && stderr.contains("a, b"),
+        "{stderr}"
+    );
+    let listed = adm(&["list", "--json"]);
+    assert!(
+        !String::from_utf8_lossy(&listed.stdout).contains("typo"),
+        "{}",
+        String::from_utf8_lossy(&listed.stdout)
+    );
+
+    // adm inspect shows the list; a workspace without --mcp shows all.
+    let inspect = adm(&["inspect", "only-a"]);
+    let inspect = String::from_utf8_lossy(&inspect.stdout);
+    assert!(inspect.contains("MCP connectors: a\n"), "{inspect}");
+    let inspect = adm(&["inspect", "both"]);
+    let inspect = String::from_utf8_lossy(&inspect.stdout);
+    assert!(inspect.contains("MCP connectors: all\n"), "{inspect}");
+
+    // Each Pod's identity, once its runner holds the workspace lease.
+    let coding_uid = "5c4d3e2f-1a0b-4c9d-8e7f-6a5b4c3d2e1f";
+    fs::write(root.path().join("expected-pod-uid"), coding_uid).unwrap();
+    fs::write(root.path().join("expected-namespace"), "adm-none").unwrap();
+    let bot_uid = "7a2b3c4d-1e2f-4a5b-8c6d-9e0f1a2b3c4d";
+    fs::write(
+        root.path().join("expected-bot-namespace"),
+        bot["namespace"].as_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(root.path().join("expected-bot-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-bot-token-uid"), bot_uid).unwrap();
+    let pod_token = |workspace: &Value, holder: &str, token: String| {
+        let lease = request_with_token(
+            &url,
+            "POST",
+            &format!(
+                "/v1/workspaces/{}/runtime/lease",
+                workspace["id"].as_str().unwrap()
+            ),
+            Some(&json!({"holder":holder})),
+            Some(&token),
+        )
+        .unwrap();
+        assert_eq!(lease.status(), 200, "{}", lease.text().unwrap());
+        token
+    };
+    let coding_token = |workspace: &Value| {
+        pod_token(
+            workspace,
+            coding_uid,
+            format!(
+                "target-token:{}:{coding_uid}",
+                workspace["namespace"].as_str().unwrap()
+            ),
+        )
+    };
+    let only_a_token = coding_token(&only_a);
+    let both_token = coding_token(&both);
+    let bot_token = pod_token(&bot, bot_uid, "bot-token".to_owned());
+    let catalog = |token: &str| -> Vec<String> {
+        let response = request_with_token(
+            &url,
+            "POST",
+            "/v1/runtime/connectors/catalog",
+            Some(&json!({})),
+            Some(token),
+        )
+        .unwrap();
+        assert_eq!(response.status(), 200);
+        response
+            .json::<Vec<Value>>()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let token = |token: &str, name: &str| {
+        request_with_token(
+            &url,
+            "POST",
+            "/v1/runtime/connectors/token",
+            Some(&json!({"name":name})),
+            Some(token),
+        )
+        .unwrap()
+    };
+    assert_eq!(catalog(&only_a_token), ["a"]);
+    assert_eq!(catalog(&both_token), ["a", "b"]);
+    assert_eq!(catalog(&bot_token), ["b"]);
+
+    let granted = token(&only_a_token, "a");
+    assert_eq!(granted.status(), 200);
+    assert_eq!(
+        granted.json::<Value>().unwrap()["accessToken"],
+        "token-for-a"
+    );
+    for (pod, name) in [(&only_a_token, "b"), (&bot_token, "a")] {
+        let refused = token(pod, name);
+        assert_eq!(refused.status(), 403);
+        let refused: Value = refused.json().unwrap();
+        assert_eq!(refused["error"]["code"], "RUNTIME_FORBIDDEN", "{refused}");
+        assert!(
+            refused["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!(
+                    "MCP connector {name} is not one of this workspace's connectors"
+                )),
+            "{refused}"
+        );
+    }
+    for name in ["a", "b"] {
+        assert_eq!(token(&both_token, name).status(), 200);
+    }
+    assert_eq!(
+        fs::read_to_string(root.path().join("token-requests")).unwrap(),
+        "a\na\nb\n",
+        "a refused token request never reaches provider auth"
+    );
+
+    // Claude Code's MCP config in the restricted Pod: only a, plus the
+    // workspace's own browser.
+    let pod_token_file = root.path().join("pod-token");
+    fs::write(&pod_token_file, &only_a_token).unwrap();
+    let workspace_config = root.path().join("workspace.json");
+    fs::write(
+        &workspace_config,
+        json!({"id":only_a["id"],"role":"coding"}).to_string(),
+    )
+    .unwrap();
+    let mcp_config = root.path().join("claude/mcp.json");
+    fs::create_dir_all(mcp_config.parent().unwrap()).unwrap();
+    let written = Command::new("node")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/image/adm-claude-mcp"))
+        .arg("config")
+        .arg(&mcp_config)
+        .env("ADM_LIFECYCLE_URL", &url)
+        .env("ADM_LIFECYCLE_TOKEN_FILE", &pod_token_file)
+        .env("ADM_WORKSPACE_CONFIG", &workspace_config)
+        .output()
+        .unwrap();
+    assert!(
+        written.status.success(),
+        "{}",
+        String::from_utf8_lossy(&written.stderr)
+    );
+    let servers: Value = serde_json::from_slice(&fs::read(&mcp_config).unwrap()).unwrap();
+    let mut names: Vec<_> = servers["mcpServers"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a", "browser"], "{servers}");
+
+    // A listed connector later removed with adm mcp remove drops out.
+    fs::write(root.path().join("connectors.json"), r#"["b"]"#).unwrap();
+    assert!(catalog(&only_a_token).is_empty());
+
+    assert!(
+        !service_log(root.path()).contains("token-for-"),
+        "the lifecycle never logs a connector access token"
+    );
+    stop_http_stub(runner_port, runner);
+    stop_http_stub(authority_port, authority);
+}

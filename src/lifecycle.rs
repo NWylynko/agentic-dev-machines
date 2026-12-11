@@ -113,6 +113,10 @@ pub struct CreateIntent {
     /// A Claude Code agent's initial task (TASK-141).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// The installation MCP connectors this workspace gets (`adm create
+    /// --mcp`, TASK-230); none means every connector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connectors: Option<Vec<String>>,
 }
 
 fn default_cwd() -> String {
@@ -146,12 +150,14 @@ impl CreateIntent {
             manager: workspace.manager.clone(),
             harness: workspace.harness.clone(),
             prompt: workspace.prompt.clone(),
+            connectors: workspace.connectors.clone(),
         }
     }
 
     pub(crate) fn allocate(self, operation_id: &str) -> Result<Workspace> {
         crate::workspaces::validate_name(&self.name)?;
         let harness = crate::claude_agents::admit_harness(&self.role, self.harness, &self.prompt)?;
+        crate::connectors::validate_workspace_connectors(&self.connectors)?;
         ensure!(
             self.role == "coding" || self.manager.is_none(),
             "only coding workspaces have a manager bot"
@@ -291,6 +297,7 @@ impl CreateIntent {
             manager: self.manager,
             harness,
             prompt: self.prompt,
+            connectors: self.connectors,
             created_at: crate::workspaces::now(),
             last_error: None,
         })
@@ -742,6 +749,7 @@ fn runtime_http_error_status(error: &anyhow::Error, message: &str) -> (u16, &'st
         || message.contains("shared agents file is restricted to coding workspaces")
         || message.contains("the GitHub login is restricted to coding workspaces")
         || message.contains("the Infisical login is restricted to coding workspaces")
+        || message.contains("is not one of this workspace's connectors")
         || message.contains("wrong audience")
         || message.contains("not bound to a Pod")
     {
@@ -1119,7 +1127,16 @@ fn route(
             matches!(caller.phase.as_str(), "provisioning" | "ready"),
             "workspace lifecycle is not active for provider requests"
         );
-        return proxy_provider_auth(method, path, body);
+        // A workspace created with --mcp sees and gets tokens for only its
+        // own connectors (TASK-230).
+        if path == "/v1/runtime/connectors/token" {
+            crate::connectors::require_runtime_connector(&caller.connectors, body)?;
+        }
+        let response = proxy_provider_auth(method, path, body)?;
+        if path == "/v1/runtime/connectors/catalog" {
+            return crate::connectors::restrict_runtime_catalog(&caller.connectors, response);
+        }
+        return Ok(response);
     }
     if path.starts_with("/v1/provider-auth/")
         || path == "/v1/connectors"
@@ -1188,6 +1205,8 @@ fn route(
                     "runtime caller is not authorized to create this workspace role"
                 );
                 crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
+                crate::connectors::validate_workspace_connectors(&spec.connectors)?;
+                crate::connectors::require_known_workspace_connectors(&spec.connectors)?;
             }
             OperationRequest::Delete { workspace_id, .. } => {
                 let target = store.find(workspace_id)?;
@@ -1233,6 +1252,8 @@ fn route(
         let request = request_from_json(&value)?;
         if let OperationRequest::Create { spec, .. } = &request {
             crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
+            crate::connectors::validate_workspace_connectors(&spec.connectors)?;
+            crate::connectors::require_known_workspace_connectors(&spec.connectors)?;
         }
         let operation_id = request.operation_id().to_owned();
         let receipt = admit(&mut store, &request)?;

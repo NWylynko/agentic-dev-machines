@@ -1065,11 +1065,19 @@ fn print_inspect(status: &Value) -> Result<()> {
         ("Herdr space", "herdr_space"),
         ("Manager", "manager"),
         ("Harness", "harness"),
+        ("MCP connectors", "connectors"),
         ("Created at", "created_at"),
         ("Last error", "last_error"),
     ] {
         let value = &workspace[key];
         let rendered = match value {
+            // Created without --mcp: every installation connector (TASK-230).
+            Value::Null if key == "connectors" => "all".to_owned(),
+            Value::Array(names) if key == "connectors" => names
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", "),
             Value::Null => "—".to_owned(),
             Value::String(text) => text.clone(),
             _ => serde_json::to_string(value)?,

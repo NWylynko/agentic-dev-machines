@@ -129,7 +129,7 @@ fn read_client_secret(name: &str) -> Result<String> {
     Ok(line.trim_end_matches(['\r', '\n']).to_owned())
 }
 
-fn validate_connector_name(name: &str) -> Result<()> {
+pub(crate) fn validate_connector_name(name: &str) -> Result<()> {
     ensure!(
         name.len() <= 32
             && name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -412,4 +412,113 @@ fn open_browser(url: &str) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+// A workspace's MCP connectors (TASK-230). `adm create --mcp a,b` stores
+// `connectors: ["a","b"]` on the workspace; none means every connector. The
+// lifecycle enforces the list from the calling Pod's identity on the runtime
+// catalog and token routes, so neither Pi nor Claude Code in the Pod can use
+// or fetch a token for a connector it was not given.
+
+/// Checks a create's `connectors` list on its own: at least one name, each a
+/// valid connector name, none twice.
+pub(crate) fn validate_workspace_connectors(connectors: &Option<Vec<String>>) -> Result<()> {
+    let Some(connectors) = connectors else {
+        return Ok(());
+    };
+    ensure!(
+        !connectors.is_empty(),
+        "--mcp needs at least one MCP connector name; omit it to give the workspace every connector"
+    );
+    for (index, name) in connectors.iter().enumerate() {
+        validate_connector_name(name)
+            .with_context(|| format!("invalid MCP connector name {name:?} in --mcp"))?;
+        ensure!(
+            !connectors[..index].contains(name),
+            "MCP connector {name} is named twice in --mcp"
+        );
+    }
+    Ok(())
+}
+
+/// Refuses a create naming a connector the installation doesn't have, listing
+/// the ones it has. Signed-out connectors count: they work once signed in.
+pub(crate) fn require_known_workspace_connectors(connectors: &Option<Vec<String>>) -> Result<()> {
+    let Some(connectors) = connectors else {
+        return Ok(());
+    };
+    let (status, installed) = crate::lifecycle::proxy_provider_auth("GET", "/v1/connectors", b"")?;
+    ensure!(
+        status == 200,
+        "cannot read the installation's MCP connectors to check --mcp (provider auth answered {status}): {installed}"
+    );
+    let known: Vec<&str> = installed
+        .as_array()
+        .context("provider auth returned an invalid MCP connector list")?
+        .iter()
+        .filter_map(|connector| connector["name"].as_str())
+        .collect();
+    for name in connectors {
+        if !known.contains(&name.as_str()) {
+            if known.is_empty() {
+                bail!(
+                    "unknown MCP connector {name} in --mcp: this installation has no MCP connectors; add one with adm mcp add NAME URL"
+                );
+            }
+            bail!(
+                "unknown MCP connector {name} in --mcp; this installation's connectors are: {} (adm mcp list)",
+                known.join(", ")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The runtime catalog as the calling workspace may see it: only its own
+/// connectors when it was created with --mcp.
+pub(crate) fn restrict_runtime_catalog(
+    connectors: &Option<Vec<String>>,
+    (status, catalog): (u16, Value),
+) -> Result<(u16, Value)> {
+    let (Some(connectors), 200) = (connectors, status) else {
+        return Ok((status, catalog));
+    };
+    let Value::Array(entries) = catalog else {
+        bail!("provider auth returned an invalid MCP connector catalog");
+    };
+    Ok((
+        status,
+        Value::Array(
+            entries
+                .into_iter()
+                .filter(|entry| {
+                    entry["name"]
+                        .as_str()
+                        .is_some_and(|name| connectors.iter().any(|allowed| allowed == name))
+                })
+                .collect(),
+        ),
+    ))
+}
+
+/// Refuses a token request for a connector the calling workspace wasn't given,
+/// before provider auth is asked.
+pub(crate) fn require_runtime_connector(
+    connectors: &Option<Vec<String>>,
+    body: &[u8],
+) -> Result<()> {
+    let Some(connectors) = connectors else {
+        return Ok(());
+    };
+    let request: Value =
+        serde_json::from_slice(body).context("MCP connector token request is not JSON")?;
+    let name = request["name"]
+        .as_str()
+        .context("MCP connector token request needs a name")?;
+    ensure!(
+        connectors.iter().any(|allowed| allowed == name),
+        "MCP connector {name} is not one of this workspace's connectors ({}; adm create --mcp)",
+        connectors.join(", ")
+    );
+    Ok(())
 }
