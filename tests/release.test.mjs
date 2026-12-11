@@ -258,6 +258,7 @@ case "$*" in
   *"get storageclass"*"--ignore-not-found"*) ;;
   *"get nodes.longhorn.io"*) printf '{"items":[{"metadata":{"name":"node-a"},"status":{"diskStatus":{}}}]}\\n' ;;
   *"get storageclass"*) printf '{"provisioner":"rook-ceph.rbd.csi.ceph.com"}\\n' ;;
+  *"get configmap adm-external-mcp --ignore-not-found"*) ;;
   *"get configmap longhorn-default-setting"*) printf '{"data":{"default-setting.yaml":"default-replica-count: 3"}}\\n' ;;
   *"patch configmap longhorn-default-setting"*|*"patch settings.longhorn.io"*) ;;
   *"create --dry-run=client"*) cat ${JSON.stringify(resourcesFile)} ;;

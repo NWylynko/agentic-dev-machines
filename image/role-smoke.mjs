@@ -325,7 +325,8 @@ if (role === "adm-dev") {
     "test -f /opt/adm/external-mcp.mjs",
     "! node /opt/adm/external-mcp.mjs 2>/tmp/external-mcp.log",
     "grep -q 'adm external-mcp url https://HOST/mcp' /tmp/external-mcp.log",
-    `cd /opt/adm && node --input-type=module -e 'import { CodemodeSandbox } from "@earendil-works/pi-codemode"; const s = new CodemodeSandbox({ memoryLimitBytes: 64 << 20 }); const r = await s.execute("return 6 * 7"); await s.close(); if (r.value !== 42) throw new Error(JSON.stringify(r));'`,
+    // No --input-type: the sandbox's worker inherits execArgv and refuses it.
+    `cd /opt/adm && node -e 'import("@earendil-works/pi-codemode").then(async ({ CodemodeSandbox }) => { const s = new CodemodeSandbox({ memoryLimitBytes: 64 << 20 }); const r = await s.execute("return 6 * 7"); await s.close(); if (r.value !== 42) throw new Error(JSON.stringify(r)); })'`,
   ].join(" && "));
 } else if (role === "adm-code") {
   await execute("docker", ["run", "--rm", image, "/usr/local/bin/adm-dev-entrypoint", "--check"]);
