@@ -196,6 +196,41 @@ const smokeFnmSwitchesNodePerProject = async () => {
   }
 };
 
+// TASK-205/206: agent shells (Pi's bash tool, Claude's Bash, `adm exec`, `adm shell -- CMD`) are
+// non-interactive and get only the container's environment. Installers read an exported $SHELL,
+// and tools installed into ~/.local/bin (on the work volume) must run by name. ~/.local/bin comes
+// after /usr/local/bin, so ADM's own helpers there (node, gh, adm-*) are never shadowed.
+const smokeAgentShellEnvironment = async (pathPrefix = "") => {
+  const path = `${pathPrefix}/usr/local/sbin:/usr/local/bin:/home/node/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin`;
+  // Pi's bash tool runs through pi-durable's NodeExecutionEnv with the runner's environment.
+  const piBashTool = `
+    const { NodeExecutionEnv } = await import("/opt/adm/node_modules/@earendil-works/pi-durable/dist/env/node.js");
+    const env = new NodeExecutionEnv({ cwd: "/tmp" });
+    let output = "";
+    const result = await env.exec("sh -c 'echo pi=$SHELL,$USER,$LOGNAME' && adm-smoke-tool", { onOutput: (text) => { output += text; } }, {});
+    await env.cleanup({});
+    if (!result.ok || result.value.exitCode !== 0) throw new Error(JSON.stringify({ result, output }));
+    process.stdout.write(output);
+  `;
+  const script = [
+    'mkdir -p "$HOME/.local/bin"',
+    `printf '#!/bin/sh\\necho tool=ran\\n' > "$HOME/.local/bin/adm-smoke-tool"`,
+    `printf '#!/bin/sh\\necho shadowed\\n' > "$HOME/.local/bin/node"`,
+    'chmod +x "$HOME/.local/bin/adm-smoke-tool" "$HOME/.local/bin/node"',
+    `sh -c 'echo sh=$SHELL,$USER,$LOGNAME'`,
+    `bash -c 'echo bash=$SHELL,$USER,$LOGNAME'`,
+    'echo path=$PATH',
+    "sh -c adm-smoke-tool && bash -c adm-smoke-tool && zsh -c adm-smoke-tool",
+    "echo node=$(command -v node)",
+    // Interactive zsh (zsh-identity.zsh) must not add ~/.local/bin a second time.
+    `zsh -ic 'echo $PATH' 2>/dev/null | tr : '\\n' | grep -cx /home/node/.local/bin | sed 's/^/interactive-local-bin=/'`,
+    `node --input-type=module -e "${piBashTool.replaceAll('"', '\\"').replaceAll("$", "\\$")}"`,
+  ].join(" && ");
+  const { stdout } = await execute("docker", ["run", "--rm", "--user", "1000:1000", "--entrypoint", "/bin/sh", image, "-ec", script], { maxBuffer: 1024 * 1024 });
+  const expected = ["sh=/usr/bin/zsh,node,node", "bash=/usr/bin/zsh,node,node", `path=${path}`, "tool=ran", "tool=ran", "tool=ran", "node=/usr/local/bin/node", "interactive-local-bin=1", "pi=/usr/bin/zsh,node,node", "tool=ran"].join("\n");
+  if (stdout.trim() !== expected) throw new Error(`agent shell environment:\n${stdout}expected:\n${expected}`);
+};
+
 // `adm shell` (TASK-106) runs this tool as UID 1000 for every interactive shell; without
 // it or dtach the client tells the user to run `adm update --workspace`.
 const smokeShellSessionTool = async () => {
@@ -313,6 +348,7 @@ const smokeCachesGoToScratch = async () => {
 if (role === "adm-dev") {
   await execute("docker", ["run", "--rm", image, "/usr/local/bin/adm-dev-entrypoint", "--check"]);
   await smokeDevToolchainsBuildOnTheVolume();
+  await smokeAgentShellEnvironment("/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:");
 } else if (role === "adm-repositories") {
   await smokeImageShipsMtab();
   await run(["test -x /usr/local/bin/adm-repositories", "test -x /usr/local/bin/artifact-fs", "getent passwd 1000 >/dev/null", ...["sudo", "node", "chromium", "gh"].map(absent)].join(" && "));
@@ -336,6 +372,7 @@ if (role === "adm-dev") {
   await run(["curl", "make", "gcc", "g++", "python3", "pkg-config", "ssh", "unzip", "xz", "bzip2", "file", "patch", "gpg"].map((command) => `command -v ${command} >/dev/null`).join(" && "));
   await smokeWorkspaceShellLocaleAndSudo();
   await smokeShellSessionTool();
+  await smokeAgentShellEnvironment();
   await smokeInfisicalTokenInEveryShell();
   await smokeClaudeCodeRunsAsTheWorkspaceUser();
   await smokeClaudeSessionSurvivesDetachAndRestart();
@@ -347,6 +384,7 @@ if (role === "adm-dev") {
   await smokeCachesGoToScratch();
 } else if (role === "adm-bot") {
   await run(["test -x /usr/local/bin/adm-dev-entrypoint", 'test "$(locale charmap)" = UTF-8', "! command -v gh >/dev/null 2>&1", "! command -v chromium >/dev/null 2>&1", "test -x /usr/bin/zsh", "test -f /opt/adm/runner.mjs", 'test "$(node --version)" = "v$ADM_NODE_VERSION"', "fnm --version >/dev/null", "claude --version >/dev/null", "command -v tmux >/dev/null", "curl --version >/dev/null", "test -x /usr/local/bin/adm-claude", "! command -v adm-browser-mcp >/dev/null 2>&1", `printf '%s' '{"id":"b","name":"b","role":"bot","environment":"pod","localRoot":"/workspace"}' > /tmp/bot.json && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ADM_WORKSPACE_CONFIG=/tmp/bot.json ADM_LIFECYCLE_URL=http://127.0.0.1:1 node /opt/adm/bot-mcp.mjs | grep -q promptAgent`].join(" && "));
+  await smokeAgentShellEnvironment();
   await smokeCachesGoToScratch();
 } else {
   await execute("docker", ["run", "--rm", image, "/usr/local/bin/adm-dev-entrypoint", "--check", "bot"]);

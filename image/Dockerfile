@@ -109,7 +109,15 @@ RUN chown root:root /usr/local/bin/adm-dev-entrypoint /usr/local/bin/adm-after-l
 RUN install -d -o 1000 -g 1000 -m 0755 /var/lib/adm-scratch /var/lib/adm-scratch/cache /home/node/.config /home/node/.config/pnpm \
  && printf 'store-dir=/var/lib/adm-scratch/cache/pnpm-store\n' > /home/node/.config/pnpm/rc \
  && chown 1000:1000 /home/node/.config/pnpm/rc
-ENV NODE_PATH=/opt/adm/node_modules \
+# TASK-205/206: agent shells (Pi's bash tool, Claude's Bash, `adm exec`, `adm shell -- CMD`) are
+# non-interactive and get only this environment. Installers read an exported SHELL; tools installed
+# into ~/.local/bin (work volume) run by name, after /usr/local/bin so ADM's node, gh and adm-*
+# helpers there are never shadowed.
+ENV SHELL=/usr/bin/zsh \
+    USER=node \
+    LOGNAME=node \
+    PATH=/usr/local/sbin:/usr/local/bin:/home/node/.local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    NODE_PATH=/opt/adm/node_modules \
     ADM_NODE_VERSION=${NODE_VERSION} \
     FNM_DIR=/workspace/.adm/fnm \
     XDG_CACHE_HOME=/var/lib/adm-scratch/cache \
