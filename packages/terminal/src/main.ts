@@ -11,16 +11,21 @@ async function runTerminal() {
     identityFile: string | undefined,
     adminExecutable: string | undefined,
     adminArgs: string[] = [],
-    diagnostics = false;
+    diagnostics = false,
+    newConversation = false;
   for (let i = 0; i < args.length; i++) {
     if (args[i] === "--help" || args[i] === "-h") {
       console.log(
-        "adm terminal --url URL --workspace ID [--identity-file PATH] [--admin-executable PATH --admin-args-json JSON] [--diagnostics]\nCtrl+C detaches. Agents keep running. Ctrl+R reconnects. /help lists commands.",
+        "adm terminal --url URL --workspace ID [--identity-file PATH] [--admin-executable PATH --admin-args-json JSON] [--diagnostics] [--new]\n--new starts a fresh conversation first; the earlier one stays in /resume.\nCtrl+C detaches. Agents keep running. Ctrl+R reconnects. /new starts a new chat, /resume returns to an earlier one.",
       );
       return;
     }
     if (args[i] === "--diagnostics") {
       diagnostics = true;
+      continue;
+    }
+    if (args[i] === "--new") {
+      newConversation = true;
       continue;
     }
     if (
@@ -67,6 +72,10 @@ async function runTerminal() {
   });
   const remote = new DurableInteractiveRuntime(connection);
   try {
+    // The runner's /new, as Pi's /new does it: refused (WORKSPACE_BUSY) while
+    // the agent works, and that refusal ends the attach. Done before the
+    // stream opens, so it opens on the fresh conversation.
+    if (newConversation) await connection.request("/new", {});
     await connection.connect();
     await remote.initialize();
     const mode = new InteractiveMode(remote, {

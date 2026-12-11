@@ -228,7 +228,15 @@ pub fn request(
     result
 }
 
-pub fn attach(cli: &Cli, workspace: &Workspace, diagnostics: bool) -> Result<()> {
+#[derive(Clone, Copy, Default)]
+pub struct AttachOptions {
+    pub diagnostics: bool,
+    /// `adm attach --new` (TASK-108): the terminal asks the runner for a new
+    /// conversation before it opens the attach stream.
+    pub new_conversation: bool,
+}
+
+pub fn attach(cli: &Cli, workspace: &Workspace, options: AttachOptions) -> Result<()> {
     let (pod_name, pod_uid, container) = pod_identity(cli, workspace)?;
     let (forward, url) = forward(cli, workspace, &pod_name)?;
     let directory =
@@ -277,8 +285,11 @@ pub fn attach(cli: &Cli, workspace: &Workspace, diagnostics: bool) -> Result<()>
         .arg(std::env::current_exe().context("locate adm executable for terminal auth")?)
         .arg("--admin-args-json")
         .arg(serde_json::to_string(&terminal_admin_args(cli)?)?);
-    if diagnostics {
+    if options.diagnostics {
         command.arg("--diagnostics");
+    }
+    if options.new_conversation {
+        command.arg("--new");
     }
     let status = command.status().context("start terminal client")?;
     ensure!(status.success(), "terminal exited with {status}");
@@ -486,6 +497,7 @@ mod forward_pipe_tests {
             command: crate::Action::Attach {
                 name: "demo".into(),
                 diagnostics: false,
+                new_conversation: false,
             },
         };
         let workspace: Workspace = serde_json::from_value(serde_json::json!({
@@ -498,8 +510,9 @@ mod forward_pipe_tests {
             "created_at":1
         }))
         .unwrap();
-        attach(&cli, &workspace, false).unwrap();
-        let argv: Vec<String> = serde_json::from_slice(&fs::read(output).unwrap()).unwrap();
+        attach(&cli, &workspace, AttachOptions::default()).unwrap();
+        let argv: Vec<String> = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+        assert!(!argv.iter().any(|arg| arg == "--new"));
         assert!(argv.windows(2).any(|pair| pair
             == [
                 "--admin-executable",
@@ -538,5 +551,16 @@ mod forward_pipe_tests {
                 "missing {pair:?} in {explicit_admin_args:?}"
             );
         }
+        attach(
+            &cli,
+            &workspace,
+            AttachOptions {
+                diagnostics: false,
+                new_conversation: true,
+            },
+        )
+        .unwrap();
+        let argv: Vec<String> = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
+        assert!(argv.iter().any(|arg| arg == "--new"), "{argv:?}");
     }
 }
