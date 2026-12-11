@@ -63,6 +63,16 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
+/// What `WorkspaceStore::adopt_agent` did (TASK-161).
+pub enum AgentAdoption {
+    Adopted(Box<Workspace>),
+    Refused {
+        status: u16,
+        code: &'static str,
+        message: String,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Workspace {
     pub id: String,
@@ -114,6 +124,11 @@ pub struct Workspace {
     /// `adm create --manager BOT`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manager: Option<String>,
+    /// Deleted manager bots this agent had before a bot adopted it (TASK-161,
+    /// `adopt_agent`), oldest first. The agent's Pod may still name one of
+    /// them in its messageManager path; the lifecycle delivers to `manager`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_managers: Vec<String>,
     /// `claude` when Claude Code works here instead of Pi; none is Pi
     /// (TASK-141, `src/claude_agents.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -473,6 +488,7 @@ impl CreateOptions {
             credential_env,
             herdr_space: self.herdr_space.clone(),
             manager: self.manager.clone(),
+            previous_managers: Vec::new(),
             harness: None,
             prompt: None,
             connectors: self.mcp.clone(),
@@ -1405,6 +1421,98 @@ impl WorkspaceStore {
         ensure!(changed == 1, "workspace lifecycle fencing token is stale");
         transaction.commit()?;
         Ok(workspace)
+    }
+    /// TASK-161: bot `bot_id` becomes the manager of coding agent
+    /// `agent_id`, whose manager bot must be deleting or deleted. Checked and
+    /// written in one transaction, so two bots adopting at once cannot both
+    /// win. Adopting an agent the bot already manages changes nothing.
+    pub fn adopt_agent(&mut self, agent_id: &str, bot_id: &str) -> Result<AgentAdoption> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_store_fence(&transaction, self.fencing_token)?;
+        let load = |id: &str| -> Result<Option<Workspace>> {
+            let raw: Option<String> = transaction
+                .query_row("SELECT spec FROM workspaces WHERE id=?1", [id], |row| {
+                    row.get(0)
+                })
+                .optional()?;
+            raw.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+                .transpose()
+        };
+        let refused = |status: u16, code: &'static str, message: String| {
+            Ok(AgentAdoption::Refused {
+                status,
+                code,
+                message,
+            })
+        };
+        let Some(mut agent) = load(agent_id)? else {
+            return refused(
+                404,
+                "WORKSPACE_NOT_FOUND",
+                format!("no workspace has ID {agent_id}"),
+            );
+        };
+        if agent.role != "coding" {
+            return refused(
+                403,
+                "RUNTIME_FORBIDDEN",
+                format!(
+                    "runtime caller is not authorized for workspace {agent_id}: {} is a {}, and only coding agents can be adopted",
+                    agent.name, agent.role
+                ),
+            );
+        }
+        if agent.phase == "deleting" || agent.phase == "deleted" {
+            return refused(
+                410,
+                "WORKSPACE_UNAVAILABLE",
+                format!("agent {} ({agent_id}) is deleting or deleted", agent.name),
+            );
+        }
+        let Some(current) = agent.manager.clone() else {
+            return refused(
+                409,
+                "AGENT_HAS_NO_MANAGER",
+                format!(
+                    "agent {} ({agent_id}) was created without a manager bot, so it has no messageManager tool to report with: only an agent whose manager bot was deleted can be adopted",
+                    agent.name
+                ),
+            );
+        };
+        if current == bot_id {
+            return Ok(AgentAdoption::Adopted(Box::new(agent)));
+        }
+        let manager = load(&current)?.with_context(|| {
+            format!(
+                "agent {}'s manager bot {current} is not in the workspace store",
+                agent.name
+            )
+        })?;
+        if manager.phase != "deleting" && manager.phase != "deleted" {
+            return refused(
+                409,
+                "AGENT_MANAGER_ALIVE",
+                format!(
+                    "agent {} ({agent_id}) is managed by bot {} ({current}), which is not deleted: only an agent whose manager bot was deleted can be adopted. Ask that bot, or the operator, to hand it over",
+                    agent.name, manager.name
+                ),
+            );
+        }
+        agent.previous_managers.push(current);
+        agent.manager = Some(bot_id.to_owned());
+        let changed = transaction.execute(
+            "UPDATE workspaces SET spec=?2,fencing_token=?3 WHERE id=?1 AND fencing_token<=?3",
+            params![
+                agent.id,
+                serde_json::to_string(&agent)?,
+                self.fencing_token as i64
+            ],
+        )?;
+        ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+        transaction.commit()?;
+        Ok(AgentAdoption::Adopted(Box::new(agent)))
     }
     pub fn insert(&self, w: &Workspace) -> Result<()> {
         ensure_store_fence(&self.connection, self.fencing_token)?;

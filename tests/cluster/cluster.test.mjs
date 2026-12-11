@@ -173,3 +173,51 @@ test("an approved Claude connector runs adm in the cluster through the external 
   await adm("external-mcp", "revoke", grants.at(-1).id);
   assert.equal((await execute(`${origin}/mcp`, session.access_token, "return 1")).status, 401);
 });
+
+// TASK-161: a bot sees what its Claude Code agent asks. The bot's own tools
+// (the MCP server its Claude uses, on the bot Pod's identity) create a Claude
+// agent whose task makes the fake Anthropic ask an AskUserQuestion; the
+// bot's monitorAgent and listAgents then show the question and its options.
+test("a bot sees the question its Claude Code agent is waiting on", async () => {
+  await adm("create", "ci-question-bot", "--role", "bot", "--no-attach", "--storage-size", "2Gi", "--cpu", "1", "--memory", "2Gi");
+  const botTool = async (name, args) => {
+    const call = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
+    const output = await adm("exec", "ci-question-bot", "--", "sh", "-c", 'printf "%s\\n" "$1" | node /opt/adm/bot-mcp.mjs', "sh", call);
+    const reply = JSON.parse(output.trim().split("\n").at(-1));
+    assert.equal(reply.result.isError, false, `${name}: ${reply.result.content[0].text}`);
+    return JSON.parse(reply.result.content[0].text);
+  };
+  const created = await botTool("createAgent", {
+    name: "ci-question-agent",
+    harness: "claude",
+    prompt: "please ASK me which colour to use",
+    storageSize: "2Gi",
+    cpu: "1",
+    memory: "2Gi",
+  });
+  const question = {
+    header: "Colour",
+    question: "Which colour?",
+    multiSelect: false,
+    options: [
+      { label: "Red", description: "red" },
+      { label: "Blue", description: "blue" },
+    ],
+  };
+  const monitored = await eventually(
+    "the agent waiting on its question",
+    async () => {
+      const value = await botTool("monitorAgent", { agentId: created.workspaceId, last: 5 });
+      assert.equal(value.status.status, "waiting", JSON.stringify(value.status));
+      // The question can reach Claude's transcript just after its status says waiting.
+      assert.deepEqual(value.status.pendingQuestions, [question]);
+      return value;
+    },
+    600_000,
+  );
+  assert.equal(monitored.status.harness, "claude");
+  const listed = await botTool("listAgents", {});
+  const agent = listed.agents.find((entry) => entry.id === created.workspaceId);
+  assert.deepEqual(agent.pendingQuestions, [question], JSON.stringify(agent));
+  assert.match(await adm("status", "ci-question-agent"), /Colour: Which colour\?\n {4}- Red: red\n {4}- Blue: blue/);
+});

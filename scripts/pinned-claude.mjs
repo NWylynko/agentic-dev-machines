@@ -44,6 +44,9 @@ const child = spawn(command, args, {
   stdio: "inherit",
   env: {
     ...process.env,
+    // Never the caller's tmux server (see image/claude-under-test.mjs).
+    TMUX: undefined,
+    TMUX_PANE: undefined,
     PATH: `${bin}:${process.env.PATH}`,
     ADM_REQUIRE_CLAUDE: "1",
   },

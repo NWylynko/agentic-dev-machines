@@ -6545,6 +6545,44 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
         "a coding Pod cannot authorize agent messages itself; only the lifecycle delivers them"
     );
 
+    // TASK-161: a bot adopts an agent only once the agent's manager bot is
+    // deleted, and only a bot can adopt.
+    let other_bot_token = coding_token(&other_bot);
+    let adopt_path = |id: &str| format!("/v1/workspaces/{id}/runtime/adopt");
+    let agent_id = agent["id"].as_str().unwrap().to_owned();
+    let live_manager = request_with_token(
+        &url,
+        "POST",
+        &adopt_path(&agent_id),
+        Some(&json!({})),
+        Some(&other_bot_token),
+    )
+    .unwrap();
+    assert_eq!(live_manager.status(), 409);
+    let live_manager: Value = live_manager.json().unwrap();
+    assert_eq!(live_manager["error"]["code"], "AGENT_MANAGER_ALIVE");
+    assert!(
+        live_manager["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("boss-bot"),
+        "the refusal names the live manager: {live_manager}"
+    );
+    let by_coding_pod = request_with_token(
+        &url,
+        "POST",
+        &adopt_path(&agent_id),
+        Some(&json!({})),
+        Some(&loner_token),
+    )
+    .unwrap();
+    assert_eq!(
+        by_coding_pod.status(),
+        403,
+        "a coding Pod cannot adopt an agent: {}",
+        by_coding_pod.text().unwrap()
+    );
+
     // A destroyed manager fails delivery loudly.
     let destroyed = operator(
         "POST",
@@ -6563,6 +6601,116 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
     )
     .unwrap();
     assert_eq!(gone.status(), 410, "{}", gone.text().unwrap());
+
+    // TASK-161: with its manager deleted, another bot adopts the agent.
+    for (target, token, status, why) in [
+        (
+            agent_id.as_str(),
+            loner_token.as_str(),
+            403,
+            "a coding Pod still cannot adopt",
+        ),
+        (
+            loner["id"].as_str().unwrap(),
+            other_bot_token.as_str(),
+            409,
+            "an agent without a manager has no messageManager to redirect",
+        ),
+        (
+            other_bot_id.as_str(),
+            other_bot_token.as_str(),
+            403,
+            "a bot is not a coding agent",
+        ),
+    ] {
+        let refused = request_with_token(
+            &url,
+            "POST",
+            &adopt_path(target),
+            Some(&json!({})),
+            Some(token),
+        )
+        .unwrap();
+        assert_eq!(
+            refused.status(),
+            status,
+            "{why}: {}",
+            refused.text().unwrap()
+        );
+    }
+    for _ in 0..2 {
+        // Adopting an agent this bot already manages is a no-op.
+        let adopted = request_with_token(
+            &url,
+            "POST",
+            &adopt_path(&agent_id),
+            Some(&json!({})),
+            Some(&other_bot_token),
+        )
+        .unwrap();
+        let adopted_status = adopted.status();
+        let adopted: Value = adopted.json().unwrap();
+        assert_eq!(adopted_status, 200, "{adopted}");
+        assert_eq!(adopted["manager"], json!(other_bot_id), "{adopted}");
+        assert_eq!(adopted["previousManagers"], json!([boss_id]), "{adopted}");
+    }
+    let stored = operator("GET", &format!("/v1/workspaces/{agent_id}"), None)
+        .json::<Value>()
+        .unwrap();
+    assert_eq!(stored["manager"], json!(other_bot_id), "{stored}");
+    let directory: Value = request_with_token(
+        &url,
+        "GET",
+        "/v1/runtime/workspaces",
+        None,
+        Some(&other_bot_token),
+    )
+    .unwrap()
+    .json()
+    .unwrap();
+    assert_eq!(
+        directory
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == json!(agent_id))
+            .unwrap()["manager"],
+        json!(other_bot_id),
+        "listAgents shows the new manager: {directory}"
+    );
+    // The agent's Pod still names the manager it started with; the lifecycle
+    // delivers to the one that adopted it.
+    for (path, request_id) in [
+        (message_path(&boss_id), "call-2"),
+        (message_path(&other_bot_id), "call-3"),
+    ] {
+        let message = json!({"text":"PR #12 merged","requestId":request_id});
+        let delivered =
+            request_with_token(&url, "POST", &path, Some(&message), Some(&agent_token)).unwrap();
+        let delivered_status = delivered.status();
+        let delivered: Value = delivered.json().unwrap();
+        assert_eq!(delivered_status, 202, "{path}: {delivered}");
+        assert_eq!(delivered["workspace"], json!(other_bot_id), "{delivered}");
+        assert_eq!(delivered["message"], message);
+        assert_eq!(
+            delivered["authorized"]["agent"],
+            json!({"id":agent_id,"name":"emails-131"})
+        );
+    }
+    let never_managed = request_with_token(
+        &url,
+        "POST",
+        &message_path(loner["id"].as_str().unwrap()),
+        Some(&message),
+        Some(&agent_token),
+    )
+    .unwrap();
+    assert_eq!(
+        never_managed.status(),
+        403,
+        "a workspace that never managed the agent is still refused: {}",
+        never_managed.text().unwrap()
+    );
 
     stop_http_stub(bot_port, bot_runner);
     stop_http_stub(runner_port, runner);

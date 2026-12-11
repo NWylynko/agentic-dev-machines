@@ -1170,6 +1170,13 @@ async function runtimeStatusReport(workspace: Workspace) {
       activity: {
         status: claude.status,
         ...(claude.error ? { error: claude.error.slice(0, 2000) } : {}),
+        // What a waiting Claude asks (TASK-161), for listAgents and adm status.
+        ...(claude.pendingQuestions
+          ? { pendingQuestions: claude.pendingQuestions }
+          : {}),
+        ...(claude.pendingQuestionsError
+          ? { error: claude.pendingQuestionsError }
+          : {}),
       },
     };
   }

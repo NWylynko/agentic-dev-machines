@@ -238,7 +238,27 @@ fn start_runner_stub(upstreams: PathBuf) -> (String, u16, std::thread::JoinHandl
             // This stub doubles as the provider-auth authority: it answers the
             // GitHub reachability check the lifecycle runs when a repository is
             // registered (TASK-112). Names ending in /unreachable are refused.
-            let (status, body) = if first_line.starts_with("GET /health ") {
+            let runtime_status_of = first_line
+                .strip_prefix("GET /v1/workspaces/")
+                .and_then(|rest| rest.split_once("/runtime-status "))
+                .map(|(id, _)| id.to_owned());
+            let (status, body) = if let Some(id) = runtime_status_of {
+                // The lifecycle reads every Pod's runtime status here: a test
+                // writes `runtime-status-ID.json` to play that workspace's runner.
+                match fs::read_to_string(
+                    upstreams
+                        .parent()
+                        .unwrap()
+                        .join(format!("runtime-status-{id}.json")),
+                ) {
+                    Ok(report) => ("200 OK", report),
+                    Err(_) => (
+                        "503 Service Unavailable",
+                        r#"{"error":{"code":"RUNTIME_STARTING","message":"this test runs no runner in the workspace"}}"#
+                            .to_owned(),
+                    ),
+                }
+            } else if first_line.starts_with("GET /health ") {
                 ("200 OK", r#"{"status":"ok"}"#.to_owned())
             } else if first_line.starts_with("GET /v1/connectors ") {
                 // Two installation MCP connectors (TASK-230).
@@ -566,6 +586,9 @@ elif args[:2] == ['get','pods']:
             metadata['uid']='8b7dcaa0-fb7b-4e43-a668-23a2ae131a0a'
             spec['serviceAccountName']='adm-runtime'
             status.update({'podIP':'127.0.0.1','conditions':[{'type':'Ready','status':'True'}],'containerStatuses':[{'name':'dev','ready':True,'state':{'running':{}}}]})
+        if pathlib.Path(__file__).parent.joinpath('runtime-status-'+str(workspace_id)+'.json').exists():
+            # A runner answers this Pod's runtime status (TASK-161).
+            status['podIP']='127.0.0.1'
         items.append({'kind':'Pod','metadata':metadata,'spec':spec,'status':status})
     print(json.dumps({'kind':'PodList','items':items}))
 elif args[:2] == ['get','pod']:
@@ -763,6 +786,8 @@ else: print('unexpected kubectl arguments: '+repr(args),file=sys.stderr);sys.exi
             ),
         )
         .env("GIT_CONFIG_VALUE_0", "https://github.com/")
+        // Workspace Pods are at 127.0.0.1; their runtime status is the stub's.
+        .env("ADM_RUNTIME_STATUS_PORT", runner_port.to_string())
         .args(["lifecycle-serve", "--host", "127.0.0.1", "--port"])
         .arg(port.to_string())
         .stdout(Stdio::null())
@@ -2643,6 +2668,30 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
         ],
     ));
     assert_eq!(by_id["manager"], bot["id"]);
+    // TASK-161: a Claude Code agent waiting on its own AskUserQuestion; the
+    // runner reports the question and adm status shows it.
+    fs::write(
+        root.path().join(format!(
+            "runtime-status-{}.json",
+            worker["id"].as_str().unwrap()
+        )),
+        serde_json::json!({"activity":{"status":"waiting","pendingQuestions":[{"header":"Merge","question":"Should I squash-merge PR #14?","multiSelect":false,"options":[{"label":"Merge","description":"squash-merge now"},{"label":"Wait"}]}]}}).to_string(),
+    )
+    .unwrap();
+    let waiting = assert_ok(adm(root.path(), &["status", "worker", "--json"]));
+    assert_eq!(waiting["agent"]["status"], "waiting", "{waiting}");
+    assert_eq!(
+        waiting["agent"]["pendingQuestions"][0]["question"],
+        "Should I squash-merge PR #14?"
+    );
+    let waiting = adm(root.path(), &["status", "worker"]);
+    let waiting = String::from_utf8_lossy(&waiting.stdout);
+    assert!(
+        waiting.contains(
+            "Waiting on its own question (answer it with adm claude worker):\n  Merge: Should I squash-merge PR #14?\n    - Merge: squash-merge now\n    - Wait\n"
+        ),
+        "{waiting}"
+    );
     let unmanaged = assert_ok(adm(root.path(), &["create", "solo", "--no-repositories"]));
     assert!(unmanaged.get("manager").is_none(), "{unmanaged}");
 

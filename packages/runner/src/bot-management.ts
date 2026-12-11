@@ -8,10 +8,17 @@ type RuntimeWorkspace = {
   namespace: string;
   /** pi or claude (TASK-141). */
   harness?: string;
+  /** The bot this agent reports to with messageManager (TASK-140/161). */
+  manager?: string | null;
   runtime_status?: {
     podIP?: string;
     ready?: boolean;
-    activity?: { status?: string; error?: string };
+    activity?: {
+      status?: string;
+      error?: string;
+      /** A waiting Claude Code agent's AskUserQuestion (TASK-161). */
+      pendingQuestions?: unknown[];
+    };
   };
 };
 
@@ -66,6 +73,8 @@ export type BotAgentManagement = {
     signal?: AbortSignal,
   ): Promise<unknown>;
   operationStatus(operationId: string, signal?: AbortSignal): Promise<unknown>;
+  /** TASK-161: become the manager of an agent whose manager bot is deleted. */
+  adopt(id: string, signal?: AbortSignal): Promise<unknown>;
 };
 
 export function botAgentManagementFromEnvironment(config: {
@@ -240,6 +249,14 @@ export function botAgentManagementFromEnvironment(config: {
         "/v1/runtime/operations",
         "POST",
         { operationId, kind: "delete", workspaceId },
+        signal,
+      ),
+    adopt: (id, signal) =>
+      request(
+        lifecycleUrl,
+        `/v1/workspaces/${encodeURIComponent(id)}/runtime/adopt`,
+        "POST",
+        {},
         signal,
       ),
     operationStatus: (operationId, signal) =>
