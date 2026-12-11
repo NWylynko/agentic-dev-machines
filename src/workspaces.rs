@@ -1495,7 +1495,7 @@ impl WorkspaceStore {
                 409,
                 "AGENT_MANAGER_ALIVE",
                 format!(
-                    "agent {} ({agent_id}) is managed by bot {} ({current}), which is not deleted: only an agent whose manager bot was deleted can be adopted. Ask that bot, or Nick, to hand it over",
+                    "agent {} ({agent_id}) is managed by bot {} ({current}), which is not deleted: only an agent whose manager bot was deleted can be adopted. Ask that bot, or the operator, to hand it over",
                     agent.name, manager.name
                 ),
             );
