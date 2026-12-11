@@ -4833,6 +4833,18 @@ fn update_workspace_moves_named_workspaces_to_the_installed_release_without_upda
         "{report}"
     );
     assert_eq!(applies(&fixture), applies_before, "{report}");
+    let twice = run_released_adm(
+        &fixture,
+        "v9.9.9",
+        proxy,
+        &["update-workspace", "coding", "coding"],
+    );
+    assert!(
+        String::from_utf8_lossy(&twice.stderr).contains("a workspace was selected more than once"),
+        "{}",
+        update_report(&fixture, &twice)
+    );
+    assert_eq!(applies(&fixture), applies_before);
     assert_eq!(
         [&coding, &bot, &untouched].map(|workspace| fixture.workspace_images(&workspace["id"])),
         before,

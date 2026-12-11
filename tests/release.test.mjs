@@ -200,12 +200,14 @@ test(
       deployment.spec.template.spec.containers[0].image,
       "ghcr.io/example/adm-code:9.8.7",
     );
+    // TASK-226: workspaces moved to `adm update-workspace`; `adm update`
+    // refuses `--workspace` before it installs anything.
     await assert.rejects(
       execute(adm, ["update", "--workspace", "same", "--workspace", "same"], {
         cwd: unrelated,
         env: environment,
       }),
-      /a workspace was selected more than once/,
+      /adm update no longer updates workspaces.*`adm update-workspace same same`/,
     );
     assert.equal(
       await readFile(join(installed, "VERSION"), "utf8"),
@@ -274,6 +276,7 @@ esac
     const failedWorkspaceOperations = new Set();
     const maintenanceCalls = [];
     let failSelectedWorkspace = false;
+    const workspaceUpdates = [];
     const lifecycleServer = createHttpServer(async (request, response) => {
       const chunks = [];
       for await (const chunk of request) chunks.push(chunk);
@@ -330,6 +333,7 @@ esac
         return;
       }
       if (request.method === "POST" && request.url === "/v1/operations") {
+        workspaceUpdates.push(body);
         assert.equal(body.kind, "update");
         assert.equal(body.workspaceId, selectedId);
         if (failSelectedWorkspace)
@@ -501,23 +505,23 @@ esac
       "a workspace created after `adm update` runs the updated release",
     );
     await writeFile(configPath, JSON.stringify(savedConfig));
-    const selectedUpdate = await execute(
-      adm,
-      [
-        "update",
-        "--version",
-        "v9.8.7",
-        "--base-url",
-        `http://127.0.0.1:${releaseServer.address().port}`,
-        "--lifecycle-token-file",
-        lifecycleTokenFile,
-        "--kubectl",
-        fakeKubectl,
-        "--workspace",
-        "selected-workspace",
-      ],
-      { cwd: unrelated, env: updateEnvironment, maxBuffer: 1024 * 1024 },
-    );
+    // TASK-226: the installed client moves a workspace to its own release's
+    // images, with no installer and no controller maintenance window.
+    const updateWorkspace = (selector) =>
+      execute(
+        adm,
+        [
+          "update-workspace",
+          selector,
+          "--lifecycle-token-file",
+          lifecycleTokenFile,
+          "--kubectl",
+          fakeKubectl,
+        ],
+        { cwd: unrelated, env: environment, maxBuffer: 1024 * 1024 },
+      );
+    const maintenanceCallsBefore = maintenanceCalls.length;
+    const selectedUpdate = await updateWorkspace("selected-workspace");
     assert.match(
       selectedUpdate.stderr,
       /selected workspace selected-workspace/,
@@ -526,29 +530,28 @@ esac
       selectedUpdate.stderr,
       /targets immutable ID 55f9ea63-5506-4b39-bab8-49c2fadd0e73/,
     );
-    failSelectedWorkspace = true;
-    await assert.rejects(
-      execute(
-        adm,
-        [
-          "update",
-          "--version",
-          "v9.8.7",
-          "--base-url",
-          `http://127.0.0.1:${releaseServer.address().port}`,
-          "--lifecycle-token-file",
-          lifecycleTokenFile,
-          "--kubectl",
-          fakeKubectl,
-          "--workspace",
-          "selected-workspace",
-        ],
-        { cwd: unrelated, env: updateEnvironment, maxBuffer: 1024 * 1024 },
+    assert.deepEqual(
+      workspaceUpdates.map(
+        ({ image, workspace_image, repositories_image }) => ({
+          image,
+          workspace_image,
+          repositories_image,
+        }),
       ),
-      (error) =>
-        /adm update --version v9\.8\.7 .*--workspace 55f9ea63-5506-4b39-bab8-49c2fadd0e73 --operation-id [0-9a-f-]{36}/.test(
-          error.stderr,
-        ),
+      [
+        {
+          image: targetImage,
+          workspace_image: "ghcr.io/example/adm-workspace:9.8.7",
+          repositories_image: "ghcr.io/example/adm-repositories:9.8.7",
+        },
+      ],
+    );
+    assert.equal(maintenanceCalls.length, maintenanceCallsBefore);
+    failSelectedWorkspace = true;
+    await assert.rejects(updateWorkspace("selected-workspace"), (error) =>
+      /adm update-workspace 55f9ea63-5506-4b39-bab8-49c2fadd0e73 --operation-id [0-9a-f-]{36}/.test(
+        error.stderr,
+      ),
     );
 
     const terminal = await execute(
