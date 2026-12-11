@@ -81,6 +81,7 @@ For a deliberately node-local experiment, use `--storage-class local-path --allo
 adm create my-project --model PROVIDER/MODEL_ID
 adm create my-project --repo OWNER/REPO --model PROVIDER/MODEL_ID
 adm attach my-project
+adm attach my-project --new   # start a new chat; the earlier one stays in /resume
 adm shell my-project
 adm shell my-project --manage
 adm prompt my-project 'Inspect the repository and describe its current state.'
@@ -90,6 +91,8 @@ adm inspect my-project
 ```
 
 `adm create` writes lifecycle stage starts and elapsed stage/total durations to stderr and returns its workspace record on stdout. It reports the StorageClass lookup, resource apply, deployment readiness, optional repository preparation, and runner startup/registration separately. For `--repo`, creation waits until the owned Pod container is running, prepares the private checkout, then waits for Deployment readiness so a missing repository path cannot block startup. `adm destroy` returns its durable lifecycle operation receipt after deletion is admitted; use `adm destroy NAME --wait` to wait for completion and receive the deleted workspace record. A repeated destroy resumes the same operation, including after service restart. The lifecycle service records a tombstone before namespace cleanup, and stores cleanup stages, timings, and failures in the operation receipt and workspace status. These timings cover ADM's synchronous calls; for example, deployment readiness includes whatever Kubernetes waits on before the Deployment becomes Available, such as storage binding, scheduling, and initialization. Use the slowest stage to guide further measurements; the CLI does not infer a cause or split Kubernetes internals into separate durations.
+
+A workspace has one active chat (conversation) at a time, shared by every attached terminal. In `adm attach`, `/new` starts a new chat and `/resume` lists every chat (with its first message) to switch back; the footer shows both. `adm attach NAME --new` opens straight into a new chat, so the earlier one keeps its history and stays reachable through `/resume`. Switching chats, `--new` included, is refused while the agent is working: `adm attach --new` then exits with `Wait for active workspace work to finish before changing the conversation` instead of attaching to the old chat. For two chats working at once, create another workspace.
 
 When both stdin and stdout are terminals, a successful `adm create NAME` attaches once to that workspace's durable agent. Without a default model, the normal `/model` selector remains available in the terminal. Pipes and redirected output stay creation-only and return the ready workspace JSON; use `--no-attach` to request that behavior explicitly from an interactive shell. If attachment fails after creation, the error includes the immutable workspace ID and the recovery command `adm attach IMMUTABLE_ID`. Closing or detaching the terminal leaves the workspace and agent running.
 
