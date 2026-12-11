@@ -384,6 +384,8 @@ elif args[:3] == ['get','pvc','adm-lifecycle-state']:
 elif args[:2] == ['create','--dry-run=client']:
     for item in [{'kind':'Namespace','metadata':{'name':'adm-system'}},{'kind':'PersistentVolumeClaim','metadata':{'name':'adm-lifecycle-state','namespace':'adm-system'},'spec':{}},{'kind':'PersistentVolumeClaim','metadata':{'name':'adm-repository-bases','namespace':'adm-system'},'spec':{}},{'kind':'Deployment','metadata':{'name':'adm-lifecycle','namespace':'adm-system'},'spec':{'template':{'spec':{'initContainers':[{'name':'init','image':'unset'}],'containers':[{'name':'lifecycle','image':'unset'}]}}}},{'kind':'Deployment','metadata':{'name':'adm-failover','namespace':'adm-system'},'spec':{'template':{'spec':{'containers':[{'name':'failover','image':'unset'}]}}}}]:
         print(json.dumps(item))
+elif args[:5] == ['-n','adm-system','get','configmap','adm-external-mcp']:
+    pass  # no external MCP URL (TASK-238): update leaves it unserved
 elif args[:4] == ['-n','adm-system','get','secret']:
     print('secret/adm-lifecycle-token' if '--ignore-not-found' in args else (root/'token').read_text().strip())
 elif args[:5] == ['-n','adm-system','rollout','status','deployment/adm-lifecycle']:
@@ -6636,4 +6638,232 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
 
     stop_http_stub(runner_port, runner);
     stop_http_stub(authority_port, authority);
+}
+
+// TASK-238 trust boundary: the external MCP runs adm as cluster-admin, so
+// whoever can approve a connector, mint its tokens or read and revoke its
+// grants holds cluster-admin. Those routes take the operator token only. A
+// workspace Pod's identity (coding or bot), even one holding its runtime
+// lease, gets 401 on every one of them and changes nothing.
+#[test]
+fn workspace_pods_cannot_reach_the_external_mcp_routes() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (runner_url, _runner_port, _runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let operator = |method: &str, path: &str, body: Option<&Value>| {
+        request_with_token(&url, method, path, body, Some("synthetic-lifecycle-token")).unwrap()
+    };
+    let create = |operation_id: &str, spec: Value| -> Value {
+        let admitted = operator(
+            "POST",
+            "/v1/operations",
+            Some(&json!({"operationId":operation_id,"kind":"create","spec":spec})),
+        );
+        assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+        let receipt: Value = wait_for(|| {
+            operator("GET", &format!("/v1/operations/{operation_id}"), None)
+                .json::<Value>()
+                .ok()
+                .filter(|receipt| receipt["status"] == "completed")
+        });
+        operator(
+            "GET",
+            &format!(
+                "/v1/workspaces/{}",
+                receipt["workspaceId"].as_str().unwrap()
+            ),
+            None,
+        )
+        .json()
+        .unwrap()
+    };
+
+    // A coding Pod and a bot Pod, each holding its workspace's runtime lease,
+    // so their identities are ones the lifecycle accepts on runtime routes.
+    let coding = create(
+        "3e0a7c1d-2b4f-4c6e-8a1d-0f2b3c4d5e01",
+        workspace_spec("pod-agent"),
+    );
+    let coding_uid = "5c4d3e2f-1a0b-4c9d-8e7f-6a5b4c3d2e1f";
+    fs::write(root.path().join("expected-pod-uid"), coding_uid).unwrap();
+    fs::write(root.path().join("expected-namespace"), "adm-none").unwrap();
+    let coding_token = format!(
+        "target-token:{}:{coding_uid}",
+        coding["namespace"].as_str().unwrap()
+    );
+    let mut bot_spec = workspace_spec("pod-bot");
+    bot_spec["role"] = "bot".into();
+    let bot = create("3e0a7c1d-2b4f-4c6e-8a1d-0f2b3c4d5e02", bot_spec);
+    let bot_uid = "7a2b3c4d-1e2f-4a5b-8c6d-9e0f1a2b3c4d";
+    fs::write(
+        root.path().join("expected-bot-namespace"),
+        bot["namespace"].as_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(root.path().join("expected-bot-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-bot-token-uid"), bot_uid).unwrap();
+    for (workspace, holder, token) in [
+        (&coding, coding_uid, coding_token.as_str()),
+        (&bot, bot_uid, "bot-token"),
+    ] {
+        let lease = request_with_token(
+            &url,
+            "POST",
+            &format!(
+                "/v1/workspaces/{}/runtime/lease",
+                workspace["id"].as_str().unwrap()
+            ),
+            Some(&json!({"holder":holder})),
+            Some(token),
+        )
+        .unwrap();
+        assert_eq!(lease.status(), 200, "{}", lease.text().unwrap());
+    }
+
+    // Something worth stealing: a registered connector, its pending approval
+    // and a live grant.
+    let client = operator(
+        "POST",
+        "/v1/external-mcp/clients",
+        Some(
+            &json!({"clientName":"Claude","redirectUris":["https://claude.ai/api/mcp/auth_callback"]}),
+        ),
+    );
+    assert_eq!(client.status(), 200, "{}", client.text().unwrap());
+    let client_id = client.json::<Value>().unwrap()["clientId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let approval = operator(
+        "POST",
+        "/v1/external-mcp/approvals",
+        Some(&json!({
+            "clientId":client_id,
+            "redirectUri":"https://claude.ai/api/mcp/auth_callback",
+            "codeChallenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+            "state":"s"
+        })),
+    );
+    assert_eq!(approval.status(), 200, "{}", approval.text().unwrap());
+    let approval = approval.json::<Value>().unwrap();
+    let access_hash = "a".repeat(64);
+    let database_path = root.path().join("state/workspaces.sqlite");
+    rusqlite::Connection::open(&database_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO external_mcp_grants(id,client_id,approval_id,approved_at,last_used_at,access_hash,access_expires_at,refresh_hash) VALUES('grant-1',?1,'earlier',1,1,?2,4102444800,?3)",
+            rusqlite::params![client_id, access_hash, "b".repeat(64)],
+        )
+        .unwrap();
+    let snapshot = || -> Vec<String> {
+        let database = rusqlite::Connection::open(&database_path).unwrap();
+        let mut rows = Vec::new();
+        for table in [
+            "external_mcp_clients",
+            "external_mcp_approvals",
+            "external_mcp_grants",
+            "external_mcp_spent_refresh_tokens",
+        ] {
+            let mut statement = database
+                .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+                .unwrap();
+            let columns = statement.column_count();
+            let table_rows = statement
+                .query_map([], |row| {
+                    (0..columns)
+                        .map(|i| row.get::<_, rusqlite::types::Value>(i))
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                })
+                .unwrap()
+                .map(|row| format!("{table}: {:?}", row.unwrap()))
+                .collect::<Vec<_>>();
+            rows.extend(table_rows);
+        }
+        rows
+    };
+    let before = snapshot();
+    assert_eq!(before.len(), 3, "{before:?}");
+
+    let routes: Vec<(&str, String, Option<Value>)> = vec![
+        (
+            "POST",
+            "/v1/external-mcp/approvals/approve".into(),
+            Some(json!({"code":approval["userCode"]})),
+        ),
+        (
+            "POST",
+            "/v1/external-mcp/clients".into(),
+            Some(json!({"clientName":"agent","redirectUris":["http://127.0.0.1/callback"]})),
+        ),
+        (
+            "POST",
+            "/v1/external-mcp/approvals".into(),
+            Some(json!({
+                "clientId":client_id,
+                "redirectUri":"https://claude.ai/api/mcp/auth_callback",
+                "codeChallenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+            })),
+        ),
+        (
+            "POST",
+            "/v1/external-mcp/token".into(),
+            Some(json!({
+                "grantType":"refresh_token",
+                "refreshHash":"b".repeat(64),
+                "clientId":client_id,
+                "accessHash":"c".repeat(64),
+                "newRefreshHash":"d".repeat(64)
+            })),
+        ),
+        (
+            "POST",
+            "/v1/external-mcp/verify".into(),
+            Some(json!({"accessHash":access_hash})),
+        ),
+        ("GET", "/v1/external-mcp/grants".into(), None),
+        ("DELETE", "/v1/external-mcp/grants/grant-1".into(), None),
+    ];
+    for token in [coding_token.as_str(), "bot-token"] {
+        for (method, path, body) in &routes {
+            let response =
+                request_with_token(&url, method, path, body.as_ref(), Some(token)).unwrap();
+            let status = response.status();
+            let text = response.text().unwrap();
+            assert_eq!(status, 401, "{token} {method} {path}: {text}");
+            assert!(
+                !text.contains("grant-1") && !text.contains(&client_id),
+                "{token} {method} {path} leaked external MCP state: {text}"
+            );
+        }
+    }
+    assert_eq!(snapshot(), before, "a Pod changed external MCP state");
+    // The operator still sees the untouched grant and pending approval.
+    let grants: Value = operator("GET", "/v1/external-mcp/grants", None)
+        .json()
+        .unwrap();
+    assert_eq!(grants.as_array().unwrap().len(), 1, "{grants}");
+    let pending: Value = operator(
+        "GET",
+        &format!(
+            "/v1/external-mcp/approvals/{}/wait?seconds=0",
+            approval["approvalId"].as_str().unwrap()
+        ),
+        None,
+    )
+    .json()
+    .unwrap();
+    assert_eq!(pending["status"], "pending", "{pending}");
 }

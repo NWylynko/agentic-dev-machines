@@ -3,7 +3,7 @@
 // and kubectl the way a person would. GitHub and Anthropic are the fakes in
 // outside-services.mjs. Run: node --test tests/cluster/cluster.test.mjs
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -132,4 +132,45 @@ test("adm update brings a bot made by an older release up to date instead of cra
   await adm("update", "--base-url", base, "--workspace", "ci-old-bot");
   assert.equal((await runtimeConfig()).localRoot, "/workspace");
   assert.match(await adm("status", "ci-old-bot"), /ci-old-bot\s+bot\s+ready\s+\S+\s+Ready/);
+});
+
+// TASK-238: a Claude connector the operator approved runs the real adm inside
+// the cluster: the server's in-cluster kubectl, its ServiceAccount and the
+// release image, with nothing from this client. One replica per node, so the
+// single CI node runs one of the two.
+test("an approved Claude connector runs adm in the cluster through the external MCP", async (t) => {
+  const { connect, execute } = await import("../../packages/external-mcp/test/fixture.mjs");
+  await adm("external-mcp", "url", "https://adm-ci.example.test/mcp");
+  await eventually("an external MCP Pod is ready", async () => {
+    const pods = JSON.parse(await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-external-mcp", "-o", "json"));
+    assert.ok(pods.items.some((pod) => pod.status.conditions?.some((c) => c.type === "Ready" && c.status === "True")), "no ready Pod");
+  }, 300_000);
+  const forward = spawn("kubectl", ["-n", "adm-system", "port-forward", "service/adm-external-mcp", ":8080"]);
+  t.after(() => forward.kill());
+  const port = await new Promise((resolve, reject) => {
+    forward.stdout.on("data", (chunk) => {
+      const found = /Forwarding from 127\.0\.0\.1:(\d+)/.exec(String(chunk));
+      if (found) resolve(found[1]);
+    });
+    forward.on("exit", (code) => reject(new Error(`kubectl port-forward exited with ${code}`)));
+  });
+  const origin = `http://127.0.0.1:${port}`;
+  // The operator approves from this client; the connector never needs it again.
+  const operator = {
+    client: async (args) => {
+      try {
+        return { code: 0, ...(await run(admBin, args)) };
+      } catch (error) {
+        return { code: error.code ?? 1, stdout: error.stdout ?? "", stderr: error.stderr ?? error.message };
+      }
+    },
+  };
+  const session = await connect(operator, origin, { resource: "https://adm-ci.example.test/mcp" });
+  const listed = await execute(`${origin}/mcp`, session.access_token, 'return await adm(["list","--json"])');
+  assert.equal(listed.status, 200, JSON.stringify(listed));
+  assert.equal(listed.value.exitCode, 0, listed.value.stderr);
+  assert.ok(Array.isArray(JSON.parse(listed.value.stdout)));
+  const grants = JSON.parse(await adm("external-mcp", "clients", "--json"));
+  await adm("external-mcp", "revoke", grants.at(-1).id);
+  assert.equal((await execute(`${origin}/mcp`, session.access_token, "return 1")).status, 401);
 });

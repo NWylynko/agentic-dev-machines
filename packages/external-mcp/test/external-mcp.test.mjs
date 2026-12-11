@@ -1,0 +1,487 @@
+// TASK-238: the adm CLI as an external MCP for Claude. Real HTTP, the real
+// lifecycle, the real `adm` binary inside the server; only the cluster
+// (kubectl) and the workspace runner are fakes.
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { readFile, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import test from "node:test";
+import { promisify } from "node:util";
+import {
+  authorize,
+  awaitApproval,
+  claudeRedirect,
+  connect,
+  execute,
+  mcp,
+  pkce,
+  register,
+  startCluster,
+  token,
+} from "./fixture.mjs";
+
+const run = promisify(execFile);
+
+test("an external MCP without a public URL does not start and says why", async (t) => {
+  const cluster = await startCluster(t);
+  const { code, log } = await cluster.startServer();
+  assert.notEqual(code, 0);
+  assert.match(log.stderr, /adm external-mcp url https:\/\/HOST\/mcp/);
+});
+
+test("MCP calls without a token get 401 pointing at metadata that meets Claude's connector requirements", async (t) => {
+  const cluster = await startCluster(t);
+  const { publicUrl, replicas } = await cluster.startServers();
+  const origin = new URL(publicUrl).origin;
+  const unauthenticated = await mcp(replicas[0].url, undefined, "tools/list");
+  assert.equal(unauthenticated.status, 401);
+  assert.equal(
+    unauthenticated.headers.get("www-authenticate"),
+    `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
+  );
+  const invalid = await mcp(replicas[0].url, "not-a-token", "tools/list");
+  assert.equal(invalid.status, 401);
+  assert.match(invalid.headers.get("www-authenticate"), /invalid_token/);
+
+  for (const path of [
+    "/.well-known/oauth-protected-resource",
+    "/.well-known/oauth-protected-resource/mcp",
+  ]) {
+    const resource = await (await fetch(`${origin}${path}`)).json();
+    assert.equal(resource.resource, publicUrl);
+    assert.equal(resource.authorization_servers[0], origin);
+  }
+  const server = await (
+    await fetch(`${origin}/.well-known/oauth-authorization-server`)
+  ).json();
+  assert.equal(server.issuer, origin);
+  assert.equal(server.authorization_endpoint, `${origin}/authorize`);
+  assert.equal(server.token_endpoint, `${origin}/token`);
+  assert.equal(server.registration_endpoint, `${origin}/register`);
+  assert.deepEqual(server.code_challenge_methods_supported, ["S256"]);
+  assert.deepEqual(server.response_types_supported, ["code"]);
+  assert.deepEqual(server.grant_types_supported, [
+    "authorization_code",
+    "refresh_token",
+  ]);
+  assert.deepEqual(server.token_endpoint_auth_methods_supported, ["none"]);
+  // Failed auth is logged with the caller's address and the reason.
+  assert.ok(
+    replicas[0].log.lines.some(
+      (line) =>
+        line.event === "auth_failed" &&
+        line.ip === "127.0.0.1" &&
+        line.reason === "no bearer token",
+    ),
+    replicas[0].log.stderr,
+  );
+  assert.doesNotMatch(replicas[0].log.stderr, /not-a-token/);
+});
+
+test("Claude connects once the operator approves its code, then runs adm in the cluster from any replica with no client left", async (t) => {
+  const cluster = await startCluster(t);
+  const seeded = await cluster.client(["create", "seeded", "--no-attach"]);
+  assert.equal(seeded.code, 0, seeded.stderr);
+  const { publicUrl, replicas } = await cluster.startServers(2);
+  const origin = new URL(publicUrl).origin;
+  const clientState = join(cluster.root, "laptop");
+  const session = await connect(cluster, origin, { clientState });
+  assert.match(session.approvedOutput, /Approved Claude/);
+  assert.equal(session.token_type, "Bearer");
+  assert.equal(session.expires_in, 3600);
+  // The operator's machine is gone: no client adm, no client state.
+  await rm(clientState, { recursive: true, force: true });
+
+  const listed = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await adm(["list","--json"])',
+  );
+  assert.equal(listed.status, 200, JSON.stringify(listed));
+  assert.equal(listed.value.exitCode, 0, listed.value.stderr);
+  assert.deepEqual(
+    JSON.parse(listed.value.stdout).map((workspace) => workspace.name),
+    ["seeded"],
+  );
+  // Each adm call and the script are logged with the client; tokens never are.
+  const logged = replicas[0].log.lines;
+  assert.ok(
+    logged.some(
+      (line) =>
+        line.event === "execute" &&
+        line.clientId === session.clientId &&
+        line.code.includes('adm(["list","--json"])'),
+    ),
+  );
+  assert.ok(
+    logged.some(
+      (line) =>
+        line.event === "adm" &&
+        line.clientId === session.clientId &&
+        line.args.join(" ") === "list --json" &&
+        line.exitCode === 0 &&
+        typeof line.durationMs === "number",
+    ),
+  );
+  for (const replica of replicas) {
+    assert.doesNotMatch(replica.log.stderr, new RegExp(session.access_token));
+    assert.doesNotMatch(replica.log.stderr, new RegExp(session.refresh_token));
+  }
+
+  // The server's adm found the lifecycle on its own, with no adm connect:
+  // the operator token from the Secret and a port-forward to the Service,
+  // both through the in-cluster kubectl.
+  const invocations = (
+    await readFile(join(cluster.root, "kubectl-invocations"), "utf8")
+  )
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line).join(" "));
+  assert.ok(
+    invocations.some((line) =>
+      line.startsWith("-n adm-system get secret adm-lifecycle-token"),
+    ),
+  );
+  assert.ok(
+    invocations.some((line) =>
+      line.startsWith("-n adm-system port-forward service/adm-lifecycle :7433"),
+    ),
+  );
+
+  // One replica dies mid-session; the same token works on the other.
+  replicas[0].child.kill("SIGKILL");
+  const again = await execute(
+    replicas[1].url,
+    session.access_token,
+    'return (await adm(["list","--json"])).exitCode',
+  );
+  assert.equal(again.value, 0);
+
+  // adm external-mcp clients lists the grant.
+  const clients = await cluster.client(["external-mcp", "clients", "--json"]);
+  assert.equal(clients.code, 0, clients.stderr);
+  const [grant] = JSON.parse(clients.stdout);
+  assert.equal(grant.clientName, "Claude");
+  assert.equal(grant.clientId, session.clientId);
+  assert.ok(grant.approvedAt > 0 && grant.lastUsedAt >= grant.approvedAt);
+});
+
+test("through MCP Claude creates, prompts, reads and destroys a workspace with the CLI's real output, and sees refusals and failures", async (t) => {
+  const cluster = await startCluster(t);
+  const { replicas } = await cluster.startServers();
+  const origin = new URL(replicas[0].url).origin;
+  const session = await connect(cluster, origin);
+  const call = async (code) => {
+    const result = await execute(replicas[0].url, session.access_token, code);
+    assert.equal(result.status, 200, JSON.stringify(result));
+    return result.value;
+  };
+
+  const created = await call('return await adm(["create","from-claude"])');
+  assert.equal(created.exitCode, 0, created.stderr);
+  const workspace = JSON.parse(created.stdout);
+  assert.equal(workspace.name, "from-claude");
+
+  const prompted = await call(
+    'return await adm(["prompt","from-claude","fix the build"])',
+  );
+  assert.equal(prompted.exitCode, 0, prompted.stderr);
+  assert.equal(JSON.parse(prompted.stdout).accepted, true);
+
+  const history = await call('return await adm(["history","from-claude"])');
+  assert.equal(history.exitCode, 0, history.stderr);
+  assert.deepEqual(
+    JSON.parse(history.stdout).events.map((event) => event.text),
+    ["fix the build"],
+  );
+
+  const destroyed = await call(
+    'return await adm(["destroy","from-claude","--wait"])',
+  );
+  assert.equal(destroyed.exitCode, 0, destroyed.stderr);
+  const listed = await call('return await adm(["list","--json"])');
+  assert.deepEqual(JSON.parse(listed.stdout), []);
+
+  // Blocked commands are refused with their reason, never run.
+  const attach = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await adm(["attach","from-claude"])',
+  );
+  assert.equal(attach.result.isError, true);
+  assert.match(attach.result.content[0].text, /attach is blocked: interactive/);
+  const shell = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await adm(["shell","from-claude"])',
+  );
+  assert.match(shell.result.content[0].text, /shell needs a command after --/);
+  const override = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await adm(["list","--kubectl","/bin/sh"])',
+  );
+  assert.match(
+    override.result.content[0].text,
+    /--kubectl is set by the server/,
+  );
+
+  // A failing command returns its exit code and the CLI's own stderr.
+  const missing = await call(
+    'return await adm(["status","no-such-workspace"])',
+  );
+  assert.equal(missing.exitCode, 1);
+  assert.match(missing.stderr, /workspace not found: no-such-workspace/);
+});
+
+test("an adm call that hangs is killed at its timeoutSeconds with its whole process tree and reported as a timeout", async (t) => {
+  const cluster = await startCluster(t);
+  const { replicas } = await cluster.startServers();
+  const session = await connect(cluster, new URL(replicas[0].url).origin);
+  const created = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await adm(["create","sleepy"])',
+  );
+  assert.equal(created.value.exitCode, 0, created.value.stderr);
+  const started = Date.now();
+  const hung = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await adm(["exec","sleepy","--","sleep","37.25"],{timeoutSeconds:2})',
+  );
+  assert.ok(Date.now() - started < 15_000);
+  assert.equal(hung.value.timedOut, true);
+  assert.equal(hung.value.exitCode, null);
+  assert.match(hung.value.stderr, /killed after 2 seconds/);
+  const { stdout } = await run("ps", ["-eo", "args"]);
+  assert.doesNotMatch(stdout, /sleep 37\.25/);
+});
+
+test("wrong PKCE verifiers, unknown codes, expired approvals and redirects outside the allowlist all fail", async (t) => {
+  const cluster = await startCluster(t);
+  const { replicas } = await cluster.startServers();
+  const origin = new URL(replicas[0].url).origin;
+
+  for (const redirect of [
+    "https://evil.example/callback",
+    "http://example.com/callback",
+    "https://claude.ai/api/mcp/auth_callback/extra",
+  ]) {
+    const refused = await register(origin, {
+      client_name: "Mallory",
+      redirect_uris: [redirect],
+    });
+    assert.equal(refused.status, 400, redirect);
+    assert.equal(refused.body.error, "invalid_redirect_uri");
+  }
+  for (const loopback of [
+    "http://localhost/callback",
+    "http://127.0.0.1:43123/callback",
+  ]) {
+    const accepted = await register(origin, {
+      client_name: "Claude Code",
+      redirect_uris: [loopback],
+    });
+    assert.equal(accepted.status, 201, loopback);
+  }
+
+  const registered = await register(origin, {
+    client_name: "Claude",
+    redirect_uris: [claudeRedirect],
+  });
+  const clientId = registered.body.client_id;
+  const { verifier, challenge } = pkce();
+  const query = {
+    response_type: "code",
+    client_id: clientId,
+    redirect_uri: claudeRedirect,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    state: "s",
+  };
+  // A redirect the client did not register is refused at authorize too.
+  const elsewhere = await authorize(origin, {
+    ...query,
+    redirect_uri: "https://evil.example/callback",
+  });
+  assert.equal(elsewhere.status, 400);
+  assert.equal(elsewhere.code, undefined);
+  const plain = await authorize(origin, {
+    ...query,
+    code_challenge_method: "plain",
+  });
+  assert.equal(plain.status, 400);
+
+  // An unknown code approves nothing.
+  const unknown = await cluster.client([
+    "external-mcp",
+    "approve",
+    "ZZZZ-ZZZZ",
+  ]);
+  assert.notEqual(unknown.code, 0);
+  assert.match(unknown.stderr, /no pending approval has code ZZZZ-ZZZZ/);
+
+  // A wrong verifier cannot redeem an approved code.
+  const page = await authorize(origin, query);
+  const waiting = awaitApproval(origin, page.approval);
+  assert.equal(
+    (await cluster.client(["external-mcp", "approve", page.code.toLowerCase()]))
+      .code,
+    0,
+  );
+  const code = new URL((await waiting).redirect).searchParams.get("code");
+  const wrong = await token(origin, {
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: claudeRedirect,
+    client_id: clientId,
+    code_verifier: pkce().verifier,
+  });
+  assert.equal(wrong.status, 400);
+  assert.equal(wrong.body.error, "invalid_grant");
+  // The code was spent on the failed attempt.
+  const retried = await token(origin, {
+    grant_type: "authorization_code",
+    code,
+    redirect_uri: claudeRedirect,
+    client_id: clientId,
+    code_verifier: verifier,
+  });
+  assert.equal(retried.body.error, "invalid_grant");
+  const madeUp = await token(origin, {
+    grant_type: "authorization_code",
+    code: "made-up",
+    redirect_uri: claudeRedirect,
+    client_id: clientId,
+    code_verifier: verifier,
+  });
+  assert.equal(madeUp.body.error, "invalid_grant");
+
+  // An approval left for more than 10 minutes expires.
+  const stale = await authorize(origin, query);
+  const database = new DatabaseSync(cluster.database);
+  database
+    .prepare("UPDATE external_mcp_approvals SET expires_at=?1 WHERE id=?2")
+    .run(Math.floor(Date.now() / 1000) - 1, stale.approval);
+  database.close();
+  const late = await cluster.client(["external-mcp", "approve", stale.code]);
+  assert.notEqual(late.code, 0);
+  assert.match(late.stderr, /expired/);
+  const expired = await awaitApproval(origin, stale.approval);
+  assert.equal(expired.httpStatus, 410);
+  assert.equal(expired.status, "expired");
+  assert.equal(expired.redirect, undefined);
+});
+
+test("a refresh rotates the token, and reusing an old refresh token revokes the whole grant", async (t) => {
+  const cluster = await startCluster(t);
+  const { replicas } = await cluster.startServers();
+  const origin = new URL(replicas[0].url).origin;
+  const session = await connect(cluster, origin);
+  const refreshed = await token(origin, {
+    grant_type: "refresh_token",
+    refresh_token: session.refresh_token,
+    client_id: session.clientId,
+  });
+  assert.equal(refreshed.status, 200, JSON.stringify(refreshed.body));
+  assert.notEqual(refreshed.body.refresh_token, session.refresh_token);
+  assert.notEqual(refreshed.body.access_token, session.access_token);
+  assert.equal(refreshed.body.expires_in, 3600);
+  const fresh = await execute(
+    replicas[0].url,
+    refreshed.body.access_token,
+    "return 1",
+  );
+  assert.equal(fresh.value, 1);
+
+  const reused = await token(origin, {
+    grant_type: "refresh_token",
+    refresh_token: session.refresh_token,
+    client_id: session.clientId,
+  });
+  assert.equal(reused.status, 400);
+  assert.equal(reused.body.error, "invalid_grant");
+  const revoked = await execute(
+    replicas[0].url,
+    refreshed.body.access_token,
+    "return 1",
+  );
+  assert.equal(revoked.status, 401);
+  const rotated = await token(origin, {
+    grant_type: "refresh_token",
+    refresh_token: refreshed.body.refresh_token,
+    client_id: session.clientId,
+  });
+  assert.equal(rotated.body.error, "invalid_grant");
+});
+
+test("adm external-mcp revoke cuts a client off at its next call", async (t) => {
+  const cluster = await startCluster(t);
+  const { replicas } = await cluster.startServers();
+  const session = await connect(cluster, new URL(replicas[0].url).origin);
+  assert.equal(
+    (await execute(replicas[0].url, session.access_token, "return 2")).value,
+    2,
+  );
+  const clients = await cluster.client(["external-mcp", "clients", "--json"]);
+  const [grant] = JSON.parse(clients.stdout);
+  const revoked = await cluster.client(["external-mcp", "revoke", grant.id]);
+  assert.equal(revoked.code, 0, revoked.stderr);
+  const after = await execute(
+    replicas[0].url,
+    session.access_token,
+    "return 2",
+  );
+  assert.equal(after.status, 401);
+  const listed = await cluster.client(["external-mcp", "clients", "--json"]);
+  assert.deepEqual(JSON.parse(listed.stdout), []);
+});
+
+test("scripts run sandboxed: no fetch, no process, only adm()", async (t) => {
+  const cluster = await startCluster(t);
+  const { replicas } = await cluster.startServers();
+  const session = await connect(cluster, new URL(replicas[0].url).origin);
+  const tools = await mcp(replicas[0].url, session.access_token, "tools/list");
+  const [tool] = tools.body.result.tools;
+  assert.equal(tool.name, "execute");
+  assert.match(tool.description, /declare function adm\(/);
+  assert.match(tool.description, /no TTY/);
+  assert.match(tool.description, /adm help <command>/);
+  assert.match(tool.description, /--json/);
+  for (const code of [
+    'return await fetch("http://127.0.0.1/")',
+    "return process.env",
+    'return require("child_process")',
+  ]) {
+    const result = await execute(replicas[0].url, session.access_token, code);
+    assert.equal(result.result.isError, true, code);
+    assert.match(result.result.content[0].text, /is not defined/, code);
+  }
+});
+
+test("register, authorize and token are rate limited per client address", async (t) => {
+  const cluster = await startCluster(t);
+  const { replicas } = await cluster.startServers();
+  const origin = new URL(replicas[0].url).origin;
+  const statuses = [];
+  for (let index = 0; index < 11; index++)
+    statuses.push(
+      (
+        await register(
+          origin,
+          { client_name: "Claude", redirect_uris: [claudeRedirect] },
+          { "cf-connecting-ip": "203.0.113.9" },
+        )
+      ).status,
+    );
+  assert.deepEqual(statuses, [...Array(10).fill(201), 429]);
+  // Another address is not affected.
+  const other = await register(
+    origin,
+    { client_name: "Claude", redirect_uris: [claudeRedirect] },
+    { "cf-connecting-ip": "203.0.113.10" },
+  );
+  assert.equal(other.status, 201);
+});

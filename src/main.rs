@@ -3,6 +3,7 @@ mod claude_agents;
 mod client_release;
 mod connectors;
 mod diagnostics;
+mod external_mcp;
 mod failover;
 mod herdr;
 mod images;
@@ -247,7 +248,7 @@ pub enum Action {
     },
     /// Print the logs of the cluster-owned ADM services, merged in time order.
     SystemLog {
-        /// Only this service (lifecycle, provider-auth).
+        /// Only this service (lifecycle, provider-auth, failover, external-mcp).
         #[arg(long)]
         service: Option<String>,
         /// How far back to read, as a kubectl duration (e.g. 10m, 6h).
@@ -303,6 +304,12 @@ pub enum Action {
     Infisical {
         #[command(subcommand)]
         command: infisical::InfisicalAction,
+    },
+    /// Serve this CLI to Claude (iOS, claude.ai, Desktop, Claude Code) as an MCP connector, and approve or revoke its clients.
+    #[command(name = "external-mcp")]
+    ExternalMcp {
+        #[command(subcommand)]
+        command: external_mcp::ExternalMcpAction,
     },
     /// Edit the installation-wide AGENTS.md shared by every coding agent.
     #[command(name = "agents-file")]
@@ -1613,6 +1620,7 @@ fn run(cli: &Cli) -> Result<()> {
         Action::Mcp { command } => connectors::run(cli, command),
         Action::Repos { command } => repos::run(cli, command),
         Action::Infisical { command } => infisical::run(cli, command),
+        Action::ExternalMcp { command } => external_mcp::run(cli, command),
         Action::AgentsFile { show } => agents_file::run(cli, *show),
         Action::Herdr { command } => {
             herdr::run(cli, command.as_ref().unwrap_or(&herdr::HerdrAction::Hook))

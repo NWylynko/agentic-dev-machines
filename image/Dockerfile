@@ -18,13 +18,16 @@ WORKDIR /src
 COPY package.json package-lock.json ./
 COPY packages/runner/package.json packages/runner/package.json
 COPY packages/terminal/package.json packages/terminal/package.json
+COPY packages/external-mcp/package.json packages/external-mcp/package.json
 COPY scripts/patch-pi-interactive.mjs scripts/patch-pi-interactive.mjs
 RUN npm ci --ignore-scripts && node scripts/patch-pi-interactive.mjs
 COPY packages/runner packages/runner
+COPY packages/external-mcp packages/external-mcp
 RUN npx esbuild packages/runner/src/main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/runner.mjs \
  && npx esbuild packages/runner/src/bot-mcp.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/bot-mcp.mjs \
  && npx esbuild packages/runner/src/provider-auth-main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/provider-auth.mjs \
  && npx esbuild packages/runner/src/remote-env-server.ts --bundle --platform=node --format=esm --outfile=/out/workspace-env.mjs \
+ && npx esbuild packages/external-mcp/src/main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/external-mcp.mjs \
  && npm prune --omit=dev --ignore-scripts
 
 FROM rust:1.89-bookworm AS adm-build
@@ -224,6 +227,8 @@ RUN install -d -m 0755 /etc/apt/keyrings \
  && apt-get update && apt-get install -y --no-install-recommends gh \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=js-build /out/provider-auth.mjs /opt/adm/provider-auth.mjs
+# The external MCP for Claude (TASK-238): runs this image's adm for approved connectors.
+COPY --from=js-build /out/external-mcp.mjs /opt/adm/external-mcp.mjs
 COPY --from=js-build /src/node_modules /opt/adm/node_modules
 ENV NODE_PATH=/opt/adm/node_modules
 WORKDIR /

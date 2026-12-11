@@ -37,26 +37,9 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
         "automatic setup requires portable lifecycle storage; StorageClass {storage_class} uses node-local rancher.io/local-path"
     );
 
-    let path = cli.project_dir.join("deploy/lifecycle/control-plane.yaml");
-    let manifest_bytes = workspaces::kubectl(
-        cli,
-        &[
-            "create",
-            "--dry-run=client",
-            "--validate=false",
-            "-f",
-            path.to_str()
-                .context("lifecycle manifest path must be UTF-8")?,
-            "-o",
-            "json",
-        ],
-        None,
-    )
-    .context("load packaged lifecycle control-plane manifest")?;
-    let mut resources = serde_json::Deserializer::from_slice(&manifest_bytes)
-        .into_iter::<Value>()
-        .collect::<serde_json::Result<Vec<_>>>()
-        .context("decode lifecycle control-plane manifest")?;
+    let mut resources = load_manifest(cli)?;
+    // Applied below only once its public URL is set (TASK-238).
+    let mut external_mcp = take_external_mcp(&mut resources);
     let namespace = resources
         .iter()
         .find(|resource| {
@@ -122,6 +105,16 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
         Some(&serde_json::to_vec(&namespace)?),
     )?;
     install_token(cli, explicit_token.as_deref())?;
+    match crate::external_mcp::configured_url(cli)? {
+        Some(url) => {
+            eprintln!("adm: setup: serving the external MCP at {url}");
+            configure_external_mcp(cli, &mut external_mcp, image)?;
+            resources.extend(external_mcp);
+        }
+        None => eprintln!(
+            "adm: setup: the external MCP for Claude is not served: it has no public URL; set one with adm external-mcp url https://HOST/mcp"
+        ),
+    }
     let manifest = json!({"apiVersion":"v1","kind":"List","items":resources});
     workspaces::kubectl(
         cli,
@@ -146,6 +139,128 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
         None => error,
     })?;
     Ok(())
+}
+
+fn load_manifest(cli: &Cli) -> Result<Vec<Value>> {
+    let path = cli.project_dir.join("deploy/lifecycle/control-plane.yaml");
+    let manifest_bytes = workspaces::kubectl(
+        cli,
+        &[
+            "create",
+            "--dry-run=client",
+            "--validate=false",
+            "-f",
+            path.to_str()
+                .context("lifecycle manifest path must be UTF-8")?,
+            "-o",
+            "json",
+        ],
+        None,
+    )
+    .context("load packaged lifecycle control-plane manifest")?;
+    serde_json::Deserializer::from_slice(&manifest_bytes)
+        .into_iter::<Value>()
+        .collect::<serde_json::Result<Vec<_>>>()
+        .context("decode lifecycle control-plane manifest")
+}
+
+/// Every resource of the external MCP (TASK-238) is named adm-external-mcp.
+const EXTERNAL_MCP: &str = "adm-external-mcp";
+/// The release files the external MCP's `adm` reads as its project dir.
+const EXTERNAL_MCP_RELEASE_FILES: [&str; 6] = [
+    "VERSION",
+    "CONTROL_IMAGE",
+    "CODE_IMAGE",
+    "BOT_IMAGE",
+    "WORKSPACE_IMAGE",
+    "REPOSITORIES_IMAGE",
+];
+
+fn take_external_mcp(resources: &mut Vec<Value>) -> Vec<Value> {
+    let (external, rest) = std::mem::take(resources)
+        .into_iter()
+        .partition(|resource| resource["metadata"]["name"] == EXTERNAL_MCP);
+    *resources = rest;
+    external
+}
+
+/// Points the external MCP at the release image and hands its `adm` the
+/// client's release files (VERSION and images) in ConfigMap
+/// adm-external-mcp-release, so it creates workspaces from the cluster's
+/// release and passes the lifecycle's release check.
+fn configure_external_mcp(cli: &Cli, resources: &mut Vec<Value>, image: &str) -> Result<()> {
+    for kind in [
+        "ServiceAccount",
+        "ClusterRoleBinding",
+        "Deployment",
+        "Service",
+    ] {
+        ensure!(
+            resources.iter().any(|resource| resource["kind"] == kind),
+            "lifecycle manifest has no adm-external-mcp {kind}"
+        );
+    }
+    for resource in resources.iter_mut().filter(|r| r["kind"] == "Deployment") {
+        for container in resource["spec"]["template"]["spec"]["containers"]
+            .as_array_mut()
+            .context("adm-external-mcp Deployment has no containers")?
+        {
+            container["image"] = json!(image);
+        }
+    }
+    let mut release = serde_json::Map::new();
+    for file in EXTERNAL_MCP_RELEASE_FILES {
+        match fs::read_to_string(cli.project_dir.join(file)) {
+            Ok(value) => {
+                release.insert(file.to_owned(), json!(value.trim()));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error).with_context(|| format!("read release file {file}")),
+        }
+    }
+    resources.push(json!({
+        "apiVersion":"v1","kind":"ConfigMap",
+        "metadata":{"name":"adm-external-mcp-release","namespace":cli.lifecycle_namespace},
+        "data":release,
+    }));
+    Ok(())
+}
+
+/// The external MCP's resources ready to apply with `image`, or None while
+/// it has no public URL.
+pub fn external_mcp_resources(cli: &Cli, image: &str) -> Result<Option<Vec<Value>>> {
+    if crate::external_mcp::configured_url(cli)?.is_none() {
+        return Ok(None);
+    }
+    let mut resources = take_external_mcp(&mut load_manifest(cli)?);
+    configure_external_mcp(cli, &mut resources, image)?;
+    Ok(Some(resources))
+}
+
+/// The image the installed lifecycle container runs.
+pub fn running_controller_image(cli: &Cli) -> Result<String> {
+    let deployment: Value = serde_json::from_slice(&workspaces::kubectl(
+        cli,
+        &[
+            "-n",
+            &cli.lifecycle_namespace,
+            "get",
+            "deployment",
+            "adm-lifecycle",
+            "-o",
+            "json",
+        ],
+        None,
+    )?)
+    .context("decode the adm-lifecycle Deployment")?;
+    deployment["spec"]["template"]["spec"]["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|container| container["name"] == "lifecycle")
+        .and_then(|container| container["image"].as_str())
+        .map(str::to_owned)
+        .context("the adm-lifecycle Deployment has no lifecycle container image; run adm setup")
 }
 
 /// Why the lifecycle cannot start when its shared repository bases volume

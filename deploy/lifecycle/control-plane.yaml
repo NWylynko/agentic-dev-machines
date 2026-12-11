@@ -509,3 +509,165 @@ spec:
     - name: registry
       port: 5000
       targetPort: registry
+---
+# External MCP (TASK-238): Claude on any device runs the real adm CLI here
+# through one Code Mode tool. It acts as the operator's CLI, so it is bound to
+# cluster-admin; only clients the operator approved with
+# `adm external-mcp approve CODE` get a token. Setup and update apply these
+# resources only once `adm external-mcp url https://HOST/mcp` is set (ConfigMap
+# adm-external-mcp). Stateless: OAuth clients, approvals and grants live in
+# the lifecycle store, so two replicas on different nodes serve any request.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: adm-external-mcp
+  namespace: adm-system
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: adm-external-mcp
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: cluster-admin
+subjects:
+  - kind: ServiceAccount
+    name: adm-external-mcp
+    namespace: adm-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: adm-external-mcp
+  namespace: adm-system
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: adm-external-mcp
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: adm-external-mcp
+    spec:
+      serviceAccountName: adm-external-mcp
+      # Its adm must not see the cluster's Service variables.
+      enableServiceLinks: false
+      # Reads the 0440 lifecycle token Secret.
+      securityContext:
+        fsGroup: 1000
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: adm-external-mcp
+      containers:
+        - name: external-mcp
+          image: ghcr.io/nwylynko/agentic-dev-machines:latest
+          imagePullPolicy: IfNotPresent
+          command: ["node", "/opt/adm/external-mcp.mjs"]
+          env:
+            # The URL as entered in Claude; without it the server exits and says so.
+            - name: ADM_EXTERNAL_MCP_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: adm-external-mcp
+                  key: url
+                  optional: true
+            - name: ADM_EXTERNAL_MCP_LIFECYCLE_TOKEN_FILE
+              value: /var/run/adm-secret/token
+            - name: ADM_LIFECYCLE_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # What the in-Pod adm uses: in-cluster kubectl as this Pod's
+            # ServiceAccount, the release's VERSION and images, and private state
+            # on the Pod's emptyDir. Nothing from a client machine.
+            - name: KUBECONFIG
+              value: /etc/adm/config
+            - name: ADM_PROJECT_DIR
+              value: /opt/adm/release
+            - name: HOME
+              value: /var/lib/adm-external-mcp/home
+            - name: ADM_STATE_DIR
+              value: /var/lib/adm-external-mcp/state
+            - name: XDG_CONFIG_HOME
+              value: /var/lib/adm-external-mcp/config
+            - name: XDG_DATA_HOME
+              value: /var/lib/adm-external-mcp/data
+            - name: XDG_STATE_HOME
+              value: /var/lib/adm-external-mcp/xdg-state
+            - name: XDG_CACHE_HOME
+              value: /var/lib/adm-external-mcp/cache
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+          resources:
+            requests:
+              cpu: 10m
+              memory: 128Mi
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: kubeconfig
+              mountPath: /etc/adm
+              readOnly: true
+            - name: token
+              mountPath: /var/run/adm-secret
+              readOnly: true
+            - name: release
+              mountPath: /opt/adm/release
+              readOnly: true
+            - name: state
+              mountPath: /var/lib/adm-external-mcp
+      volumes:
+        # Same in-cluster kubeconfig as the lifecycle; it reads this Pod's own
+        # ServiceAccount token.
+        - name: kubeconfig
+          configMap:
+            name: adm-lifecycle-kubeconfig
+        # The server's own lifecycle requests (token checks, approvals).
+        - name: token
+          secret:
+            secretName: adm-lifecycle-token
+            defaultMode: 0440
+        # Written by setup/update from the installing release.
+        - name: release
+          configMap:
+            name: adm-external-mcp-release
+        - name: state
+          emptyDir: {}
+---
+# Plain HTTP inside the cluster; the operator's tunnel provides HTTPS.
+apiVersion: v1
+kind: Service
+metadata:
+  name: adm-external-mcp
+  namespace: adm-system
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: adm-external-mcp
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
