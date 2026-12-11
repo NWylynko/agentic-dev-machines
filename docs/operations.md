@@ -262,7 +262,16 @@ adm asks for the client secret with a hidden prompt (or reads stdin's first line
 
 Running agents pick up connector changes at their next turn without being recreated. Their tools are named `mcp_<connector>_<tool>`, are available to bot Code Mode scripts, and each call fetches a current access token, so a removed or signed-out connector fails visibly even before its tools are withdrawn. The agent's prompt lists each connector's state and the `adm mcp login NAME` command when one needs sign-in. `adm status NAME` prints `MCP connector NAME unavailable for ...` with the cause. Aborting a turn cancels its in-flight MCP call, and closing or deleting a workspace closes its MCP sessions. Read-only MCP tools may replay after recovery when the server marks them read-only; other calls are not replayed after interruption.
 
-Only remote Streamable HTTP servers with OAuth sign-in are supported. Every agent receives every connector; choosing which agents get which connectors is not available yet. The per-workspace `--mcp-config` stdio grants were removed.
+Only remote Streamable HTTP servers with OAuth sign-in are supported. The per-workspace `--mcp-config` stdio grants were removed.
+
+By default every agent receives every connector. To give a workspace only some of them, name them at create time:
+
+```sh
+adm create my-agent --mcp github,linear
+adm claude my-agent --mcp github,linear   # same option, then Claude Code
+```
+
+Each name must be in `adm mcp list` (signed out is fine; it works once signed in), or the create fails, lists the installation's connectors and creates nothing. `adm inspect NAME` shows the list as `MCP connectors` (`all` without `--mcp`). The lifecycle enforces it from the Pod's identity: the workspace's Pi and Claude Code see only those connectors, and a token request for any other one is refused (403). A listed connector removed later with `adm mcp remove` simply drops out. The list can't be changed after create, and the built-in `browser`, `bot` and `manager` servers are not connectors and are unaffected.
 
 ## GitHub login
 

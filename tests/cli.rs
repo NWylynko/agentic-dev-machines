@@ -240,6 +240,9 @@ fn start_runner_stub(upstreams: PathBuf) -> (String, u16, std::thread::JoinHandl
             // registered (TASK-112). Names ending in /unreachable are refused.
             let (status, body) = if first_line.starts_with("GET /health ") {
                 ("200 OK", r#"{"status":"ok"}"#.to_owned())
+            } else if first_line.starts_with("GET /v1/connectors ") {
+                // Two installation MCP connectors (TASK-230).
+                ("200 OK", r#"[{"name":"a","url":"https://a.example/mcp"},{"name":"b","url":"https://b.example/mcp"}]"#.to_owned())
             } else if first_line.starts_with("GET /v1/runtime/repos/token ") {
                 // Not logged in: shared bases clone public repositories.
                 (
@@ -6459,6 +6462,46 @@ fn claude_creates_a_missing_workspace_then_attaches_and_reuses_an_existing_one()
     assert_ok(adm(root.path(), &["claude", "bot-claude", "--no-attach"]));
     assert_eq!(claude_calls(root.path()), ["start"]);
     assert!(!root.path().join("last-manifest.json").exists());
+}
+
+// TASK-230: `adm claude NAME --mcp a` creates the workspace with only
+// connector a, like `adm create --mcp a`, then starts Claude in it.
+#[test]
+fn claude_passes_mcp_through_to_create() {
+    let root = fixture();
+    install_fake_adm_claude(root.path());
+    let workspace = assert_ok(adm(
+        root.path(),
+        &[
+            "claude",
+            "limited",
+            "--no-repositories",
+            "--mcp",
+            "a",
+            "--no-attach",
+        ],
+    ));
+    assert_eq!(workspace["connectors"], json!(["a"]), "{workspace}");
+    assert_eq!(claude_calls(root.path()), ["start"]);
+    // A bare `adm claude limited` starts Claude in the existing workspace.
+    let again = assert_ok(adm(root.path(), &["claude", "limited", "--no-attach"]));
+    assert_eq!(again["id"], workspace["id"]);
+    assert_eq!(again["connectors"], json!(["a"]), "{again}");
+    assert_eq!(claude_calls(root.path()), ["start"]);
+    // Another --mcp is a create option, so it goes through admission and is refused.
+    let changed = adm(
+        root.path(),
+        &[
+            "claude",
+            "limited",
+            "--no-repositories",
+            "--mcp",
+            "b",
+            "--no-attach",
+        ],
+    );
+    assert!(!changed.status.success(), "{changed:?}");
+    assert!(claude_calls(root.path()).is_empty());
 }
 
 /// TASK-91 scope 4: an unreachable lifecycle is explained from the kubeconfig,

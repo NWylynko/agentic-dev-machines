@@ -121,6 +121,11 @@ pub struct Workspace {
     /// A Claude Code agent's initial task, sent to Claude once at create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// The installation MCP connectors this workspace gets (`adm create
+    /// --mcp`, TASK-230): the lifecycle serves its Pod only these on the
+    /// runtime connector routes. None means every connector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connectors: Option<Vec<String>>,
     pub created_at: u64,
     pub last_error: Option<String>,
 }
@@ -258,6 +263,9 @@ pub struct CreateOptions {
     /// Bot (name or ID) this coding agent reports to; gives the agent the messageManager tool.
     #[arg(long, value_name = "BOT")]
     pub manager: Option<String>,
+    /// Give the workspace only these installation MCP connectors (see `adm mcp list`); omitted gives it every one.
+    #[arg(long, value_name = "NAME[,NAME...]", value_delimiter = ',')]
+    pub mcp: Option<Vec<String>>,
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
@@ -467,6 +475,7 @@ impl CreateOptions {
             manager: self.manager.clone(),
             harness: None,
             prompt: None,
+            connectors: self.mcp.clone(),
             created_at: now(),
             last_error: None,
         })
@@ -2575,6 +2584,7 @@ fn same_creation_spec(existing: &Workspace, requested: &Workspace) -> bool {
         && existing.manager == requested.manager
         && existing.harness == requested.harness
         && existing.prompt == requested.prompt
+        && existing.connectors == requested.connectors
 }
 
 pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {
