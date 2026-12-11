@@ -148,6 +148,10 @@ pub enum Action {
         name: String,
         #[arg(long)]
         diagnostics: bool,
+        /// Open straight into a new conversation; the current one stays reachable with /resume.
+        /// Refused while the agent is working.
+        #[arg(long = "new")]
+        new_conversation: bool,
     },
     /// Open a development shell in a new session that survives a dropped connection.
     Shell {
@@ -1283,7 +1287,7 @@ fn run(cli: &Cli) -> Result<()> {
                 "adm: workspace {} is ready; attaching to its durable agent",
                 workspace.name
             );
-            runtime_access::attach(cli, &workspace, false).with_context(|| {
+            runtime_access::attach(cli, &workspace, runtime_access::AttachOptions::default()).with_context(|| {
                 format!(
                     "workspace {} was created with ID {}, but attach failed; recover with `adm attach {}`",
                     workspace.name, workspace.id, workspace.id
@@ -1402,13 +1406,24 @@ fn run(cli: &Cli) -> Result<()> {
                 })),
             )?)
         }
-        Action::Attach { name, diagnostics } => {
+        Action::Attach {
+            name,
+            diagnostics,
+            new_conversation,
+        } => {
             let workspace = cli.active_workspace(name)?;
             anyhow::ensure!(
                 workspace.agent_enabled,
                 "workspace has no agent; use adm shell"
             );
-            runtime_access::attach(cli, &workspace, *diagnostics)
+            runtime_access::attach(
+                cli,
+                &workspace,
+                runtime_access::AttachOptions {
+                    diagnostics: *diagnostics,
+                    new_conversation: *new_conversation,
+                },
+            )
         }
         Action::Shell {
             name,

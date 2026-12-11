@@ -56,6 +56,12 @@ import {
 
 // A failed automatic reconnect is retried after this long; Ctrl+R retries at once.
 const eventStreamReconnectRetryMs = 2000;
+// Shown in the attach footer: one active chat per workspace, and these switch
+// it (TASK-108). `adm attach NAME --new` opens straight into a new one.
+export const ADM_CHAT_COMMANDS_HINT = "/new new chat · /resume earlier chats";
+// Pi joins footer statuses in key order on one truncated line: this key sorts
+// after adm.connection and adm.models, so the hint never hides an outage.
+const ADM_CHAT_COMMANDS_STATUS = "adm.tip.chats";
 
 type SessionModel = Model<Api>;
 type WorkspaceSettings = {
@@ -1181,6 +1187,10 @@ export class DurableInteractiveRuntime {
       navigateTree: (entryId: string) => runtime.forkEntry(entryId),
       bindExtensions: async (options?: { uiContext?: ExtensionUIContext }) => {
         runtime.extensionUi = options?.uiContext;
+        runtime.extensionUi?.setStatus(
+          ADM_CHAT_COMMANDS_STATUS,
+          ADM_CHAT_COMMANDS_HINT,
+        );
         await runtime.presentModelCatalog();
       },
       getAvailableTools: () => runtime.toolDefinitions,
