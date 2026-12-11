@@ -210,11 +210,13 @@ test("a bot sees the question its Claude Code agent is waiting on", async () => 
     async () => {
       const value = await botTool("monitorAgent", { agentId: created.workspaceId, last: 5 });
       assert.equal(value.status.status, "waiting", JSON.stringify(value.status));
+      // The question can reach Claude's transcript just after its status says waiting.
+      assert.deepEqual(value.status.pendingQuestions, [question]);
       return value;
     },
     600_000,
   );
-  assert.deepEqual(monitored.status.pendingQuestions, [question]);
+  assert.equal(monitored.status.harness, "claude");
   const listed = await botTool("listAgents", {});
   const agent = listed.agents.find((entry) => entry.id === created.workspaceId);
   assert.deepEqual(agent.pendingQuestions, [question], JSON.stringify(agent));

@@ -372,14 +372,19 @@ test(
         ],
       },
     ];
+    // Claude's session record can say waiting a moment before the question
+    // reaches its transcript (seen on CI): the question follows.
+    assert.deepEqual(
+      await c.within(
+        c.activityUntil((a) => a.pendingQuestions),
+        "the question in the transcript",
+      ),
+      { status: "waiting", pendingQuestions },
+    );
     const status = await c.runner.request(`/v1/workspaces/${id}`);
     assert.equal(status.body.status, "waiting");
     assert.equal(status.body.waitingFor, "input needed");
     assert.deepEqual(status.body.pendingQuestions, pendingQuestions);
-    assert.deepEqual(await c.activity(), {
-      status: "waiting",
-      pendingQuestions,
-    });
     assert.equal(
       (await c.runner.request(`/v1/workspaces/${id}/abort`, "POST", {})).body
         .status,
