@@ -394,8 +394,9 @@ elif args[:3] == ['create','--raw','/apis/authentication.k8s.io/v1/tokenreviews'
     request=json.load(sys.stdin)
     if (root/'tokenreview-unavailable').exists():
         print('Unable to connect to the server: net/http: TLS handshake timeout',file=sys.stderr); sys.exit(1)
-    expected_namespace=(root/'expected-namespace').read_text()
-    pod_uid=(root/'expected-pod-uid').read_text()
+    # Only the fixed test tokens need these; a `target-token:` names its own Pod.
+    expected_namespace=(root/'expected-namespace').read_text() if (root/'expected-namespace').exists() else None
+    pod_uid=(root/'expected-pod-uid').read_text() if (root/'expected-pod-uid').exists() else None
     if request['spec']['token']=='runtime-token':
         user={'username':'system:serviceaccount:'+expected_namespace+':adm-runtime','extra':{'authentication.kubernetes.io/pod-uid':[pod_uid]}}
         print(json.dumps({'status':{'authenticated':True,'audiences':['adm-lifecycle'],'user':user}}))
@@ -475,8 +476,9 @@ elif args[:2] == ['get','pods']:
     print(json.dumps({'kind':'PodList','items':items}))
 elif args[:3] == ['get','deployment','workspace']:
     namespace=args[args.index('-n')+1]
-    workspace_id=(root/'expected-workspace-id').read_text()
     with locked(): state=load_state()
+    # The namespace's own workspace, so several workspaces can be updated in one run (TASK-226).
+    workspace_id=state.get(namespace,{}).get('metadata',{}).get('labels',{}).get('adm.dev/workspace-id') or (root/'expected-workspace-id').read_text()
     role=state.get(namespace,{}).get('metadata',{}).get('labels',{}).get('adm.dev/role','coding')
     labels={'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id,'adm.dev/role':role}
     print(json.dumps({'kind':'Deployment','metadata':{'name':'workspace','namespace':namespace,'labels':labels},'spec':{'selector':{'matchLabels':labels},'template':{'metadata':{'labels':labels},'spec':{'serviceAccountName':'adm-runtime','volumes':[{'name':'work','persistentVolumeClaim':{'claimName':'work'}}]}}}}))
@@ -492,8 +494,8 @@ elif args[:2] == ['delete','pv']:
         with (root/'deleted-pvs').open('a') as deleted: deleted.write(args[2]+'\n')
 elif args[:2] == ['get','pvc'] and args[2] == 'work':
     namespace=args[args.index('-n')+1]
-    workspace_id=(root/'expected-workspace-id').read_text()
     with locked(): state=load_state()
+    workspace_id=state.get(namespace,{}).get('metadata',{}).get('labels',{}).get('adm.dev/workspace-id') or (root/'expected-workspace-id').read_text()
     role=state.get(namespace,{}).get('metadata',{}).get('labels',{}).get('adm.dev/role','coding')
     labels={'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id,'adm.dev/role':role}
     print(json.dumps({'kind':'PersistentVolumeClaim','metadata':{'name':'work','namespace':namespace,'labels':labels}}))
@@ -563,8 +565,11 @@ elif args[:3] == ['rollout','status','deployment/workspace']:
     payload=json.dumps({'holder':pod_uid}).encode()
     target_token='target-token:'+namespace+':'+pod_uid
     request=urllib.request.Request((root/'lifecycle-url').read_text().strip()+'/v1/workspaces/'+workspace_id+'/runtime/lease',data=payload,headers={'Authorization':'Bearer '+target_token,'Content-Type':'application/json'},method='POST')
-    with urllib.request.urlopen(request) as response:
-        lease=json.loads(response.read())
+    try:
+        with urllib.request.urlopen(request) as response:
+            lease=json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        print('replacement Pod lease claim: '+str(error.code)+' '+error.read().decode(),file=sys.stderr); sys.exit(1)
     if lease.get('maintenanceId'):
         payload=json.dumps({'holder':pod_uid,'fencingToken':lease['fencingToken'],'maintenanceId':lease['maintenanceId'],'expiresAt':lease['expiresAt']}).encode()
         request=urllib.request.Request((root/'lifecycle-url').read_text().strip()+'/v1/workspaces/'+workspace_id+'/runtime/lease/ack',data=payload,headers={'Authorization':'Bearer '+target_token,'Content-Type':'application/json'},method='POST')
@@ -4745,6 +4750,226 @@ fn update_report(fixture: &MaintenanceFixture, output: &std::process::Output) ->
     )
 }
 
+impl MaintenanceFixture {
+    /// Creates a ready workspace from `spec` through the operator API.
+    fn ready_workspace(&self, spec: Value) -> Value {
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let (status, receipt) = self.admin(
+            "POST",
+            "/v1/operations",
+            Some(&json!({"operationId":operation_id,"kind":"create","spec":spec})),
+        );
+        assert_eq!(status, 202, "{receipt}");
+        let receipt = wait_for(|| {
+            let (_, receipt) = self.admin("GET", &format!("/v1/operations/{operation_id}"), None);
+            (receipt["status"] == "completed").then_some(receipt)
+        });
+        let (_, workspace) = self.admin(
+            "GET",
+            &format!(
+                "/v1/workspaces/{}",
+                receipt["workspaceId"].as_str().unwrap()
+            ),
+            None,
+        );
+        assert_eq!(workspace["phase"], "ready", "{workspace}");
+        workspace
+    }
+
+    fn workspace_images(&self, workspace_id: &Value) -> (String, String, String) {
+        let (_, workspace) = self.admin(
+            "GET",
+            &format!("/v1/workspaces/{}", workspace_id.as_str().unwrap()),
+            None,
+        );
+        (
+            workspace["image"].as_str().unwrap().to_owned(),
+            workspace["workspace_image"].as_str().unwrap().to_owned(),
+            workspace["repositories_image"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    fn kubectl_invocations(&self) -> String {
+        fs::read_to_string(self.root.path().join("kubectl-invocations")).unwrap_or_default()
+    }
+}
+
+/// TASK-226: `adm update-workspace` moves the named workspaces (names or
+/// immutable IDs) to the installed release's images, one lifecycle `Update`
+/// each, in the order given. It is an ordinary command on the cluster's own
+/// release: no installer, no maintenance window, no controller change. An
+/// unknown name fails before any workspace is touched.
+#[test]
+fn update_workspace_moves_named_workspaces_to_the_installed_release_without_updating_adm() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let coding = fixture.ready_workspace(workspace_spec("coding"));
+    let mut bot_spec = workspace_spec("supervisor");
+    bot_spec["role"] = json!("bot");
+    bot_spec["image"] = json!("ghcr.io/example/adm-bot:v9.9.8");
+    let bot = fixture.ready_workspace(bot_spec);
+    let untouched = fixture.ready_workspace(workspace_spec("untouched"));
+    let before =
+        [&coding, &bot, &untouched].map(|workspace| fixture.workspace_images(&workspace["id"]));
+    let applies = |fixture: &MaintenanceFixture| {
+        fixture
+            .kubectl_invocations()
+            .lines()
+            .filter(|line| line.starts_with("[\"apply\""))
+            .count()
+    };
+    let applies_before = applies(&fixture);
+
+    let unknown = run_released_adm(
+        &fixture,
+        "v9.9.9",
+        proxy,
+        &["update-workspace", "coding", "missing-workspace"],
+    );
+    let report = update_report(&fixture, &unknown);
+    assert!(!unknown.status.success(), "{report}");
+    assert!(
+        String::from_utf8_lossy(&unknown.stderr).contains("workspace not found: missing-workspace"),
+        "{report}"
+    );
+    assert_eq!(applies(&fixture), applies_before, "{report}");
+    let twice = run_released_adm(
+        &fixture,
+        "v9.9.9",
+        proxy,
+        &["update-workspace", "coding", "coding"],
+    );
+    assert!(
+        String::from_utf8_lossy(&twice.stderr).contains("a workspace was selected more than once"),
+        "{}",
+        update_report(&fixture, &twice)
+    );
+    assert_eq!(applies(&fixture), applies_before);
+    assert_eq!(
+        [&coding, &bot, &untouched].map(|workspace| fixture.workspace_images(&workspace["id"])),
+        before,
+        "a failed selection updates nothing"
+    );
+
+    let updated = run_released_adm(
+        &fixture,
+        "v9.9.9",
+        proxy,
+        &["update-workspace", bot["id"].as_str().unwrap(), "coding"],
+    );
+    let report = update_report(&fixture, &updated);
+    assert!(updated.status.success(), "{report}");
+    let stdout = String::from_utf8_lossy(&updated.stdout);
+    assert_eq!(
+        stdout
+            .lines()
+            .filter(|line| line.starts_with("Updated workspace "))
+            .collect::<Vec<_>>(),
+        [
+            format!(
+                "Updated workspace supervisor ({}) to ghcr.io/example/adm-bot:v9.9.9",
+                bot["id"].as_str().unwrap()
+            ),
+            format!(
+                "Updated workspace coding ({}) to ghcr.io/example/adm-code:v9.9.9",
+                coding["id"].as_str().unwrap()
+            ),
+        ],
+        "{report}"
+    );
+    let rollouts = fixture
+        .kubectl_invocations()
+        .lines()
+        .filter(|line| line.starts_with("[\"rollout\""))
+        .map(|line| serde_json::from_str::<Vec<String>>(line).unwrap()[4].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        rollouts,
+        [&bot, &coding].map(|workspace| workspace["namespace"].as_str().unwrap().to_owned()),
+        "one update per workspace, in the order given"
+    );
+    for (workspace, image) in [(&bot, "adm-bot"), (&coding, "adm-code")] {
+        assert_eq!(
+            fixture.workspace_images(&workspace["id"]),
+            (
+                format!("ghcr.io/example/{image}:v9.9.9"),
+                "ghcr.io/example/adm-workspace:v9.9.9".to_owned(),
+                "ghcr.io/example/adm-repositories:v9.9.9".to_owned(),
+            )
+        );
+    }
+    assert_eq!(fixture.workspace_images(&untouched["id"]), before[2]);
+
+    // ADM itself is left alone. (The lifecycle service shares this kubectl
+    // for its own Lease, so look for what `adm update` does to the controller.)
+    let invocations = fixture.kubectl_invocations();
+    for controller_call in [
+        r#"["get", "deployment", "adm-lifecycle""#,
+        r#""adm-lifecycle-state""#,
+        r#""deployment/adm-lifecycle""#,
+        r#"["create", "--dry-run=client""#,
+    ] {
+        assert!(
+            !invocations.contains(controller_call),
+            "update-workspace must not touch the controller ({controller_call}): {invocations}"
+        );
+    }
+    assert!(!fixture.root.path().join("controller-image").exists());
+    let proxied = fs::read_to_string(fixture.root.path().join("proxy.log")).unwrap();
+    assert!(
+        !proxied.contains("/v1/runtime/maintenance"),
+        "no maintenance window: {proxied}"
+    );
+    assert!(open_maintenance_windows(&fixture).is_empty());
+    assert!(
+        !fixture.root.path().join("home/.local").exists(),
+        "update-workspace must not install a client"
+    );
+}
+
+/// TASK-226: a client released before `adm update-workspace` still runs
+/// `adm update --workspace ID`, which installs this release and then runs its
+/// `__update-services --workspace ID`. That must keep updating the workspace.
+#[test]
+fn update_services_still_updates_a_workspace_selected_by_an_older_client() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.8"));
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let workspace = fixture.ready_workspace(workspace_spec("older-client"));
+    let operation_id = uuid::Uuid::new_v4().to_string();
+
+    let output = run_released_adm(
+        &fixture,
+        "v9.9.9",
+        proxy,
+        &[
+            "__update-services",
+            "--workspace",
+            workspace["id"].as_str().unwrap(),
+            "--operation-id",
+            &operation_id,
+        ],
+    );
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    assert_eq!(
+        fs::read_to_string(fixture.root.path().join("controller-image")).unwrap(),
+        "ghcr.io/example/adm-control:v9.9.9",
+        "{report}"
+    );
+    assert_eq!(
+        fixture.workspace_images(&workspace["id"]),
+        (
+            "ghcr.io/example/adm-code:v9.9.9".to_owned(),
+            "ghcr.io/example/adm-workspace:v9.9.9".to_owned(),
+            "ghcr.io/example/adm-repositories:v9.9.9".to_owned(),
+        ),
+        "{report}"
+    );
+    let (_, receipt) = fixture.admin("GET", &format!("/v1/operations/{operation_id}"), None);
+    assert_eq!(receipt["kind"], "update", "{receipt}");
+    assert_eq!(receipt["status"], "completed", "{receipt}");
+}
+
 /// TASK-92: a controller rollout replaces the lifecycle Pod, which always
 /// breaks existing port-forwards (live: the separate `adm lifecycle-forward`
 /// behind an explicit URL). `adm update` waits for the authenticated API, then
@@ -5937,7 +6162,7 @@ fn workspaces_pull_private_ghcr_images_with_the_cluster_github_login() {
         "the token must never be logged"
     );
 
-    // `adm update --workspace` rewrites the Secret from the current login.
+    // `adm update-workspace` rewrites the Secret from the current login.
     for (file, value) in [
         ("expected-workspace-id", first["id"].as_str().unwrap()),
         ("expected-namespace", first["namespace"].as_str().unwrap()),
@@ -6605,7 +6830,7 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
         .unwrap();
     assert_eq!(listed["harness"], json!("claude"), "{listed}");
 
-    // `adm update --workspace` on a bot. A bot's container is named bot, not
+    // `adm update-workspace` on a bot. A bot's container is named bot, not
     // dev, and the update's replacement check used to look only for dev, so
     // every bot update failed (live on emails-dev, 2026-11-18).
     let bot_update = "5d8e2f10-7c3b-4e6a-9f1d-2b4c6e8a0d13";

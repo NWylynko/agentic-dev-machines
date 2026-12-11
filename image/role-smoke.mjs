@@ -232,7 +232,7 @@ const smokeAgentShellEnvironment = async (pathPrefix = "") => {
 };
 
 // `adm shell` (TASK-106) runs this tool as UID 1000 for every interactive shell; without
-// it or dtach the client tells the user to run `adm update --workspace`.
+// it or dtach the client tells the user to run `adm update-workspace`.
 const smokeShellSessionTool = async () => {
   const { stdout } = await execute("docker", ["run", "--rm", "--user", "1000:1000", "--entrypoint", "/bin/sh", image, "-ec", "command -v dtach >/dev/null && adm-shell-session list"]);
   if (stdout.trim() !== "No live shell sessions.") throw new Error(`adm-shell-session list printed ${JSON.stringify(stdout)}`);

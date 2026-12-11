@@ -49,6 +49,8 @@ test("blocked, unknown, hidden and server-owned invocations are refused with a r
   );
   assert.match(admRefusal(["attach", "ws"]), /attach is blocked: interactive/);
   assert.match(admRefusal(["update"]), /update is blocked/);
+  // TASK-226: rolling workspaces doesn't replace the server, so Claude may.
+  assert.equal(admRefusal(["update-workspace", "ws", "bot"]), undefined);
   assert.match(admRefusal(["__update-services"]), /not an exposed adm command/);
   assert.match(admRefusal(["failover-serve"]), /not an exposed adm command/);
   assert.match(admRefusal(["constructor"]), /not an exposed adm command/);

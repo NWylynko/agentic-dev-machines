@@ -22,7 +22,7 @@ On macOS (x86_64/arm64) or Linux (amd64/arm64) with Node.js 24+:
 curl -fsSL https://raw.githubusercontent.com/NWylynko/agentic-dev-machines/main/install.sh | sh
 ```
 
-This installs the release CLI, workspace runtime and terminal into `~/.local/bin`. Add that directory to your PATH. You don't need a clone, Rust, Go or npm. Run `adm update` later to update the CLI and controller. Running workspaces keep going. See [installation](docs/installation.md) for pinned versions, prerequisites and updates.
+This installs the release CLI, workspace runtime and terminal into `~/.local/bin`. Add that directory to your PATH. You don't need a clone, Rust, Go or npm. Run `adm update` later to update the CLI and controller. Running workspaces keep going; `adm update-workspace NAME` moves one onto the installed release. See [installation](docs/installation.md) for pinned versions, prerequisites and updates.
 
 ## Quick start
 
