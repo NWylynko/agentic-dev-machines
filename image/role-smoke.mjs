@@ -319,6 +319,14 @@ if (role === "adm-dev") {
   await smokeRepositoriesCatalogMount();
 } else if (role === "adm-control") {
   await run(["test -x /usr/local/bin/adm", "test -x /usr/local/bin/kubectl", "test -f /opt/adm/provider-auth.mjs", "test -x /usr/bin/gh", "test -d /opt/adm/node_modules", absent("chromium"), absent("sudo")].join(" && "));
+  // The external MCP (TASK-238) loads, refuses to start without its public URL,
+  // and its Code Mode sandbox (QuickJS worker and wasm) runs in this image.
+  await run([
+    "test -f /opt/adm/external-mcp.mjs",
+    "! node /opt/adm/external-mcp.mjs 2>/tmp/external-mcp.log",
+    "grep -q 'adm external-mcp url https://HOST/mcp' /tmp/external-mcp.log",
+    `cd /opt/adm && node --input-type=module -e 'import { CodemodeSandbox } from "@earendil-works/pi-codemode"; const s = new CodemodeSandbox({ memoryLimitBytes: 64 << 20 }); const r = await s.execute("return 6 * 7"); await s.close(); if (r.value !== 42) throw new Error(JSON.stringify(r));'`,
+  ].join(" && "));
 } else if (role === "adm-code") {
   await execute("docker", ["run", "--rm", image, "/usr/local/bin/adm-dev-entrypoint", "--check"]);
   // The fsmonitor hook ArtifactFS writes into each shared git dir execs this path.

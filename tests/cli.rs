@@ -5504,6 +5504,7 @@ lines = {
     'lifecycle': ['2026-10-30T14:00:01Z lifecycle listening', '2026-10-30T14:00:03.5Z lease renewed'],
     'provider-auth': ['2026-10-30T14:00:01.25Z {"event":"refresh_started"}', '2026-10-30T14:00:02.000000001Z {"event":"refresh_succeeded"}'],
     'failover': ['2026-10-30T14:00:02.5Z adm failover: sweeping'],
+    'external-mcp': ['2026-10-30T14:00:02.75Z {"event":"execute"}'],
 }[container]
 for line in lines:
     print(line, flush=True)
@@ -5549,13 +5550,19 @@ for line in lines:
             "provider-auth 2026-10-30T14:00:01.25Z {\"event\":\"refresh_started\"}\n",
             "provider-auth 2026-10-30T14:00:02.000000001Z {\"event\":\"refresh_succeeded\"}\n",
             "failover      2026-10-30T14:00:02.5Z adm failover: sweeping\n",
+            "external-mcp  2026-10-30T14:00:02.75Z {\"event\":\"execute\"}\n",
             "lifecycle     2026-10-30T14:00:03.5Z lease renewed\n",
         )
     );
     let calls = invocations();
-    assert_eq!(calls.len(), 3, "{calls:?}");
-    // adm-failover runs two replicas (TASK-91), so it is read by label, not one Pod.
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    // adm-failover and adm-external-mcp run two replicas (TASK-91, TASK-238),
+    // so they are read by label, not one Pod.
     for (call, (workload, container)) in calls.iter().zip([
+        (
+            "--selector=app.kubernetes.io/name=adm-external-mcp",
+            "external-mcp",
+        ),
         ("--selector=app.kubernetes.io/name=adm-failover", "failover"),
         ("deployment/adm-lifecycle", "lifecycle"),
         ("deployment/adm-lifecycle", "provider-auth"),

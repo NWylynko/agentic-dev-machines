@@ -1,0 +1,96 @@
+// Which top-level `adm` commands the external MCP runs for Claude (TASK-238).
+// Every command `adm --help` lists must be here, as `exposed` or
+// `blocked: <reason>`; test/classification.test.mjs fails on a new, renamed
+// or removed command until it is classified. Anything not listed (hidden
+// commands such as failover-serve or __update-services) is refused.
+export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
+  create: "exposed",
+  list: "exposed",
+  status: "exposed",
+  inspect: "exposed",
+  destroy: "exposed",
+  reconnect:
+    "blocked: local machine: it rebinds a workspace to the caller's kubeconfig",
+  attach: "blocked: interactive: it opens a terminal client",
+  shell: "exposed",
+  shells: "exposed",
+  exec: "exposed",
+  port: "blocked: interactive: it forwards a port to the caller's machine while it runs",
+  prompt: "exposed",
+  abort: "exposed",
+  history: "exposed",
+  browser: "exposed",
+  claude: "blocked: interactive: it attaches to Claude Code in a terminal",
+  manifest:
+    "blocked: local machine: it prints manifests from the client's defaults",
+  start: "blocked: local machine: it only explains the host runtime",
+  serve: "blocked: local machine: it only explains the host runtime",
+  "lifecycle-serve": "blocked: local machine: it runs the lifecycle service",
+  "lifecycle-forward":
+    "blocked: local machine: it keeps a port-forward open on the caller's machine",
+  stop: "blocked: local machine: it only explains the host runtime",
+  doctor: "exposed",
+  storage: "exposed",
+  images: "exposed",
+  "system-log": "exposed",
+  setup:
+    "blocked: local machine: it configures a client and installs the control plane",
+  connect: "blocked: local machine: it configures a client's connection",
+  update:
+    "blocked: self-update: it replaces the server answering this call; run adm update from a terminal",
+  completions: "blocked: local machine: it prints shell completions",
+  login: "exposed",
+  logout: "exposed",
+  mcp: "exposed",
+  repos: "exposed",
+  infisical: "exposed",
+  "agents-file": "exposed",
+  herdr: "blocked: local machine: it drives Herdr on the caller's machine",
+  "external-mcp":
+    "blocked: an MCP client must not approve, list or revoke MCP clients; use adm external-mcp from a terminal",
+  help: "exposed",
+};
+
+/** Global options the server sets itself; a script may not point adm elsewhere. */
+const SERVER_OWNED_OPTIONS = [
+  "--state-dir",
+  "--kubectl",
+  "--kubeconfig",
+  "--runner-url",
+  "--lifecycle-url",
+  "--lifecycle-namespace",
+  "--lifecycle-token-file",
+  "--runtime-status-port",
+  "--project-dir",
+];
+
+/** Why `adm args` must not run, or undefined when it may. */
+export function admRefusal(args: string[]): string | undefined {
+  const [command] = args;
+  if (command === undefined || command.startsWith("-"))
+    return 'name an adm command first, for example adm(["list", "--json"])';
+  const rule = Object.hasOwn(ADM_COMMANDS, command)
+    ? ADM_COMMANDS[command]
+    : undefined;
+  if (rule === undefined)
+    return `${command} is not an exposed adm command; run adm(["help"]) for the list`;
+  if (rule !== "exposed") return `adm ${command} is ${rule}`;
+  // Options after `--` belong to the command run in the workspace.
+  const end = args.indexOf("--");
+  const own = end === -1 ? args : args.slice(0, end);
+  for (const argument of own) {
+    const option = SERVER_OWNED_OPTIONS.find(
+      (name) => argument === name || argument.startsWith(`${name}=`),
+    );
+    if (option)
+      return `${option} is set by the server: the external MCP's adm always uses the cluster it runs in`;
+  }
+  if (command === "shell" && end === -1)
+    return 'adm shell needs a command after -- (there is no TTY for an interactive shell), for example adm(["shell", "NAME", "--", "ls"])';
+  if (
+    command === "browser" &&
+    own.some((a) => a === "--screenshot" || a.startsWith("--screenshot="))
+  )
+    return "adm browser --screenshot writes the PNG on the external MCP server, where you cannot read it; run the browser without --screenshot";
+  return undefined;
+}

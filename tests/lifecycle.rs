@@ -384,6 +384,8 @@ elif args[:3] == ['get','pvc','adm-lifecycle-state']:
 elif args[:2] == ['create','--dry-run=client']:
     for item in [{'kind':'Namespace','metadata':{'name':'adm-system'}},{'kind':'PersistentVolumeClaim','metadata':{'name':'adm-lifecycle-state','namespace':'adm-system'},'spec':{}},{'kind':'PersistentVolumeClaim','metadata':{'name':'adm-repository-bases','namespace':'adm-system'},'spec':{}},{'kind':'Deployment','metadata':{'name':'adm-lifecycle','namespace':'adm-system'},'spec':{'template':{'spec':{'initContainers':[{'name':'init','image':'unset'}],'containers':[{'name':'lifecycle','image':'unset'}]}}}},{'kind':'Deployment','metadata':{'name':'adm-failover','namespace':'adm-system'},'spec':{'template':{'spec':{'containers':[{'name':'failover','image':'unset'}]}}}}]:
         print(json.dumps(item))
+elif args[:5] == ['-n','adm-system','get','configmap','adm-external-mcp']:
+    pass  # no external MCP URL (TASK-238): update leaves it unserved
 elif args[:4] == ['-n','adm-system','get','secret']:
     print('secret/adm-lifecycle-token' if '--ignore-not-found' in args else (root/'token').read_text().strip())
 elif args[:5] == ['-n','adm-system','rollout','status','deployment/adm-lifecycle']:

@@ -941,6 +941,10 @@ fn route(
             serde_json::json!({"status":"ok","service":"adm-lifecycle","ownerEpoch":cli.lifecycle_fence.as_ref().map(crate::lease::LeaseFence::epoch)}),
         ));
     }
+    // Operator routes of the external MCP's OAuth state (TASK-238).
+    if let Some(response) = crate::external_mcp::route(cli, method, path, body)? {
+        return Ok(response);
+    }
     let mut store = cli.store()?;
     if method == "POST" && path == "/v1/runtime/maintenance/extend" {
         cli.check_lifecycle_fence()?;

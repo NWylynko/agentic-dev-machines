@@ -19,6 +19,12 @@ const ADM_SYSTEM_LOG_SERVICES: &[(&str, &str, &str)] = &[
         "--selector=app.kubernetes.io/name=adm-failover",
         "failover",
     ),
+    // TASK-238: every request, execute script and adm call, and failed auth.
+    (
+        "external-mcp",
+        "--selector=app.kubernetes.io/name=adm-external-mcp",
+        "external-mcp",
+    ),
 ];
 
 pub fn run(cli: &Cli, service: Option<&str>, since: &str, follow: bool) -> Result<()> {

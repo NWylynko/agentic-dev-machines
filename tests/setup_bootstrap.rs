@@ -66,7 +66,11 @@ fn setup_installs_connects_and_reuses_the_controller_without_manual_credentials(
         {"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":"adm-repository-bases","namespace":"adm-system"},"spec":{"accessModes":["ReadWriteMany"],"storageClassName":"adm-replicated"}},
         {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"adm-lifecycle","namespace":"adm-system"},"spec":{"template":{"spec":{"initContainers":[{"name":"prepare-state","image":"old-image"}],"containers":[{"name":"lifecycle","image":"old-image"}]}}}},
         {"apiVersion":"v1","kind":"Service","metadata":{"name":"adm-lifecycle","namespace":"adm-system"}},
-        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"adm-failover","namespace":"adm-system"},"spec":{"template":{"spec":{"containers":[{"name":"failover","image":"old-image"}]}}}}
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"adm-failover","namespace":"adm-system"},"spec":{"template":{"spec":{"containers":[{"name":"failover","image":"old-image"}]}}}},
+        {"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"adm-external-mcp","namespace":"adm-system"}},
+        {"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"adm-external-mcp"}},
+        {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"adm-external-mcp","namespace":"adm-system"},"spec":{"template":{"spec":{"containers":[{"name":"external-mcp","image":"old-image"}]}}}},
+        {"apiVersion":"v1","kind":"Service","metadata":{"name":"adm-external-mcp","namespace":"adm-system"}}
     ]});
     fs::write(root.path().join("manifest.json"), manifest.to_string()).unwrap();
     // Homelab's hand-installed Longhorn (2026-12-04), which setup and update
@@ -119,6 +123,9 @@ elif args[:4]==['-n','longhorn-system','patch','settings.longhorn.io']:
  settings=root/'longhorn-settings.json';values=json.loads(settings.read_text()) if settings.exists() else {}
  values[args[4]]=json.loads(args[args.index('-p')+1])['value'];settings.write_text(json.dumps(values))
  print('setting.longhorn.io/'+args[4]+' patched')
+elif args[:5]==['-n','adm-system','get','configmap','adm-external-mcp']:
+ cm=root/'external-mcp-url.json'
+ if cm.exists(): print(cm.read_text())
 elif args[:5]==['-n','adm-system','get','secret','adm-lifecycle-token']:
  token=root/'controller-token'
  if '--ignore-not-found' in args:
@@ -294,12 +301,65 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         defaults["data"]["default-setting.yaml"],
         "priority-class: longhorn-critical\ndefault-replica-count: \"3\"\nstorage-over-provisioning-percentage: \"2500\"\nstorage-reserved-percentage-for-default-disk: \"30\"\nstorage-minimal-available-percentage: \"15\"\nremove-snapshots-during-filesystem-trim: \"true\""
     );
+    // TASK-238: no external MCP until its public URL is set.
+    assert!(
+        !items
+            .iter()
+            .any(|item| item["metadata"]["name"] == "adm-external-mcp"),
+        "{items:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("set one with adm external-mcp url https://HOST/mcp")
+    );
     let output = assert_ok(invoke(root.path(), &["list", "--json"], ""));
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout).unwrap(),
         json!([])
     );
-    assert_ok(invoke(root.path(), &arguments, "\n\n\n\n\n\n"));
+    // With a public URL, setup serves the external MCP on the release image
+    // and hands its adm the release files.
+    fs::write(
+        root.path().join("external-mcp-url.json"),
+        json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"adm-external-mcp","namespace":"adm-system"},"data":{"url":"https://adm.example.com/mcp"}}).to_string(),
+    )
+    .unwrap();
+    let output = assert_ok(invoke(root.path(), &arguments, "\n\n\n\n\n\n"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("serving the external MCP at https://adm.example.com/mcp")
+    );
+    let applied: Value =
+        serde_json::from_slice(&fs::read(root.path().join("applied.json")).unwrap()).unwrap();
+    let external = applied["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| {
+            item["metadata"]["name"] == "adm-external-mcp"
+                || item["metadata"]["name"] == "adm-external-mcp-release"
+        })
+        .map(|item| (item["kind"].as_str().unwrap().to_owned(), item.clone()))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        external.keys().collect::<Vec<_>>(),
+        [
+            "ClusterRoleBinding",
+            "ConfigMap",
+            "Deployment",
+            "Service",
+            "ServiceAccount"
+        ]
+    );
+    assert_eq!(
+        external["Deployment"]["spec"]["template"]["spec"]["containers"][0]["image"],
+        "ghcr.io/nwylynko/agentic-dev-machines/adm-control:latest"
+    );
+    assert_eq!(
+        external["ConfigMap"]["metadata"]["name"],
+        "adm-external-mcp-release"
+    );
+    fs::remove_file(root.path().join("external-mcp-url.json")).unwrap();
     let log = fs::read_to_string(root.path().join("kubectl.log")).unwrap();
     assert_eq!(
         deletes(&log),

@@ -305,6 +305,33 @@ How it works: the pair is kept in `infisical.json` (0600) beside `github.json` o
 
 Without a login, shells say nothing and get no `INFISICAL_TOKEN`. If Infisical refuses the stored pair (secret revoked or expired), each new shell prints one `adm-infisical-token: Infisical refused machine identity … run adm infisical login` line and still starts; `adm infisical status` and `adm doctor` show `login expired`. Logs in `adm system-log --service provider-auth`: `infisical_login_succeeded`, `infisical_login_refused`, `infisical_token_minted`, `infisical_token_login_expired`, `infisical_token_mint_failed`, `infisical_logout`. The client secret and access tokens are never logged or shown.
 
+## Connecting Claude (external MCP)
+
+Claude on any device (the iOS app, claude.ai, Desktop, Claude Code) can drive this installation through the *external MCP*: nearly the whole `adm` CLI, run inside the cluster. Nobody can use it until you approve their connector from a terminal.
+
+```bash
+# Once: the HTTPS URL your tunnel serves, exactly as you will enter it in Claude.
+adm external-mcp url https://adm.example.com/mcp
+# Point the tunnel (e.g. Cloudflare Tunnel) at http://adm-external-mcp.adm-system.svc.cluster.local:8080
+```
+
+Then in Claude: Settings → Connectors → Add custom connector, with that URL and no client ID or secret. Claude opens a sign-in page that shows a one-time code such as `K7QD-M2XP` and the host it will return to. On a machine where you run `adm`:
+
+```bash
+adm external-mcp approve K7QD-M2XP
+# Approved Claude (redirects to claude.ai). Its sign-in page continues to Claude.
+adm external-mcp clients          # ID, client, approved at, last used
+adm external-mcp revoke ID        # its next MCP call gets 401
+```
+
+The page waits for the approval and returns to Claude by itself; the code expires after 10 minutes. Approve only codes from a sign-in you started: the page and `approve` both name the client and its callback host. Only hosted Claude's callback (`https://claude.ai/api/mcp/auth_callback`) and loopback callbacks (`http://localhost` or `http://127.0.0.1`, any port, for Claude Code) can register.
+
+What Claude gets: one tool, `execute({code})`. Its JavaScript runs in a fresh Code Mode sandbox (QuickJS, 64 MiB) whose only capability is `adm(args, {stdin?, timeoutSeconds?})`, which runs the real `adm` binary in the server Pod with the argument array, no shell and no TTY, and returns `{exitCode, stdout, stderr}`. Calls time out after 120 s by default (at most 900 s) and are killed with everything they started. Output over 256 KiB per stream is cut and marked. Every command `adm --help` lists is either exposed or blocked with a reason (`packages/external-mcp/src/commands.ts`): interactive ones (`attach`, `port`, `claude`, `shell` without `-- CMD`, `browser --screenshot`), client-machine ones (`setup`, `connect`, `herdr`, `reconnect`, …), `update` (it would replace the server answering the call), and `external-mcp` itself (a client must not approve clients). Everything else, including `destroy`, works.
+
+How it runs: Deployment `adm-external-mcp` in `adm-system` (two replicas on different nodes, from the `adm-control` image, plain HTTP on Service port 8080), as ServiceAccount `adm-external-mcp` bound to `cluster-admin`, because it acts as your CLI. Its `adm` uses the in-cluster kubeconfig, the release's `VERSION` and images (ConfigMap `adm-external-mcp-release`, written by setup and update) and private state on an emptyDir; it reaches the lifecycle and workspace runners through the API server the way your CLI does, with no `adm connect`. Clients, approvals and grants live in the lifecycle store (hashes only), so any replica serves any request, and the external MCP is up exactly when the lifecycle is. Access tokens last 1 h; refresh tokens rotate on every use and reusing an old one revokes the whole grant. `/register`, `/authorize` and `/token` are rate limited per client address (`CF-Connecting-IP` when present). `adm setup` and `adm update` serve it only once the URL is set; without one it is not deployed, and setup says so.
+
+Logs: `adm system-log --service external-mcp`, one JSON line per event: `request` (method, path, status, client), `execute` (the script), `adm` (args, exit code, duration; never stdin), `auth_failed` (address and reason), `rate_limited`, `token_issued`. Tokens are never logged.
+
 ## Shared agents file
 
 `adm agents-file` edits one installation-wide instruction document for every coding agent, the same kind of "how to work" text as a personal `AGENTS.md`. Repository `AGENTS.md` files stay in the project and are not overwritten. Bot agents do not receive the shared document.
