@@ -62,7 +62,9 @@ fn unset(spec: &serde_json::Map<String, Value>, field: &str) -> bool {
 }
 
 /// Fills a create spec's timezone and model from the installation's defaults
-/// when the caller chose none.
+/// when the caller chose none. A Claude Code agent never gets the default
+/// model: it is a Pi model, and `adm-claude` would pass its id to Claude as
+/// `--model`.
 pub fn apply_to_create(spec: &mut Value) -> Result<()> {
     let spec = spec
         .as_object_mut()
@@ -73,6 +75,7 @@ pub fn apply_to_create(spec: &mut Value) -> Result<()> {
         spec.insert("timezone".into(), timezone.into());
     }
     if unset(spec, "model")
+        && spec.get("harness").and_then(Value::as_str) != Some(crate::claude_agents::CLAUDE_HARNESS)
         && let Some(model) = default_model()?
     {
         spec.insert("model".into(), model);

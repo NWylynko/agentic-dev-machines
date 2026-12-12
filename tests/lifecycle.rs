@@ -6803,7 +6803,12 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
     fs::write(root.path().join("claude-login"), "unauthenticated").unwrap();
     fs::write(
         root.path().join("service-env.json"),
-        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+        json!([
+            ["ADM_PROVIDER_AUTH_URL", authority_url],
+            ["ADM_DEFAULT_TIMEZONE", "America/Toronto"],
+            ["ADM_DEFAULT_MODEL", "anthropic/claude-sonnet-5-5"]
+        ])
+        .to_string(),
     )
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
@@ -7001,6 +7006,18 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
         .find(|entry| entry["id"] == agent["id"])
         .unwrap();
     assert_eq!(listed["harness"], json!("claude"), "{listed}");
+
+    // TASK-241: a Claude agent without a model gets the installation's
+    // timezone but never its Pi default model, which adm-claude would pass to
+    // Claude as --model.
+    let mut modelless = claude_spec.clone();
+    modelless["name"] = json!("claude-no-model");
+    modelless["model"] = Value::Null;
+    let admitted = bot_create("0b5c2a41-58f4-4a39-9d55-0b7f4a1f3c07", &modelless);
+    assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+    let modelless = completed("0b5c2a41-58f4-4a39-9d55-0b7f4a1f3c07");
+    assert!(modelless["model"].is_null(), "{modelless}");
+    assert_eq!(modelless["timezone"], "America/Toronto", "{modelless}");
 
     // `adm update-workspace` on a bot. A bot's container is named bot, not
     // dev, and the update's replacement check used to look only for dev, so
