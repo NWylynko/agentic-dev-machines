@@ -11,7 +11,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, watch } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -249,5 +249,107 @@ test(
       ["user", "last one"],
       ["assistant", "ECHO: [Request interrupted by user for tool use]\n | last one"],
     ]);
+  },
+);
+
+// TASK-159: a person's `adm claude NAME` (no harness claude) on a bot starts
+// in ~ and must not stop on "trust this folder": every start trusts
+// /workspace, /repos, $HOME and the physical cwd. Only harness claude skips
+// permissions; a person's Claude still asks.
+test(
+  "a person's adm claude on a bot opens in ~ without a trust screen, and still asks for permissions",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "adm-claude-person-"));
+    const api = startTuiFake();
+    const lifecycle = startFakeLifecycle();
+    for (const server of [api.server, lifecycle.server])
+      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const home = join(directory, "home");
+    const state = join(directory, "state");
+    const config = join(state, "config");
+    await mkdir(config, { recursive: true });
+    await mkdir(home);
+    await mkdir(join(directory, "tmux"));
+    // Onboarding was done once on this volume; trust was never answered.
+    await writeFile(
+      join(config, ".claude.json"),
+      JSON.stringify({ hasCompletedOnboarding: true, theme: "dark" }),
+    );
+    const workspace = join(directory, "workspace.json");
+    await writeFile(
+      workspace,
+      JSON.stringify({
+        id: botId,
+        name: "clubhouse-dev",
+        role: "bot",
+        cwd: home,
+        repositories: false,
+      }),
+    );
+    const identity = join(directory, "identity-token");
+    await writeFile(identity, "pod-identity\n");
+    const env = {
+      PATH: `${imageDir}:${process.env.PATH}`,
+      HOME: home,
+      ADM_LIFECYCLE_URL: `http://127.0.0.1:${lifecycle.server.address().port}`,
+      ADM_LIFECYCLE_TOKEN_FILE: identity,
+      ADM_CLAUDE_STATE: state,
+      ADM_WORKSPACE_CONFIG: workspace,
+      ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.server.address().port}`,
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+      TMUX_TMPDIR: join(directory, "tmux"),
+    };
+    const tmuxIn = (...args) =>
+      run("tmux", args, { env }).then(({ stdout }) => stdout);
+    t.after(async () => {
+      const pid = (
+        await tmuxIn(
+          "display-message",
+          "-p",
+          "-t",
+          "=claude:",
+          "#{pane_pid}",
+        ).catch(() => "")
+      ).trim();
+      await tmuxIn("kill-server").catch(() => {});
+      if (pid) await run("tail", ["--pid", pid, "-f", "/dev/null"]);
+      for (const server of [api.server, lifecycle.server]) {
+        server.closeAllConnections();
+        await new Promise((resolve) => server.close(resolve));
+      }
+      await rm(directory, { recursive: true, maxRetries: 10 });
+    });
+    await run(join(imageDir, "adm-claude"), ["start"], { cwd: "/", env });
+    const screen = () => tmuxIn("capture-pane", "-p", "-t", "=claude:");
+    // Ready when Claude has written its session record as idle; a trust
+    // screen comes before that and would hold it back.
+    const pid = (
+      await tmuxIn("display-message", "-p", "-t", "=claude:", "#{pane_pid}")
+    ).trim();
+    const deadline = Date.now() + 60000;
+    for (;;) {
+      const record = await claudeSessionRecord(
+        join(config, "sessions", `${pid}.json`),
+      );
+      if (record?.status === "idle") break;
+      if (Date.now() > deadline)
+        assert.fail(`Claude not ready in ~ within 60 s:\n${await screen()}`);
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    const shown = await screen();
+    assert.doesNotMatch(shown, /trust this folder|Do you want/, shown);
+    assert.doesNotMatch(
+      shown,
+      /bypass permissions/i,
+      "a person's Claude keeps its permission prompts",
+    );
+    const projects = JSON.parse(
+      await readFile(join(config, ".claude.json"), "utf8"),
+    ).projects;
+    for (const trusted of ["/workspace", "/repos", home])
+      assert.equal(projects[trusted]?.hasTrustDialogAccepted, true, trusted);
+    // Import approval stays the person's to give.
+    assert.notEqual(projects[home].hasClaudeMdExternalIncludesApproved, true);
   },
 );
