@@ -6775,6 +6775,39 @@ fn list_status_and_inspect_show_which_workspaces_run_claude_code() {
     assert_eq!(harness_of(&listed, "plain-bot"), "claude+pi", "{listed}");
 }
 
+// TASK-243: `adm create --claude` keeps Pi in charge, and says so.
+#[test]
+fn create_claude_warns_that_adm_prompt_still_goes_to_pi() {
+    let root = fixture();
+    install_fake_adm_claude(root.path());
+    let output = adm(
+        root.path(),
+        &[
+            "create",
+            "both",
+            "--no-repositories",
+            "--claude",
+            "--no-attach",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(
+            "Claude Code runs next to Pi here; adm prompt still goes to Pi (use --harness claude for a Claude agent)"
+        ),
+        "{output:?}"
+    );
+    assert_eq!(claude_calls(root.path()), ["start"]);
+    let plain = adm(
+        root.path(),
+        &["create", "plain", "--no-repositories", "--no-attach"],
+    );
+    assert!(
+        !String::from_utf8_lossy(&plain.stderr).contains("next to Pi"),
+        "{plain:?}"
+    );
+}
+
 // TASK-230: `adm claude NAME --mcp a` creates the workspace with only
 // connector a, like `adm create --mcp a`, then starts Claude in it.
 #[test]
