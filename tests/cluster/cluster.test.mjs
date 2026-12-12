@@ -54,6 +54,12 @@ async function restartPod(name) {
 const author = (name) =>
   inWorkspace(name, "printf '%s <%s>' \"$(git config --get user.name)\" \"$(git config --get user.email)\"");
 const CI_AUTHOR = "ADM CI <424242+adm-ci@users.noreply.github.com>";
+// Each coding workspace reserves 500m CPU (TASK-251), so a test frees its
+// workspaces when it passes, or the single 4-CPU CI node fills up and later
+// creates stay Pending. A failed test keeps them for tests/cluster/diagnose.sh.
+const destroyPassed = async (...names) => {
+  for (const name of names) await adm("destroy", name);
+};
 const small = ["--no-attach", "--no-repositories", "--storage-size", "2Gi", "--cpu", "1", "--memory", "2Gi"];
 
 test("a new coding workspace commits as the cluster's GitHub account, and again after its Pod restarts", async () => {
@@ -62,6 +68,7 @@ test("a new coding workspace commits as the cluster's GitHub account, and again 
   await inWorkspace("ci-git-author", "rm /workspace/.adm/gitconfig");
   await restartPod("ci-git-author");
   await eventually("git author after a restart", async () => assert.equal(await author("ci-git-author"), CI_AUTHOR));
+  await destroyPassed("ci-git-author");
 });
 
 test("Claude Code comes back by itself after its workspace Pod restarts", async () => {
@@ -71,6 +78,7 @@ test("Claude Code comes back by itself after its workspace Pod restarts", async 
   await eventually("Claude running after adm create --claude", claudeRunning);
   await restartPod("ci-claude");
   await eventually("Claude running after a restart", claudeRunning);
+  await destroyPassed("ci-claude");
 });
 
 test("a coding workspace runs Docker containers through its own rootless Docker", async () => {
@@ -79,6 +87,7 @@ test("a coding workspace runs Docker containers through its own rootless Docker"
     assert.match(await inWorkspace("ci-docker", "docker info --format '{{.ServerVersion}}'"), /^\d+\.\d+/),
   );
   assert.equal((await inWorkspace("ci-docker", "docker run --rm busybox:1.37 echo from-a-container")).trim(), "from-a-container");
+  await destroyPassed("ci-docker");
 });
 
 // TASK-171: Docker Hub pulls go through the cluster image cache, so a second
@@ -106,6 +115,7 @@ test("a second workspace's Docker Hub pull comes from the cluster image cache", 
   const pruned = JSON.parse(await adm("images", "prune", "--workspaces", "--json"));
   assert.ok(pruned.freedBytes > 0, JSON.stringify(pruned));
   assert.ok(!JSON.parse(await adm("images", "list", "--json")).images.some((image) => image.image === "busybox:1.36"));
+  await destroyPassed("ci-cache-a", "ci-cache-b");
 });
 
 // Live 2026-12-03: a bot made before bots had a working folder kept its old
@@ -134,6 +144,7 @@ test("adm update-workspace brings a bot made by an older release up to date inst
   assert.equal((await runtimeConfig()).localRoot, "/workspace");
   const bot = statusRow(await adm("status", "ci-old-bot"), "ci-old-bot");
   assert.deepEqual([bot.ROLE, bot.PHASE, bot.RUNTIME], ["bot", "ready", "Ready"], JSON.stringify(bot));
+  await destroyPassed("ci-old-bot");
 });
 
 // TASK-163 (Nick 2026-12-11: update forward). Live 2026-12-03 a failed
@@ -180,6 +191,7 @@ test("a newer adm update-workspace replaces a failed update, which never runs ag
     (await kubectl("-n", namespace, "get", "pods", "-l", "app.kubernetes.io/managed-by=adm", "-o", "jsonpath={..image}"));
   assert.ok(images.includes(goodImage), images);
   assert.ok(!images.includes(missingImage), images);
+  await destroyPassed("ci-forward");
 });
 
 // TASK-238: a Claude connector the operator approved runs the real adm inside
@@ -269,4 +281,5 @@ test("a bot sees the question its Claude Code agent is waiting on", async () => 
   const agent = listed.agents.find((entry) => entry.id === created.workspaceId);
   assert.deepEqual(agent.pendingQuestions, [question], JSON.stringify(agent));
   assert.match(await adm("status", "ci-question-agent"), /Colour: Which colour\?\n {4}- Red: red\n {4}- Blue: blue/);
+  await destroyPassed("ci-question-agent", "ci-question-bot");
 });

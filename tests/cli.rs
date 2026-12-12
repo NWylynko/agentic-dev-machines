@@ -574,7 +574,11 @@ elif args[:2] == ['get','pods'] and '-n' in args:
     status = {'phase':'Running','conditions':[condition], 'containerStatuses':[{'name':'dev','ready':ready}]}
     if init_waiting:
         status['initContainerStatuses']=[{'name':'setup','ready':False,'state':{'waiting':{'reason':'ImagePullBackOff','message':'could not pull setup image'}}}]
-    print(json.dumps({'items':[{'metadata':{'name':'workspace-123'},'spec':{'nodeName':'node-a'},'status':status}]}))
+    spec = {'nodeName':'node-a'}
+    if (pathlib.Path(__file__).parent / 'unschedulable-pod').exists():
+        spec = {}
+        status = {'phase':'Pending','conditions':[{'type':'PodScheduled','status':'False','reason':'Unschedulable','message':'0/3 nodes are available: 3 Insufficient cpu.'}]}
+    print(json.dumps({'items':[{'metadata':{'name':'workspace-123'},'spec':spec,'status':status}]}))
 elif args[:2] == ['get','pods']:
     items=[]
     attach_fixture=pathlib.Path(__file__).parent.joinpath('attach-fixture').exists()
@@ -3006,6 +3010,18 @@ fn status_is_concise_and_inspect_and_json_preserve_the_full_record() {
             && init_waiting.contains("could not pull setup image"),
         "{init_waiting}"
     );
+
+    // A workspace that no node has room for says why (TASK-251).
+    fs::remove_file(root.path().join("init-waiting")).unwrap();
+    fs::write(root.path().join("unschedulable-pod"), "full").unwrap();
+    let unschedulable = adm(root.path(), &["status", "demo"]);
+    let unschedulable = String::from_utf8_lossy(&unschedulable.stdout);
+    assert!(
+        unschedulable
+            .contains("Pod runtime: Unschedulable: 0/3 nodes are available: 3 Insufficient cpu."),
+        "{unschedulable}"
+    );
+    fs::remove_file(root.path().join("unschedulable-pod")).unwrap();
 
     let full = assert_ok(adm(root.path(), &["status", "demo", "--json"]));
     assert_eq!(full["workspace"]["id"], coding["id"]);
@@ -6957,4 +6973,123 @@ else:
     );
     assert!(error.contains("adm system-log"), "{error}");
     assert!(!error.contains(not_automatic), "{error}");
+}
+
+/// TASK-251: the scheduler places Pods by requests, so tiny requests let busy
+/// workspaces pile onto two nodes while a third sat idle. A coding workspace
+/// reserves 500m / 1Gi (never more than its own limit), and every workspace
+/// Pod softly avoids nodes that already run other workspaces. Each workspace
+/// has its own namespace, and topologySpreadConstraints only count Pods in
+/// the incoming Pod's namespace, so the spread is a cross-namespace
+/// preferred podAntiAffinity.
+#[test]
+fn workspace_pods_reserve_real_resources_and_spread_across_nodes() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest_for = |arguments: &[&str]| -> Vec<Value> {
+        let mut all = vec!["manifest"];
+        all.extend_from_slice(arguments);
+        assert_ok(adm(root.path(), &all))["items"]
+            .as_array()
+            .unwrap()
+            .clone()
+    };
+    let find = |items: &[Value], kind: &str, name: &str| -> Value {
+        items
+            .iter()
+            .find(|item| item["kind"] == kind && item["metadata"]["name"] == name)
+            .unwrap_or_else(|| panic!("missing {kind} {name}"))
+            .clone()
+    };
+    let spread_term = |pod: &Value| -> Value {
+        let preferred =
+            pod["affinity"]["podAntiAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"]
+                .as_array()
+                .unwrap_or_else(|| panic!("no preferred podAntiAffinity: {pod}"));
+        assert_eq!(preferred.len(), 1, "{preferred:?}");
+        preferred[0].clone()
+    };
+    let assert_spreads = |pod: &Value| {
+        let term = spread_term(pod);
+        let term = &term["podAffinityTerm"];
+        assert_eq!(term["topologyKey"], "kubernetes.io/hostname");
+        assert_eq!(
+            term["labelSelector"]["matchLabels"]["app.kubernetes.io/managed-by"],
+            "adm"
+        );
+        let roles = &term["labelSelector"]["matchExpressions"][0];
+        assert_eq!(roles["key"], "adm.dev/role");
+        assert_eq!(roles["operator"], "In");
+        assert_eq!(roles["values"], json!(["coding", "bot"]));
+        // Every workspace namespace, not only this one.
+        assert_eq!(
+            term["namespaceSelector"]["matchLabels"]["app.kubernetes.io/managed-by"],
+            "adm"
+        );
+        assert!(pod.get("topologySpreadConstraints").is_none());
+    };
+
+    // Default coding workspace: requests 500m / 1Gi under a 2 / 4Gi limit.
+    let items = manifest_for(&["spread-coding"]);
+    let workspace = find(&items, "Deployment", "workspace");
+    let pod = &workspace["spec"]["template"]["spec"];
+    let resources = &pod["containers"][0]["resources"];
+    assert_eq!(
+        resources["requests"],
+        json!({"cpu": "500m", "memory": "1Gi"})
+    );
+    assert_eq!(resources["limits"], json!({"cpu": "2", "memory": "4Gi"}));
+    assert_spreads(pod);
+    // The engine-node preference stays and outweighs the spread, so a
+    // rescheduled Pod still returns to where its RWO volume is attached.
+    let engine_preference =
+        &pod["affinity"]["podAffinity"]["preferredDuringSchedulingIgnoredDuringExecution"][0];
+    assert!(
+        engine_preference["weight"].as_i64().unwrap()
+            > 10 * spread_term(pod)["weight"].as_i64().unwrap(),
+        "{pod}"
+    );
+    // The docker engine keeps its small requests and its pin to the workspace.
+    let engine = find(&items, "Deployment", "docker");
+    let engine_pod = &engine["spec"]["template"]["spec"];
+    assert_eq!(
+        engine_pod["containers"][0]["resources"]["requests"],
+        json!({"cpu": "50m", "memory": "128Mi"})
+    );
+    assert!(
+        engine_pod["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]
+            ["topologyKey"]
+            == "kubernetes.io/hostname"
+    );
+    assert!(engine_pod["affinity"].get("podAntiAffinity").is_none());
+
+    // A smaller workspace requests exactly its limits.
+    let items = manifest_for(&["spread-small", "--cpu", "250m", "--memory", "512Mi"]);
+    let resources = &find(&items, "Deployment", "workspace")["spec"]["template"]["spec"]["containers"]
+        [0]["resources"];
+    assert_eq!(
+        resources["requests"],
+        json!({"cpu": "250m", "memory": "512Mi"})
+    );
+    assert_eq!(
+        resources["limits"],
+        json!({"cpu": "250m", "memory": "512Mi"})
+    );
+    // Partly smaller: each request is capped on its own.
+    let items = manifest_for(&["spread-mixed", "--cpu", "0.3", "--memory", "8Gi"]);
+    let resources = &find(&items, "Deployment", "workspace")["spec"]["template"]["spec"]["containers"]
+        [0]["resources"];
+    assert_eq!(
+        resources["requests"],
+        json!({"cpu": "0.3", "memory": "1Gi"})
+    );
+
+    // Bots keep their small requests but spread too.
+    let items = manifest_for(&["spread-bot", "--role", "bot"]);
+    let bot = find(&items, "Deployment", "workspace");
+    let bot_pod = &bot["spec"]["template"]["spec"];
+    assert_eq!(
+        bot_pod["containers"][0]["resources"]["requests"],
+        json!({"cpu": "100m", "memory": "128Mi"})
+    );
+    assert_spreads(bot_pod);
 }
