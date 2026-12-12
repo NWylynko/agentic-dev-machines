@@ -1,0 +1,23 @@
+#!/bin/sh
+# TASK-176: Cargo keeps its registry and git checkouts inside CARGO_HOME and
+# has no setting of its own for them, so ADM links them into the node's shared
+# cache folder (/var/lib/adm-node-cache), along with Cargo's package cache
+# locks so workspaces on the node take the same lock. Run by
+# adm-dev-entrypoint as the workspace user before the runner starts.
+# The image wins: only ADM's own CARGO_HOME (unset, so ~/.cargo, or one on the
+# per-Pod scratch disk) is linked, and an existing folder is never replaced.
+set -eu
+node_cache=${ADM_NODE_CACHE:-/var/lib/adm-node-cache}
+[ -d "$node_cache" ] && [ -w "$node_cache" ] || exit 0
+home=${HOME:-/home/node}
+cargo_home=${CARGO_HOME:-$home/.cargo}
+case "$cargo_home" in
+  "$home/.cargo" | /var/lib/adm-scratch/*) ;;
+  *) exit 0 ;;
+esac
+mkdir -p "$cargo_home" "$node_cache/cargo/registry" "$node_cache/cargo/git"
+for name in registry git .package-cache .package-cache-mutate; do
+  if [ ! -e "$cargo_home/$name" ] && [ ! -L "$cargo_home/$name" ]; then
+    ln -s "$node_cache/cargo/$name" "$cargo_home/$name"
+  fi
+done

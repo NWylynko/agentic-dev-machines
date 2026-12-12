@@ -5582,6 +5582,311 @@ fn manifest_runs_docker_in_a_separate_user_namespaced_engine_pod() {
     );
 }
 
+/// TASK-176: coding workspaces on a node share one cache folder (a hostPath),
+/// mounted only into the dev container and the root init container that makes
+/// it UID 1000's. The Pod sets no cache variables: the image's own ENV decides
+/// where caches go, so a project image that chose a location keeps it (Nick,
+/// 2026-12-12). A bot never gets the folder: its /var/lib/adm-node-cache is
+/// its own scratch disk.
+#[test]
+fn coding_workspaces_share_the_node_cache_folder_and_bots_never_get_it() {
+    let root = tempfile::tempdir().unwrap();
+    let manifest = assert_ok(adm(root.path(), &["manifest", "shared"]));
+    let items = manifest["items"].as_array().unwrap();
+    let pod = &items
+        .iter()
+        .find(|item| item["kind"] == "Deployment" && item["metadata"]["name"] == "workspace")
+        .unwrap()["spec"]["template"]["spec"];
+    let volume = pod["volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|volume| volume["name"] == "node-cache")
+        .expect("node cache volume");
+    assert_eq!(
+        volume["hostPath"],
+        json!({"path":"/var/lib/adm/node-cache","type":"DirectoryOrCreate"})
+    );
+    let mounts_node_cache = |container: &Value| {
+        container["volumeMounts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|mount| mount["name"] == "node-cache")
+    };
+    let dev = &pod["containers"][0];
+    assert_eq!(dev["name"], "dev");
+    assert!(dev["volumeMounts"].as_array().unwrap().iter().any(|mount| {
+        mount["name"] == "node-cache" && mount["mountPath"] == "/var/lib/adm-node-cache"
+    }));
+    let initialize = &pod["initContainers"][0];
+    assert_eq!(initialize["name"], "initialize");
+    assert!(mounts_node_cache(initialize));
+    // Nothing else on the Pod sees it: not the /repos sidecar, not the home seed.
+    for container in pod["containers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .skip(1)
+        .chain(pod["initContainers"].as_array().unwrap().iter().skip(1))
+    {
+        assert!(!mounts_node_cache(container), "{container}");
+    }
+    // Nor the workspace's Docker engine.
+    let engine = items
+        .iter()
+        .find(|item| item["kind"] == "Deployment" && item["metadata"]["name"] == "docker")
+        .unwrap();
+    assert!(!engine.to_string().contains("hostPath"), "{engine}");
+    // The image wins: the Pod sets no cache location of its own.
+    for name in [
+        "GOCACHE",
+        "GOMODCACHE",
+        "CARGO_HOME",
+        "npm_config_cache",
+        "XDG_CACHE_HOME",
+    ] {
+        assert!(
+            !dev["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["name"] == name),
+            "{name} must come from the image, not the Pod"
+        );
+    }
+
+    let bot = assert_ok(adm(root.path(), &["manifest", "helper", "--role", "bot"]));
+    let text = bot.to_string();
+    assert!(!text.contains("hostPath"), "{text}");
+    assert!(!text.contains("/var/lib/adm/node-cache"), "{text}");
+    let pod = &bot["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "Deployment")
+        .unwrap()["spec"]["template"]["spec"];
+    assert!(
+        pod["containers"][0]["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mount| {
+                mount["name"] == "scratch"
+                    && mount["subPath"] == "node-cache"
+                    && mount["mountPath"] == "/var/lib/adm-node-cache"
+            })
+    );
+}
+
+/// TASK-176: the image wins, and ADM warns. A project image that puts a cache
+/// on the work volume (clubhouse's GOCACHE=/workspace/.adm/go-build-cache)
+/// keeps it, and `adm status` and `adm doctor` say it is on replicated storage.
+#[test]
+fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
+    let root = fixture();
+    assert_ok(adm(
+        root.path(),
+        &["create", "clubhouse", "--no-repositories"],
+    ));
+    let home = root.path().join("exec-home");
+    fs::write(
+        root.path().join("exec-env.json"),
+        json!({
+            "HOME": home,
+            "GOCACHE": "/workspace/.adm/go-build-cache",
+            "GOMODCACHE": "/var/lib/adm-node-cache/go-mod",
+            "npm_config_cache": "/var/lib/adm-node-cache/npm",
+            "CARGO_HOME": "/var/lib/adm-scratch/cache/cargo",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let status = assert_ok(adm(root.path(), &["status", "clubhouse", "--json"]));
+    assert_eq!(
+        status["caches"],
+        json!([
+            {"name":"GOCACHE","path":"/workspace/.adm/go-build-cache","placement":"replicated"},
+            {"name":"GOMODCACHE","path":"/var/lib/adm-node-cache/go-mod","placement":"shared"},
+            {"name":"npm cache","path":"/var/lib/adm-node-cache/npm","placement":"shared"},
+            {"name":"Cargo registry","path":"/var/lib/adm-scratch/cache/cargo/registry","placement":"local"},
+        ])
+    );
+    let warning =
+        "Warning: GOCACHE is /workspace/.adm/go-build-cache, on the replicated work volume";
+    let text = assert_ok_text(adm(root.path(), &["status", "clubhouse"]));
+    assert!(text.contains(warning), "{text}");
+    assert!(text.contains("/var/lib/adm-node-cache/go-build"), "{text}");
+    assert!(!text.contains("Warning: GOMODCACHE"), "{text}");
+
+    let doctor = assert_ok(adm(root.path(), &["doctor", "--json"]));
+    assert_eq!(
+        doctor["caches"],
+        json!([{"workspace":"clubhouse","name":"GOCACHE","path":"/workspace/.adm/go-build-cache","placement":"replicated"}]),
+        "{doctor}"
+    );
+    let text = assert_ok_text(adm(root.path(), &["doctor"]));
+    assert!(text.contains("Caches:"), "{text}");
+    assert!(
+        text.contains(
+            "clubhouse: GOCACHE is /workspace/.adm/go-build-cache, on the replicated work volume"
+        ),
+        "{text}"
+    );
+
+    // An unset Cargo home is ~/.cargo, on the work volume, unless ADM linked
+    // its registry to the node cache.
+    fs::create_dir_all(home.join(".cargo")).unwrap();
+    symlink(
+        "/var/lib/adm-node-cache/cargo/registry",
+        home.join(".cargo/registry"),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("exec-env.json"),
+        json!({
+            "HOME": home,
+            "GOCACHE": "/var/lib/adm-node-cache/go-build",
+            "GOMODCACHE": "/var/lib/adm-node-cache/go-mod",
+            "npm_config_cache": "/var/lib/adm-node-cache/npm",
+            "CARGO_HOME": "",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let status = assert_ok(adm(root.path(), &["status", "clubhouse", "--json"]));
+    assert!(
+        status["caches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|cache| cache["placement"] == "shared"),
+        "{status}"
+    );
+    let text = assert_ok_text(adm(root.path(), &["status", "clubhouse"]));
+    assert!(!text.contains("Warning"), "{text}");
+    let doctor = assert_ok(adm(root.path(), &["doctor", "--json"]));
+    assert_eq!(doctor["caches"], json!([]), "{doctor}");
+}
+
+/// TASK-176: one LRU cap per node. `adm node-cache-serve` (the adm-node-cache
+/// DaemonSet) deletes the least recently used entries first until the folder
+/// is under the cap, never one used within the grace period, and never a lock.
+/// An extracted module or crate is one entry, removed whole even read-only.
+#[test]
+fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("node-cache");
+    let mib = 1usize << 20;
+    let now = std::time::SystemTime::now();
+    let days_ago = |days: u64| now - std::time::Duration::from_secs(days * 86_400);
+    fn age(path: &Path, when: std::time::SystemTime) {
+        if path.is_dir() {
+            for entry in fs::read_dir(path).unwrap() {
+                age(&entry.unwrap().path(), when);
+            }
+        }
+        let times = fs::FileTimes::new().set_accessed(when).set_modified(when);
+        fs::File::open(path).unwrap().set_times(times).unwrap();
+    }
+    let write = |relative: &str, bytes: usize| {
+        let path = cache.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, vec![7u8; bytes]).unwrap();
+        path
+    };
+    // A: a downloaded module version, grouped with its .info and .mod; its
+    // lock file is never deleted.
+    for (file, bytes) in [
+        ("v1.0.0.zip", mib),
+        ("v1.0.0.info", 10),
+        ("v1.0.0.mod", 10),
+        ("v1.0.0.lock", 0),
+    ] {
+        write(
+            &format!("go-mod/cache/download/example.com/old/@v/{file}"),
+            bytes,
+        );
+    }
+    age(&cache.join("go-mod/cache/download"), days_ago(10));
+    // B: the extracted module, read-only as Go leaves it.
+    let module = cache.join("go-mod/example.com/old@v1.0.0");
+    write("go-mod/example.com/old@v1.0.0/old.go", mib);
+    age(&cache.join("go-mod/example.com"), days_ago(9));
+    // C: an unpacked crate.
+    let krate = cache.join("cargo/registry/src/index.crates.io-1949cf8c6b5b557f/itoa-1.0.11");
+    write(
+        "cargo/registry/src/index.crates.io-1949cf8c6b5b557f/itoa-1.0.11/src/lib.rs",
+        mib,
+    );
+    write(
+        "cargo/registry/src/index.crates.io-1949cf8c6b5b557f/itoa-1.0.11/.cargo-ok",
+        6,
+    );
+    age(&cache.join("cargo/registry/src"), days_ago(8));
+    // D: an npm content blob, used three days ago.
+    let blob = write("npm/_cacache/content-v2/sha512/ab/cd/abcdef", mib);
+    age(&blob, days_ago(3));
+    // E: a Go build output used just now.
+    let fresh = write("go-build/ef/ef01-d", mib);
+    // Never evicted: Go's trim stamp and Cargo's package cache lock.
+    let trim = write("go-build/trim.txt", 10);
+    age(&trim, days_ago(30));
+    let lock = write("cargo/.package-cache", 0);
+    age(&lock, days_ago(30));
+    for path in [module.join("old.go"), module.clone()] {
+        let mode = if path.is_dir() { 0o555 } else { 0o444 };
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    age(&module, days_ago(9));
+
+    let sweep = |cap: &str| {
+        Command::new(env!("CARGO_BIN_EXE_adm"))
+            .env("ADM_STATE_DIR", root.path().join("state"))
+            .env("ADM_NODE_CACHE_CAP", cap)
+            .args(["node-cache-serve", "--once", "--root"])
+            .arg(&cache)
+            .output()
+            .unwrap()
+    };
+    let output = sweep(&(5 * mib / 2).to_string());
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(log.contains("evicted 3 entries"), "{log}");
+    let download = cache.join("go-mod/cache/download/example.com/old/@v");
+    for gone in [
+        download.join("v1.0.0.zip"),
+        download.join("v1.0.0.info"),
+        download.join("v1.0.0.mod"),
+        module.clone(),
+        krate.clone(),
+    ] {
+        assert!(
+            !gone.exists(),
+            "{} should be evicted: {log}",
+            gone.display()
+        );
+    }
+    for kept in [
+        download.join("v1.0.0.lock"),
+        blob.clone(),
+        fresh.clone(),
+        trim.clone(),
+        lock.clone(),
+    ] {
+        assert!(kept.exists(), "{} should be kept: {log}", kept.display());
+    }
+
+    // Past a cap it cannot meet, it still keeps what was used within a day.
+    let output = sweep("512Ki");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(!blob.exists(), "{log}");
+    assert!(fresh.exists(), "{log}");
+    assert!(log.contains("over the cap"), "{log}");
+    assert!(log.contains("used within the last 24h"), "{log}");
+}
+
 #[test]
 fn bots_get_no_docker_engine() {
     let root = tempfile::tempdir().unwrap();
@@ -5736,6 +6041,7 @@ lines = {
     'provider-auth': ['2026-10-30T14:00:01.25Z {"event":"refresh_started"}', '2026-10-30T14:00:02.000000001Z {"event":"refresh_succeeded"}'],
     'failover': ['2026-10-30T14:00:02.5Z adm failover: sweeping'],
     'external-mcp': ['2026-10-30T14:00:02.75Z {"event":"execute"}'],
+    'node-cache': ['2026-10-30T14:00:03Z adm node-cache: evicted 3 entries'],
 }[container]
 for line in lines:
     print(line, flush=True)
@@ -5782,19 +6088,25 @@ for line in lines:
             "provider-auth 2026-10-30T14:00:02.000000001Z {\"event\":\"refresh_succeeded\"}\n",
             "failover      2026-10-30T14:00:02.5Z adm failover: sweeping\n",
             "external-mcp  2026-10-30T14:00:02.75Z {\"event\":\"execute\"}\n",
+            "node-cache    2026-10-30T14:00:03Z adm node-cache: evicted 3 entries\n",
             "lifecycle     2026-10-30T14:00:03.5Z lease renewed\n",
         )
     );
     let calls = invocations();
-    assert_eq!(calls.len(), 4, "{calls:?}");
-    // adm-failover and adm-external-mcp run two replicas (TASK-91, TASK-238),
-    // so they are read by label, not one Pod.
+    assert_eq!(calls.len(), 5, "{calls:?}");
+    // adm-failover and adm-external-mcp run two replicas (TASK-91, TASK-238)
+    // and adm-node-cache one per node (TASK-176), so they are read by label,
+    // not one Pod.
     for (call, (workload, container)) in calls.iter().zip([
         (
             "--selector=app.kubernetes.io/name=adm-external-mcp",
             "external-mcp",
         ),
         ("--selector=app.kubernetes.io/name=adm-failover", "failover"),
+        (
+            "--selector=app.kubernetes.io/name=adm-node-cache",
+            "node-cache",
+        ),
         ("deployment/adm-lifecycle", "lifecycle"),
         ("deployment/adm-lifecycle", "provider-auth"),
     ]) {

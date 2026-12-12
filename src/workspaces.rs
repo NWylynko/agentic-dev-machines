@@ -2120,6 +2120,23 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
         .as_array_mut()
         .unwrap()
         .push(json!({"name":"work","mountPath":WORKSPACE_HOME,"subPath":"home"}));
+    // TASK-176: the node's shared cache folder, for coding workspaces only;
+    // the root init container makes it UID 1000's.
+    let mut init_containers = init_containers;
+    if w.role == "coding" {
+        volumes.push(crate::node_cache::host_volume());
+        for container in [&mut containers[0], &mut init_containers[0]] {
+            container["volumeMounts"]
+                .as_array_mut()
+                .unwrap()
+                .push(crate::node_cache::mount());
+        }
+    } else {
+        containers[0]["volumeMounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(crate::node_cache::bot_mount());
+    }
     let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata(w,"workspace"),"spec":{"replicas":1,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"serviceAccountName":"adm-runtime","automountServiceAccountToken":false,"terminationGracePeriodSeconds":30,"initContainers":init_containers,"containers":containers,"volumes":volumes}}}});
     let mut deployment = deployment;
     deployment["spec"]["template"]["spec"]["affinity"] = json!({"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[workspace_spread_term()]}});

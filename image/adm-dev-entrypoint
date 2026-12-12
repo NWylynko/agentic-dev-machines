@@ -9,6 +9,11 @@ if [ "${1:-}" = "--check" ]; then
   test -f /opt/adm/runner.mjs
   test -d /opt/adm/node_modules/@earendil-works/pi-durable
   test -x /usr/local/bin/adm-init-workspace
+  test -x /usr/local/bin/adm-node-cache-links
+  test "$GOCACHE" = /var/lib/adm-node-cache/go-build
+  test "$GOMODCACHE" = /var/lib/adm-node-cache/go-mod
+  test "$npm_config_cache" = /var/lib/adm-node-cache/npm
+  test -d /var/lib/adm-node-cache
   test -x /usr/local/bin/adm-after-lease
   test -x /usr/bin/zsh
   test -f /usr/local/share/adm/zshrc
@@ -40,6 +45,9 @@ fi
 if [ "$#" -gt 0 ]; then
   exec "$@"
 fi
+# Cargo's registry into the node's shared cache (TASK-176). A failure only
+# leaves Cargo with its own per-Pod registry.
+/usr/local/bin/adm-node-cache-links || echo "adm-dev-entrypoint: Cargo's registry stays per Pod: adm-node-cache-links failed" >&2
 # The runner is I/O-bound, so trade JIT speed and a big young generation for
 # memory: measured on the bundled runner after five turns, private memory
 # drops from ~111 MB to ~72 MB (docs/implementation-notes.md, "Workspace

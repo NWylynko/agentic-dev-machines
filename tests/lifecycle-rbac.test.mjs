@@ -284,3 +284,56 @@ test("the control plane runs a pinned Docker Hub pull-through cache on a scratch
   assert.equal(service.spec.ports[0].port, 5000);
   assert.equal(deployment.spec.selector.matchLabels["app.kubernetes.io/name"], "adm-image-cache");
 });
+
+test("adm-node-cache runs the node cache's LRU sweep on every node, with no API access and only the cache folder (TASK-176)", async () => {
+  const documents = YAML.parseAllDocuments(
+    await readFile(
+      new URL("../deploy/lifecycle/control-plane.yaml", import.meta.url),
+      "utf8",
+    ),
+  ).map((document) => document.toJSON());
+  const daemonSet = documents.find(
+    (document) =>
+      document.kind === "DaemonSet" &&
+      document.metadata.name === "adm-node-cache",
+  );
+  assert.ok(daemonSet, "control plane needs an adm-node-cache DaemonSet");
+  const pod = daemonSet.spec.template.spec;
+  assert.equal(pod.automountServiceAccountToken, false);
+  assert.deepEqual(pod.volumes, [
+    {
+      name: "node-cache",
+      hostPath: { path: "/var/lib/adm/node-cache", type: "DirectoryOrCreate" },
+    },
+  ]);
+  const [container] = pod.containers;
+  assert.deepEqual(container.command, ["adm"]);
+  assert.deepEqual(container.args, [
+    "node-cache-serve",
+    "--root",
+    "/var/lib/adm-node-cache",
+  ]);
+  assert.deepEqual(container.volumeMounts, [
+    { name: "node-cache", mountPath: "/var/lib/adm-node-cache" },
+  ]);
+  // The cap is one value, 30Gi by default.
+  assert.deepEqual(
+    container.env.find((entry) => entry.name === "ADM_NODE_CACHE_CAP"),
+    { name: "ADM_NODE_CACHE_CAP", value: "30Gi" },
+  );
+  // Cache files are the workspace user's: the sweep runs as that user, with
+  // no capabilities, and never as root.
+  assert.equal(container.securityContext.runAsUser, 1000);
+  assert.equal(container.securityContext.runAsNonRoot, true);
+  assert.deepEqual(container.securityContext.capabilities, { drop: ["ALL"] });
+  assert.ok(!container.securityContext.privileged);
+  const lifecycle = documents.find(
+    (document) =>
+      document.kind === "Deployment" &&
+      document.metadata.name === "adm-lifecycle",
+  );
+  assert.equal(
+    container.image,
+    lifecycle.spec.template.spec.containers[0].image,
+  );
+});

@@ -412,6 +412,63 @@ spec:
           configMap:
             name: adm-lifecycle-kubeconfig
 ---
+# Shared node cache (TASK-176): coding workspaces on a node share the host
+# folder /var/lib/adm/node-cache for Go's build and module caches, Cargo's
+# registry and git checkouts, and npm's cache. One Pod per node keeps it
+# under ADM_NODE_CACHE_CAP (the one place to change the cap), deleting the
+# least recently used entries first and never one used within the last day.
+# It runs as the workspace user, who owns every cache file, with no
+# capabilities and no Kubernetes API access.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: adm-node-cache
+  namespace: adm-system
+  labels:
+    app.kubernetes.io/managed-by: adm
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: adm-node-cache
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: adm-node-cache
+    spec:
+      automountServiceAccountToken: false
+      containers:
+        - name: node-cache
+          image: ghcr.io/nwylynko/agentic-dev-machines:latest
+          imagePullPolicy: IfNotPresent
+          command: ["adm"]
+          args: ["node-cache-serve", "--root", "/var/lib/adm-node-cache"]
+          env:
+            - name: ADM_NODE_CACHE_CAP
+              value: 30Gi
+          resources:
+            requests:
+              cpu: 10m
+              memory: 16Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: node-cache
+              mountPath: /var/lib/adm-node-cache
+      volumes:
+        - name: node-cache
+          hostPath:
+            path: /var/lib/adm/node-cache
+            type: DirectoryOrCreate
+---
 # Cluster image cache (TASK-171): a Docker Hub pull-through registry, so an
 # image is downloaded from Docker Hub once (every node shares one IP against
 # its anonymous pull limit) and then copied over the LAN. Every workspace's
@@ -617,7 +674,7 @@ spec:
           resources:
             requests:
               cpu: 10m
-              memory: 128Mi
+              memory: 256Mi
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000

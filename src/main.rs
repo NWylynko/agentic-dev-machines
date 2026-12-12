@@ -13,6 +13,7 @@ mod lease;
 mod lifecycle;
 mod longhorn_storage;
 mod manager_messages;
+mod node_cache;
 mod provider_auth;
 mod registry_pull;
 mod repo_registry;
@@ -235,6 +236,16 @@ pub enum Action {
         #[arg(long)]
         once: bool,
     },
+    /// Keep this node's shared cache folder under its cap (the adm-node-cache DaemonSet).
+    #[command(hide = true)]
+    NodeCacheServe {
+        /// The node cache folder.
+        #[arg(long, default_value = node_cache::NODE_CACHE_MOUNT)]
+        root: PathBuf,
+        /// Sweep once and exit.
+        #[arg(long)]
+        once: bool,
+    },
     /// Keep a foreground loopback connection to the lifecycle service.
     LifecycleForward,
     /// Explain workspace runtime shutdown (no host runner).
@@ -261,7 +272,7 @@ pub enum Action {
     },
     /// Print the logs of the cluster-owned ADM services, merged in time order.
     SystemLog {
-        /// Only this service (lifecycle, provider-auth, failover, external-mcp).
+        /// Only this service (lifecycle, provider-auth, failover, node-cache, external-mcp).
         #[arg(long)]
         service: Option<String>,
         /// How far back to read, as a kubectl duration (e.g. 10m, 6h).
@@ -1017,10 +1028,17 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
         storage_report::workspace_disk(cli, &workspace)
             .unwrap_or_else(|error| json!({"error":format!("{error:#}")}))
     };
+    // TASK-176: a cache the image put on the replicated work volume.
+    let caches = if workspace.phase == "deleted" || workspace.role != "coding" {
+        Value::Null
+    } else {
+        node_cache::cache_placement(cli, &workspace.namespace, &workspace.role)
+            .unwrap_or_else(|error| json!({"error":format!("{error:#}")}))
+    };
     let mut workspace = serde_json::to_value(&workspace)?;
     workspace["harness"] = json!(workspace_harness(&workspace));
     Ok(
-        json!({"workspace":workspace,"cluster":cluster,"agent":agent,"activity":activity,"providers":providers,"github":github,"disk":disk}),
+        json!({"workspace":workspace,"cluster":cluster,"agent":agent,"activity":activity,"providers":providers,"github":github,"disk":disk,"caches":caches}),
     )
 }
 
@@ -1086,6 +1104,9 @@ fn print_status(status: &Value) {
     }
     if !status["disk"].is_null() {
         storage_report::print_workspace_disk(&status["disk"]);
+    }
+    for line in node_cache::replicated_cache_lines(&status["caches"]) {
+        println!("Warning: {line}");
     }
     if let Some(error) = status["cluster"]["error"].as_str() {
         println!("Cluster details unavailable: {error}");
@@ -1797,6 +1818,7 @@ fn run(cli: &Cli) -> Result<()> {
             lifecycle::serve(cli.clone_for_lifecycle(), host, *port)
         }
         Action::FailoverServe { once } => failover::serve_failover(cli, *once),
+        Action::NodeCacheServe { root, once } => node_cache::serve(root, *once),
         Action::LifecycleForward => setup_connection::serve(cli),
         Action::Stop => anyhow::bail!(
             "there is no host agent runner to stop; workspace Pods own agent execution"
@@ -2257,6 +2279,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
                 | Action::UpdateServices { .. }
                 | Action::LifecycleServe { .. }
                 | Action::FailoverServe { .. }
+                | Action::NodeCacheServe { .. }
                 | Action::LifecycleForward
                 | Action::Manifest(_)
                 | Action::Start

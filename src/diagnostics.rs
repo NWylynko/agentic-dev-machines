@@ -103,12 +103,79 @@ pub fn doctor(cli: &Cli, storage_class: &str, json_output: bool) -> Result<()> {
             .cloned()
     };
     let disk = crate::longhorn_storage::disk_report(cli, workspace_name);
-    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"lifecycle":lifecycle,"providers":providers,"infisical":infisical,"state":cli.state_path()});
+    let caches = if lifecycle_reachable {
+        replicated_caches(cli)
+    } else {
+        json!({"status":"unavailable","error":"the lifecycle service is unreachable"})
+    };
+    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"lifecycle":lifecycle,"providers":providers,"infisical":infisical,"state":cli.state_path()});
     if json_output {
         print_json(&report)
     } else {
         print_doctor_report(&report);
         Ok(())
+    }
+}
+
+/// TASK-176: every running coding workspace's caches that sit on the
+/// replicated work volume (an image that set its own location), or the
+/// workspaces that could not be asked.
+fn replicated_caches(cli: &Cli) -> Value {
+    let workspaces = match cli.request_lifecycle("GET", "/v1/workspaces", None) {
+        Ok(list) => list,
+        Err(error) => return json!({"status":"unavailable","error":format!("{error:#}")}),
+    };
+    let mut found = Vec::new();
+    for workspace in workspaces.as_array().into_iter().flatten() {
+        if workspace["role"] != "coding" || workspace["phase"] != "ready" {
+            continue;
+        }
+        let (Some(name), Some(namespace)) =
+            (workspace["name"].as_str(), workspace["namespace"].as_str())
+        else {
+            continue;
+        };
+        match crate::node_cache::cache_placement(cli, namespace, "coding") {
+            Ok(caches) => found.extend(
+                caches
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|cache| cache["placement"] == "replicated")
+                    .map(|cache| {
+                        let mut cache = cache.clone();
+                        cache["workspace"] = json!(name);
+                        cache
+                    }),
+            ),
+            Err(error) => found.push(json!({"workspace":name,"error":format!("{error:#}")})),
+        }
+    }
+    Value::Array(found)
+}
+
+fn print_replicated_caches(caches: &Value) {
+    println!("Caches:");
+    let Some(caches) = caches.as_array() else {
+        println!(
+            "  unavailable: {}",
+            caches["error"].as_str().unwrap_or("unknown error")
+        );
+        return;
+    };
+    if caches.is_empty() {
+        println!("  no running coding workspace keeps a cache on the replicated work volume");
+    }
+    for cache in caches {
+        let workspace = cache["workspace"].as_str().unwrap_or("unknown");
+        match cache["error"].as_str() {
+            Some(error) => println!("  {workspace}: unavailable: {error}"),
+            None => {
+                for line in crate::node_cache::replicated_cache_lines(&json!([cache])) {
+                    println!("  {workspace}: {line}");
+                }
+            }
+        }
     }
 }
 
@@ -168,6 +235,8 @@ fn print_doctor_report(report: &Value) {
     }
 
     crate::longhorn_storage::print_disk_report(&report["disk"]);
+
+    print_replicated_caches(&report["caches"]);
 
     println!("Lifecycle service:");
     println!(

@@ -64,6 +64,7 @@ fn setup_installs_connects_and_reuses_the_controller_without_manual_credentials(
         {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"adm-lifecycle","namespace":"adm-system"},"spec":{"template":{"spec":{"initContainers":[{"name":"prepare-state","image":"old-image"}],"containers":[{"name":"lifecycle","image":"old-image"}]}}}},
         {"apiVersion":"v1","kind":"Service","metadata":{"name":"adm-lifecycle","namespace":"adm-system"}},
         {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"adm-failover","namespace":"adm-system"},"spec":{"template":{"spec":{"containers":[{"name":"failover","image":"old-image"}]}}}},
+        {"apiVersion":"apps/v1","kind":"DaemonSet","metadata":{"name":"adm-node-cache","namespace":"adm-system"},"spec":{"template":{"spec":{"containers":[{"name":"node-cache","image":"old-image"}]}}}},
         {"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"adm-external-mcp","namespace":"adm-system"}},
         {"apiVersion":"rbac.authorization.k8s.io/v1","kind":"ClusterRoleBinding","metadata":{"name":"adm-external-mcp"}},
         {"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"adm-external-mcp","namespace":"adm-system"},"spec":{"template":{"spec":{"containers":[{"name":"external-mcp","image":"old-image"}]}}}},
@@ -216,6 +217,14 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         items
             .iter()
             .find(|item| item["kind"] == "Deployment" && item["metadata"]["name"] == "adm-failover")
+            .unwrap()["spec"]["template"]["spec"]["containers"][0]["image"],
+        "ghcr.io/nwylynko/agentic-dev-machines/adm-control:latest"
+    );
+    // TASK-176: and the node cache's LRU sweep, one per node.
+    assert_eq!(
+        items
+            .iter()
+            .find(|item| item["kind"] == "DaemonSet" && item["metadata"]["name"] == "adm-node-cache")
             .unwrap()["spec"]["template"]["spec"]["containers"][0]["image"],
         "ghcr.io/nwylynko/agentic-dev-machines/adm-control:latest"
     );

@@ -19,6 +19,12 @@ const ADM_SYSTEM_LOG_SERVICES: &[(&str, &str, &str)] = &[
         "--selector=app.kubernetes.io/name=adm-failover",
         "failover",
     ),
+    // TASK-176: one Pod per node; logs what each sweep evicted.
+    (
+        "node-cache",
+        "--selector=app.kubernetes.io/name=adm-node-cache",
+        "node-cache",
+    ),
     // TASK-238: every request, execute script and adm call, and failed auth.
     (
         "external-mcp",
