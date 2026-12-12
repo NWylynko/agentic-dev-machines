@@ -265,7 +265,7 @@ pub struct CreateOptions {
     /// Provider/model-id; overrides the model chosen in adm setup.
     #[arg(long)]
     pub model: Option<String>,
-    /// IANA timezone for the workspace clock; otherwise the one chosen in adm setup, else this machine's.
+    /// IANA timezone for the workspace clock; otherwise the one chosen in adm setup, else the installation's.
     #[arg(long)]
     pub timezone: Option<String>,
     /// Inject one key from a Secret created in this workspace's namespace: ENV=SECRET:KEY.

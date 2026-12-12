@@ -304,3 +304,12 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Claude bots had no loop at all: the Claude diet (`image/adm-claude`) removes bundled skills (`/loop`) and every scheduling tool. We built our own durable tool for both harnesses instead of re-enabling Claude's.
 - Out-of-range delays are refused, not clamped, so the model sees the error. `noop` was not copied (no terminal to collapse).
 - Still to verify live: a Pi bot and a Claude bot each pacing themselves over a few hours, and a wakeup surviving `adm update` of the bot.
+
+## 2026-12-12 — the installation's timezone and default model apply to every create (TASK-241)
+
+- Claude over the external MCP got `Etc/UTC` workspaces with no model: the in-Pod `adm` has no setup config, and `adm create` fell back to the machine's zone (`/etc/localtime` → `Etc/UTC` in the Pod). Reproduced with the external-mcp harness before the fix.
+- Decision (Nick, 2026-12-12): cluster-side defaults applied at admission. They ride on the lifecycle container's env (`ADM_DEFAULT_TIMEZONE`, `ADM_DEFAULT_MODEL`) like `ADM_CODE_IMAGE`, written by `client_release::set_lifecycle_release` from the installing client's config, rather than a store table: no new API, and setup/update already rewrite that env every run.
+- Consequence: whichever client last ran `adm setup`/`adm update` sets the installation's defaults (a config without a timezone writes that machine's zone, as `adm update-workspace` already did). A client whose config sets its own timezone/model still sends it.
+- `adm update-workspace` from the MCP would have reset workspaces to UTC the same way; it now sends only the config's timezone and the lifecycle fills the rest.
+- Still to verify live: after `adm update` from Nick's machine, `kubectl -n adm-system get deploy adm-lifecycle -o yaml` shows both variables, and a workspace created through the Claude connector shows `America/Toronto` and the default model in `adm inspect`.
+

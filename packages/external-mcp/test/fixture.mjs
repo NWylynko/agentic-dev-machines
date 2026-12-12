@@ -101,7 +101,7 @@ async function startRunnerStub() {
  * The real lifecycle on a fake cluster. `t.after` cleanup is registered
  * before anything starts, so a failed start never leaves processes behind.
  */
-export async function startCluster(t) {
+export async function startCluster(t, { lifecycleEnv = {} } = {}) {
   const root = await mkdtemp(join(tmpdir(), "adm-external-mcp-"));
   const processes = [];
   const closers = [];
@@ -159,6 +159,7 @@ export async function startCluster(t) {
         PATH: process.env.PATH,
         HOME: root,
         ADM_PROVIDER_AUTH_URL: runner.url,
+        ...lifecycleEnv,
       },
     },
   );

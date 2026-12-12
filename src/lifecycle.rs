@@ -1200,6 +1200,7 @@ fn route(
             "runtime caller is not authorized for lifecycle operations"
         );
         let mut value: Value = serde_json::from_slice(body)?;
+        crate::installation_defaults::apply_to_request(&mut value)?;
         if value["kind"] == "create" {
             crate::client_release::apply_release_images_to_bot_create(&mut value["spec"])?;
             // The creating bot manages the agent (TASK-140), whatever the spec says.
@@ -1256,6 +1257,7 @@ fn route(
     if method == "POST" && path == "/v1/operations" {
         cli.check_lifecycle_fence()?;
         let mut value: Value = serde_json::from_slice(body)?;
+        crate::installation_defaults::apply_to_request(&mut value)?;
         crate::manager_messages::resolve_create_manager(&store, &mut value)?;
         let request = request_from_json(&value)?;
         if let OperationRequest::Create { spec, .. } = &request {

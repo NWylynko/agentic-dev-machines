@@ -235,6 +235,42 @@ test("through MCP Claude creates, prompts, reads and destroys a workspace with t
   assert.match(missing.stderr, /workspace not found: no-such-workspace/);
 });
 
+// TASK-241: the in-Pod adm has no setup config, so the installation's
+// defaults (written into the lifecycle by adm setup/update) fill the create.
+test("a workspace Claude creates gets the installation's timezone and default model, not the server Pod's", async (t) => {
+  const cluster = await startCluster(t, {
+    lifecycleEnv: {
+      ADM_DEFAULT_TIMEZONE: "America/Toronto",
+      ADM_DEFAULT_MODEL: "anthropic/claude-sonnet-5-5",
+    },
+  });
+  const { replicas } = await cluster.startServers();
+  const session = await connect(cluster, new URL(replicas[0].url).origin);
+  const created = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await adm(["create","defaults"])',
+  );
+  assert.equal(created.value.exitCode, 0, created.value.stderr);
+  const workspace = JSON.parse(created.value.stdout);
+  assert.equal(workspace.timezone, "America/Toronto");
+  assert.deepEqual(workspace.model, {
+    provider: "anthropic",
+    id: "claude-sonnet-5-5",
+  });
+
+  // An explicit choice still wins over the installation's defaults.
+  const chosen = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await adm(["create","chosen","--timezone","Europe/Berlin","--model","openai/gpt-6"])',
+  );
+  assert.equal(chosen.value.exitCode, 0, chosen.value.stderr);
+  const explicit = JSON.parse(chosen.value.stdout);
+  assert.equal(explicit.timezone, "Europe/Berlin");
+  assert.deepEqual(explicit.model, { provider: "openai", id: "gpt-6" });
+});
+
 test("an adm call that hangs is killed at its timeoutSeconds with its whole process tree and reported as a timeout", async (t) => {
   const cluster = await startCluster(t);
   const { replicas } = await cluster.startServers();
