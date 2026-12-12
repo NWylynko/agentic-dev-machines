@@ -9,6 +9,7 @@ import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { statusRow } from "./status-row.mjs";
 
 const run = promisify(execFile);
 const admBin = process.env.ADM_BIN ?? join(homedir(), ".local/bin/adm");
@@ -131,7 +132,8 @@ test("adm update-workspace brings a bot made by an older release up to date inst
   await kubectl("-n", namespace, "delete", "pods", "-l", "app.kubernetes.io/managed-by=adm", "--wait=true");
   await adm("update-workspace", "ci-old-bot");
   assert.equal((await runtimeConfig()).localRoot, "/workspace");
-  assert.match(await adm("status", "ci-old-bot"), /ci-old-bot\s+bot\s+ready\s+\S+\s+Ready/);
+  const bot = statusRow(await adm("status", "ci-old-bot"), "ci-old-bot");
+  assert.deepEqual([bot.ROLE, bot.PHASE, bot.RUNTIME], ["bot", "ready", "Ready"], JSON.stringify(bot));
 });
 
 // TASK-163 (Nick 2026-12-11: update forward). Live 2026-12-03 a failed
@@ -166,7 +168,8 @@ test("a newer adm update-workspace replaces a failed update, which never runs ag
   assert.match(stderr, new RegExp(`replaces update operation ${failedId}, which will not run again`));
   const status = await adm("status", "ci-forward");
   assert.doesNotMatch(status, /Workspace failure/, status);
-  assert.match(status, /ci-forward\s+coding\s+ready\s+\S+\s+Ready/);
+  const row = statusRow(status, "ci-forward");
+  assert.deepEqual([row.ROLE, row.PHASE, row.RUNTIME], ["coding", "ready", "Ready"], JSON.stringify(row));
   // The failed operation is not resumable, and the Pod keeps the release image.
   await assert.rejects(
     adm("--project-dir", brokenRelease, "update-workspace", "ci-forward", "--operation-id", failedId),
