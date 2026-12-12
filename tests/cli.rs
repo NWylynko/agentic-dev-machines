@@ -1,3 +1,4 @@
+mod support;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -8,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
+use support::{adm_command, without_host_adm_environment};
 use tempfile::TempDir;
 
 struct TestFixture {
@@ -37,7 +39,7 @@ impl Drop for TestFixture {
 #[test]
 fn start_rejects_host_agent_execution() {
     let root = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let output = adm_command()
         .arg("--state-dir")
         .arg(root.path())
         .arg("--runner-url")
@@ -55,7 +57,7 @@ fn start_rejects_host_agent_execution() {
 
 #[test]
 fn prompt_omits_absent_request_id_and_preserves_explicit_id_deduplication() {
-    let output = Command::new("node")
+    let output = without_host_adm_environment(&mut Command::new("node"))
         .arg("tests/bot-prompt.test.mjs")
         .arg(env!("CARGO_BIN_EXE_adm"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -74,7 +76,7 @@ fn adm(root: &Path, arguments: &[&str]) -> Output {
 }
 
 fn adm_from(root: &Path, current_dir: Option<&Path>, arguments: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut command = adm_command();
     let herdr_bin = root.join("herdr-bin");
     let fixture_path = format!(
         "{}:{}",
@@ -144,7 +146,7 @@ fn interactive_cli(
         root.join("herdr-bin").display(),
         std::env::var("PATH").unwrap_or_default()
     );
-    let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut command = adm_command();
     command
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("ADM_ATTACH_TEST_ROOT", root)
@@ -326,7 +328,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
     let state_dir = root.path().join("state");
     let state_dir = state_dir.to_str().unwrap();
     let run = |args: &[&str], isolated: bool| {
-        Command::new(env!("CARGO_BIN_EXE_adm"))
+        adm_command()
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("XDG_DATA_HOME", root.path().join("data"))
             .args(if isolated {
@@ -415,7 +417,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
 #[test]
 fn zsh_completions_are_generated_offline() {
     let root = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let output = adm_command()
         .env("ADM_STATE_DIR", root.path().join("state"))
         .args(["completions", "zsh"])
         .output()
@@ -431,7 +433,7 @@ fn zsh_completions_are_generated_offline() {
 }
 
 fn adm_with_runner(root: &Path, runner_url: &str, arguments: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut command = adm_command();
     command
         .env("XDG_CONFIG_HOME", root.join("config"))
         .arg("--state-dir")
@@ -448,7 +450,7 @@ fn adm_with_runner(root: &Path, runner_url: &str, arguments: &[&str]) -> Output 
 }
 
 fn adm_in_herdr(root: &Path, arguments: &[&str], socket: &Path) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut command = adm_command();
     command
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("HERDR_ENV", "1")
@@ -474,7 +476,7 @@ fn adm_in_herdr(root: &Path, arguments: &[&str], socket: &Path) -> Output {
 }
 
 fn adm_in_herdr_with_input(root: &Path, arguments: &[&str], input: &str, socket: &Path) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut command = adm_command();
     command
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("HERDR_ENV", "1")
@@ -763,7 +765,7 @@ else: print('unexpected kubectl arguments: '+repr(args),file=sys.stderr);sys.exi
         format!("http://127.0.0.1:{port}"),
     )
     .unwrap();
-    let lifecycle = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let lifecycle = adm_command()
         .args(["--state-dir"])
         .arg(root.path().join("lifecycle-state"))
         .args(["--kubectl"])
@@ -827,7 +829,7 @@ fn lifecycle_progress_reports_delayed_readiness_and_removal_without_changing_jso
         mpsc::Receiver<String>,
         std::thread::JoinHandle<String>,
     ) {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+        let mut command = adm_command();
         command
             .env("XDG_CONFIG_HOME", root.join("config"))
             .arg("--state-dir")
@@ -1097,7 +1099,7 @@ fn list_uses_the_directory_and_keeps_full_records_with_json() {
     )
     .unwrap();
     fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
-    let mut offline = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut offline = adm_command();
     offline
         .arg("--state-dir")
         .arg(root.path().join("state"))
@@ -1901,7 +1903,7 @@ fn destruction_during_repository_preparation_cannot_restore_a_deleted_workspace(
     fake_github_repository(root.path(), "owner/project", &["trunk"]);
     let block = root.path().join("block-repository-exec");
     fs::write(&block, "wait").unwrap();
-    let mut create = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut create = adm_command();
     create
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("ADM_TEST_BLOCK_EXEC", &block)
@@ -1989,7 +1991,7 @@ fn workspace_navigation_guidance_keeps_json_and_explicit_shell_argv_intact() {
     assert_eq!(workspace["phase"], "ready");
 
     let exec_root = root.path().join("workspace-fixture");
-    let mut populate = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut populate = adm_command();
     populate
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("ADM_TEST_EXEC_ROOT", &exec_root)
@@ -2007,7 +2009,7 @@ fn workspace_navigation_guidance_keeps_json_and_explicit_shell_argv_intact() {
             .join("repos/existing-work")
             .exists()
     );
-    let mut shell = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut shell = adm_command();
     shell
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("ADM_TEST_EXEC_ROOT", &exec_root)
@@ -2392,7 +2394,7 @@ fn shell_sessions_survive_a_dropped_connection_and_can_be_reattached() {
         root.path(),
         &["create", "sessions", "--no-repositories"],
     ));
-    let output = Command::new("python3")
+    let output = without_host_adm_environment(&mut Command::new("python3"))
         .arg("tests/shell-sessions-e2e.py")
         .arg(env!("CARGO_BIN_EXE_adm"))
         .arg(root.path())
@@ -2438,7 +2440,7 @@ fn shell_sessions_are_not_mixed_with_one_shot_options_and_bots_have_a_shell() {
 
 #[test]
 fn managed_shell_client_is_scoped_and_closes_without_aborting_the_agent() {
-    let output = Command::new("node")
+    let output = without_host_adm_environment(&mut Command::new("node"))
         .arg("tests/shell-management.test.mjs")
         .arg(env!("CARGO_BIN_EXE_adm"))
         .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -3468,7 +3470,7 @@ fn herdr_watch_only_destroys_on_an_explicit_workspace_closed_event() {
         expected_workspace
     });
 
-    let mut watcher = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut watcher = adm_command();
     watcher
         .arg("--state-dir")
         .arg(root.path().join("state"))
@@ -3566,7 +3568,7 @@ fn herdr_watch_replays_a_received_close_after_cleanup_failure() {
     }
 
     fn watch(root: &Path, socket: &Path) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+        let mut command = adm_command();
         command
             .arg("--state-dir")
             .arg(root.join("state"))
@@ -3747,10 +3749,7 @@ fn browser_screenshot_is_saved_on_the_client() {
         b"\x89PNG\r\n\x1a\n"
     );
 
-    let help = Command::new(env!("CARGO_BIN_EXE_adm"))
-        .args(["browser", "--help"])
-        .output()
-        .unwrap();
+    let help = adm_command().args(["browser", "--help"]).output().unwrap();
     assert!(help.status.success());
     let help_text = String::from_utf8(help.stdout).unwrap();
     assert!(
@@ -3916,7 +3915,7 @@ fn herdr_bind_renames_the_explicit_space_and_scopes_ownership_to_its_session() {
     .unwrap();
     fs::set_permissions(&herdr, fs::Permissions::from_mode(0o755)).unwrap();
     let socket = root.path().join("herdr-session-a.sock");
-    let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut command = adm_command();
     command
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("HERDR_ENV", "1")
@@ -3991,7 +3990,7 @@ fn herdr_bind_renames_the_explicit_space_and_scopes_ownership_to_its_session() {
     );
     assert_eq!(fs::read_to_string(&prior_args).unwrap(), "\n");
     assert_eq!(fs::read_to_string(&prior_marker).unwrap(), "unset\n");
-    let mut bound_pane = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut bound_pane = adm_command();
     bound_pane
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("HERDR_ENV", "1")
@@ -4040,7 +4039,7 @@ fn herdr_bind_renames_the_explicit_space_and_scopes_ownership_to_its_session() {
         serde_json::to_vec(&client_config).unwrap(),
     )
     .unwrap();
-    let unbound = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let unbound = adm_command()
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("HERDR_ENV", "1")
         .env("HERDR_SOCKET_PATH", &socket)
@@ -4110,7 +4109,7 @@ fn herdr_bind_renames_the_explicit_space_and_scopes_ownership_to_its_session() {
     );
     assert!(restored_again.contains("# updated by the user"));
     let second_device = root.path().join("second-device");
-    let separate = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let separate = adm_command()
         .env("XDG_CONFIG_HOME", second_device.join("config"))
         .env("HERDR_ENV", "1")
         .env("HERDR_SOCKET_PATH", &socket)
@@ -4241,7 +4240,7 @@ fn herdr_open_returns_ids_from_a_stock_protocol_workspace_create_response() {
     );
 
     let route = |pane_id: &str| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+        let mut command = adm_command();
         command
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("HERDR_ENV", "1")
@@ -4329,7 +4328,7 @@ fn herdr_status_only_reports_event_delivery_when_watcher_and_socket_are_live() {
         drop(watch_stream);
     });
 
-    let mut watcher = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut watcher = adm_command();
     watcher
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("HERDR_ENV", "1")
@@ -4419,7 +4418,7 @@ fn herdr_bind_requires_a_live_herdr_workspace_id() {
     fs::set_permissions(&herdr, permissions).unwrap();
     let path = format!("{}:/usr/bin:/bin", fake_bin.display());
     let bind = |space: &str| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+        let mut command = adm_command();
         command
             .env("PATH", &path)
             .env("XDG_CONFIG_HOME", root.path().join("config"))
@@ -4983,7 +4982,7 @@ fn installed_release(root: &Path, version: &str) -> PathBuf {
 fn adm_from_release(root: &Path, release: &Path, arguments: &[&str]) -> Output {
     let home = root.join("update-home");
     fs::create_dir_all(&home).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut command = adm_command();
     command
         .env("HOME", &home)
         .env("XDG_CONFIG_HOME", root.join("config"))
@@ -5165,7 +5164,7 @@ fn repository_options_must_match_the_workspace_role() {
 #[test]
 fn start_rejects_a_checkout_without_the_runner() {
     let root = tempfile::tempdir().unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let output = adm_command()
         .arg("--state-dir")
         .arg(root.path())
         .arg("--project-dir")
@@ -5610,7 +5609,7 @@ fn zsh_completions_load_and_complete_cli_commands_and_flags_offline() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir_all(root.path().join("config/adm")).unwrap();
     fs::write(root.path().join("config/adm/config.json"), "not json").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let output = adm_command()
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("XDG_DATA_HOME", root.path().join("data"))
         .env("ADM_STATE_DIR", root.path().join("state"))
@@ -5726,7 +5725,7 @@ for line in lines:
     fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
     let kubeconfig = root.path().join("client-kubeconfig");
     let run = |arguments: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_adm"))
+        adm_command()
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("XDG_DATA_HOME", root.path().join("data"))
             .arg("--kubectl")
@@ -5873,7 +5872,7 @@ fn herdr_bound_pane_failure_stays_visible_until_the_user_closes_it() {
     );
     let mut master = unsafe { fs::File::from_raw_fd(master) };
     let slave = unsafe { fs::File::from_raw_fd(slave) };
-    let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+    let mut command = adm_command();
     command
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("HERDR_ENV", "1")
@@ -6749,12 +6748,9 @@ else:
     .unwrap();
     fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
     let invoke = |arguments: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_adm"))
+        adm_command()
             .env("HOME", root.path())
             .env("XDG_CONFIG_HOME", root.path().join("config"))
-            .env_remove("ADM_LIFECYCLE_URL")
-            .env_remove("ADM_LIFECYCLE_TOKEN_FILE")
-            .env_remove("ADM_LIFECYCLE_NAMESPACE")
             .arg("--state-dir")
             .arg(root.path().join("state"))
             .arg("--kubectl")

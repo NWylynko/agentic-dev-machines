@@ -12,6 +12,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { nextHistoryEvent } from "./attach-stream.ts";
+import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
 const main = new URL("../src/main.ts", import.meta.url).pathname;
 
@@ -190,7 +191,7 @@ export async function startPodRunner(
     ],
     {
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, HOME: directory, ...env },
+      env: { ...withoutHostAdmEnvironment(), HOME: directory, ...env },
     },
   );
   let errors = "";

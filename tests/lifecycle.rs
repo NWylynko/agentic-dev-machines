@@ -1,3 +1,4 @@
+mod support;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -7,6 +8,7 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
+use support::adm_command;
 
 /// A lifecycle service whose stderr is appended to `service.log` in the fixture
 /// root (shared by every service a test starts) so tests can wait on its log
@@ -119,7 +121,7 @@ fn start_service(root: &Path, port: u16) -> ServiceProcess {
         .open(&log_path)
         .unwrap();
     ServiceProcess(
-        Command::new(env!("CARGO_BIN_EXE_adm"))
+        adm_command()
             .process_group(0)
             .env("ADM_PROVIDER_AUTH_URL", logged_out_authority_url())
             .envs(env)
@@ -1384,7 +1386,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         replacement_id, workspace_id,
         "name reuse creates a fresh immutable identity"
     );
-    let cli = std::process::Command::new(env!("CARGO_BIN_EXE_adm"))
+    let cli = adm_command()
         .args(["--state-dir"])
         .arg(root.path().join("state"))
         .args(["--kubectl"])
@@ -1408,7 +1410,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
 
     let destroy_operation = "e006ec7b-2520-45cb-81db-452930f37732";
     fs::write(root.path().join("hold-delete"), "yes").unwrap();
-    let mut destroy = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let mut destroy = adm_command()
         .args(["--state-dir"])
         .arg(root.path().join("state"))
         .args(["--kubectl"])
@@ -1499,7 +1501,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         "concurrent deletion entry points must retain the original resumable operation"
     );
 
-    let repeated = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let repeated = adm_command()
         .args(["--state-dir"])
         .arg(root.path().join("state"))
         .args(["--kubectl"])
@@ -1514,7 +1516,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
     let repeated_receipt: Value = serde_json::from_slice(&repeated.stdout).unwrap();
     assert_eq!(repeated_receipt["operationId"], destroy_operation);
     assert_eq!(repeated_receipt["workspaceId"], cli_receipt["id"]);
-    let conflicting_retry = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let conflicting_retry = adm_command()
         .args(["--state-dir"])
         .arg(root.path().join("state"))
         .args(["--kubectl"])
@@ -1549,7 +1551,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
     restarted = start_service(root.path(), port);
     wait_for(|| request(&url, "GET", "/health", None).ok());
 
-    let mut waiter = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let mut waiter = adm_command()
         .args(["--state-dir"])
         .arg(root.path().join("state"))
         .args(["--kubectl"])
@@ -1580,7 +1582,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
     assert_eq!(deleted["id"], cli_receipt["id"]);
     assert_eq!(deleted["phase"], "deleted");
 
-    let concurrent_wait = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let concurrent_wait = adm_command()
         .args(["--state-dir"])
         .arg(root.path().join("state"))
         .args(["--kubectl"])
@@ -1778,7 +1780,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             .unwrap()
             .contains("ownership mismatch")
     );
-    let cli_failed_delete = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let cli_failed_delete = adm_command()
         .args(["--state-dir"])
         .arg(root.path().join("state"))
         .args(["--kubectl"])
@@ -3844,7 +3846,7 @@ fn failover_moves_adm_pods_and_the_lifecycle_off_a_dead_node_and_releases_only_t
     });
     fs::write(root.path().join("cluster.json"), cluster.to_string()).unwrap();
     let sweep = || {
-        Command::new(env!("CARGO_BIN_EXE_adm"))
+        adm_command()
             .args(["--kubectl"])
             .arg(root.path().join("kubectl"))
             .args([
@@ -4437,7 +4439,7 @@ fn health_and_doctor_report_a_broken_database_instead_of_ok() {
     // Still the Lease owner: provider-auth must not read this as an owner change.
     assert_eq!(body["ownerEpoch"], 1);
 
-    let doctor = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let doctor = adm_command()
         .args(["--state-dir"])
         .arg(fixture.root.path().join("client-state"))
         .args(["--kubectl"])
@@ -4720,7 +4722,7 @@ fn run_released_adm(
     let root = fixture.root.path();
     let release = write_release_dir(root, version);
     fs::write(root.join("kubeconfig"), "").unwrap();
-    Command::new(env!("CARGO_BIN_EXE_adm"))
+    adm_command()
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("HOME", root.join("home"))
@@ -5990,7 +5992,7 @@ fn repository_login_survives_a_user_slower_than_thirty_seconds() {
     let _service = start_service(root.path(), port);
     wait_for(|| request(&url, "GET", "/health", None).ok());
 
-    let login = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let login = adm_command()
         .args([
             "repos",
             "login",
@@ -7369,7 +7371,7 @@ fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
     wait_for(|| request(&url, "GET", "/health", None).ok());
     // The real CLI, as an operator runs it.
     let adm = |arguments: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_adm"))
+        adm_command()
             .env("XDG_CONFIG_HOME", root.path().join("client-config"))
             .args(["--state-dir"])
             .arg(root.path().join("client-state"))

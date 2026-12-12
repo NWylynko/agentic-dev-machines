@@ -1,3 +1,4 @@
+mod support;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -5,11 +6,12 @@ use std::{
     net::TcpListener,
     os::unix::fs::PermissionsExt,
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Output, Stdio},
 };
+use support::adm_command;
 
 fn invoke(root: &Path, arguments: &[&str], input: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let mut child = adm_command()
         .env("HOME", root)
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_DATA_HOME", root.join("data"))
@@ -21,12 +23,7 @@ fn invoke(root: &Path, arguments: &[&str], input: &str) -> Output {
                 std::env::var("PATH").unwrap()
             ),
         )
-        .env_remove("ADM_LIFECYCLE_URL")
-        .env_remove("ADM_LIFECYCLE_NAMESPACE")
-        .env_remove("ADM_LIFECYCLE_TOKEN_FILE")
         .env_remove("KUBECONFIG")
-        .env_remove("ADM_PROJECT_DIR")
-        .env_remove("ADM_STATE_DIR")
         .current_dir(root)
         .args(arguments)
         .stdin(Stdio::piped())
