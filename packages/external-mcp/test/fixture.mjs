@@ -64,6 +64,15 @@ async function startRunnerStub() {
       response.end(JSON.stringify(value));
     };
     if (path === "/health") return reply(200, { status: "ok" });
+    // Provider logins, checked when a create names a model (TASK-242).
+    if (path === "/v1/provider-auth/providers")
+      return reply(
+        200,
+        ["anthropic", "openai"].map((provider) => ({
+          provider,
+          status: "authenticated",
+        })),
+      );
     if (path === "/v1/runtime/repos/token")
       return reply(409, {
         error: { code: "GITHUB_NOT_LOGGED_IN", message: "not logged in" },

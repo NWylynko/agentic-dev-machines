@@ -317,3 +317,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - A Claude Code agent (`harness: claude`) gets the default timezone but never the default model: `image/adm-claude` passes `model.id` as `claude --model`, so a Pi default like `xai/grok-4.7` broke every Claude agent created without a model (caught in review; test in `a_bot_starts_a_claude_code_agent_only_with_the_claude_login`).
 - Still to verify live: after `adm update` from Nick's machine, `kubectl -n adm-system get deploy adm-lifecycle -o yaml` shows both variables, and a workspace created through the Claude connector shows `America/Toronto` and the default model in `adm inspect`.
 
+## 2026-12-12 — a create is refused while its model's provider is not logged in (TASK-242)
+
+- `adm create --model anthropic/…` used to succeed with anthropic logged out; the first prompt failed. Admission now asks provider auth (the same `GET /v1/provider-auth/providers` the TASK-141 claude check uses) and refuses with the fix. Scope (decided 2026-12-12): admission only; the `adm doctor` listing is out.
+- Judgment calls: `faux` needs no login; a spec with `--credential-env` is let through (Pi may use an API key from that env, which ADM cannot check); Claude-harness agents skip it (their model goes to Claude, covered by the claude login check); an unknown provider is refused too. The installation's default model (TASK-241) is checked like an explicit one, so a logged-out default fails every create loudly rather than making workspaces that can't answer.
+- A malformed model (extra fields) skips the lookup so admission's own validation still answers 400 without asking provider auth (`admitted_create_survives_service_crash…` asserts that).
+- Test: `tests/lifecycle.rs` `a_create_is_refused_while_its_model_provider_is_not_logged_in` (real `adm create` and a bot's `/v1/runtime/operations`).
+- Still to verify live: `adm create x --model <logged-out provider>/…` through the Claude connector is refused with the message.
+

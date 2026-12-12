@@ -1314,6 +1314,7 @@ fn route(
                     "runtime caller is not authorized to create this workspace role"
                 );
                 crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
+                crate::claude_agents::require_model_login(spec)?;
                 crate::connectors::validate_workspace_connectors(&spec.connectors)?;
                 crate::connectors::require_known_workspace_connectors(&spec.connectors)?;
             }
@@ -1362,6 +1363,7 @@ fn route(
         let request = request_from_json(&value)?;
         if let OperationRequest::Create { spec, .. } = &request {
             crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
+            crate::claude_agents::require_model_login(spec)?;
             crate::connectors::validate_workspace_connectors(&spec.connectors)?;
             crate::connectors::require_known_workspace_connectors(&spec.connectors)?;
         }

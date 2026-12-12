@@ -5790,7 +5790,7 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
         root.path().join("service-env.json"),
         json!([
             ["ADM_DEFAULT_TIMEZONE", "America/Toronto"],
-            ["ADM_DEFAULT_MODEL", "anthropic/claude-sonnet-5-5"],
+            ["ADM_DEFAULT_MODEL", "faux/faux-default"],
             ["ADM_CODE_IMAGE", "ghcr.io/example/adm-code:v9.9.9"],
             [
                 "ADM_WORKSPACE_IMAGE",
@@ -5920,13 +5920,13 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
     assert_eq!(agent["timezone"], "America/Toronto");
     assert_eq!(
         agent["model"],
-        json!({"provider":"anthropic","id":"claude-sonnet-5-5"})
+        json!({"provider":"faux","id":"faux-default"})
     );
 
     let mut pinned_spec = workspace_spec("pinned-agent");
     pinned_spec["image"] = json!("ghcr.io/example/adm-code:sha-pinned");
     pinned_spec["timezone"] = json!("Europe/Berlin");
-    pinned_spec["model"] = json!({"provider":"openai","id":"gpt-6"});
+    pinned_spec["model"] = json!({"provider":"faux","id":"faux-1"});
     let pinned_operation = "0d0b5f4c-0f42-4a8e-9d0e-6d1d6b1f2a03";
     request_with_token(
         &url,
@@ -5939,7 +5939,7 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
     let pinned = completed_workspace(pinned_operation);
     assert_eq!(pinned["image"], "ghcr.io/example/adm-code:sha-pinned");
     assert_eq!(pinned["timezone"], "Europe/Berlin");
-    assert_eq!(pinned["model"], json!({"provider":"openai","id":"gpt-6"}));
+    assert_eq!(pinned["model"], json!({"provider":"faux","id":"faux-1"}));
     assert_eq!(
         pinned["workspace_image"],
         "ghcr.io/example/adm-workspace:v9.9.9"
@@ -6784,11 +6784,14 @@ fn start_claude_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
             }
             let (status, body) = if first_line.starts_with("GET /v1/provider-auth/providers ") {
                 let login = fs::read_to_string(root.join("claude-login")).unwrap();
+                let openai = fs::read_to_string(root.join("openai-login"))
+                    .unwrap_or_else(|_| "unauthenticated".into());
                 (
                     "200 OK",
                     json!([
                         {"provider":"anthropic","name":"Anthropic","authTypes":["oauth"],"authenticated":"oauth","status":"authenticated"},
-                        {"provider":"claude","name":"Claude Code","authTypes":["oauth"],"authenticated":null,"status":login.trim()}
+                        {"provider":"claude","name":"Claude Code","authTypes":["oauth"],"authenticated":null,"status":login.trim()},
+                        {"provider":"openai","name":"OpenAI","authTypes":["oauth"],"authenticated":null,"status":openai.trim(),"cause":"invalid_grant"}
                     ]),
                 )
             } else if first_line.starts_with("GET /v1/runtime/repos/token ") {
@@ -6804,6 +6807,171 @@ fn start_claude_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
         }
     });
     (format!("http://127.0.0.1:{port}"), port, server)
+}
+
+// TASK-242: a create whose model's provider is not logged in is refused at
+// admission, from the CLI and from a bot's createAgent, and creates nothing.
+// The faux test provider needs no login.
+#[test]
+fn a_create_is_refused_while_its_model_provider_is_not_logged_in() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
+    fs::write(root.path().join("claude-login"), "unauthenticated").unwrap();
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let adm = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_adm"))
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let listed = || String::from_utf8_lossy(&adm(&["list", "--json"]).stdout).into_owned();
+
+    let refused = adm(&[
+        "create",
+        "openai-ws",
+        "--no-repositories",
+        "--model",
+        "openai/gpt-6",
+    ]);
+    assert!(!refused.status.success());
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("provider openai is not logged in; run adm login openai, or pick a model from a logged-in provider"),
+        "{stderr}"
+    );
+    assert!(!listed().contains("openai-ws"), "{}", listed());
+
+    fs::write(root.path().join("openai-login"), "login_expired").unwrap();
+    let refused = adm(&[
+        "create",
+        "openai-ws",
+        "--no-repositories",
+        "--model",
+        "openai/gpt-6",
+    ]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success()
+            && stderr
+                .contains("provider openai's login expired (invalid_grant); run adm login openai"),
+        "{stderr}"
+    );
+
+    let refused = adm(&[
+        "create",
+        "nope-ws",
+        "--no-repositories",
+        "--model",
+        "nope/model",
+    ]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success()
+            && stderr.contains("provider nope is not known to this installation"),
+        "{stderr}"
+    );
+    assert!(!listed().contains("nope-ws"), "{}", listed());
+
+    for (name, model) in [
+        ("anthropic-ws", "anthropic/claude-sonnet-5-5"),
+        ("faux-ws", "faux/faux-1"),
+    ] {
+        let created = adm(&["create", name, "--no-repositories", "--model", model]);
+        assert!(
+            created.status.success(),
+            "{model}: {}",
+            String::from_utf8_lossy(&created.stderr)
+        );
+    }
+
+    // The same check for a bot's createAgent.
+    let bot = adm(&[
+        "create",
+        "model-bot",
+        "--role",
+        "bot",
+        "--image",
+        "test-image",
+    ]);
+    assert!(
+        bot.status.success(),
+        "{}",
+        String::from_utf8_lossy(&bot.stderr)
+    );
+    let bot: Value = serde_json::from_slice(&bot.stdout).unwrap();
+    let bot_id = bot["id"].as_str().unwrap().to_owned();
+    let bot_uid = "7a2b3c4d-1e2f-4a5b-8c6d-9e0f1a2b3c42";
+    fs::write(
+        root.path().join("expected-bot-namespace"),
+        bot["namespace"].as_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(root.path().join("expected-bot-token-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-bot-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-namespace"), "adm-none").unwrap();
+    assert_eq!(
+        request_with_token(
+            &url,
+            "POST",
+            &format!("/v1/workspaces/{bot_id}/runtime/lease"),
+            Some(&json!({"holder":bot_uid})),
+            Some("bot-token"),
+        )
+        .unwrap()
+        .status(),
+        200
+    );
+    let bot_create = |operation_id: &str, spec: &Value| {
+        request_with_token(
+            &url,
+            "POST",
+            "/v1/runtime/operations",
+            Some(&json!({"operationId":operation_id,"kind":"create","spec":spec})),
+            Some("bot-token"),
+        )
+        .unwrap()
+    };
+    let mut agent_spec = workspace_spec("openai-agent");
+    agent_spec["model"] = json!({"provider":"openai","id":"gpt-6"});
+    let refused = bot_create("5f0a7c1e-2b3d-4e5f-8a9b-0c1d2e3f4a01", &agent_spec);
+    assert_eq!(refused.status(), 400);
+    let refused = refused.text().unwrap();
+    assert!(refused.contains("run adm login openai"), "{refused}");
+    assert!(!listed().contains("openai-agent"), "{}", listed());
+    fs::write(root.path().join("openai-login"), "authenticated").unwrap();
+    let admitted = bot_create("5f0a7c1e-2b3d-4e5f-8a9b-0c1d2e3f4a02", &agent_spec);
+    assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+
+    stop_http_stub(runner_port, runner);
+    stop_http_stub(authority_port, authority);
 }
 
 // TASK-141: a bot's createAgent can start Claude Code instead of Pi. The spec
