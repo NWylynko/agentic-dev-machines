@@ -615,8 +615,10 @@ fn upgrade_selected(
     images: &WorkspaceImages,
     operation_id: Option<&str>,
 ) -> Result<()> {
-    // The same timezone adm create would give a new workspace.
-    let timezone = crate::setup::workspace_timezone(&crate::setup::read_config()?);
+    // The timezone chosen in this client's setup; without one the lifecycle
+    // applies the installation's (TASK-241), never this machine's, which is
+    // UTC in the external MCP's Pod.
+    let timezone = crate::setup::read_config()?.timezone;
     for (index, name) in names.iter().enumerate() {
         let workspace = cli.active_workspace(name)?;
         ensure!(

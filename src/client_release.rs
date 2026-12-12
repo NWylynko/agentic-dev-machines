@@ -94,7 +94,7 @@ pub fn reject_other_client_release(
 
 /// Points the lifecycle container of the control-plane manifest at the
 /// installing client's release and its workspace images, or removes them for
-/// an unreleased build.
+/// an unreleased build, and hands it the installation's defaults (TASK-241).
 pub fn set_lifecycle_release(container: &mut serde_json::Value, project_dir: &Path) -> Result<()> {
     let release = installed_release(project_dir)?;
     if container["env"].is_null() {
@@ -107,6 +107,7 @@ pub fn set_lifecycle_release(container: &mut serde_json::Value, project_dir: &Pa
     if let Some(release) = release {
         env.push(serde_json::json!({"name":"ADM_RELEASE","value":release}));
     }
+    crate::installation_defaults::set_lifecycle_defaults(env, &crate::setup::read_config()?);
     set_lifecycle_release_images(env, project_dir)
 }
 

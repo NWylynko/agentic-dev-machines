@@ -5054,7 +5054,7 @@ fn adm_update_waits_for_the_replaced_lifecycle_and_completes_its_maintenance_win
     fs::create_dir_all(client_config.parent().unwrap()).unwrap();
     fs::write(
         &client_config,
-        r#"{"image":"ghcr.io/example:sha-before-split"}"#,
+        r#"{"image":"ghcr.io/example:sha-before-split","timezone":"America/Toronto","model":"anthropic/claude-sonnet-5-5"}"#,
     )
     .unwrap();
 
@@ -5098,6 +5098,18 @@ fn adm_update_waits_for_the_replaced_lifecycle_and_completes_its_maintenance_win
             .contains(&json!({"name":"ADM_RELEASE","value":"v9.9.9"})),
         "the updated lifecycle knows its release, to turn away other clients: {lifecycle_container}"
     );
+    for (variable, value) in [
+        ("ADM_DEFAULT_TIMEZONE", "America/Toronto"),
+        ("ADM_DEFAULT_MODEL", "anthropic/claude-sonnet-5-5"),
+    ] {
+        assert!(
+            lifecycle_container["env"]
+                .as_array()
+                .unwrap()
+                .contains(&json!({"name":variable,"value":value})),
+            "the updated lifecycle applies the installation's defaults to every create (TASK-241): {lifecycle_container}"
+        );
+    }
     for (variable, role) in [
         ("ADM_CODE_IMAGE", "adm-code"),
         ("ADM_WORKSPACE_IMAGE", "adm-workspace"),
@@ -5766,7 +5778,8 @@ fn a_moved_workspace_claims_its_lease_at_once_and_the_old_holder_is_revoked() {
 /// A bot creates coding agents without knowing which images the cluster's
 /// release ships, so the lifecycle fills them from its own release: the
 /// coding image when the bot names none, and always the init and
-/// repositories images, which a bot never chooses.
+/// repositories images, which a bot never chooses. Its agents also get the
+/// installation's timezone and default model unless it names its own (TASK-241).
 #[test]
 fn bot_created_coding_agents_run_the_cluster_release_images() {
     use std::os::unix::fs::PermissionsExt;
@@ -5774,6 +5787,8 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
     fs::write(
         root.path().join("service-env.json"),
         json!([
+            ["ADM_DEFAULT_TIMEZONE", "America/Toronto"],
+            ["ADM_DEFAULT_MODEL", "anthropic/claude-sonnet-5-5"],
             ["ADM_CODE_IMAGE", "ghcr.io/example/adm-code:v9.9.9"],
             [
                 "ADM_WORKSPACE_IMAGE",
@@ -5900,9 +5915,16 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
         agent["repositories_image"],
         "ghcr.io/example/adm-repositories:v9.9.9"
     );
+    assert_eq!(agent["timezone"], "America/Toronto");
+    assert_eq!(
+        agent["model"],
+        json!({"provider":"anthropic","id":"claude-sonnet-5-5"})
+    );
 
     let mut pinned_spec = workspace_spec("pinned-agent");
     pinned_spec["image"] = json!("ghcr.io/example/adm-code:sha-pinned");
+    pinned_spec["timezone"] = json!("Europe/Berlin");
+    pinned_spec["model"] = json!({"provider":"openai","id":"gpt-6"});
     let pinned_operation = "0d0b5f4c-0f42-4a8e-9d0e-6d1d6b1f2a03";
     request_with_token(
         &url,
@@ -5914,6 +5936,8 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
     .unwrap();
     let pinned = completed_workspace(pinned_operation);
     assert_eq!(pinned["image"], "ghcr.io/example/adm-code:sha-pinned");
+    assert_eq!(pinned["timezone"], "Europe/Berlin");
+    assert_eq!(pinned["model"], json!({"provider":"openai","id":"gpt-6"}));
     assert_eq!(
         pinned["workspace_image"],
         "ghcr.io/example/adm-workspace:v9.9.9"
@@ -6792,7 +6816,12 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
     fs::write(root.path().join("claude-login"), "unauthenticated").unwrap();
     fs::write(
         root.path().join("service-env.json"),
-        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+        json!([
+            ["ADM_PROVIDER_AUTH_URL", authority_url],
+            ["ADM_DEFAULT_TIMEZONE", "America/Toronto"],
+            ["ADM_DEFAULT_MODEL", "anthropic/claude-sonnet-5-5"]
+        ])
+        .to_string(),
     )
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
@@ -6990,6 +7019,18 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
         .find(|entry| entry["id"] == agent["id"])
         .unwrap();
     assert_eq!(listed["harness"], json!("claude"), "{listed}");
+
+    // TASK-241: a Claude agent without a model gets the installation's
+    // timezone but never its Pi default model, which adm-claude would pass to
+    // Claude as --model.
+    let mut modelless = claude_spec.clone();
+    modelless["name"] = json!("claude-no-model");
+    modelless["model"] = Value::Null;
+    let admitted = bot_create("0b5c2a41-58f4-4a39-9d55-0b7f4a1f3c07", &modelless);
+    assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+    let modelless = completed("0b5c2a41-58f4-4a39-9d55-0b7f4a1f3c07");
+    assert!(modelless["model"].is_null(), "{modelless}");
+    assert_eq!(modelless["timezone"], "America/Toronto", "{modelless}");
 
     // `adm update-workspace` on a bot. A bot's container is named bot, not
     // dev, and the update's replacement check used to look only for dev, so

@@ -8,6 +8,7 @@ mod failover;
 mod herdr;
 mod images;
 mod infisical;
+mod installation_defaults;
 mod lease;
 mod lifecycle;
 mod longhorn_storage;
@@ -2192,6 +2193,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
         .unwrap_or_else(|| setup::default_role_image(cli, "BOT_IMAGE"))?;
     let workspace_default = setup::default_role_image(cli, "WORKSPACE_IMAGE")?;
     let repositories_default = setup::default_role_image(cli, "REPOSITORIES_IMAGE")?;
+    let renders_manifest = matches!(cli.command, Action::Manifest(_));
     match &mut cli.command {
         Action::Create(options) | Action::Manifest(options) | Action::Claude(options) => {
             // Global options also show up in `arguments`, so only look at create's own.
@@ -2224,8 +2226,13 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
                 options.storage_class = storage_class;
             }
             if options.timezone.is_none() {
-                // storage_class has already moved out of config.
-                options.timezone = config.timezone.clone().or_else(setup::local_timezone);
+                // storage_class has already moved out of config. A create
+                // without a timezone gets the installation's at admission
+                // (TASK-241); only a manifest, rendered here, uses this machine's.
+                options.timezone = config.timezone.clone();
+                if renders_manifest {
+                    options.timezone = options.timezone.take().or_else(setup::local_timezone);
+                }
             }
             if let Some(timezone) = &options.timezone {
                 setup::validate_timezone(timezone)?;
