@@ -48,21 +48,25 @@ pub(crate) fn admit_harness(
     }
 }
 
+/// The installation's provider logins as provider auth reports them.
+fn provider_logins() -> Result<Vec<serde_json::Value>> {
+    let (status, providers) =
+        crate::lifecycle::proxy_provider_auth("GET", "/v1/provider-auth/providers", b"")?;
+    ensure!(
+        status == 200,
+        "cannot read the installation's provider logins (provider auth answered {status}): {providers}"
+    );
+    Ok(providers.as_array().cloned().unwrap_or_default())
+}
+
 /// Refuses a Claude Code agent while the installation's `adm login claude`
 /// is missing or expired, so the create fails before any Pod exists.
 pub(crate) fn require_claude_login(harness: Option<&str>) -> Result<()> {
     if harness != Some(CLAUDE_HARNESS) {
         return Ok(());
     }
-    let (status, providers) =
-        crate::lifecycle::proxy_provider_auth("GET", "/v1/provider-auth/providers", b"")?;
-    ensure!(
-        status == 200,
-        "cannot read the installation's Claude Code login (provider auth answered {status}): {providers}"
-    );
-    let claude = providers
-        .as_array()
-        .and_then(|providers| providers.iter().find(|p| p["provider"] == CLAUDE_HARNESS));
+    let providers = provider_logins()?;
+    let claude = providers.iter().find(|p| p["provider"] == CLAUDE_HARNESS);
     match claude.and_then(|claude| claude["status"].as_str()) {
         Some("authenticated") => Ok(()),
         Some("login_expired") => bail!(
@@ -72,6 +76,51 @@ pub(crate) fn require_claude_login(harness: Option<&str>) -> Result<()> {
                 .unwrap_or("refresh refused")
         ),
         _ => bail!("Claude Code is not logged in to this installation: run adm login claude"),
+    }
+}
+
+/// The local test provider, which needs no login.
+const FAUX_PROVIDER: &str = "faux";
+
+/// Refuses a Pi workspace whose model's provider is not logged in (TASK-242),
+/// so the create fails at admission instead of at the first prompt. A Claude
+/// Code agent's model goes to Claude, which `require_claude_login` covers;
+/// a workspace with its own `--credential-env` brings credentials ADM cannot
+/// check.
+pub(crate) fn require_model_login(spec: &crate::lifecycle::CreateIntent) -> Result<()> {
+    // A malformed model is refused by admission's own validation, without
+    // asking provider auth.
+    let Some(provider) = spec
+        .model
+        .as_ref()
+        .and_then(serde_json::Value::as_object)
+        .filter(|model| model.len() == 2 && model.contains_key("id"))
+        .and_then(|model| model.get("provider")?.as_str())
+        .filter(|provider| !provider.is_empty())
+    else {
+        return Ok(());
+    };
+    if spec.harness.as_deref() == Some(CLAUDE_HARNESS)
+        || provider == FAUX_PROVIDER
+        || !spec.credential_env.is_empty()
+    {
+        return Ok(());
+    }
+    let providers = provider_logins()?;
+    let Some(login) = providers.iter().find(|p| p["provider"] == provider) else {
+        bail!(
+            "provider {provider} is not known to this installation; pick a model from a logged-in provider (adm doctor lists them)"
+        );
+    };
+    match login["status"].as_str() {
+        Some("authenticated") => Ok(()),
+        Some("login_expired") => bail!(
+            "provider {provider}'s login expired ({}); run adm login {provider}, or pick a model from a logged-in provider",
+            login["cause"].as_str().unwrap_or("refresh refused")
+        ),
+        _ => bail!(
+            "provider {provider} is not logged in; run adm login {provider}, or pick a model from a logged-in provider"
+        ),
     }
 }
 
