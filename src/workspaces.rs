@@ -512,6 +512,42 @@ pub struct WorkspaceStore {
     pub(crate) fencing_token: u64,
 }
 
+/// One operation a lifecycle start replays or settles (TASK-95).
+#[derive(Debug)]
+pub struct StartupReplay {
+    pub operation_id: String,
+    pub kind: String,
+    pub workspace_id: String,
+    pub workspace_name: String,
+    /// 1 for the first replay of this attempt series.
+    pub attempt: u64,
+}
+
+/// A failed create that is the latest create of its workspace.
+const LATEST_CREATE: &str = "operation.kind='create' AND NOT EXISTS (
+    SELECT 1 FROM lifecycle_operations AS other
+    WHERE other.workspace_id=operation.workspace_id AND other.kind='create'
+    AND (other.rowid>operation.rowid OR other.status IN ('accepted','running')))";
+
+/// `FROM … WHERE` for the operations a lifecycle may (re)run; see
+/// `WorkspaceStore::pending_lifecycle_operations`.
+fn replayable_operations() -> String {
+    format!(
+        "FROM lifecycle_operations AS operation LEFT JOIN workspaces AS workspace ON workspace.id=operation.workspace_id
+         WHERE operation.status IN ('accepted','running') OR (operation.status='failed' AND (
+             ({LATEST_CREATE} AND workspace.phase IN ('provisioning','failed'))
+             OR (operation.kind='delete' AND workspace.phase!='deleted')
+             OR (operation.kind='update' AND workspace.phase NOT IN ('deleting','deleted'))))"
+    )
+}
+
+fn failed_creates_of_ready_workspaces() -> String {
+    format!(
+        "FROM lifecycle_operations AS operation JOIN workspaces AS workspace ON workspace.id=operation.workspace_id
+         WHERE operation.status='failed' AND workspace.phase='ready' AND {LATEST_CREATE}"
+    )
+}
+
 fn lifecycle_receipt(
     connection: &Connection,
     operation_id: &str,
@@ -1318,21 +1354,62 @@ impl WorkspaceStore {
         );
         Ok(())
     }
+    /// Operations a lifecycle start (and a worker picking one up) may run:
+    /// unfinished ones, and failed ones that can still do something (TASK-95).
+    /// A failed create retries only while its workspace is still being made
+    /// (`provisioning`/`failed`), and only the latest attempt, or provisioning
+    /// would race on restart. A failed delete retries until the workspace is
+    /// deleted; a failed update while the workspace is not being deleted.
     pub fn pending_lifecycle_operations(&self) -> Result<Vec<(String, String)>> {
-        // Older failed create attempts retain their receipts, but only the latest
-        // attempt may recover automatically or provisioning would race on restart.
-        let mut statement = self.connection.prepare(
-            "SELECT operation_id,request FROM lifecycle_operations AS operation
-             WHERE status IN ('accepted','running') OR (status='failed' AND
-                 (kind!='create' OR NOT EXISTS (
-                     SELECT 1 FROM lifecycle_operations AS other
-                     WHERE other.workspace_id=operation.workspace_id AND other.kind='create'
-                     AND (other.rowid>operation.rowid OR other.status IN ('accepted','running'))
-                 )))
-             ORDER BY accepted_at,operation_id",
-        )?;
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT operation.operation_id,operation.request {} ORDER BY operation.accepted_at,operation.operation_id",
+            replayable_operations()
+        ))?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.map(|row| Ok(row?)).collect()
+    }
+    /// What a lifecycle start replays (TASK-95), each counted in the
+    /// operation's `timings.replays` so the log names the attempt. The latest
+    /// failed create of a workspace that is already ready has nothing left to
+    /// do: it is marked completed instead and returned in the second list.
+    pub fn startup_replays(&mut self) -> Result<(Vec<StartupReplay>, Vec<StartupReplay>)> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_store_fence(&transaction, self.fencing_token)?;
+        let select = |transaction: &rusqlite::Transaction,
+                      from: &str|
+         -> Result<Vec<StartupReplay>> {
+            let mut statement = transaction.prepare(&format!(
+                "SELECT operation.operation_id,operation.kind,operation.workspace_id,COALESCE(workspace.name,''),COALESCE(json_extract(operation.timings,'$.replays'),0) {from} ORDER BY operation.accepted_at,operation.operation_id"
+            ))?;
+            let rows = statement.query_map([], |row| {
+                Ok(StartupReplay {
+                    operation_id: row.get(0)?,
+                    kind: row.get(1)?,
+                    workspace_id: row.get(2)?,
+                    workspace_name: row.get(3)?,
+                    attempt: row.get::<_, i64>(4)? as u64 + 1,
+                })
+            })?;
+            rows.map(|row| Ok(row?)).collect()
+        };
+        let finished = select(&transaction, &failed_creates_of_ready_workspaces())?;
+        for operation in &finished {
+            transaction.execute(
+                "UPDATE lifecycle_operations SET status='completed',stage='ready',last_error=NULL,updated_at=?2,fencing_token=?3 WHERE operation_id=?1 AND fencing_token<=?3",
+                params![operation.operation_id, now() as i64, self.fencing_token as i64],
+            )?;
+        }
+        let replays = select(&transaction, &replayable_operations())?;
+        for operation in &replays {
+            transaction.execute(
+                "UPDATE lifecycle_operations SET timings=json_set(timings,'$.replays',?2),fencing_token=?3 WHERE operation_id=?1 AND fencing_token<=?3",
+                params![operation.operation_id, operation.attempt as i64, self.fencing_token as i64],
+            )?;
+        }
+        transaction.commit()?;
+        Ok((replays, finished))
     }
     pub fn update_lifecycle_operation(
         &self,

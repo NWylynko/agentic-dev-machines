@@ -66,8 +66,10 @@ pub enum OperationRequest {
 
 /// Caller-owned creation choices only. Identity, namespace, phase, timestamps,
 /// and error state are always allocated by the lifecycle owner.
+///
+/// Unknown fields are collected, not refused, so a request stored by an older
+/// release still loads (TASK-95); `request_from_json` refuses them on the API.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct CreateIntent {
     pub name: String,
     pub role: String,
@@ -117,6 +119,8 @@ pub struct CreateIntent {
     /// --mcp`, TASK-230); none means every connector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connectors: Option<Vec<String>>,
+    #[serde(flatten, skip_serializing)]
+    pub unknown_fields: serde_json::Map<String, Value>,
 }
 
 fn default_cwd() -> String {
@@ -151,6 +155,7 @@ impl CreateIntent {
             harness: workspace.harness.clone(),
             prompt: workspace.prompt.clone(),
             connectors: workspace.connectors.clone(),
+            unknown_fields: serde_json::Map::new(),
         }
     }
 
@@ -470,8 +475,22 @@ pub fn admit(store: &mut WorkspaceStore, request: &OperationRequest) -> Result<O
     store.admit_lifecycle_operation(request)
 }
 
+/// A request from the HTTP API: fields this release does not know are refused.
 pub fn request_from_json(value: &Value) -> Result<OperationRequest> {
-    serde_json::from_value(value.clone()).context("invalid lifecycle operation request")
+    let request: OperationRequest =
+        serde_json::from_value(value.clone()).context("invalid lifecycle operation request")?;
+    if let OperationRequest::Create { spec, .. } = &request
+        && let Some(field) = spec.unknown_fields.keys().next()
+    {
+        anyhow::bail!("invalid lifecycle operation request: unknown field `{field}` in spec");
+    }
+    Ok(request)
+}
+
+/// A request stored by this or an older release (TASK-95). Fields a later
+/// release removed are ignored, so an old receipt always loads.
+pub fn stored_request_from_str(encoded: &str) -> Result<OperationRequest> {
+    serde_json::from_str(encoded).context("stored lifecycle operation request")
 }
 
 pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
@@ -493,9 +512,29 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
         let worker_active_operations = active_operations.clone();
         thread::spawn(move || lifecycle_worker(worker_cli, worker_work, worker_active_operations));
     }
-    // Replay interrupted accepted/running work before accepting new requests.
-    for (operation_id, _) in cli.store()?.pending_lifecycle_operations()? {
-        let _ = wake.send(operation_id);
+    // Replay interrupted work, and failed work that can still succeed, before
+    // accepting new requests (TASK-95). One line per operation, so a restart's
+    // replays can be checked.
+    let (replays, finished) = cli.store()?.startup_replays()?;
+    for operation in finished {
+        eprintln!(
+            "adm lifecycle: {} {} for workspace {} ({}) is already ready; marked it completed",
+            operation.kind,
+            operation.operation_id,
+            operation.workspace_name,
+            operation.workspace_id
+        );
+    }
+    for operation in replays {
+        eprintln!(
+            "adm lifecycle: replaying {} {} {} ({}) (attempt {})",
+            operation.operation_id,
+            operation.kind,
+            operation.workspace_name,
+            operation.workspace_id,
+            operation.attempt
+        );
+        let _ = wake.send(operation.operation_id);
     }
     // After the first store open above, which creates the database.
     let bases_cli = cli.clone_for_lifecycle();
@@ -566,7 +605,7 @@ fn lifecycle_worker(
                 .into_iter()
                 .find(|(id, _)| id == &operation_id)
                 .context("operation disappeared before worker admission")?;
-            let request: OperationRequest = serde_json::from_str(&encoded)?;
+            let request = stored_request_from_str(&encoded)?;
             let workspace = match request {
                 OperationRequest::Create { .. } => {
                     let existing = cli.store()?.find(&receipt.workspace_id);
