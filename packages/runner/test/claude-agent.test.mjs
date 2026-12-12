@@ -21,7 +21,10 @@ import test from "node:test";
 import { promisify } from "node:util";
 import { startTuiFake } from "../../../image/claude-tui-fake-api.mjs";
 import { startRunner } from "./http-fixture.mjs";
-import { claudeUnderTest } from "../../../image/claude-under-test.mjs";
+import {
+  claudeSessionRecords,
+  claudeUnderTest,
+} from "../../../image/claude-under-test.mjs";
 import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
 const run = promisify(execFile);
@@ -476,11 +479,8 @@ test(
       c.within(
         (async () => {
           for (;;) {
-            for (const name of await readdir(sessions).catch(() => []))
-              if (name.endsWith(".json")) {
-                const text = await readFile(join(sessions, name), "utf8");
-                if (text && JSON.parse(text).status === status) return;
-              }
+            const records = await claudeSessionRecords(sessions);
+            if (records.some((record) => record.status === status)) return;
             await new Promise((resolve) => setTimeout(resolve, 50));
           }
         })(),

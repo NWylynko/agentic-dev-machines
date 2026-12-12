@@ -333,3 +333,9 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Tests: `tests/cli.rs` `list_status_and_inspect_show_which_workspaces_run_claude_code`, `packages/runner/test/http-lifecycle.test.mjs` `runtime status answers with activity…` (marker → `claudeCode`).
 - Still to verify live: `adm list` shows `claude+pi` for adm-dev and clubhouse-dev once their runners run this release (`adm update-workspace`).
 
+
+## 2026-12-12 — main's verify failed on a half-written Claude session record (TASK-240 follow-up)
+
+- Build run 49021998525 on 619b6e0 (merge of #20) failed `npm test` in `packages/runner/test/claude-agent.test.mjs` "a Claude whose turn ended with a background shell…": `SyntaxError: Expected ',' or '}' after property value in JSON at position 635`. Not caused by #12/#20: the test's own poller JSON.parsed `config/sessions/<pid>.json` while Claude was rewriting it (Claude writes the record in place, not by rename). The runner was already safe (`ClaudeCodeSession.record()` treats a parse error as mid-write).
+- Same latent bug in `bot-claude-reports.test.mjs`, `bot-wakeup.test.mjs` (both `JSON.parse(... .catch(() => "{}"))`, which only covered a missing file) and `image/claude-agent.test.mjs` (`.then(JSON.parse, …)`, an unhandled rejection on a partial read). All four now use `claudeSessionRecords`/`claudeSessionRecord` in `image/claude-under-test.mjs`.
+- Test: `image/claude-session-record.test.mjs` (a truncated record, an empty one, a missing folder). The CI failing test passed 10/10 under 4 CPU burners on 2 cores (`scripts/stress-test.mjs`). Not TASK-252/253: different files and causes.

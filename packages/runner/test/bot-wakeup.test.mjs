@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -21,7 +21,10 @@ import {
   startPodRunner,
   startRunner,
 } from "./http-fixture.mjs";
-import { claudeUnderTest } from "../../../image/claude-under-test.mjs";
+import {
+  claudeSessionRecords,
+  claudeUnderTest,
+} from "../../../image/claude-under-test.mjs";
 import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
 async function startBot(t, name) {
@@ -325,12 +328,8 @@ test(
       (async () => {
         for (;;) {
           const sessions = join(state, "config", "sessions");
-          for (const record of await readdir(sessions).catch(() => [])) {
-            const value = JSON.parse(
-              await readFile(join(sessions, record), "utf8").catch(() => "{}"),
-            );
-            if (value.status === "idle") return;
-          }
+          const records = await claudeSessionRecords(sessions);
+          if (records.some((record) => record.status === "idle")) return;
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
       })(),
