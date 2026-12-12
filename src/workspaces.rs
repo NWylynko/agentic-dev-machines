@@ -536,8 +536,7 @@ fn replayable_operations() -> String {
         "FROM lifecycle_operations AS operation LEFT JOIN workspaces AS workspace ON workspace.id=operation.workspace_id
          WHERE operation.status IN ('accepted','running') OR (operation.status='failed' AND (
              ({LATEST_CREATE} AND workspace.phase IN ('provisioning','failed'))
-             OR (operation.kind='delete' AND workspace.phase!='deleted')
-             OR (operation.kind='update' AND workspace.phase NOT IN ('deleting','deleted'))))"
+             OR (operation.kind='delete' AND workspace.phase!='deleted')))"
     )
 }
 
@@ -557,7 +556,20 @@ fn lifecycle_receipt(
         [operation_id],
         |row| Ok((row.get::<_, String>(0)?,row.get::<_, String>(1)?,row.get::<_, String>(2)?,row.get::<_, String>(3)?,row.get::<_, i64>(4)?,row.get::<_, i64>(5)?,row.get::<_, Option<String>>(6)?,row.get::<_, Option<String>>(7)?,row.get::<_, String>(8)?,row.get::<_, i64>(9)?)),
     )?;
+    let supersedes = {
+        let mut statement = connection.prepare(
+            "SELECT operation_id FROM lifecycle_operations WHERE json_extract(timings,'$.supersededBy')=?1 ORDER BY accepted_at,operation_id",
+        )?;
+        let rows = statement.query_map([operation_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let timings: Value = serde_json::from_str(&row.8)?;
+    let superseded_by = (row.2 == "superseded")
+        .then(|| timings["supersededBy"].as_str().map(str::to_owned))
+        .flatten();
     Ok(crate::lifecycle::OperationReceipt {
+        supersedes,
+        superseded_by,
         operation_id: row.0,
         kind: row.1,
         status: row.2,
@@ -566,7 +578,7 @@ fn lifecycle_receipt(
         updated_at: row.5 as u64,
         stage: row.6,
         last_error: row.7,
-        timings: serde_json::from_str(&row.8)?,
+        timings,
         fencing_token: row.9 as u64,
     })
 }
@@ -646,6 +658,11 @@ impl WorkspaceStore {
                 "operationId was already used for a different request"
             );
             let receipt = lifecycle_receipt(&transaction, operation_id)?;
+            if let Some(newer) = &receipt.superseded_by {
+                bail!(
+                    "update operation {operation_id} was superseded by update operation {newer} and will not run again; start a new update instead"
+                );
+            }
             if receipt.status == "failed" {
                 if receipt.kind == "create" {
                     ensure_creation_not_running(&transaction, &receipt.workspace_id, operation_id)?;
@@ -802,6 +819,21 @@ impl WorkspaceStore {
                     "workspace changed before its image update was admitted"
                 );
             }
+        }
+        if let OperationRequest::Update { .. } = request {
+            // Update forward (TASK-163): a newer update replaces every older
+            // unfinished or failed update of the workspace, which never runs
+            // again. A worker still running one stops at its next check.
+            transaction.execute(
+                "UPDATE lifecycle_operations SET status='superseded',stage='superseded',last_error=?3,timings=json_set(timings,'$.supersededBy',?2),updated_at=?4,fencing_token=?5 WHERE workspace_id=?1 AND kind='update' AND status IN ('accepted','running','failed') AND operation_id!=?2 AND fencing_token<=?5",
+                params![
+                    workspace_id,
+                    operation_id,
+                    format!("superseded by update operation {operation_id}"),
+                    now,
+                    self.fencing_token as i64
+                ],
+            )?;
         }
         transaction.execute(
             "INSERT INTO lifecycle_operations(operation_id,kind,request,workspace_id,status,accepted_at,updated_at,stage,last_error,timings,fencing_token) VALUES(?1,?2,?3,?4,'accepted',?5,?5,'accepted',NULL,'{}',?6)",
@@ -1359,7 +1391,8 @@ impl WorkspaceStore {
     /// A failed create retries only while its workspace is still being made
     /// (`provisioning`/`failed`), and only the latest attempt, or provisioning
     /// would race on restart. A failed delete retries until the workspace is
-    /// deleted; a failed update while the workspace is not being deleted.
+    /// deleted. A failed update never replays (TASK-163): it is resumed with
+    /// its operation ID or replaced by a newer update.
     pub fn pending_lifecycle_operations(&self) -> Result<Vec<(String, String)>> {
         let mut statement = self.connection.prepare(&format!(
             "SELECT operation.operation_id,operation.request {} ORDER BY operation.accepted_at,operation.operation_id",
@@ -1426,11 +1459,46 @@ impl WorkspaceStore {
         )?;
         let elapsed = (now() as i64 - accepted_at).max(0);
         let changed = self.connection.execute(
-            "UPDATE lifecycle_operations SET status=?2,stage=?3,last_error=?4,updated_at=?5,timings=json_set(timings,'$.elapsedSeconds',?6),fencing_token=?7 WHERE operation_id=?1 AND fencing_token<=?7 AND ?7>=(SELECT fencing_token FROM lifecycle_owner WHERE singleton=1)",
+            "UPDATE lifecycle_operations SET status=?2,stage=?3,last_error=?4,updated_at=?5,timings=json_set(timings,'$.elapsedSeconds',?6),fencing_token=?7 WHERE operation_id=?1 AND status!='superseded' AND fencing_token<=?7 AND ?7>=(SELECT fencing_token FROM lifecycle_owner WHERE singleton=1)",
             params![operation_id, status, stage, error, now() as i64, elapsed, self.fencing_token as i64],
         )?;
-        ensure!(changed == 1, "lifecycle operation fencing token is stale");
+        if changed == 0 {
+            ensure!(
+                self.lifecycle_operation(operation_id)?.status == "superseded",
+                "lifecycle operation fencing token is stale"
+            );
+        }
         Ok(())
+    }
+    /// Records a worker's failure on the operation and its workspace, in one
+    /// transaction, unless a newer update superseded the operation (TASK-163):
+    /// then it records nothing and returns the newer operation's ID.
+    pub fn record_operation_failure(
+        &mut self,
+        operation_id: &str,
+        error: &str,
+    ) -> Result<Option<String>> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_store_fence(&transaction, self.fencing_token)?;
+        let receipt = lifecycle_receipt(&transaction, operation_id)?;
+        if receipt.status == "superseded" {
+            return Ok(Some(receipt.superseded_by.unwrap_or_default()));
+        }
+        let fence = self.fencing_token as i64;
+        transaction.execute(
+            "UPDATE workspaces SET phase=CASE WHEN phase='provisioning' THEN 'failed' ELSE phase END,spec=json_set(spec,'$.last_error',?2,'$.phase',CASE WHEN phase='provisioning' THEN 'failed' ELSE phase END),fencing_token=?3 WHERE id=?1 AND fencing_token<=?3",
+            params![receipt.workspace_id, error, fence],
+        )?;
+        let elapsed = (now() as i64 - receipt.accepted_at as i64).max(0);
+        let changed = transaction.execute(
+            "UPDATE lifecycle_operations SET status='failed',stage='failed',last_error=?2,updated_at=?3,timings=json_set(timings,'$.elapsedSeconds',?4),fencing_token=?5 WHERE operation_id=?1 AND fencing_token<=?5",
+            params![operation_id, error, now() as i64, elapsed, fence],
+        )?;
+        ensure!(changed == 1, "lifecycle operation fencing token is stale");
+        transaction.commit()?;
+        Ok(None)
     }
     pub fn record_lifecycle_stage(
         &self,
@@ -2349,6 +2417,7 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
         .lifecycle_operation_id
         .as_deref()
         .context("workspace image update needs a durable operation ID")?;
+    crate::lifecycle::ensure_operation_current(cli)?;
     let previous_holder = cli
         .store()?
         .revoke_runtime_lease_for_update(workspace_id, operation_id)?;
@@ -2400,6 +2469,7 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
     }
     deployment["spec"]["template"]["metadata"]["annotations"]["adm.dev/update-attempt"] =
         json!(uuid::Uuid::new_v4().to_string());
+    crate::lifecycle::ensure_operation_current(cli)?;
     eprintln!(
         "adm: update workspace {} ({}) image {}",
         workspace.name, workspace.id, workspace.image
@@ -2423,6 +2493,7 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
         None,
     )
     .context("wait for selected workspace Deployment rollout")?;
+    crate::lifecycle::ensure_operation_current(cli)?;
     verify_ownership(cli, &workspace)
         .context("verify selected workspace ownership after image update")?;
     verify_updated_workspace_runtime(cli, &workspace, previous_holder.as_deref())

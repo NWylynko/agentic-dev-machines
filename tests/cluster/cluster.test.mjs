@@ -4,8 +4,9 @@
 // outside-services.mjs. Run: node --test tests/cluster/cluster.test.mjs
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 
@@ -131,6 +132,51 @@ test("adm update-workspace brings a bot made by an older release up to date inst
   await adm("update-workspace", "ci-old-bot");
   assert.equal((await runtimeConfig()).localRoot, "/workspace");
   assert.match(await adm("status", "ci-old-bot"), /ci-old-bot\s+bot\s+ready\s+\S+\s+Ready/);
+});
+
+// TASK-163 (Nick 2026-12-11: update forward). Live 2026-12-03 a failed
+// update was replayed with its old image after a newer one had started, and
+// left `Workspace failure` on a healthy workspace. A release whose code image
+// does not exist makes the first update fail for real.
+test("a newer adm update-workspace replaces a failed update, which never runs again", async () => {
+  await adm("create", "ci-forward", ...small);
+  const namespace = await namespaceOf("ci-forward");
+  const release = dirname(dirname(realpathSync(admBin)));
+  const goodImage = readFileSync(join(release, "CODE_IMAGE"), "utf8").trim();
+  const missingImage = goodImage.replace(/(@sha256:[0-9a-f]+|:[^:/]+)$/, "") + ":adm-ci-does-not-exist";
+  const brokenRelease = mkdtempSync(join(tmpdir(), "adm-broken-release-"));
+  for (const entry of readdirSync(release)) {
+    if (entry !== "CODE_IMAGE") symlinkSync(join(release, entry), join(brokenRelease, entry));
+  }
+  writeFileSync(join(brokenRelease, "CODE_IMAGE"), `${missingImage}\n`);
+  const failed = await run(admBin, ["--project-dir", brokenRelease, "update-workspace", "ci-forward"], {
+    maxBuffer: 16 << 20,
+    timeout: 600_000,
+  }).then(
+    () => assert.fail("an update to a missing image must fail"),
+    (error) => error.stderr,
+  );
+  const failedId = failed.match(/workspace operation (\S+) targets/)?.[1];
+  assert.ok(failedId, failed);
+  // The lifecycle gives up on the rollout after 180 s; the client may stop waiting first.
+  await eventually("the missing-image update fails", async () =>
+    assert.match(await adm("status", "ci-forward"), /Workspace failure/), 300_000);
+
+  const { stderr } = await run(admBin, ["update-workspace", "ci-forward"], { maxBuffer: 16 << 20, timeout: 600_000 });
+  assert.match(stderr, new RegExp(`replaces update operation ${failedId}, which will not run again`));
+  const status = await adm("status", "ci-forward");
+  assert.doesNotMatch(status, /Workspace failure/, status);
+  assert.match(status, /ci-forward\s+coding\s+ready\s+\S+\s+Ready/);
+  // The failed operation is not resumable, and the Pod keeps the release image.
+  await assert.rejects(
+    adm("--project-dir", brokenRelease, "update-workspace", "ci-forward", "--operation-id", failedId),
+    /superseded/,
+  );
+  const images =
+    (await kubectl("-n", namespace, "get", "deploy/workspace", "-o", "jsonpath={..image}")) +
+    (await kubectl("-n", namespace, "get", "pods", "-l", "app.kubernetes.io/managed-by=adm", "-o", "jsonpath={..image}"));
+  assert.ok(images.includes(goodImage), images);
+  assert.ok(!images.includes(missingImage), images);
 });
 
 // TASK-238: a Claude connector the operator approved runs the real adm inside

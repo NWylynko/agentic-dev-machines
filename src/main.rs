@@ -661,7 +661,10 @@ impl Cli {
                 eprintln!("adm: {action} {name}: {stage}");
                 last_stage = stage.to_owned();
             }
-            if matches!(receipt["status"].as_str(), Some("completed" | "failed")) {
+            if matches!(
+                receipt["status"].as_str(),
+                Some("completed" | "failed" | "superseded")
+            ) {
                 if let Some(stages) = receipt["timings"]["stages"].as_object() {
                     for (stage, timing) in stages {
                         if let (Some(outcome), Some(elapsed)) =
@@ -690,6 +693,11 @@ impl Cli {
                     receipt["lastError"]
                         .as_str()
                         .unwrap_or("lifecycle operation failed")
+                ),
+                // A newer update replaced this one (TASK-163).
+                Some("superseded") => anyhow::bail!(
+                    "{action} {name}: operation {operation_id} was superseded by update operation {}; it will not run again",
+                    receipt["supersededBy"].as_str().unwrap_or("unknown")
                 ),
                 _ => {}
             }

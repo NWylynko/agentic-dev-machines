@@ -661,6 +661,15 @@ fn upgrade_selected(
         let workspace_id = receipt["workspaceId"]
             .as_str()
             .context("update receipt omitted workspaceId")?;
+        // Update forward (TASK-163): this update replaced older unfinished or
+        // failed ones, which will not run again.
+        for replaced in receipt["supersedes"].as_array().into_iter().flatten() {
+            if let Some(replaced) = replaced.as_str() {
+                eprintln!(
+                    "adm: update: workspace operation {accepted_id} replaces update operation {replaced}, which will not run again"
+                );
+            }
+        }
         let updated = cli
             .wait_for_lifecycle_workspace(accepted_id, workspace_id, "update", &workspace.name)
             .with_context(|| {
