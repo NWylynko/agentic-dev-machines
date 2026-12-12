@@ -5,6 +5,7 @@
 // and a file over the cap is refused, never cut off.
 import { extname } from "node:path";
 import { spawnAdm } from "./adm.ts";
+import { admRefusal } from "./commands.ts";
 
 export const ATTACHMENT_LIMIT_BYTES = 4 * 1024 * 1024;
 /** All attachments of one execute call together. */
@@ -79,6 +80,9 @@ const isUtf8Text = (bytes: Buffer) => {
   }
 };
 
+/** A workspace name (adm's validate_name) or ID; never an option for adm. */
+const WORKSPACE_SELECTOR = /^[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?$/;
+
 export function attachmentGlobals(
   admBinary: string,
   admEnvironment: Record<string, string>,
@@ -90,17 +94,22 @@ export function attachmentGlobals(
     script: string,
     args: string[],
     signal: AbortSignal,
-  ) =>
-    spawnAdm(
+  ) => {
+    const argv = ["exec", name, "--", "sh", "-c", script, "sh", ...args];
+    // The same check adm() makes, so no global option reaches adm this way.
+    const refusal = admRefusal(argv);
+    if (refusal) throw new Error(refusal);
+    return spawnAdm(
       admBinary,
       admEnvironment,
-      ["exec", name, "--", "sh", "-c", script, "sh", ...args],
+      argv,
       {
         timeoutSeconds: ATTACHMENT_TIMEOUT_SECONDS,
         stdoutLimitBytes: ATTACHMENT_LIMIT_BYTES + 1,
       },
       signal,
     );
+  };
   const room = () =>
     Math.min(ATTACHMENT_LIMIT_BYTES, ATTACHMENTS_TOTAL_LIMIT_BYTES - total);
   const keep = (attachment: Attachment, bytes: number) => {
@@ -136,8 +145,10 @@ export function attachmentGlobals(
     );
   };
   const nameAndText = (name: unknown, text: unknown, label: string) => {
-    if (typeof name !== "string" || name === "")
-      throw new Error("the first argument is the workspace name or ID");
+    if (typeof name !== "string" || !WORKSPACE_SELECTOR.test(name))
+      throw new Error(
+        `the first argument is the workspace name or ID (lowercase letters, digits and hyphens), not ${JSON.stringify(name)}`,
+      );
     if (typeof text !== "string" || text === "")
       throw new Error(`the second argument is the ${label}`);
     return [name, text] as const;

@@ -397,6 +397,39 @@ test("screenshot() and attachFile() return MCP image and resource blocks, refuse
   );
 });
 
+test("screenshot() and attachFile() refuse a workspace argument that is an adm option, and never start adm", async (t) => {
+  const cluster = await startCluster(t);
+  const { replicas } = await cluster.startServers();
+  const session = await connect(cluster, new URL(replicas[0].url).origin);
+  const before = await cluster.admRuns();
+  for (const [call, option] of [
+    ['screenshot("--kubectl=/bin/false", "http://x")', "--kubectl=/bin/false"],
+    [
+      'attachFile("--lifecycle-url=http://evil", "/etc/hostname")',
+      "--lifecycle-url=http://evil",
+    ],
+    ['attachFile("-n", "/etc/hostname")', "-n"],
+    ['screenshot("Not A Name", "http://x")', "Not A Name"],
+  ]) {
+    const refused = await execute(
+      replicas[0].url,
+      session.access_token,
+      `return await ${call}`,
+    );
+    assert.equal(refused.result.isError, true, JSON.stringify(refused.result));
+    assert.match(refused.result.content[0].text, /workspace name or ID/, call);
+    assert.ok(
+      refused.result.content[0].text.includes(JSON.stringify(option)),
+      refused.result.content[0].text,
+    );
+  }
+  assert.deepEqual(
+    await cluster.admRuns(),
+    before,
+    "adm must never start for a refused workspace argument",
+  );
+});
+
 test("an adm call that hangs is killed at its timeoutSeconds with its whole process tree and reported as a timeout", async (t) => {
   const cluster = await startCluster(t);
   const { replicas } = await cluster.startServers();
