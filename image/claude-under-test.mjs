@@ -5,7 +5,8 @@
 // tested before it ships. Run a file directly with node --test and it uses
 // whatever claude is on PATH, or skips without one.
 import { execFile } from "node:child_process";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { promisify } from "node:util";
 
 const run = promisify(execFile);
@@ -57,4 +58,35 @@ export async function claudeUnderTest({ tmux = false } = {}) {
       `${claude} is Claude Code ${stdout.trim()}, but image/Dockerfile pins ${pinned}: run the tests through npm test (scripts/pinned-claude.mjs)`,
     );
   return { claude, skip };
+}
+
+/**
+ * The parsed session records in Claude's `$CLAUDE_CONFIG_DIR/sessions`
+ * folder. Claude rewrites a record in place, so a poll can read it half
+ * written: such a record (and an empty one, or a missing folder) is skipped
+ * and the next poll sees it whole, as the runner's own `record()` does
+ * (packages/runner/src/claude-agent.ts). Never JSON.parse one directly.
+ */
+export async function claudeSessionRecords(sessions) {
+  const records = [];
+  for (const name of await readdir(sessions).catch(() => [])) {
+    if (!name.endsWith(".json")) continue;
+    const text = await readFile(join(sessions, name), "utf8").catch(() => "");
+    try {
+      records.push(JSON.parse(text));
+    } catch {
+      // mid-write or empty
+    }
+  }
+  return records;
+}
+
+/** Claude's record in `file`, or undefined while missing or half written. */
+export async function claudeSessionRecord(file) {
+  const text = await readFile(file, "utf8").catch(() => "");
+  try {
+    return JSON.parse(text);
+  } catch {
+    return undefined;
+  }
 }

@@ -11,13 +11,13 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, watch } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
-import { claudeUnderTest } from "./claude-under-test.mjs";
+import { claudeSessionRecord, claudeUnderTest } from "./claude-under-test.mjs";
 import { startTuiFake } from "./claude-tui-fake-api.mjs";
 import { ClaudeCodeSession } from "../packages/runner/src/claude-agent.ts";
 
@@ -148,7 +148,7 @@ test(
       return new Promise((resolve) => {
         const watcher = watch(join(config, "sessions"));
         const check = async () => {
-          const record = await readFile(file, "utf8").then(JSON.parse, () => undefined);
+          const record = await claudeSessionRecord(file);
           if (record?.status === status) watcher.close(), resolve(record);
         };
         watcher.on("change", check);

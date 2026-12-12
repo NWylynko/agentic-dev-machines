@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -16,7 +16,10 @@ import { promisify } from "node:util";
 import { startTuiFake } from "../../../image/claude-tui-fake-api.mjs";
 import { unusedFixedPort } from "./fixed-port.mjs";
 import { startBotLifecycle, startPodRunner } from "./http-fixture.mjs";
-import { claudeUnderTest } from "../../../image/claude-under-test.mjs";
+import {
+  claudeSessionRecords,
+  claudeUnderTest,
+} from "../../../image/claude-under-test.mjs";
 import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
 const run = promisify(execFile);
@@ -126,13 +129,8 @@ test(
       (async () => {
         for (;;) {
           const sessions = join(state, "config", "sessions");
-          const records = await readdir(sessions).catch(() => []);
-          for (const record of records) {
-            const value = JSON.parse(
-              await readFile(join(sessions, record), "utf8").catch(() => "{}"),
-            );
-            if (value.status === "idle") return;
-          }
+          const records = await claudeSessionRecords(sessions);
+          if (records.some((record) => record.status === "idle")) return;
           await new Promise((resolve) => setTimeout(resolve, 100));
         }
       })(),
