@@ -87,6 +87,7 @@ import {
   applyWakeup,
   type WakeupRecord,
 } from "./schedule.ts";
+import { coalesced } from "./coalesce.ts";
 import {
   ApiError,
   type RunnerEvent,
@@ -892,7 +893,6 @@ export class Workspace {
   ): Promise<TurnOutcome> {
     return new Promise((resolve, reject) => {
       let done = false;
-      let checking = Promise.resolve();
       const finish = (settle: () => void) => {
         if (done) return;
         done = true;
@@ -902,15 +902,15 @@ export class Workspace {
         signal?.removeEventListener("abort", aborted);
         settle();
       };
-      const recheck = () => {
-        checking = checking
-          .then(async () => {
-            if (done) return;
-            const outcome = await this.turnOutcome(after);
-            if (outcome) finish(() => resolve(outcome));
-          })
-          .catch((error) => finish(() => reject(error)));
-      };
+      // Commits can outpace a check: coalesce, never queue one per commit.
+      const recheck = coalesced(
+        async () => {
+          if (done) return;
+          const outcome = await this.turnOutcome(after);
+          if (outcome) finish(() => resolve(outcome));
+        },
+        (error) => finish(() => reject(error)),
+      );
       const closed = () =>
         finish(() =>
           reject(
