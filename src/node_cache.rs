@@ -168,6 +168,14 @@ fn sweep(root: &Path, cap: u64, now: i64) -> Result<Sweep> {
     Ok(sweep)
 }
 
+/// The sweep only runs in-cluster, on Linux; elsewhere (the macOS client)
+/// there is no `ST_NOATIME`, and nothing to sweep.
+#[cfg(not(target_os = "linux"))]
+fn mounted_noatime(_root: &Path) -> Result<bool> {
+    Ok(false)
+}
+
+#[cfg(target_os = "linux")]
 fn mounted_noatime(root: &Path) -> Result<bool> {
     use std::os::unix::ffi::OsStrExt;
     let path = std::ffi::CString::new(root.as_os_str().as_bytes())?;
