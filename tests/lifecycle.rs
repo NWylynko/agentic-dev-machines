@@ -4258,13 +4258,14 @@ fn lifecycle_fences_itself_within_the_lease_duration_when_renewal_hangs() {
 /// A lifecycle service on the fake kubectl, for the controller update
 /// maintenance tests. Dropping it stops the service and the runner stub.
 struct MaintenanceFixture {
-    root: tempfile::TempDir,
     url: String,
     port: u16,
-    _service: ServiceProcess,
+    service: ServiceProcess,
     runner: Option<(u16, thread::JoinHandle<()>)>,
     /// The cluster's release (`ADM_RELEASE`), which `admin` claims as its own.
     release: Option<String>,
+    /// Last, so it is dropped after the service prints its log on a panic.
+    root: tempfile::TempDir,
 }
 
 impl Drop for MaintenanceFixture {
@@ -4309,13 +4310,25 @@ fn start_maintenance_fixture_on_release(release: Option<&str>) -> MaintenanceFix
         root,
         url,
         port,
-        _service: service,
+        service,
         runner: Some((runner_port, runner)),
         release: release.map(str::to_owned),
     }
 }
 
 impl MaintenanceFixture {
+    /// Crashes the lifecycle (with its kubectl children) and starts a new one
+    /// that takes over the aged Lease at once, as a Pod replacement does.
+    fn restart(&mut self) {
+        self.service.crash();
+        let lease_path = self.root.path().join("lease.json");
+        let mut lease: Value = serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
+        lease["metadata"]["annotations"]["adm.dev/renew-unix"] = "0".into();
+        fs::write(&lease_path, serde_json::to_vec(&lease).unwrap()).unwrap();
+        self.service = start_service(self.root.path(), self.port);
+        wait_for(|| request(&self.url, "GET", "/health", None).ok());
+    }
+
     fn admin(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
         self.admin_from_release(self.release.as_deref(), method, path, body)
     }
@@ -7569,4 +7582,135 @@ fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
     );
     stop_http_stub(runner_port, runner);
     stop_http_stub(authority_port, authority);
+}
+
+/// TASK-95: a restart replays only failed operations that can still do
+/// something. Live 2026-10-25 every restart re-ran four failed creates of
+/// deleted workspaces, three of them failing to parse a stored request that
+/// still named a field (`mcp_servers`) a later release had removed.
+#[test]
+fn restarts_replay_only_failed_operations_that_can_still_succeed() {
+    let mut fixture = start_maintenance_fixture();
+    let mut creates = std::collections::HashMap::new();
+    for name in ["replay-deleted", "replay-ready", "replay-provisioning"] {
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let (status, receipt) = fixture.admin(
+            "POST",
+            "/v1/operations",
+            Some(&json!({"operationId":operation_id,"kind":"create","spec":workspace_spec(name)})),
+        );
+        assert_eq!(status, 202, "{receipt}");
+        let workspace_id = receipt["workspaceId"].as_str().unwrap().to_owned();
+        wait_for(|| {
+            let (_, receipt) =
+                fixture.admin("GET", &format!("/v1/operations/{operation_id}"), None);
+            (receipt["status"] == "completed").then_some(())
+        });
+        creates.insert(name, (operation_id, workspace_id));
+    }
+    // The HTTP API still refuses fields it does not know.
+    let mut unknown = workspace_spec("replay-unknown");
+    unknown["mcp_servers"] = json!([]);
+    let (status, refused) = fixture.admin(
+        "POST",
+        "/v1/operations",
+        Some(
+            &json!({"operationId":uuid::Uuid::new_v4().to_string(),"kind":"create","spec":unknown}),
+        ),
+    );
+    assert!(
+        status >= 400 && refused.to_string().contains("mcp_servers"),
+        "{status} {refused}"
+    );
+    let delete_id = uuid::Uuid::new_v4().to_string();
+    {
+        let database = fixture.database();
+        for (name, phase) in [
+            ("replay-deleted", "deleted"),
+            ("replay-ready", "ready"),
+            ("replay-provisioning", "provisioning"),
+        ] {
+            let (operation_id, workspace_id) = &creates[name];
+            database
+                .execute(
+                    "UPDATE lifecycle_operations SET status='failed',stage='failed',last_error='an older failure',request=json_set(request,'$.spec.mcp_servers',json('[]')) WHERE operation_id=?1",
+                    [operation_id],
+                )
+                .unwrap();
+            database
+                .execute(
+                    "UPDATE workspaces SET phase=?2,spec=json_set(spec,'$.phase',?2,'$.last_error',json('null')) WHERE id=?1",
+                    [workspace_id.as_str(), phase],
+                )
+                .unwrap();
+        }
+        let deleted_id = &creates["replay-deleted"].1;
+        database
+            .execute(
+                "INSERT INTO lifecycle_operations(operation_id,kind,request,workspace_id,status,accepted_at,updated_at,stage,last_error,timings,fencing_token) VALUES(?1,'delete',json_object('kind','delete','operationId',?1,'workspaceId',?2),?2,'failed',1,1,'failed','an older delete failure','{}',0)",
+                [delete_id.as_str(), deleted_id.as_str()],
+            )
+            .unwrap();
+    }
+    let operation = |fixture: &MaintenanceFixture, id: &str| {
+        fixture
+            .admin("GET", &format!("/v1/operations/{id}"), None)
+            .1
+    };
+    let workspace = |fixture: &MaintenanceFixture, name: &str| {
+        fixture
+            .admin("GET", &format!("/v1/workspaces/{}", creates[name].1), None)
+            .1
+    };
+    let deleted_before = operation(&fixture, &creates["replay-deleted"].0);
+    let delete_before = operation(&fixture, &delete_id);
+
+    for restart in 1..=2 {
+        fixture.restart();
+        // The ready workspace's create has nothing left to do.
+        wait_for(|| {
+            (operation(&fixture, &creates["replay-ready"].0)["status"] == "completed").then_some(())
+        });
+        // The provisioning one parses its old request and finishes.
+        let provisioning = wait_for(|| {
+            let receipt = operation(&fixture, &creates["replay-provisioning"].0);
+            (receipt["status"] == "completed").then_some(receipt)
+        });
+        assert_eq!(provisioning["lastError"], Value::Null, "{provisioning}");
+        assert_eq!(workspace(&fixture, "replay-provisioning")["phase"], "ready");
+        thread::sleep(Duration::from_millis(500));
+        let log = service_log(fixture.root.path());
+        let replays: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("replaying"))
+            .collect();
+        // Restart 1 replays only the provisioning create; restart 2 nothing.
+        assert_eq!(replays.len(), 1, "restart {restart}: {replays:#?}");
+        assert!(
+            replays[0].contains(&creates["replay-provisioning"].0)
+                && replays[0].contains("create")
+                && replays[0].contains(&creates["replay-provisioning"].1)
+                && replays[0].contains("(attempt 1)"),
+            "{}",
+            replays[0]
+        );
+        assert!(!log.contains("unknown field"), "{log}");
+        assert_eq!(
+            operation(&fixture, &creates["replay-deleted"].0),
+            deleted_before,
+            "a deleted workspace's failed create is never retried"
+        );
+        assert_eq!(
+            operation(&fixture, &delete_id),
+            delete_before,
+            "a deleted workspace's failed delete is never retried"
+        );
+        let deleted = workspace(&fixture, "replay-deleted");
+        assert_eq!(deleted["phase"], "deleted", "{deleted}");
+        assert_eq!(deleted["last_error"], Value::Null, "{deleted}");
+        assert_eq!(
+            workspace(&fixture, "replay-ready")["last_error"],
+            Value::Null
+        );
+    }
 }
