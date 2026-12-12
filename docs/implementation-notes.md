@@ -356,3 +356,12 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - The wait runs outside `serialized`, so other requests aren't held while a turn runs. The start point is taken inside it (Pi: newest entry ID; Claude: history length; after `conversation: "clear"`, 0).
 - Gotchas: right after admission Pi may not yet be busy, so "done" also needs an assistant entry newer than the start. Claude goes idle only after it writes the turn's reply. A prompt sent mid-turn joins that turn, so `--wait` returns that turn's end. The MCP's `execute` limit (default 120 s) is shorter than the CLI's 10 m default, so the server adds a fitting `--timeout`.
 - Still to verify live: `adm prompt NAME '…' --wait` against a Pi and a Claude agent on the cluster, and through the Claude connector.
+
+## 2026-12-12 — screenshots and files through the external MCP (TASK-245)
+
+- Decided: option A only (MCP content blocks), no `adm cp`.
+- Claude saw no screenshots: `adm browser --screenshot` writes onto the MCP server Pod's disk (blocked since TASK-238), and base64 through `adm exec` gave a 206k-character tool result.
+- `screenshot()`/`attachFile()` are Code Mode globals implemented host-side. The bytes never enter the 64 MiB QuickJS sandbox; the sandbox gets only `{mimeType, bytes}`. Code Mode's own `image()` would have needed the base64 inside the VM.
+- Nothing is written on the server: both go through `adm exec … sh -c` and read stdout. The size check runs in the Pod first, so an oversized file is refused before any byte is sent.
+- Gotcha: `adm exec` exits 1 for every remote failure and puts `remote command exited with exit status: N` on stderr; the refusal codes are read from that.
+- Still to verify live: a screenshot through the Claude connector (claude.ai and the iOS app) renders as a picture, and how clients show `resource` blocks.

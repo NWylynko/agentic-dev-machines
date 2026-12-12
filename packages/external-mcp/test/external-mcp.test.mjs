@@ -3,7 +3,8 @@
 // (kubectl) and the workspace runner are fakes.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readFile, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
@@ -20,6 +21,7 @@ import {
   startCluster,
   token,
 } from "./fixture.mjs";
+import { PNG } from "./fake-browser.mjs";
 
 const run = promisify(execFile);
 
@@ -290,6 +292,109 @@ test("adm prompt --wait through MCP waits only as long as the call may run", asy
     'return await adm(["prompt","waiter","hi","--wait","--timeout","5s"])',
   );
   assert.equal(chosen.stdout, "waited 5000\n");
+});
+
+// TASK-245: screenshots and files come back as MCP content blocks, so Claude
+// sees the picture or the file instead of base64 text, capped, and nothing
+// is written on the server's disk.
+test("screenshot() and attachFile() return MCP image and resource blocks, refuse oversized files and leave nothing on the server", async (t) => {
+  const cluster = await startCluster(t);
+  const { replicas } = await cluster.startServers();
+  const session = await connect(cluster, new URL(replicas[0].url).origin);
+  const created = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await adm(["create","shots"])',
+  );
+  assert.equal(created.value.exitCode, 0, created.value.stderr);
+  const screenshotsBefore = (await readdir(tmpdir())).filter((name) =>
+    name.startsWith("adm-mcp-screenshot"),
+  );
+
+  const shot = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await screenshot("shots", "http://localhost:3000/")',
+  );
+  assert.equal(shot.result.isError, undefined, JSON.stringify(shot.result));
+  const images = shot.result.content.filter((block) => block.type === "image");
+  assert.equal(images.length, 1, JSON.stringify(shot.result.content));
+  assert.equal(images[0].mimeType, "image/png");
+  assert.deepEqual(Buffer.from(images[0].data, "base64"), PNG);
+  assert.deepEqual(shot.value, {
+    url: "http://localhost:3000/",
+    mimeType: "image/png",
+    bytes: PNG.length,
+  });
+
+  const files = await mkdtemp(join(tmpdir(), "adm-mcp-files-"));
+  t.after(() => rm(files, { recursive: true, force: true }));
+  await writeFile(join(files, "notes.md"), "# Notes\nhello\n");
+  await writeFile(join(files, "logo.png"), PNG);
+  await writeFile(join(files, "big.log"), Buffer.alloc(5 * 1024 * 1024, 97));
+  const attached = await execute(
+    replicas[0].url,
+    session.access_token,
+    `await attachFile("shots", ${JSON.stringify(join(files, "notes.md"))});
+     return await attachFile("shots", ${JSON.stringify(join(files, "logo.png"))})`,
+  );
+  assert.equal(
+    attached.result.isError,
+    undefined,
+    JSON.stringify(attached.result),
+  );
+  const [resource] = attached.result.content.filter(
+    (block) => block.type === "resource",
+  );
+  assert.equal(resource.resource.text, "# Notes\nhello\n");
+  assert.equal(resource.resource.mimeType, "text/markdown");
+  assert.equal(resource.resource.uri, `adm://shots${join(files, "notes.md")}`);
+  const [logo] = attached.result.content.filter(
+    (block) => block.type === "image",
+  );
+  assert.deepEqual(Buffer.from(logo.data, "base64"), PNG);
+  assert.equal(attached.value.mimeType, "image/png");
+
+  const big = await execute(
+    replicas[0].url,
+    session.access_token,
+    `return await attachFile("shots", ${JSON.stringify(join(files, "big.log"))})`,
+  );
+  assert.equal(big.result.isError, true);
+  assert.match(
+    big.result.content[0].text,
+    /big\.log is 5\.0 MiB; the external MCP returns files up to 4 MiB/,
+  );
+  assert.equal(
+    big.result.content.filter((block) => block.type !== "text").length,
+    0,
+    "an oversized file is refused, not cut off",
+  );
+  const missing = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await attachFile("shots", "/no/such/file")',
+  );
+  assert.equal(missing.result.isError, true);
+  assert.match(
+    missing.result.content[0].text,
+    /\/no\/such\/file is not a regular file/,
+  );
+
+  // Nothing written on the server: not in its home, nor left in /tmp.
+  const leftovers = (await readdir(tmpdir())).filter(
+    (name) =>
+      name.startsWith("adm-mcp-screenshot") &&
+      !screenshotsBefore.includes(name),
+  );
+  assert.deepEqual(leftovers, []);
+  const serverFiles = await readdir(join(cluster.root, "replica-1"), {
+    recursive: true,
+  }).catch(() => []);
+  assert.ok(
+    !serverFiles.some((name) => /\.(png|md|log)$/.test(name)),
+    JSON.stringify(serverFiles),
+  );
 });
 
 test("an adm call that hangs is killed at its timeoutSeconds with its whole process tree and reported as a timeout", async (t) => {

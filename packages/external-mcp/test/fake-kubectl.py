@@ -131,7 +131,10 @@ elif args[0] == 'exec':
     command = args[args.index('--') + 1:]
     if command == ['cat', '/var/run/secrets/kubernetes.io/serviceaccount/token']:
         print('fixture-pod-token'); sys.exit(0)
-    # Any other command runs here, standing in for the workspace container.
+    # Any other command runs here, standing in for the workspace container,
+    # whose browser script is the fixture's (TASK-245).
+    browser = str(pathlib.Path(__file__).resolve().parent / 'fake-browser.mjs')
+    command = [arg.replace('/opt/adm/browser.mjs', browser) for arg in command]
     sys.exit(subprocess.run(command).returncode)
 else:
     print('unexpected kubectl arguments: ' + repr(args), file=sys.stderr); sys.exit(2)

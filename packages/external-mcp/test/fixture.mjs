@@ -131,6 +131,10 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
   });
   const kubectl = join(root, "kubectl");
   await copyFile(new URL("./fake-kubectl.py", import.meta.url), kubectl);
+  await copyFile(
+    new URL("./fake-browser.mjs", import.meta.url),
+    join(root, "fake-browser.mjs"),
+  );
   await chmod(kubectl, 0o755);
   // `kubectl` on the external MCP's PATH, as in its image.
   await mkdir(join(root, "bin"));

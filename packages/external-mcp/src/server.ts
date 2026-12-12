@@ -21,6 +21,7 @@ import {
   MAXIMUM_TIMEOUT_SECONDS,
   runAdm,
 } from "./adm.ts";
+import { type Attachment, attachmentGlobals } from "./attachments.ts";
 
 export type Lifecycle = (
   method: string,
@@ -84,7 +85,7 @@ async function readBody(request: IncomingMessage) {
 const admSignature =
   "(args: string[], options?: { stdin?: string; timeoutSeconds?: number }): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: true }>";
 
-export const EXECUTE_DESCRIPTION_HEADER = `Run JavaScript that drives the ADM CLI (\`adm\`) of this installation, in its cluster. The code is the body of an async function: use await and return a value. The only capability is adm(args, options): it runs the real adm binary with the argument array (no shell), with no TTY and no stdin unless options.stdin is given, and returns {exitCode, stdout, stderr}. A non-zero exit is returned, not thrown, so read stderr for the CLI's own error. Calls time out after options.timeoutSeconds (default ${DEFAULT_TIMEOUT_SECONDS}, at most ${MAXIMUM_TIMEOUT_SECONDS}) and are killed, with timedOut: true. Learn a command with adm help <command>, for example adm(["help", "create"]), and prefer --json where a command has it. Interactive commands (attach, port, claude, an interactive shell) and client-machine commands (setup, update, herdr, ...) are refused with the reason. There is no fetch, process, require or timer. Example: return JSON.parse((await adm(["list", "--json"])).stdout).map(w => w.name)`;
+export const EXECUTE_DESCRIPTION_HEADER = `Run JavaScript that drives the ADM CLI (\`adm\`) of this installation, in its cluster. The code is the body of an async function: use await and return a value. The main capability is adm(args, options): it runs the real adm binary with the argument array (no shell), with no TTY and no stdin unless options.stdin is given, and returns {exitCode, stdout, stderr}. A non-zero exit is returned, not thrown, so read stderr for the CLI's own error. Calls time out after options.timeoutSeconds (default ${DEFAULT_TIMEOUT_SECONDS}, at most ${MAXIMUM_TIMEOUT_SECONDS}) and are killed, with timedOut: true. Learn a command with adm help <command>, for example adm(["help", "create"]), and prefer --json where a command has it. Interactive commands (attach, port, claude, an interactive shell) and client-machine commands (setup, update, herdr, ...) are refused with the reason. To see a page or a file, call screenshot(workspace, url) or attachFile(workspace, path): the PNG or file is attached to this call's result as MCP content (up to 4 MiB each, 8 MiB per call; bigger files are refused) and the call returns only its size, so don't print or base64 files through adm exec. There is no fetch, process, require or timer. Example: return JSON.parse((await adm(["list", "--json"])).stdout).map(w => w.name)`;
 
 function rateLimiter() {
   const counts = new Map<string, { window: number; count: number }>();
@@ -151,8 +152,16 @@ export function createExternalMcpServer(options: ExternalMcpOptions) {
       }
     },
   });
+  const globals = (clientId: string, attachments: Attachment[]) => [
+    admGlobal(clientId),
+    ...(attachmentGlobals(
+      options.admBinary,
+      options.admEnvironment,
+      attachments,
+    ) as CodemodeTool[]),
+  ];
   const executeDescription = `${EXECUTE_DESCRIPTION_HEADER}\n\n${renderDeclarations(
-    { globals: [admGlobal("")] },
+    { globals: globals("", []) },
   )}`;
 
   const execute = async (
@@ -168,8 +177,9 @@ export function createExternalMcpServer(options: ExternalMcpOptions) {
         ],
       };
     log({ event: "execute", clientId, code });
+    const attachments: Attachment[] = [];
     const sandbox = new CodemodeSandbox({
-      globals: [admGlobal(clientId)],
+      globals: globals(clientId, attachments),
       memoryLimitBytes: SANDBOX_MEMORY_BYTES,
       timeoutMs: SCRIPT_TIMEOUT_MS,
     });
@@ -195,12 +205,14 @@ export function createExternalMcpServer(options: ExternalMcpOptions) {
               text: `${result.error.kind === "script" ? (result.error.name ?? "Error") : result.error.kind}: ${result.error.message}`,
             },
             ...output,
+            ...attachments,
           ],
         };
       }
       return {
         content: [
           ...output,
+          ...attachments,
           {
             type: "text",
             text:

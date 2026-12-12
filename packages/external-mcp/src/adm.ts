@@ -102,13 +102,13 @@ function withPromptWaitTimeout(args: string[], timeoutSeconds: number) {
   return [...options, "--timeout", `${seconds}s`, ...args.slice(end)];
 }
 
-function collector() {
+function collector(limit: number) {
   const chunks: Buffer[] = [];
   let bytes = 0;
   let cut = false;
   return {
     add(chunk: Buffer) {
-      const room = OUTPUT_LIMIT_BYTES - bytes;
+      const room = limit - bytes;
       if (room <= 0) {
         cut = true;
         return;
@@ -118,32 +118,50 @@ function collector() {
       chunks.push(kept);
       bytes += kept.length;
     },
-    text(stream: string) {
-      const text = Buffer.concat(chunks).toString("utf8");
-      return cut
-        ? `${text}\n[adm external MCP: ${stream} cut at ${OUTPUT_LIMIT_BYTES} bytes]`
-        : text;
-    },
+    bytes: () => Buffer.concat(chunks),
+    cut: () => cut,
   };
 }
 
-/** Runs adm; a non-zero exit is a result, not an error. */
-export function runAdm(
+const capped = (stream: string, output: ReturnType<typeof collector>) => {
+  const text = output.bytes().toString("utf8");
+  return output.cut()
+    ? `${text}\n[adm external MCP: ${stream} cut at ${OUTPUT_LIMIT_BYTES} bytes]`
+    : text;
+};
+
+export type RawAdmResult = {
+  exitCode: number | null;
+  stdout: Buffer;
+  /** stdout went past `stdoutLimitBytes`; `stdout` holds only the first part. */
+  stdoutCut: boolean;
+  stderr: string;
+  timedOut?: true;
+};
+
+/**
+ * Spawns adm with already-checked arguments: its own process group, killed
+ * at the deadline or on abort, stdout kept as bytes up to `stdoutLimitBytes`.
+ */
+export function spawnAdm(
   binary: string,
   environment: Record<string, string>,
-  rawArgs: unknown,
-  rawOptions: unknown,
+  args: string[],
+  {
+    stdin,
+    timeoutSeconds,
+    stdoutLimitBytes = OUTPUT_LIMIT_BYTES,
+  }: { stdin?: string; timeoutSeconds: number; stdoutLimitBytes?: number },
   signal?: AbortSignal,
-): Promise<AdmResult> {
-  const { args, stdin, timeoutSeconds } = validate(rawArgs, rawOptions);
+): Promise<RawAdmResult> {
   return new Promise((resolve, reject) => {
     const child = spawn(binary, args, {
       env: environment,
       stdio: ["pipe", "pipe", "pipe"],
       detached: true,
     });
-    const stdout = collector();
-    const stderr = collector();
+    const stdout = collector(stdoutLimitBytes);
+    const stderr = collector(OUTPUT_LIMIT_BYTES);
     child.stdout.on("data", stdout.add);
     child.stderr.on("data", stderr.add);
     // A command that exits without reading its stdin closes the pipe.
@@ -172,18 +190,44 @@ export function runAdm(
     child.on("close", (code) => {
       clearTimeout(deadline);
       signal?.removeEventListener("abort", abort);
-      if (timedOut)
-        return resolve({
-          exitCode: null,
-          timedOut: true,
-          stdout: stdout.text("stdout"),
-          stderr: `${stderr.text("stderr")}\n[adm external MCP: killed after ${timeoutSeconds} seconds (options.timeoutSeconds)]`,
-        });
-      resolve({
-        exitCode: code,
-        stdout: stdout.text("stdout"),
-        stderr: stderr.text("stderr"),
-      });
+      const result: RawAdmResult = {
+        exitCode: timedOut ? null : code,
+        stdout: stdout.bytes(),
+        stdoutCut: stdout.cut(),
+        stderr: capped("stderr", stderr),
+      };
+      if (timedOut) {
+        result.timedOut = true;
+        result.stderr += `\n[adm external MCP: killed after ${timeoutSeconds} seconds (options.timeoutSeconds)]`;
+      }
+      resolve(result);
     });
   });
+}
+
+/** Runs adm; a non-zero exit is a result, not an error. */
+export async function runAdm(
+  binary: string,
+  environment: Record<string, string>,
+  rawArgs: unknown,
+  rawOptions: unknown,
+  signal?: AbortSignal,
+): Promise<AdmResult> {
+  const { args, stdin, timeoutSeconds } = validate(rawArgs, rawOptions);
+  const raw = await spawnAdm(
+    binary,
+    environment,
+    args,
+    { stdin, timeoutSeconds },
+    signal,
+  );
+  const stdout = raw.stdout.toString("utf8");
+  return {
+    exitCode: raw.exitCode,
+    stdout: raw.stdoutCut
+      ? `${stdout}\n[adm external MCP: stdout cut at ${OUTPUT_LIMIT_BYTES} bytes]`
+      : stdout,
+    stderr: raw.stderr,
+    ...(raw.timedOut ? { timedOut: true as const } : {}),
+  };
 }
