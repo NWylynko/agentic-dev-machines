@@ -22,6 +22,7 @@ import {
   startRunner,
 } from "./http-fixture.mjs";
 import { claudeUnderTest } from "../../../image/claude-under-test.mjs";
+import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
 async function startBot(t, name) {
   const directory = await mkdtemp(join(tmpdir(), `adm-runner-${name}-`));
@@ -285,7 +286,7 @@ test(
       }),
     );
     const env = {
-      ...process.env,
+      ...withoutHostAdmEnvironment(),
       ...podEnv,
       PATH: `${imageDir}:${process.env.PATH}`,
       HOME: home,

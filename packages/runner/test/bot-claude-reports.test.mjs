@@ -17,6 +17,7 @@ import { startTuiFake } from "../../../image/claude-tui-fake-api.mjs";
 import { unusedFixedPort } from "./fixed-port.mjs";
 import { startBotLifecycle, startPodRunner } from "./http-fixture.mjs";
 import { claudeUnderTest } from "../../../image/claude-under-test.mjs";
+import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
 const run = promisify(execFile);
 const imageDir = new URL("../../../image/", import.meta.url).pathname;
@@ -80,7 +81,7 @@ test(
       }),
     );
     const env = {
-      ...process.env,
+      ...withoutHostAdmEnvironment(),
       ...podEnv,
       PATH: `${imageDir}:${process.env.PATH}`,
       HOME: home,

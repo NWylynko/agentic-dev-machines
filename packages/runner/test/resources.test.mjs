@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { entryRole, followView, nextHistoryEvent } from "./attach-stream.ts";
+import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
 async function startRunner(directory) {
   const child = spawn(
@@ -30,7 +31,7 @@ async function startRunner(directory) {
       "faux-1",
     ],
     {
-      env: { ...process.env, HOME: directory },
+      env: { ...withoutHostAdmEnvironment(), HOME: directory },
       stdio: ["ignore", "pipe", "pipe"],
     },
   );

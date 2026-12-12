@@ -1,11 +1,12 @@
+mod support;
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
     os::unix::fs::PermissionsExt,
-    process::Command,
 };
+use support::adm_command;
 
 fn executable(path: &std::path::Path, script: &str) {
     fs::write(path, script).unwrap();
@@ -27,12 +28,10 @@ os.close(1)
 signal.pause()
 "#,
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let output = adm_command()
         .env("HOME", root.path())
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("PATH", "/usr/bin:/bin")
-        .env_remove("ADM_LIFECYCLE_URL")
-        .env_remove("ADM_LIFECYCLE_TOKEN_FILE")
         .args(["--kubectl"])
         .arg(&kubectl)
         .args(["doctor", "--json"])
@@ -67,12 +66,10 @@ import sys
 sys.stderr.write('service/adm-lifecycle was not found\n')
 "#,
     );
-    let output = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let output = adm_command()
         .env("HOME", root.path())
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("PATH", "/usr/bin:/bin")
-        .env_remove("ADM_LIFECYCLE_URL")
-        .env_remove("ADM_LIFECYCLE_TOKEN_FILE")
         .args(["--kubectl"])
         .arg(&kubectl)
         .args(["doctor", "--json"])
@@ -147,13 +144,11 @@ else:
         .unwrap(),
     )
     .unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let output = adm_command()
         .env("HOME", root.path())
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("ADM_FIXTURE_HOME", root.path())
         .env("PATH", "/usr/bin:/bin")
-        .env_remove("ADM_LIFECYCLE_URL")
-        .env_remove("ADM_LIFECYCLE_TOKEN_FILE")
         .args(["doctor", "--json"])
         .output()
         .unwrap();
@@ -224,12 +219,10 @@ else:
     );
     let kubeconfig = root.path().join("kubeconfig");
     fs::write(&kubeconfig, "fixture").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let output = adm_command()
         .env("HOME", root.path())
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .env("PATH", root.path().join("bin"))
-        .env_remove("ADM_LIFECYCLE_URL")
-        .env_remove("ADM_LIFECYCLE_TOKEN_FILE")
         .args(["--kubectl"])
         .arg(&kubectl)
         .args(["--kubeconfig"])

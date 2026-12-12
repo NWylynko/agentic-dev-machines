@@ -22,6 +22,7 @@ import { promisify } from "node:util";
 import { startTuiFake } from "../../../image/claude-tui-fake-api.mjs";
 import { startRunner } from "./http-fixture.mjs";
 import { claudeUnderTest } from "../../../image/claude-under-test.mjs";
+import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
 const run = promisify(execFile);
 const imageDir = new URL("../../../image/", import.meta.url).pathname;
@@ -88,7 +89,7 @@ async function claudeWorkspace(t, { readyDeadlineMs } = {}) {
   // One tmux server for the runner and adm-claude, like the Pod's.
   const tmuxEnv = { TMUX_TMPDIR: join(directory, "tmux") };
   const env = {
-    ...process.env,
+    ...withoutHostAdmEnvironment(),
     ...tmuxEnv,
     PATH: `${imageDir}:${process.env.PATH}`,
     HOME: directory,

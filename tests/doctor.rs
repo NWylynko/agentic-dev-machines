@@ -1,11 +1,12 @@
+mod support;
 use serde_json::{Value, json};
 use std::{
     fs,
     io::{Read, Write},
     net::TcpListener,
     os::unix::fs::PermissionsExt,
-    process::Command,
 };
+use support::adm_command;
 
 #[test]
 fn disconnected_lifecycle_guides_the_operator_through_control_plane_setup() {
@@ -28,9 +29,8 @@ else: sys.exit(2)
     let url = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
     let invoke = |arguments: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_adm"))
+        adm_command()
             .env("XDG_CONFIG_HOME", root.path().join("config"))
-            .env_remove("ADM_LIFECYCLE_TOKEN_FILE")
             .args(["--state-dir"])
             .arg(root.path().join("state"))
             .args(["--project-dir"])
@@ -92,9 +92,8 @@ fn lifecycle_authentication_failure_explains_the_required_client_token() {
         let body = r#"{"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}"#;
         write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
-    let output = Command::new(env!("CARGO_BIN_EXE_adm"))
+    let output = adm_command()
         .env("XDG_CONFIG_HOME", root.path().join("config"))
-        .env_remove("ADM_LIFECYCLE_TOKEN_FILE")
         .args(["--state-dir"])
         .arg(root.path().join("state"))
         .args(["--lifecycle-url", &url, "list"])
@@ -249,7 +248,7 @@ else: sys.exit(2)
             }
         });
         let invoke = |json_output: bool| {
-            let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));
+            let mut command = adm_command();
             command
                 .env("XDG_CONFIG_HOME", root.path().join("config"))
                 .env("ADM_DOCTOR_LOG", root.path().join("kubectl.log"))
@@ -460,9 +459,8 @@ else: sys.exit(2)
         requests
     });
     let invoke = |arguments: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_adm"))
+        adm_command()
             .env("XDG_CONFIG_HOME", root.path().join("config"))
-            .env_remove("ADM_LIFECYCLE_TOKEN_FILE")
             .args(["--state-dir"])
             .arg(root.path().join("state"))
             .args(["--kubectl"])
@@ -543,9 +541,8 @@ else: print('unexpected '+repr(a),file=sys.stderr); sys.exit(2)
     let url = format!("http://{}", listener.local_addr().unwrap());
     drop(listener);
     let invoke = |arguments: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_adm"))
+        adm_command()
             .env("XDG_CONFIG_HOME", root.path().join("config"))
-            .env_remove("ADM_LIFECYCLE_TOKEN_FILE")
             .args(["--state-dir"])
             .arg(root.path().join("state"))
             .args(["--kubectl"])

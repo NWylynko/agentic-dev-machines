@@ -12,6 +12,7 @@ import {
   followView as followAttachView,
   nextHistoryEvent,
 } from "./attach-stream.ts";
+import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
 const main = new URL("../src/main.ts", import.meta.url);
 
@@ -56,7 +57,7 @@ async function startRunner(
     {
       stdio: ["ignore", "pipe", "pipe"],
       env: useFaux
-        ? { ...process.env, ...env }
+        ? { ...withoutHostAdmEnvironment(), ...env }
         : { PATH: process.env.PATH, HOME: directory, ...env },
     },
   );
