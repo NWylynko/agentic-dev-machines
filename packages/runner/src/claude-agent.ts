@@ -16,7 +16,12 @@ import { realpathSync, watch } from "node:fs";
 import { access, mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
-import { ApiError, type WorkspaceConfig, workspaceIdPattern } from "./types.ts";
+import {
+  ApiError,
+  type TurnOutcome,
+  type WorkspaceConfig,
+  workspaceIdPattern,
+} from "./types.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -646,6 +651,71 @@ export class ClaudeCodeSession {
             }
           })
       : [];
+  }
+
+  /** How many history events the current conversation has. */
+  async historyLength() {
+    return claudeTranscriptHistory(await this.transcriptEntries()).length;
+  }
+
+  /**
+   * How the turn after history event `before` ended, or undefined while it
+   * has not (TASK-244). Claude flips its session record to idle after it
+   * writes the turn's last reply, so idle with a reply (or an interruption)
+   * after `before` is the end of the turn.
+   */
+  private async turnOutcome(before: number): Promise<TurnOutcome | undefined> {
+    const status = await this.status();
+    if (status.status === "waiting")
+      return {
+        status: "waiting",
+        ...(status.pendingQuestions
+          ? { pendingQuestions: status.pendingQuestions }
+          : {}),
+      };
+    if (status.status === "error")
+      return { status: "failed", seq: before, error: status.error ?? "" };
+    if (status.status !== "idle") return undefined;
+    const events = claudeTranscriptHistory(await this.transcriptEntries());
+    const last = events.at(-1);
+    if (events.length <= before || !last || last.kind === "user")
+      return undefined;
+    if (last.kind === "interrupted")
+      return {
+        status: "failed",
+        seq: events.length,
+        error: "The turn was interrupted",
+      };
+    return { status: "completed", seq: events.length, reply: last.text };
+  }
+
+  /**
+   * Waits for the turn after history event `before` to end (`adm prompt
+   * --wait`): re-checks whenever Claude rewrites its session record, never
+   * on a timer. `waitMs` only bounds the wait; the turn keeps running.
+   */
+  async waitForTurn(before: number, waitMs: number): Promise<TurnOutcome> {
+    const pane = await this.pane();
+    if (!pane)
+      return {
+        status: "failed",
+        seq: before,
+        error: `Claude Code is not running: its tmux session claude ended. See why with adm claude ${this.config.name}`,
+      };
+    const sessions = join(this.configDir, "sessions");
+    await mkdir(sessions, { recursive: true });
+    const stillRunning = new Error("still running");
+    try {
+      return await whenDirectoryShows(
+        sessions,
+        () => this.turnOutcome(before),
+        async () => stillRunning,
+        waitMs,
+      );
+    } catch (error) {
+      if (error === stillRunning) return { status: "running" };
+      throw error;
+    }
   }
 
   /**

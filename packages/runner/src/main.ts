@@ -1245,6 +1245,23 @@ async function runtimeActivityReport(workspace: Workspace) {
       : {}),
   };
 }
+/** `waitMs` of an input that waits for its turn (TASK-244): 1 ms to 1 h. */
+function turnWaitMs(value: unknown) {
+  if (value === undefined) return undefined;
+  if (
+    typeof value !== "number" ||
+    !Number.isInteger(value) ||
+    value < 1 ||
+    value > 3_600_000
+  )
+    throw new ApiError(
+      400,
+      "INVALID_WAIT",
+      "waitMs must be a whole number of milliseconds from 1 to 3600000",
+    );
+  return value;
+}
+
 function json(response: ServerResponse, status: number, value: unknown) {
   response.writeHead(status, {
     "content-type": "application/json",
@@ -1446,18 +1463,26 @@ const server = createServer(async (request, response) => {
         if (!["steer", "followUp", "reject"].includes(whenBusy as string))
           throw new ApiError(400, "INVALID_QUEUE_MODE", "Invalid whenBusy");
         const conversation = conversationChoice(data.conversation);
-        return await serialized(async () => {
+        const waitMs = turnWaitMs(data.waitMs);
+        const { admitted, before } = await serialized(async () => {
           await assertActive(id, requestSignal);
-          return json(
-            response,
-            202,
-            await claudeCode.input(
-              data.message as string,
-              data.requestId as string | undefined,
-              whenBusy as "steer" | "followUp" | "reject",
-              conversation,
-            ),
+          // After /clear the turn is everything in the new conversation.
+          const before =
+            waitMs !== undefined && conversation !== "clear"
+              ? await claudeCode.historyLength()
+              : 0;
+          const admitted = await claudeCode.input(
+            data.message as string,
+            data.requestId as string | undefined,
+            whenBusy as "steer" | "followUp" | "reject",
+            conversation,
           );
+          return { admitted, before };
+        });
+        if (waitMs === undefined) return json(response, 202, admitted);
+        return json(response, 200, {
+          ...admitted,
+          turn: await claudeCode.waitForTurn(before, waitMs),
         });
       }
       if (request.method === "POST" && action === "abort") {
@@ -2303,19 +2328,29 @@ const server = createServer(async (request, response) => {
       )
         throw new ApiError(400, "INVALID_QUEUE_MODE", "Invalid whenBusy");
       const conversation = conversationChoice(data.conversation);
-      return await serialized(async () => {
+      const waitMs = turnWaitMs(data.waitMs);
+      const { admitted, after } = await serialized(async () => {
         await assertActive(id, requestSignal);
-        return json(
-          response,
-          202,
+        // A new conversation's turn is everything in it.
+        const after =
+          waitMs !== undefined && conversation !== "clear"
+            ? await workspace.latestEntryId()
+            : 0;
+        const admitted =
           conversation === "clear"
             ? await workspace.inputInNewConversation(
                 content,
                 requestId,
                 whenBusy ?? "steer",
               )
-            : await workspace.input(content, requestId, whenBusy),
-        );
+            : await workspace.input(content, requestId, whenBusy);
+        return { admitted, after };
+      });
+      if (waitMs === undefined) return json(response, 202, admitted);
+      // Outside `serialized`: waiting must not hold up other requests.
+      return json(response, 200, {
+        ...admitted,
+        turn: await workspace.waitForTurn(after, waitMs, requestSignal),
       });
     }
     if (request.method === "POST" && action === "abort") {

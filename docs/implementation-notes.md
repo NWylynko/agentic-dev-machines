@@ -346,3 +346,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Judgment calls: `--harness claude` without a terminal prints the record and does not run `adm-claude start` again; with a terminal it attaches to Claude (not Pi's `adm attach`). `--harness` conflicts with `--herdr` (Herdr panes attach Pi). The warning goes to stderr so `--json`-style stdout stays parseable.
 - Tests: `tests/lifecycle.rs` `adm_create_harness_claude_starts_a_claude_code_agent_with_its_task` (real `adm`: refused without login, refused without prompt, created with `harness: claude` and one `adm-claude start --task` with stdin `hi`), `tests/cli.rs` `create_claude_warns_that_adm_prompt_still_goes_to_pi`. The prompt-reaches-Claude acceptance item is covered by the existing runner test (`packages/runner/test/claude-agent.test.mjs`), since the CLI path is the same `/input`.
 - Still to verify live: `adm create x --harness claude --prompt …` through the Claude connector, then `adm prompt x …` and `adm history x`.
+
+## 2026-12-12 — adm prompt --wait (TASK-244)
+
+- Claude over the external MCP needed several `execute` calls per prompt (prompt, poll status, dig the reply out of history). `--wait` makes it one.
+- Design: one long runner request rather than the CLI following the attach stream. The runner already has the events: Pi's Durable commit observer (now also emitted as `events` `commit`) and Claude's session-record file (watched like `abort` already does). Neither path polls; the only timer is the caller's bound.
+- The wait runs outside `serialized`, so other requests aren't held while a turn runs. The start point is taken inside it (Pi: newest entry ID; Claude: history length; after `conversation: "clear"`, 0).
+- Gotchas: right after admission Pi may not yet be busy, so "done" also needs an assistant entry newer than the start. Claude goes idle only after it writes the turn's reply. A prompt sent mid-turn joins that turn, so `--wait` returns that turn's end. The MCP's `execute` limit (default 120 s) is shorter than the CLI's 10 m default, so the server adds a fitting `--timeout`.
+- Still to verify live: `adm prompt NAME '…' --wait` against a Pi and a Claude agent on the cluster, and through the Claude connector.

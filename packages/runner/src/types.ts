@@ -47,3 +47,10 @@ export class ApiError extends Error {
   }
 }
 export const workspaceIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+
+/** How a prompt's turn ended, for `adm prompt --wait` (TASK-244). */
+export type TurnOutcome =
+  | { status: "completed"; seq: number; reply: string }
+  | { status: "failed"; seq: number; error: string }
+  | { status: "running" }
+  | { status: "waiting"; pendingQuestions?: unknown };

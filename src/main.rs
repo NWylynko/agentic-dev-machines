@@ -196,6 +196,14 @@ pub enum Action {
         message: String,
         #[arg(long)]
         request_id: Option<String>,
+        /// Wait for the turn this prompt starts to end, then print the agent's final reply
+        /// (exit 1 with the error if the turn failed).
+        #[arg(long)]
+        wait: bool,
+        /// With --wait: give up waiting after this long (e.g. 90s, 5m; default 10m). The turn
+        /// keeps running.
+        #[arg(long, requires = "wait", value_name = "DURATION", value_parser = parse_wait_duration)]
+        timeout: Option<std::time::Duration>,
     },
     /// Stop current work; optionally include background loops.
     Abort {
@@ -722,6 +730,66 @@ impl Cli {
             .context("workspace runtime request must target an immutable workspace ID")?;
         let workspace = self.workspace(id, false)?;
         runtime_access::request(self, &workspace, method, path, body)
+    }
+}
+
+/// How long `adm prompt --wait` waits without `--timeout` (TASK-244).
+const DEFAULT_PROMPT_WAIT: Duration = Duration::from_secs(600);
+
+/// `--timeout` of `adm prompt --wait`: `90s`, `5m`, `1h`, or plain seconds,
+/// from 1 s to 1 h (the runner's bound).
+fn parse_wait_duration(value: &str) -> std::result::Result<Duration, String> {
+    let (number, unit) = match value.find(|c: char| !c.is_ascii_digit()) {
+        Some(index) => value.split_at(index),
+        None => (value, "s"),
+    };
+    let seconds = number
+        .parse::<u64>()
+        .ok()
+        .and_then(|number| match unit {
+            "s" => Some(number),
+            "m" => number.checked_mul(60),
+            "h" => number.checked_mul(3600),
+            _ => None,
+        })
+        .filter(|seconds| (1..=3600).contains(seconds))
+        .ok_or_else(|| format!("{value} is not a duration from 1s to 1h, such as 90s or 5m"))?;
+    Ok(Duration::from_secs(seconds))
+}
+
+fn format_wait(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds.is_multiple_of(3600) {
+        format!("{}h", seconds / 3600)
+    } else if seconds.is_multiple_of(60) {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{seconds}s")
+    }
+}
+
+/// Prints the final reply of a waited-for turn, or fails with why there is none.
+fn finish_prompt_wait(name: &str, turn: &Value, timeout: Duration) -> Result<()> {
+    match turn["status"].as_str() {
+        Some("completed") => {
+            println!("{}", turn["reply"].as_str().unwrap_or_default());
+            Ok(())
+        }
+        Some("failed") => anyhow::bail!(
+            "{name}'s turn failed: {}",
+            turn["error"].as_str().unwrap_or("no cause reported")
+        ),
+        Some("running") => anyhow::bail!(
+            "{name} is still running after {}; the turn continues. Follow it with adm status {name} and adm history {name}",
+            format_wait(timeout)
+        ),
+        Some("waiting") => anyhow::bail!(
+            "{name} is waiting on its own question; answer it with adm claude {name}: {}",
+            serde_json::to_string(&turn["pendingQuestions"]).unwrap_or_default()
+        ),
+        _ => anyhow::bail!(
+            "the workspace runtime did not report how the turn ended (it may predate adm prompt --wait; run adm update-workspace {name}): {turn}"
+        ),
     }
 }
 
@@ -1674,18 +1742,32 @@ fn run(cli: &Cli) -> Result<()> {
             name,
             message,
             request_id,
+            wait,
+            timeout,
         } => {
             let workspace = cli.active_workspace(name)?;
             anyhow::ensure!(workspace.agent_enabled, "workspace has no agent");
-            let body = match request_id {
+            let mut body = match request_id {
                 Some(request_id) => json!({"message":message,"requestId":request_id}),
                 None => json!({"message":message}),
             };
-            print_json(&cli.request(
+            let path = format!("/v1/workspaces/{}/input", workspace.id);
+            if !wait {
+                return print_json(&cli.request("POST", &path, Some(&body))?);
+            }
+            let timeout = timeout.unwrap_or(DEFAULT_PROMPT_WAIT);
+            body["waitMs"] = json!(timeout.as_millis() as u64);
+            // The runner answers when the turn ends or at waitMs; leave room
+            // for the port-forward and the admission itself.
+            let answer = runtime_access::request_within(
+                cli,
+                &workspace,
                 "POST",
-                &format!("/v1/workspaces/{}/input", workspace.id),
+                &path,
                 Some(&body),
-            )?)
+                timeout + Duration::from_secs(60),
+            )?;
+            finish_prompt_wait(&workspace.name, &answer["turn"], timeout)
         }
         Action::Abort { name, background } => {
             let workspace = cli.active_workspace(name)?;

@@ -737,3 +737,51 @@ test(
     assert.equal(page.body.nextAfter, 6);
   },
 );
+
+// TASK-244: an input with waitMs answers when the turn it started ends, with
+// Claude's final reply, or "running" at waitMs while the turn goes on.
+test(
+  "a Claude agent's prompt can wait for its turn's final reply",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    await c.admClaude(["start", "--task"], "one");
+    await c.within(
+      c.api.waitFor((line) => line.text === "one"),
+      "the task",
+    );
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "idle",
+    );
+    const waited = await c.within(
+      c.runner.request(`/v1/workspaces/${id}/input`, "POST", {
+        message: "two",
+        waitMs: 60000,
+      }),
+      "the waited reply",
+    );
+    assert.equal(waited.status, 200, JSON.stringify(waited.body));
+    assert.deepEqual(waited.body.turn, {
+      status: "completed",
+      seq: 4,
+      reply: "ECHO: two",
+    });
+
+    const held = await c.within(
+      c.runner.request(`/v1/workspaces/${id}/input`, "POST", {
+        message: "HOLD three",
+        waitMs: 1500,
+      }),
+      "the bounded wait",
+    );
+    assert.equal(held.status, 200, JSON.stringify(held.body));
+    assert.deepEqual(held.body.turn, { status: "running" });
+    assert.equal((await c.activity()).status, "running");
+    c.api.release();
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "the held turn ends on its own",
+    );
+  },
+);

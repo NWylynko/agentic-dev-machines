@@ -271,6 +271,27 @@ test("a workspace Claude creates gets the installation's timezone and default mo
   assert.deepEqual(explicit.model, { provider: "openai", id: "gpt-6" });
 });
 
+// TASK-244: adm prompt --wait must answer inside the call's timeoutSeconds,
+// so the server gives it a --timeout that fits unless the script set one.
+test("adm prompt --wait through MCP waits only as long as the call may run", async (t) => {
+  const cluster = await startCluster(t);
+  const { replicas } = await cluster.startServers();
+  const session = await connect(cluster, new URL(replicas[0].url).origin);
+  const call = async (code) =>
+    (await execute(replicas[0].url, session.access_token, code)).value;
+  const created = await call('return await adm(["create","waiter"])');
+  assert.equal(created.exitCode, 0, created.stderr);
+  const fitted = await call(
+    'return await adm(["prompt","waiter","hi","--wait"],{timeoutSeconds:60})',
+  );
+  assert.equal(fitted.exitCode, 0, fitted.stderr);
+  assert.equal(fitted.stdout, "waited 45000\n");
+  const chosen = await call(
+    'return await adm(["prompt","waiter","hi","--wait","--timeout","5s"])',
+  );
+  assert.equal(chosen.stdout, "waited 5000\n");
+});
+
 test("an adm call that hangs is killed at its timeoutSeconds with its whole process tree and reported as a timeout", async (t) => {
   const cluster = await startCluster(t);
   const { replicas } = await cluster.startServers();
