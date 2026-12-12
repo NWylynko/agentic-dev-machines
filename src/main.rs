@@ -1283,6 +1283,11 @@ fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Wo
     cli.wait_for_lifecycle_workspace(operation_id, workspace_id, "create", &workspace.name)
 }
 
+/// Whether a create opens a terminal: not with --no-attach or without a TTY.
+fn attaches_terminal(options: &CreateOptions) -> bool {
+    !options.no_attach && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+}
+
 /// Start the workspace's long-lived Claude Code (image/adm-claude) and, with a
 /// terminal and without --no-attach, attach to it; otherwise print the record.
 fn open_claude(
@@ -1291,8 +1296,7 @@ fn open_claude(
     options: &CreateOptions,
 ) -> Result<()> {
     workspaces::verify_ownership(cli, workspace)?;
-    let attach =
-        !options.no_attach && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let attach = attaches_terminal(options);
     let mut child = cli.kubectl_command()?;
     child.args([
         "exec",
@@ -1327,6 +1331,10 @@ fn open_claude(
     }
 }
 
+/// `--claude` without `--harness claude` (TASK-243): Claude Code is added next
+/// to Pi, which still owns the workspace's prompts.
+const CLAUDE_NEXT_TO_PI_WARNING: &str = "Claude Code runs next to Pi here; adm prompt still goes to Pi (use --harness claude for a Claude agent)";
+
 fn run(cli: &Cli) -> Result<()> {
     match &cli.command {
         Action::Claude(options) => {
@@ -1354,8 +1362,16 @@ fn run(cli: &Cli) -> Result<()> {
             open_claude(cli, &workspace, options)
         }
         Action::Create(options) => {
+            if options.claude && !options.claude_harness() {
+                eprintln!("{CLAUDE_NEXT_TO_PI_WARNING}");
+            }
             let workspace = create_workspace(cli, options)?;
-            if options.claude {
+            // A Claude Code agent was started with its task by the lifecycle;
+            // a terminal attaches to it, never to Pi.
+            if options.claude_harness() && !attaches_terminal(options) {
+                return print_json(&workspace);
+            }
+            if options.claude || options.claude_harness() {
                 return open_claude(cli, &workspace, options);
             }
             if options.herdr {

@@ -6974,6 +6974,118 @@ fn a_create_is_refused_while_its_model_provider_is_not_logged_in() {
     stop_http_stub(authority_port, authority);
 }
 
+// TASK-243: `adm create --harness claude --prompt` makes the same Claude Code
+// agent a bot's createAgent does: refused without the claude login or a task,
+// and started with the task on stdin. `adm prompt` needs nothing new: it posts
+// the runner's /input, which drives Claude in a harness claude workspace
+// (TASK-142, packages/runner/test/claude-agent.test.mjs).
+#[test]
+fn adm_create_harness_claude_starts_a_claude_code_agent_with_its_task() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
+    fs::write(root.path().join("claude-login"), "unauthenticated").unwrap();
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let adm = |arguments: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_adm"))
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let listed = || String::from_utf8_lossy(&adm(&["list", "--json"]).stdout).into_owned();
+    let create = [
+        "create",
+        "w",
+        "--no-repositories",
+        "--harness",
+        "claude",
+        "--prompt",
+        "hi",
+        "--no-attach",
+    ];
+
+    let refused = adm(&create);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success() && stderr.contains("run adm login claude"),
+        "{stderr}"
+    );
+    assert!(!listed().contains("\"w\""), "{}", listed());
+
+    fs::write(root.path().join("claude-login"), "authenticated").unwrap();
+    let without_task = adm(&[
+        "create",
+        "w",
+        "--no-repositories",
+        "--harness",
+        "claude",
+        "--no-attach",
+    ]);
+    let stderr = String::from_utf8_lossy(&without_task.stderr);
+    assert!(
+        !without_task.status.success() && stderr.contains("needs its task as prompt"),
+        "{stderr}"
+    );
+
+    let created = adm(&create);
+    assert!(
+        created.status.success(),
+        "{}",
+        String::from_utf8_lossy(&created.stderr)
+    );
+    let workspace: Value = serde_json::from_slice(&created.stdout).unwrap();
+    assert_eq!(workspace["harness"], "claude", "{workspace}");
+    assert_eq!(workspace["role"], "coding", "{workspace}");
+    let exec_log = fs::read_to_string(root.path().join("exec-log")).unwrap();
+    let starts = exec_log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|exec| exec["args"].to_string().contains("adm-claude"))
+        .collect::<Vec<_>>();
+    assert_eq!(starts.len(), 1, "{exec_log}");
+    assert!(
+        starts[0]["args"].as_array().unwrap().ends_with(&[
+            json!("adm-claude"),
+            json!("start"),
+            json!("--task")
+        ]),
+        "{exec_log}"
+    );
+    assert_eq!(
+        starts[0]["stdin"], "hi",
+        "no manager, so the task is the whole prompt"
+    );
+
+    stop_http_stub(runner_port, runner);
+    stop_http_stub(authority_port, authority);
+}
+
 // TASK-141: a bot's createAgent can start Claude Code instead of Pi. The spec
 // keeps `harness`; without `adm login claude` the create is refused before
 // anything is created; once the workspace is ready the lifecycle starts Claude

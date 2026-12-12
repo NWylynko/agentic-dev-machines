@@ -224,8 +224,11 @@ Bots discover all live coding agents with `listAgents` (which names each agent's
 ```sh
 adm claude my-project --repo OWNER/REPO   # create if missing (any adm create option), then attach
 adm claude my-project                     # existing workspace: add Claude if needed, attach
-adm create my-project --claude --no-attach  # create with Claude running; print the ready record
+adm create my-project --claude --no-attach  # create with Claude running next to Pi; print the ready record
+adm create fixer --repo OWNER/REPO --harness claude --prompt "Fix issue #12"  # a Claude Code agent instead of Pi
 ```
+
+`--harness claude --prompt TASK` makes the same Claude Code agent a bot's `createAgent` with `harness: "claude"` does: refused without `adm login claude` or a task, then Claude starts on the task and `adm prompt`, `adm abort`, `adm history` and `adm status` drive Claude, not Pi (Pi takes no turns there). With a terminal and without `--no-attach` it attaches to Claude afterwards. `--claude` alone keeps Pi in charge and warns: `Claude Code runs next to Pi here; adm prompt still goes to Pi (use --harness claude for a Claude agent)`.
 
 Every coding image (`adm-code`) ships Claude Code (pinned, auto-update off) and tmux. `adm claude NAME` runs `adm-claude attach` in the dev container: it starts one `claude --remote-control NAME` in the tmux session `claude`, in the workspace's working directory, if none is running, then attaches your terminal. Detach with `Ctrl-b d`; Claude keeps running with no terminal attached, so the Claude desktop/mobile apps and claude.ai/code can keep using it through Remote Control. Without a terminal, or with `--no-attach`, the command only starts Claude and prints the workspace JSON.
 

@@ -281,6 +281,20 @@ pub struct CreateOptions {
     /// Give the workspace only these installation MCP connectors (see `adm mcp list`); omitted gives it every one.
     #[arg(long, value_name = "NAME[,NAME...]", value_delimiter = ',')]
     pub mcp: Option<Vec<String>>,
+    /// Which agent works here: pi (default), or claude for a Claude Code agent that takes
+    /// adm prompt instead of Pi (needs adm login claude and --prompt).
+    #[arg(long, value_parser = ["pi", "claude"], conflicts_with = "herdr")]
+    pub harness: Option<String>,
+    /// A Claude Code agent's first task (--harness claude).
+    #[arg(long, value_name = "TEXT")]
+    pub prompt: Option<String>,
+}
+
+impl CreateOptions {
+    /// `--harness claude`: Claude Code works here instead of Pi (TASK-243).
+    pub fn claude_harness(&self) -> bool {
+        self.harness.as_deref() == Some(crate::claude_agents::CLAUDE_HARNESS)
+    }
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
@@ -489,8 +503,9 @@ impl CreateOptions {
             herdr_space: self.herdr_space.clone(),
             manager: self.manager.clone(),
             previous_managers: Vec::new(),
-            harness: None,
-            prompt: None,
+            // Pi is the default and stored as none, like a bot's createAgent.
+            harness: self.claude_harness().then(|| "claude".to_owned()),
+            prompt: self.prompt.clone(),
             connectors: self.mcp.clone(),
             created_at: now(),
             last_error: None,

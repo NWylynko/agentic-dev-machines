@@ -333,9 +333,16 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Tests: `tests/cli.rs` `list_status_and_inspect_show_which_workspaces_run_claude_code`, `packages/runner/test/http-lifecycle.test.mjs` `runtime status answers with activity…` (marker → `claudeCode`).
 - Still to verify live: `adm list` shows `claude+pi` for adm-dev and clubhouse-dev once their runners run this release (`adm update-workspace`).
 
-
 ## 2026-12-12 — main's verify failed on a half-written Claude session record (TASK-240 follow-up)
 
 - Build run 49021998525 on 619b6e0 (merge of #20) failed `npm test` in `packages/runner/test/claude-agent.test.mjs` "a Claude whose turn ended with a background shell…": `SyntaxError: Expected ',' or '}' after property value in JSON at position 635`. Not caused by #12/#20: the test's own poller JSON.parsed `config/sessions/<pid>.json` while Claude was rewriting it (Claude writes the record in place, not by rename). The runner was already safe (`ClaudeCodeSession.record()` treats a parse error as mid-write).
 - Same latent bug in `bot-claude-reports.test.mjs`, `bot-wakeup.test.mjs` (both `JSON.parse(... .catch(() => "{}"))`, which only covered a missing file) and `image/claude-agent.test.mjs` (`.then(JSON.parse, …)`, an unhandled rejection on a partial read). All four now use `claudeSessionRecords`/`claudeSessionRecord` in `image/claude-under-test.mjs`.
 - Test: `image/claude-session-record.test.mjs` (a truncated record, an empty one, a missing folder). The CI failing test passed 10/10 under 4 CPU burners on 2 cores (`scripts/stress-test.mjs`). Not TASK-252/253: different files and causes.
+
+## 2026-12-12 — adm create --harness claude --prompt (TASK-243)
+
+- Nick and Claude over the external MCP had no CLI way to start a Claude Code agent; `--claude` silently left Pi in charge. Decided 2026-12-12: add `--harness claude --prompt`; `--claude` keeps meaning "Claude next to Pi" and warns.
+- The CLI only fills `harness`/`prompt` in the existing `CreateIntent`; admission (`admit_harness`, `require_claude_login`) and the `adm-claude start --task` step are TASK-141's, unchanged. `adm prompt/abort/history` needed nothing: they already post the runner's routes, which drive Claude in a harness claude workspace (TASK-142).
+- Judgment calls: `--harness claude` without a terminal prints the record and does not run `adm-claude start` again; with a terminal it attaches to Claude (not Pi's `adm attach`). `--harness` conflicts with `--herdr` (Herdr panes attach Pi). The warning goes to stderr so `--json`-style stdout stays parseable.
+- Tests: `tests/lifecycle.rs` `adm_create_harness_claude_starts_a_claude_code_agent_with_its_task` (real `adm`: refused without login, refused without prompt, created with `harness: claude` and one `adm-claude start --task` with stdin `hi`), `tests/cli.rs` `create_claude_warns_that_adm_prompt_still_goes_to_pi`. The prompt-reaches-Claude acceptance item is covered by the existing runner test (`packages/runner/test/claude-agent.test.mjs`), since the CLI path is the same `/input`.
+- Still to verify live: `adm create x --harness claude --prompt …` through the Claude connector, then `adm prompt x …` and `adm history x`.
