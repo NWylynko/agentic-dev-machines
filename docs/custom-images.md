@@ -70,7 +70,7 @@ Check your image before pushing it:
 docker run --rm --user 1000:1000 --entrypoint sh "$IMAGE" -c 'echo "$GOCACHE $GOMODCACHE $npm_config_cache ${CARGO_HOME:-~/.cargo}"'
 ```
 
-The folder is capped per node (30Gi by default) and least recently used entries are deleted first, so a cache entry can disappear. The tools download or rebuild it. Bots never get the folder.
+The folder is capped per node (30Gi by default) and least recently used entries are deleted first, so a cache entry can disappear. The tools download or rebuild it. Bots never get the folder. Workspaces on a node trust each other's build caches (see [operations](operations.md)).
 
 ### Leave the base alone
 
