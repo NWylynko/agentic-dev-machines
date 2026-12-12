@@ -753,9 +753,24 @@ fn workspace_list_value(workspace: &workspaces::Workspace) -> Result<Value> {
     Ok(value)
 }
 
-const WORKSPACE_SUMMARY_HEADERS: [&str; 10] = [
+/// Which agent works in a workspace (TASK-240): `claude` for a Claude Code
+/// agent (spec `harness`, Pi takes no turns), `claude+pi` when Claude Code was
+/// started next to Pi (`adm claude`/`--claude`; the runner reports the in-Pod
+/// marker as `claudeCode`), else `pi`.
+fn workspace_harness(workspace: &Value) -> &'static str {
+    if workspace["harness"] == "claude" {
+        "claude"
+    } else if workspace["runtime_status"]["claudeCode"] == true {
+        "claude+pi"
+    } else {
+        "pi"
+    }
+}
+
+const WORKSPACE_SUMMARY_HEADERS: [&str; 11] = [
     "NAME",
     "ROLE",
+    "HARNESS",
     "PHASE",
     "AGENT CONFIG",
     "RUNTIME",
@@ -777,7 +792,7 @@ fn workspace_release(workspace_image: &str) -> Option<&str> {
     (!tag.contains('/') && !name.is_empty() && !tag.is_empty()).then_some(tag)
 }
 
-fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 10] {
+fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 11] {
     let phase = workspace["phase"].as_str().unwrap_or("unknown");
     let runtime = workspace.get("runtime_status").unwrap_or(&Value::Null);
     let (runtime_readiness, node) = if phase == "deleted" {
@@ -808,6 +823,7 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 10] {
     [
         workspace["name"].as_str().unwrap_or("unknown").to_owned(),
         workspace["role"].as_str().unwrap_or("unknown").to_owned(),
+        workspace_harness(workspace).to_owned(),
         phase.to_owned(),
         if workspace["agent_enabled"] == true {
             "enabled".to_owned()
@@ -835,8 +851,8 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 10] {
     ]
 }
 
-fn print_workspace_summaries(summaries: &[[String; 10]]) {
-    let widths = std::array::from_fn::<_, 10, _>(|column| {
+fn print_workspace_summaries(summaries: &[[String; 11]]) {
+    let widths = std::array::from_fn::<_, 11, _>(|column| {
         summaries
             .iter()
             .map(|row| row[column].len())
@@ -893,6 +909,7 @@ fn workspace_list_report(items: &[workspaces::Workspace]) -> Result<Vec<Value>> 
                 .unwrap_or(Value::Null);
             report["effective_model"] = selected_model.clone();
             report["model"] = selected_model;
+            report["harness"] = json!(workspace_harness(&report));
             Ok(report)
         })
         .collect()
@@ -932,6 +949,8 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
         storage_report::workspace_disk(cli, &workspace)
             .unwrap_or_else(|error| json!({"error":format!("{error:#}")}))
     };
+    let mut workspace = serde_json::to_value(&workspace)?;
+    workspace["harness"] = json!(workspace_harness(&workspace));
     Ok(
         json!({"workspace":workspace,"cluster":cluster,"agent":agent,"activity":activity,"providers":providers,"github":github,"disk":disk}),
     )
@@ -983,11 +1002,15 @@ fn print_status(status: &Value) {
     if let Some(manager) = status["workspace"]["manager"].as_str() {
         println!("Manager: {manager} (bot; the agent reports to it with messageManager)");
     }
-    if status["workspace"]["harness"] == "claude" {
-        println!(
-            "Harness: claude (Claude Code in tmux session claude, not Pi; watch it with adm claude {})",
-            status["workspace"]["name"].as_str().unwrap_or("NAME")
-        );
+    let name = status["workspace"]["name"].as_str().unwrap_or("NAME");
+    match status["workspace"]["harness"].as_str() {
+        Some("claude") => println!(
+            "Harness: claude (Claude Code in tmux session claude, not Pi; watch it with adm claude {name})"
+        ),
+        Some("claude+pi") => println!(
+            "Harness: claude+pi (Claude Code runs next to Pi in tmux session claude; open it with adm claude {name}. adm prompt and the model shown go to Pi)"
+        ),
+        _ => {}
     }
     print_summary_errors(status);
     for line in pending_question_lines(&status["workspace"], &status["activity"]) {
@@ -1141,7 +1164,8 @@ fn print_inspect(status: &Value) -> Result<()> {
         ("Memory", "memory"),
         ("Agent enabled", "agent_enabled"),
         ("Repositories", "repositories"),
-        ("Model", "model"),
+        // Pi's model; Claude Code picks its own (TASK-240).
+        ("Pi model", "model"),
         ("Herdr space", "herdr_space"),
         ("Manager", "manager"),
         ("Harness", "harness"),
@@ -1149,6 +1173,12 @@ fn print_inspect(status: &Value) -> Result<()> {
         ("Created at", "created_at"),
         ("Last error", "last_error"),
     ] {
+        // A Claude Code agent's model is Claude's.
+        let label = if key == "model" && workspace["harness"] == "claude" {
+            "Model"
+        } else {
+            label
+        };
         let value = &workspace[key];
         let rendered = match value {
             // Created without --mcp: every installation connector (TASK-230).

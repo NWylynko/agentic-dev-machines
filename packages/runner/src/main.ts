@@ -35,6 +35,7 @@ import {
   claudeAgentUnsupported,
   claudeAgentUnsupportedActions,
   claudeCreatedAgentFile,
+  claudeStateDirectory,
 } from "./claude-agent.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
 import {
@@ -1162,7 +1163,28 @@ function importedPiTree(value: unknown, selectedLeafId: unknown) {
   });
   return { branches, selectedLeafId };
 }
+/**
+ * Whether Claude Code was ever started here (`adm claude`, `--claude`, a
+ * Claude agent): image/adm-claude's `enabled` marker on the volume (TASK-240).
+ */
+async function claudeCodeEnabled(workspace: Workspace) {
+  if (!workspace.config.localRoot) return false;
+  try {
+    await access(join(claudeStateDirectory(workspace.config), "enabled"));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function runtimeStatusReport(workspace: Workspace) {
+  return {
+    ...(await runtimeActivityReport(workspace)),
+    ...((await claudeCodeEnabled(workspace)) ? { claudeCode: true } : {}),
+  };
+}
+
+async function runtimeActivityReport(workspace: Workspace) {
   // A Claude Code agent's activity is Claude's, not Pi's (TASK-141).
   if (workspace.claudeCode) {
     const claude = await workspace.claudeCode.status();

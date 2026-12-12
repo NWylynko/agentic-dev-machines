@@ -172,6 +172,7 @@ test(
       {
         ADM_LIFECYCLE_URL: lifecycle.url,
         ADM_LIFECYCLE_IDENTITY_TOKEN_FILE: tokenFile,
+        ADM_CLAUDE_STATE: join(directory, "claude-state"),
       },
       {
         useFaux: false,
@@ -201,6 +202,15 @@ test(
         selectedModel: { provider: "anthropic", id: "claude-sonnet-4-5" },
       });
     }
+    // Once adm-claude has marked Claude Code enabled here, the status says
+    // so (TASK-240): adm list shows the workspace as claude+pi.
+    await mkdir(join(directory, "claude-state"), { recursive: true });
+    await writeFile(join(directory, "claude-state", "enabled"), "");
+    const withClaude = await runner.request(
+      `/v1/workspaces/${id}/runtime-status`,
+    );
+    assert.equal(withClaude.body.claudeCode, true);
+    assert.deepEqual(withClaude.body.activity, { status: "idle" });
     // Startup model resolution checks each provider once against the held
     // catalogue, and some of those checks can still be in flight after the
     // runner is ready, so a before/after count races on a loaded host. A

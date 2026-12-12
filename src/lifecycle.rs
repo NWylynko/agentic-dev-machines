@@ -1938,6 +1938,10 @@ fn collect_runtime_status(
                         if let Some(agents_file) = report.get("agentsFile") {
                             status["agentsFile"] = agents_file.clone();
                         }
+                        // Claude Code runs here (the in-Pod marker, TASK-240).
+                        if report["claudeCode"] == true {
+                            status["claudeCode"] = Value::Bool(true);
+                        }
                     }
                 }
                 Ok(_) => set_runtime_activity_unavailable(
@@ -2007,6 +2011,12 @@ fn valid_runtime_status_report(report: &Value) -> bool {
     if activity
         .get("pendingQuestions")
         .is_some_and(|questions| status != Some("waiting") || !questions.is_array())
+    {
+        return false;
+    }
+    if report
+        .get("claudeCode")
+        .is_some_and(|claude| !claude.is_boolean())
     {
         return false;
     }

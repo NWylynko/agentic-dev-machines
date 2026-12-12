@@ -2764,6 +2764,7 @@ fn list_and_status_render_the_same_core_workspace_observation() {
     let expected_headers = [
         "NAME",
         "ROLE",
+        "HARNESS",
         "PHASE",
         "AGENT CONFIG",
         "RUNTIME",
@@ -2807,17 +2808,18 @@ fn list_and_status_render_the_same_core_workspace_observation() {
     assert_eq!(list_row, status_row);
     assert_eq!(list_row[0], "demo");
     assert_eq!(list_row[1], "coding");
-    assert_eq!(list_row[2], workspace["phase"]);
-    assert_eq!(list_row[3], "enabled");
-    assert_eq!(list_row[4], "Ready");
-    assert_eq!(list_row[5], "unavailable");
-    assert_eq!(list_row[6], "1.5Gi");
+    assert_eq!(list_row[2], "pi");
+    assert_eq!(list_row[3], workspace["phase"]);
+    assert_eq!(list_row[4], "enabled");
+    assert_eq!(list_row[5], "Ready");
+    assert_eq!(list_row[6], "unavailable");
+    assert_eq!(list_row[7], "1.5Gi");
     assert_eq!(
-        list_row[7], "latest",
+        list_row[8], "latest",
         "the tag of the default workspace image"
     );
-    assert_eq!(list_row[8], "node-a");
-    assert_eq!(list_row[9], workspace["id"]);
+    assert_eq!(list_row[9], "node-a");
+    assert_eq!(list_row[10], workspace["id"]);
     let listed = assert_ok(adm(root.path(), &["list", "--json"]));
     assert_eq!(listed[0]["runtime_status"]["diskBytes"], gib + gib / 2);
     assert!(status.contains("workspace Pod has no valid IP address"));
@@ -3171,8 +3173,8 @@ fn retrying_a_partially_applied_creation_resumes_the_same_workspace() {
         .map(str::to_owned)
         .collect::<Vec<_>>();
     assert_eq!(failed_list_row, failed_status_row);
-    assert_eq!(failed_status_row[2], "failed");
-    assert_eq!(failed_status_row[4], "Ready");
+    assert_eq!(failed_status_row[3], "failed");
+    assert_eq!(failed_status_row[5], "Ready");
 
     let retried = assert_ok(adm(
         root.path(),
@@ -3213,6 +3215,8 @@ fn overlapping_create_retries_report_the_in_progress_operation() {
         "effective_model",
         "requested_model",
         "release",
+        // Report-only since TASK-240: pi, claude+pi or claude.
+        "harness",
     ] {
         spec.as_object_mut().unwrap().remove(field);
     }
@@ -6670,6 +6674,105 @@ fn claude_creates_a_missing_workspace_then_attaches_and_reuses_an_existing_one()
     assert_ok(adm(root.path(), &["claude", "bot-claude", "--no-attach"]));
     assert_eq!(claude_calls(root.path()), ["start"]);
     assert!(!root.path().join("last-manifest.json").exists());
+}
+
+// TASK-240: whether Claude Code runs in a workspace is the runner's
+// `claudeCode` (the in-Pod marker adm-claude writes), shown as HARNESS
+// `claude+pi` beside `pi`, in the table, --json, status and inspect. A bare
+// `adm claude EXISTING` shows up once the runner reports it.
+#[test]
+fn list_status_and_inspect_show_which_workspaces_run_claude_code() {
+    let root = fixture();
+    install_fake_adm_claude(root.path());
+    let plain = assert_ok(adm(
+        root.path(),
+        &["create", "plain-bot", "--role", "bot", "--no-attach"],
+    ));
+    let claude = assert_ok(adm(
+        root.path(),
+        &["claude", "claude-bot", "--role", "bot", "--no-attach"],
+    ));
+    let runner_reports = |workspace: &Value, status: Value| {
+        fs::write(
+            root.path().join(format!(
+                "runtime-status-{}.json",
+                workspace["id"].as_str().unwrap()
+            )),
+            status.to_string(),
+        )
+        .unwrap();
+    };
+    let pi_model = json!({"provider":"xai","id":"grok-4.7"});
+    runner_reports(
+        &plain,
+        json!({"activity":{"status":"idle"},"selectedModel":pi_model}),
+    );
+    runner_reports(
+        &claude,
+        json!({"activity":{"status":"idle"},"selectedModel":pi_model,"claudeCode":true}),
+    );
+
+    let harness_of = |listed: &Value, name: &str| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|workspace| workspace["name"] == name)
+            .unwrap()["harness"]
+            .clone()
+    };
+    let listed = assert_ok(adm(root.path(), &["list", "--json"]));
+    assert_eq!(harness_of(&listed, "plain-bot"), "pi", "{listed}");
+    assert_eq!(harness_of(&listed, "claude-bot"), "claude+pi", "{listed}");
+
+    let table = adm(root.path(), &["list"]);
+    let table = String::from_utf8_lossy(&table.stdout).into_owned();
+    let headers = table
+        .lines()
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .collect::<Vec<_>>();
+    let column = headers
+        .iter()
+        .position(|header| *header == "HARNESS")
+        .unwrap_or_else(|| panic!("{table}"));
+    for (name, harness) in [("plain-bot", "pi"), ("claude-bot", "claude+pi")] {
+        let row = table
+            .lines()
+            .find(|line| line.starts_with(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("{table}"))
+            .split_whitespace()
+            .collect::<Vec<_>>();
+        assert_eq!(row[column], harness, "{table}");
+    }
+
+    let status = adm(root.path(), &["status", "claude-bot"]);
+    let status = String::from_utf8_lossy(&status.stdout).into_owned();
+    assert!(
+        status.contains("Harness: claude+pi (Claude Code runs next to Pi"),
+        "{status}"
+    );
+    let status = assert_ok(adm(root.path(), &["status", "claude-bot", "--json"]));
+    assert_eq!(status["workspace"]["harness"], "claude+pi", "{status}");
+    let plain_status = adm(root.path(), &["status", "plain-bot"]);
+    assert!(
+        !String::from_utf8_lossy(&plain_status.stdout).contains("Claude Code"),
+        "{plain_status:?}"
+    );
+    let inspect = adm(root.path(), &["inspect", "claude-bot"]);
+    let inspect = String::from_utf8_lossy(&inspect.stdout).into_owned();
+    assert!(inspect.contains("  Harness: claude+pi\n"), "{inspect}");
+    assert!(inspect.contains("  Pi model: "), "{inspect}");
+
+    // A bare `adm claude plain-bot` adds Claude; the runner then reports it.
+    assert_ok(adm(root.path(), &["claude", "plain-bot", "--no-attach"]));
+    runner_reports(
+        &plain,
+        json!({"activity":{"status":"idle"},"selectedModel":pi_model,"claudeCode":true}),
+    );
+    let listed = assert_ok(adm(root.path(), &["list", "--json"]));
+    assert_eq!(harness_of(&listed, "plain-bot"), "claude+pi", "{listed}");
 }
 
 // TASK-230: `adm claude NAME --mcp a` creates the workspace with only
