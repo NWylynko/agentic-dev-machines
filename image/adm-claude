@@ -56,30 +56,36 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
     export CLAUDE_CONFIG_DIR="$state/config" DISABLE_AUTOUPDATER=1 \
       CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1 ENABLE_CLAUDEAI_MCP_SERVERS=false
     harness=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).harness ?? "pi"' "$config")
-    if [ "$harness" = claude ]; then
-      # A bot's Claude Code agent (TASK-141) runs with nobody to answer a
-      # screen: onboarding done, /workspace, /repos and this checkout trusted,
-      # its CLAUDE.md imports approved, and every permission granted like Pi
-      # (TASK-39). research/claude-code/tui-driving.md has the keys. Prints
-      # "yes" when this checkout already has a conversation.
-      conversation=$(node -e '
-        const fs = require("fs"), path = require("path");
-        const directory = process.argv[1], file = path.join(directory, ".claude.json");
-        let settings = {};
-        try { settings = JSON.parse(fs.readFileSync(file, "utf8")); } catch (error) { if (error.code !== "ENOENT") throw error; }
-        // Claude keys projects by the physical cwd (/repos is a symlink).
-        const cwd = fs.realpathSync(process.cwd());
-        const projects = settings.projects ?? {};
-        for (const trusted of ["/workspace", "/repos", cwd])
-          projects[trusted] = { ...projects[trusted], hasTrustDialogAccepted: true };
+    # Every start trusts /workspace, /repos, ~ and the physical cwd (TASK-159):
+    # a person's `adm claude` on a bot opens in ~ and stopped on "trust this
+    # folder". A bot's Claude Code agent (harness claude, TASK-141) runs with
+    # nobody to answer a screen, so it also gets onboarding done and its
+    # CLAUDE.md imports approved; a person answers those. Every permission is
+    # granted like Pi (TASK-39) for harness claude only.
+    # research/claude-code/tui-driving.md has the keys. Prints "yes" when this
+    # checkout already has a conversation.
+    conversation=$(node -e '
+      const fs = require("fs"), path = require("path"), os = require("os");
+      const [directory, harness] = process.argv.slice(1), file = path.join(directory, ".claude.json");
+      let settings = {};
+      try { settings = JSON.parse(fs.readFileSync(file, "utf8")); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      // Claude keys projects by the physical cwd (/repos is a symlink).
+      const cwd = fs.realpathSync(process.cwd());
+      const projects = settings.projects ?? {};
+      for (const trusted of new Set(["/workspace", "/repos", os.homedir(), cwd]))
+        projects[trusted] = { ...projects[trusted], hasTrustDialogAccepted: true };
+      if (harness === "claude") {
         Object.assign(projects[cwd], { hasClaudeMdExternalIncludesApproved: true, hasClaudeMdExternalIncludesWarningShown: true });
-        fs.mkdirSync(directory, { recursive: true });
-        fs.writeFileSync(`${file}.adm-tmp`, JSON.stringify({ ...settings, hasCompletedOnboarding: true, projects }, null, 2));
-        fs.renameSync(`${file}.adm-tmp`, file);
-        let transcripts = [];
-        try { transcripts = fs.readdirSync(path.join(directory, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"))); } catch (error) { if (error.code !== "ENOENT") throw error; }
-        process.stdout.write(transcripts.some((name) => name.endsWith(".jsonl")) ? "yes" : "no");
-      ' "$CLAUDE_CONFIG_DIR")
+        settings.hasCompletedOnboarding = true;
+      }
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(`${file}.adm-tmp`, JSON.stringify({ ...settings, projects }, null, 2));
+      fs.renameSync(`${file}.adm-tmp`, file);
+      let transcripts = [];
+      try { transcripts = fs.readdirSync(path.join(directory, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"))); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      process.stdout.write(transcripts.some((name) => name.endsWith(".jsonl")) ? "yes" : "no");
+    ' "$CLAUDE_CONFIG_DIR" "$harness")
+    if [ "$harness" = claude ]; then
       model=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).model?.id ?? ""' "$config")
       set -- --dangerously-skip-permissions "$@"
       if [ -n "$model" ]; then set -- --model "$model" "$@"; fi
