@@ -7714,3 +7714,131 @@ fn restarts_replay_only_failed_operations_that_can_still_succeed() {
         );
     }
 }
+
+/// TASK-163 (Nick 2026-12-11: update forward): a newer update supersedes an
+/// older failed or unfinished one, which never runs again and never writes
+/// the workspace's `last_error`. Live 2026-12-03 a failed update was replayed
+/// with its old image while a newer one ran, and left `Workspace failure`
+/// on a healthy workspace.
+#[test]
+fn a_newer_workspace_update_supersedes_an_older_failed_or_unfinished_one() {
+    let mut fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let workspace = fixture.ready_workspace(workspace_spec("forward"));
+    let workspace_id = workspace["id"].as_str().unwrap().to_owned();
+    let root = fixture.root.path().to_owned();
+    let update = |fixture: &MaintenanceFixture, image: &str| -> String {
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let (status, receipt) = fixture.admin(
+            "POST",
+            "/v1/operations",
+            Some(&json!({"operationId":operation_id,"kind":"update","workspaceId":workspace_id,"image":image})),
+        );
+        assert_eq!(status, 202, "{receipt}");
+        operation_id
+    };
+    let receipt = |fixture: &MaintenanceFixture, operation_id: &str| -> Value {
+        fixture
+            .admin("GET", &format!("/v1/operations/{operation_id}"), None)
+            .1
+    };
+    let applied_images = |image: &str| {
+        service_log(&root)
+            .lines()
+            .filter(|line| line.contains("adm: update workspace forward") && line.ends_with(image))
+            .count()
+    };
+
+    // 1. Update A fails; the lifecycle restarts; `adm update-workspace` starts B.
+    let broken = "ghcr.io/example/adm-code:broken";
+    fs::write(root.join("fail-wait"), "yes").unwrap();
+    let failed = update(&fixture, broken);
+    wait_for(|| (receipt(&fixture, &failed)["status"] == "failed").then_some(()));
+    fs::remove_file(root.join("fail-wait")).unwrap();
+    fixture.restart();
+    thread::sleep(Duration::from_millis(500));
+    let output = run_released_adm(&fixture, "v9.9.9", proxy, &["update-workspace", "forward"]);
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains(&format!("replaces update operation {failed}")),
+        "update-workspace names the operation it replaced: {report}"
+    );
+    assert_eq!(
+        applied_images(broken),
+        1,
+        "A is never applied again: {report}"
+    );
+    let superseded = receipt(&fixture, &failed);
+    assert_eq!(superseded["status"], "superseded", "{superseded}");
+    let (_, current) = fixture.admin("GET", &format!("/v1/workspaces/{workspace_id}"), None);
+    assert_eq!(
+        current["image"], "ghcr.io/example/adm-code:v9.9.9",
+        "{current}"
+    );
+    assert_eq!(current["last_error"], Value::Null, "{current}");
+    // A superseded operation can't be resumed.
+    let (status, refused) = fixture.admin(
+        "POST",
+        "/v1/operations",
+        Some(&json!({"operationId":failed,"kind":"update","workspaceId":workspace_id,"image":broken})),
+    );
+    assert!(
+        status >= 400 && refused.to_string().contains("superseded"),
+        "{status} {refused}"
+    );
+    assert_eq!(applied_images(broken), 1);
+
+    // 2. Update C is interrupted mid-apply by a lifecycle crash and replays on
+    // restart; D is admitted while C's replay is still applying. C stops
+    // without a failure, then D runs: never both at once.
+    let interrupted_image = "ghcr.io/example/adm-code:interrupted";
+    let newer_image = "ghcr.io/example/adm-code:newer";
+    fs::write(root.join("hold-apply"), "yes").unwrap();
+    let interrupted = update(&fixture, interrupted_image);
+    wait_for(|| root.join("applying-entered").exists().then_some(()));
+    fs::remove_file(root.join("applying-entered")).unwrap();
+    fixture.restart();
+    wait_for(|| root.join("applying-entered").exists().then_some(()));
+    assert!(
+        service_log(&root).contains(&format!("replaying {interrupted} update")),
+        "{}",
+        service_log(&root)
+    );
+    let newer = update(&fixture, newer_image);
+    let (_, newer_receipt) = fixture.admin("GET", &format!("/v1/operations/{newer}"), None);
+    assert_eq!(
+        newer_receipt["supersedes"],
+        json!([interrupted]),
+        "{newer_receipt}"
+    );
+    // Time for D to start if it could: it must wait for C instead.
+    thread::sleep(Duration::from_secs(1));
+    fs::write(root.join("apply-release"), "yes").unwrap();
+    wait_for(|| (receipt(&fixture, &newer)["status"] == "completed").then_some(()));
+    let stopped = receipt(&fixture, &interrupted);
+    assert_eq!(stopped["status"], "superseded", "{stopped}");
+    let (_, current) = fixture.admin("GET", &format!("/v1/workspaces/{workspace_id}"), None);
+    assert_eq!(current["image"], newer_image, "{current}");
+    assert_eq!(current["last_error"], Value::Null, "{current}");
+    assert_eq!(
+        fs::read_to_string(root.join("pod-image")).unwrap(),
+        newer_image
+    );
+    let log = service_log(&root);
+    let stopped_at = log
+        .find(&format!(
+            "operation {interrupted} stopped: superseded by update operation {newer}"
+        ))
+        .unwrap_or_else(|| panic!("{log}"));
+    let first_newer = log.find(&format!("image {newer_image}")).unwrap();
+    assert!(
+        stopped_at < first_newer,
+        "the newer update starts only after the superseded one stopped: {log}"
+    );
+    assert!(
+        !log.contains(&format!("operation {interrupted} failed")),
+        "{log}"
+    );
+}

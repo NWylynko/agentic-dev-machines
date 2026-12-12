@@ -5,7 +5,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{IpAddr, TcpListener, TcpStream},
@@ -350,6 +350,12 @@ pub struct OperationReceipt {
     pub last_error: Option<String>,
     pub timings: Value,
     pub fencing_token: u64,
+    /// Older updates of the same workspace this update replaced (TASK-163).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub supersedes: Vec<String>,
+    /// The newer update that replaced this one (status `superseded`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
 }
 
 /// Long enough to ride out a lifecycle restart or the loss of the lifecycle node
@@ -506,11 +512,20 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     let (wake, work) = mpsc::channel::<String>();
     let work = Arc::new(Mutex::new(work));
     let active_operations = Arc::new(Mutex::new(HashSet::new()));
+    let update_locks = UpdateLocks::default();
     for _ in 0..4 {
         let worker_cli = cli.clone_for_lifecycle();
         let worker_work = work.clone();
         let worker_active_operations = active_operations.clone();
-        thread::spawn(move || lifecycle_worker(worker_cli, worker_work, worker_active_operations));
+        let worker_update_locks = update_locks.clone();
+        thread::spawn(move || {
+            lifecycle_worker(
+                worker_cli,
+                worker_work,
+                worker_active_operations,
+                worker_update_locks,
+            )
+        });
     }
     // Replay interrupted work, and failed work that can still succeed, before
     // accepting new requests (TASK-95). One line per operation, so a restart's
@@ -570,10 +585,41 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
+/// One lock per workspace that update workers hold while they run, so at
+/// most one update of a workspace runs at a time (TASK-163): a newer update
+/// waits for a superseded one to notice and stop.
+#[derive(Clone, Default)]
+struct UpdateLocks(Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>);
+
+impl UpdateLocks {
+    fn of(&self, workspace_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.entry(workspace_id.to_owned()).or_default().clone()
+    }
+}
+
+/// Stops an update a newer one superseded (TASK-163), before it changes
+/// anything more. Workers check between steps; one already inside a kubectl
+/// call finishes that call first.
+pub(crate) fn ensure_operation_current(cli: &crate::Cli) -> Result<()> {
+    let Some(operation_id) = cli.lifecycle_operation_id.as_deref() else {
+        return Ok(());
+    };
+    let receipt = cli.store()?.lifecycle_operation(operation_id)?;
+    if let Some(newer) = receipt.superseded_by {
+        anyhow::bail!("update operation {operation_id} was superseded by update operation {newer}");
+    }
+    Ok(())
+}
+
 fn lifecycle_worker(
     cli: crate::Cli,
     work: Arc<Mutex<mpsc::Receiver<String>>>,
     active_operations: Arc<Mutex<HashSet<String>>>,
+    update_locks: UpdateLocks,
 ) {
     loop {
         let operation_id = match work.lock() {
@@ -592,11 +638,22 @@ fn lifecycle_worker(
         drop(active);
         let mut cli = cli.clone_for_lifecycle();
         cli.lifecycle_operation_id = Some(operation_id.clone());
+        // Held until the outcome is recorded, so a newer update of the same
+        // workspace starts only once this one has finished or stopped.
+        let update_lock = cli
+            .store()
+            .and_then(|store| store.lifecycle_operation(&operation_id))
+            .ok()
+            .filter(|receipt| receipt.kind == "update")
+            .map(|receipt| update_locks.of(&receipt.workspace_id));
+        let update_guard = update_lock
+            .as_ref()
+            .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
         let outcome = (|| -> Result<()> {
             cli.check_lifecycle_fence()?;
             let store = cli.store()?;
             let receipt = store.lifecycle_operation(&operation_id)?;
-            if receipt.status == "completed" {
+            if receipt.status == "completed" || receipt.status == "superseded" {
                 return Ok(());
             }
             store.update_lifecycle_operation(&operation_id, "running", "reconciling", None)?;
@@ -643,22 +700,26 @@ fn lifecycle_worker(
             Ok(())
         })();
         if let Err(error) = outcome {
-            if cli.check_lifecycle_fence().is_ok()
-                && let Ok(store) = cli.store()
+            let superseded_by = if cli.check_lifecycle_fence().is_ok()
+                && let Ok(mut store) = cli.store()
             {
-                if let Ok(receipt) = store.lifecycle_operation(&operation_id) {
-                    let _ =
-                        store.record_workspace_error(&receipt.workspace_id, &format!("{error:#}"));
-                }
-                let _ = store.update_lifecycle_operation(
-                    &operation_id,
-                    "failed",
-                    "failed",
-                    Some(&format!("{error:#}")),
-                );
+                store
+                    .record_operation_failure(&operation_id, &format!("{error:#}"))
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            match superseded_by {
+                // Replaced by a newer update (TASK-163): not a failure, and the
+                // workspace's last_error is the newer update's business.
+                Some(newer) => eprintln!(
+                    "adm lifecycle operation {operation_id} stopped: superseded by update operation {newer}"
+                ),
+                None => eprintln!("adm lifecycle operation {operation_id} failed: {error:#}"),
             }
-            eprintln!("adm lifecycle operation {operation_id} failed: {error:#}");
         }
+        drop(update_guard);
         if let Ok(mut active) = active_operations.lock() {
             active.remove(&operation_id);
         }
