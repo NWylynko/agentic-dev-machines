@@ -325,3 +325,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Test: `tests/lifecycle.rs` `a_create_is_refused_while_its_model_provider_is_not_logged_in` (real `adm create` and a bot's `/v1/runtime/operations`).
 - Still to verify live: `adm create x --model <logged-out provider>/…` through the Claude connector is refused with the message.
 
+## 2026-12-12 — adm list shows which workspaces run Claude Code (TASK-240)
+
+- Claude over the external MCP called Nick's Claude bots "Grok 4.7 bots": `adm claude`/`--claude` recorded nothing on the workspace. Decided 2026-12-12: the in-Pod `enabled` marker is the truth, reported through runtime status, shown as HARNESS `pi`/`claude+pi`; Claude's model out of scope.
+- Judgment calls: a TASK-141 Claude agent (spec `harness: claude`, Pi takes no turns) shows `claude`, a third value. `--json` `harness` is overwritten with the computed value (it was the spec's `claude` or absent), so the CLI round-trip test drops it like other report fields. The marker check is one `access()` per runtime-status call, no cache.
+- The lifecycle whitelists runtime-status fields, so `claudeCode` had to be added to `valid_runtime_status_report` and the copy in `enrich_runtime_status`; the CLI fixture's `runtime-status-ID.json` plays the runner.
+- Tests: `tests/cli.rs` `list_status_and_inspect_show_which_workspaces_run_claude_code`, `packages/runner/test/http-lifecycle.test.mjs` `runtime status answers with activity…` (marker → `claudeCode`).
+- Still to verify live: `adm list` shows `claude+pi` for adm-dev and clubhouse-dev once their runners run this release (`adm update-workspace`).
+
