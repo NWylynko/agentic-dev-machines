@@ -1915,6 +1915,72 @@ fn docker_engine_items(w: &Workspace, lifecycle_namespace: &str) -> Vec<Value> {
 pub(crate) fn labels(w: &Workspace) -> Value {
     json!({"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/workspace-id":w.id,"adm.dev/role":w.role})
 }
+/// What a workspace's main container reserves (TASK-251). The scheduler
+/// places Pods by requests, so tiny ones let busy workspaces pile onto a few
+/// nodes. A coding workspace reserves 500m / 1Gi, never more than its own
+/// limit; bots are mostly idle and keep small requests.
+fn workspace_requests(w: &Workspace) -> Value {
+    if w.role != "coding" {
+        return json!({"cpu":"100m","memory":"128Mi"});
+    }
+    json!({
+        "cpu": capped_request("500m", &w.cpu),
+        "memory": capped_request("1Gi", &w.memory),
+    })
+}
+
+/// `wanted`, or `limit` when the limit is smaller (a request above its limit
+/// is refused). A limit that isn't a plain quantity is left to Kubernetes to
+/// judge, with the wanted request.
+fn capped_request(wanted: &str, limit: &str) -> String {
+    match (kubernetes_quantity(wanted), kubernetes_quantity(limit)) {
+        (Some(wanted_value), Some(limit_value)) if limit_value < wanted_value => limit.to_string(),
+        _ => wanted.to_string(),
+    }
+}
+
+/// A Kubernetes resource quantity in base units (cores, bytes):
+/// `250m`, `0.5`, `2`, `512Mi`, `1G`, `1e9`.
+fn kubernetes_quantity(text: &str) -> Option<f64> {
+    let text = text.trim();
+    let suffixes: [(&str, f64); 14] = [
+        ("Ki", 1024f64),
+        ("Mi", 1024f64.powi(2)),
+        ("Gi", 1024f64.powi(3)),
+        ("Ti", 1024f64.powi(4)),
+        ("Pi", 1024f64.powi(5)),
+        ("Ei", 1024f64.powi(6)),
+        ("n", 1e-9),
+        ("u", 1e-6),
+        ("m", 1e-3),
+        ("k", 1e3),
+        ("M", 1e6),
+        ("G", 1e9),
+        ("T", 1e12),
+        ("P", 1e15),
+    ];
+    let (number, scale) = suffixes
+        .iter()
+        .find_map(|(suffix, scale)| text.strip_suffix(suffix).map(|number| (number, *scale)))
+        .or_else(|| text.strip_suffix('E').map(|number| (number, 1e18)))
+        .unwrap_or((text, 1.0));
+    let value: f64 = number.parse().ok()?;
+    (value.is_finite() && value >= 0.0).then_some(value * scale)
+}
+
+/// Every workspace Pod (coding and bot) softly avoids nodes that already run
+/// other workspaces, so equal nodes fill evenly (TASK-251). Each workspace has
+/// its own namespace and topologySpreadConstraints only count Pods in the
+/// incoming Pod's namespace, so this is a podAntiAffinity term over every
+/// ADM namespace. Weight 1: the scheduler normalizes the score across nodes,
+/// so the weight only matters against the engine-node preference (100).
+fn workspace_spread_term() -> Value {
+    json!({"weight":1,"podAffinityTerm":{
+        "labelSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY},"matchExpressions":[{"key":"adm.dev/role","operator":"In","values":["coding","bot"]}]},
+        "namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY}},
+        "topologyKey":"kubernetes.io/hostname"}})
+}
+
 fn metadata(w: &Workspace, name: &str) -> Value {
     json!({"name":name,"namespace":w.namespace,"labels":labels(w)})
 }
@@ -1980,7 +2046,7 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
         json!({"name":"runtime-token","projected":{"sources":[{"serviceAccountToken":{"audience":"adm-lifecycle","expirationSeconds":3600,"path":"token"}}]}}),
     ];
     // workingDir is never /repos: runc (root) cannot stat the sidecar's UID 1000 FUSE catalog there.
-    let mut dev = json!({"name":workspace_container_name(&w.role),"image":w.image,"imagePullPolicy":"IfNotPresent","workingDir":"/workspace","ports":[{"name":"http","containerPort":7432}],"securityContext":workspace_security_context(),"resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":w.cpu,"memory":w.memory}},"volumeMounts":mounts,"readinessProbe":{"httpGet":{"path":"/ready","port":7432},"initialDelaySeconds":1,"periodSeconds":2},"livenessProbe":{"httpGet":{"path":"/health","port":7432},"initialDelaySeconds":10,"periodSeconds":10,"failureThreshold":3}});
+    let mut dev = json!({"name":workspace_container_name(&w.role),"image":w.image,"imagePullPolicy":"IfNotPresent","workingDir":"/workspace","ports":[{"name":"http","containerPort":7432}],"securityContext":workspace_security_context(),"resources":{"requests":workspace_requests(w),"limits":{"cpu":w.cpu,"memory":w.memory}},"volumeMounts":mounts,"readinessProbe":{"httpGet":{"path":"/ready","port":7432},"initialDelaySeconds":1,"periodSeconds":2},"livenessProbe":{"httpGet":{"path":"/health","port":7432},"initialDelaySeconds":10,"periodSeconds":10,"failureThreshold":3}});
     let lifecycle_url =
         format!("http://adm-lifecycle.{lifecycle_namespace}.svc.cluster.local:7433");
     dev["env"] = json!([
@@ -2056,9 +2122,12 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
         .push(json!({"name":"work","mountPath":WORKSPACE_HOME,"subPath":"home"}));
     let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata(w,"workspace"),"spec":{"replicas":1,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"serviceAccountName":"adm-runtime","automountServiceAccountToken":false,"terminationGracePeriodSeconds":30,"initContainers":init_containers,"containers":containers,"volumes":volumes}}}});
     let mut deployment = deployment;
+    deployment["spec"]["template"]["spec"]["affinity"] = json!({"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[workspace_spread_term()]}});
     if w.role == "coding" {
-        // Follow the engine's node when rescheduled, where the RWO volume is attached.
-        deployment["spec"]["template"]["spec"]["affinity"] = json!({"podAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":100,"podAffinityTerm":{"labelSelector":{"matchLabels":docker_engine_labels(w)},"topologyKey":"kubernetes.io/hostname"}}]}});
+        // Follow the engine's node when rescheduled, where the RWO volume is
+        // attached. Weight 100 against the spread's 1: the spread never moves
+        // a Pod away from its volume.
+        deployment["spec"]["template"]["spec"]["affinity"]["podAffinity"] = json!({"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":100,"podAffinityTerm":{"labelSelector":{"matchLabels":docker_engine_labels(w)},"topologyKey":"kubernetes.io/hostname"}}]});
     }
     let mut ingress = vec![
         json!({"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":lifecycle_namespace}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":"adm-lifecycle"}}}],"ports":[{"protocol":"TCP","port":7432}]}),
@@ -2165,7 +2234,24 @@ pub fn cluster_status(cli: &Cli, w: &Workspace) -> Result<Value> {
             .and_then(|condition| condition["reason"].as_str())
             .map(str::to_owned)
     });
-    let container_reason = waiting.or(readiness);
+    // A Pod no node has room for has no containers yet; its reason is on
+    // PodScheduled ("0/3 nodes are available: 3 Insufficient cpu", TASK-251).
+    let unscheduled = first_pod.and_then(|pod| {
+        let condition = pod["status"]["conditions"]
+            .as_array()?
+            .iter()
+            .find(|condition| {
+                condition["type"] == "PodScheduled" && condition["status"] == "False"
+            })?;
+        let reason = condition["reason"].as_str().unwrap_or("Unschedulable");
+        Some(
+            condition["message"]
+                .as_str()
+                .map(|message| format!("{reason}: {message}"))
+                .unwrap_or_else(|| reason.to_owned()),
+        )
+    });
+    let container_reason = waiting.or(unscheduled).or(readiness);
     Ok(json!({
         "namespace":w.namespace,
         "pods":pods["items"],
@@ -3033,5 +3119,25 @@ mod lifecycle_fence_tests {
                 .claim_runtime_lease(&workspace.id, "pod-uid", 30)
                 .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod resource_request_tests {
+    use super::*;
+
+    #[test]
+    fn requests_are_capped_by_any_kubernetes_quantity_form() {
+        assert_eq!(kubernetes_quantity("250m"), Some(0.25));
+        assert_eq!(kubernetes_quantity("2"), Some(2.0));
+        assert_eq!(kubernetes_quantity("512Mi"), Some(512.0 * 1024.0 * 1024.0));
+        assert_eq!(kubernetes_quantity("1G"), Some(1e9));
+        assert_eq!(kubernetes_quantity("1e9"), Some(1e9));
+        assert_eq!(kubernetes_quantity("2E"), Some(2e18));
+        assert_eq!(kubernetes_quantity("lots"), None);
+        assert_eq!(capped_request("1Gi", "1e9"), "1e9");
+        assert_eq!(capped_request("1Gi", "2G"), "1Gi");
+        assert_eq!(capped_request("500m", "0.5"), "500m");
+        assert_eq!(capped_request("500m", "lots"), "500m");
     }
 }
