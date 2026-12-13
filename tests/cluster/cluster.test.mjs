@@ -352,6 +352,7 @@ test("a bot has no access to the coding workspaces' node cache", async () => {
     assert.ok(!(pod.spec.volumes ?? []).some((volume) => volume.hostPath), `${pod.metadata.name} mounts a host folder`);
   }
   assert.equal((await inWorkspace("ci-node-cache-bot", "test -e /var/lib/adm-node-cache/ci-marker && echo seen || echo absent")).trim(), "absent");
+  await destroyPassed("ci-node-cache-bot");
 });
 
 test("a workspace whose dev container puts GOCACHE on the work volume keeps it, and adm status warns", async () => {
@@ -368,6 +369,7 @@ test("a workspace whose dev container puts GOCACHE on the work volume keeps it, 
     /Warning: GOCACHE is \/workspace\/\.adm\/go-build-cache, on the replicated work volume/,
   );
   assert.match(await adm("doctor"), /ci-node-cache-b: GOCACHE is \/workspace\/\.adm\/go-build-cache, on the replicated work volume/);
+  await destroyPassed("ci-node-cache-b");
 });
 
 test("the node cache evicts its least recently used entries past a small cap", async () => {
@@ -393,4 +395,5 @@ test("the node cache evicts its least recently used entries past a small cap", a
   } finally {
     await kubectl("-n", "adm-system", "set", "env", "daemonset/adm-node-cache", "ADM_NODE_CACHE_CAP=30Gi", "ADM_NODE_CACHE_INTERVAL_SECONDS-");
   }
+  await destroyPassed("ci-node-cache-a");
 });
