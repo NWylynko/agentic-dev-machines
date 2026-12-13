@@ -160,6 +160,25 @@ jobs:
           echo "$digests"
           echo "digests=$digests" >> "$GITHUB_OUTPUT"
 
+  # A pull request that touches shipped code must add a change note under
+  # changes/ (TASK-267). Docs-only pull requests do not run this workflow.
+  change-note:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.18.0
+
+      - name: Require a change note for shipped code
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: node scripts/release-notes.mjs --check "$BASE" --shipped src/,packages/,image/,deploy/,install.sh
+
   promote:
     if: github.event_name != 'pull_request'
     needs: [verify, image]
@@ -331,7 +350,11 @@ jobs:
       contents: write
       packages: write
     steps:
+      # Full history and tags: the release notes cover every change note added
+      # since the previous release tag (scripts/release-notes.mjs).
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - name: Log in to GHCR
         uses: docker/login-action@v4
@@ -442,7 +465,12 @@ jobs:
             fi
           fi
 
-          cat > release-notes.md <<EOF
+          # What's new (from the change notes) comes first; the full changelog is
+          # attached as CHANGELOG.md and never committed by CI (TASK-267).
+          node scripts/release-notes.mjs --tag "$tag" > release-notes.md
+          node scripts/release-notes.mjs --all --tag "$tag" > dist/release/CHANGELOG.md
+          printf '\n' >> release-notes.md
+          cat >> release-notes.md <<EOF
           ## Install or update
 
           Native client distributions for macOS x86_64/arm64 and Linux amd64/arm64, including the runner, terminal, and platform-specific Node dependencies. Requires Node.js 24 or newer. No checkout or build toolchain is needed.
@@ -490,4 +518,5 @@ jobs:
             dist/release/adm-darwin-arm64 \
             dist/release/adm-repositories-linux-amd64 \
             dist/release/adm-repositories-linux-arm64 \
-            dist/release/SHA256SUMS
+            dist/release/SHA256SUMS \
+            dist/release/CHANGELOG.md
