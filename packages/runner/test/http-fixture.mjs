@@ -113,7 +113,7 @@ async function startRunner(
 async function startPodRunner(
   root,
   lifecycle,
-  { id, name, role, host, podUid, port = 7432, manager, env = {} },
+  { id, name, role, host, podUid, port = 7432, manager, harness, env = {} },
 ) {
   const workspace = {
     id,
@@ -141,6 +141,7 @@ async function startPodRunner(
       environment: "pod",
       localRoot: join(root, id, role === "coding" ? "repos" : "home"),
       ...(manager ? { manager } : {}),
+      ...(harness ? { harness } : {}),
       model: { provider: "faux", id: "faux-1" },
     }),
     { mode: 0o600 },

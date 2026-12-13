@@ -47,6 +47,9 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   repos: "exposed",
   infisical: "exposed",
   "agents-file": "exposed",
+  // Installation settings such as default-harness (TASK-255); without a
+  // terminal a bare `adm settings` only lists them.
+  settings: "exposed",
   herdr: "blocked: local machine: it drives Herdr on the caller's machine",
   "external-mcp":
     "blocked: an MCP client must not approve, list or revoke MCP clients; use adm external-mcp from a terminal",

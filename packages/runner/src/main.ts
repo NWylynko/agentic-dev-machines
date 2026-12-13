@@ -34,7 +34,6 @@ import { botAgentManagementFromEnvironment } from "./bot-management.ts";
 import {
   claudeAgentUnsupported,
   claudeAgentUnsupportedActions,
-  claudeCreatedAgentFile,
   claudeStateDirectory,
 } from "./claude-agent.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
@@ -777,14 +776,12 @@ function validateConfig(id: string, input: unknown): WorkspaceConfig {
     );
   if (
     config.harness !== undefined &&
-    (config.harness !== "claude" ||
-      config.role !== "coding" ||
-      !config.localRoot)
+    (config.harness !== "claude" || !config.localRoot)
   )
     throw new ApiError(
       400,
       "INVALID_HARNESS",
-      "harness may only be claude, on a coding workspace with a localRoot",
+      "harness may only be claude, on a workspace with a localRoot",
     );
   if (Object.hasOwn(config, "mcpServers"))
     throw new ApiError(
@@ -1398,24 +1395,15 @@ const server = createServer(async (request, response) => {
         authorization,
         data,
       );
-      // An agent the bot's Claude created reports to that Claude, typed into
-      // its session; any other agent's report is a Pi follow-up turn.
-      const toClaude = await access(
-        claudeCreatedAgentFile(workspace.config, agentId),
-      ).then(
-        () => true,
-        (error) => {
-          if (error.code === "ENOENT") return false;
-          throw error;
-        },
-      );
+      // One harness per workspace (TASK-255): a Claude bot gets every
+      // report typed into its Claude session, a Pi bot as a follow-up turn.
       return await serialized(async () => {
         await assertActive(id, requestSignal);
-        if (toClaude) {
+        if (workspace.claudeCode) {
           return json(
             response,
             202,
-            await workspace.botClaude().input(content, requestId, "followUp"),
+            await workspace.claudeCode.input(content, requestId, "followUp"),
           );
         }
         return json(
@@ -1429,7 +1417,10 @@ const server = createServer(async (request, response) => {
     // routes that would run Pi refuse.
     const claudeCode = workspaces.get(id)?.claudeCode;
     if (claudeCode) {
-      if (action && claudeAgentUnsupportedActions.has(action))
+      // A Claude bot keeps its wakeups (TASK-225), armed by its Claude
+      // through the bot MCP server (target claude, checked below).
+      const botWakeup = action === "wakeup" && claudeCode.config.role === "bot";
+      if (action && claudeAgentUnsupportedActions.has(action) && !botWakeup)
         throw claudeAgentUnsupported(action);
       if (request.method === "GET" && !action)
         return json(response, 200, {
@@ -1438,6 +1429,10 @@ const server = createServer(async (request, response) => {
           harness: "claude",
           ...(await claudeCode.status()),
           promptCache: await claudeCode.promptCache(),
+          // A Claude bot's own next check-in (TASK-225).
+          ...(claudeCode.config.role === "bot"
+            ? { wakeup: (await workspaces.get(id)?.wakeup()) ?? null }
+            : {}),
         });
       if (request.method === "GET" && action === "history")
         return json(
@@ -2186,6 +2181,14 @@ const server = createServer(async (request, response) => {
     // through the bot MCP server with target claude.
     if (request.method === "POST" && action === "wakeup") {
       const data = await body(request);
+      const wakeup = "value" in data ? data.value : data;
+      if (
+        workspace.claudeCode &&
+        (wakeup as { stop?: unknown; target?: unknown } | null)?.stop !==
+          true &&
+        (wakeup as { target?: unknown } | null)?.target !== "claude"
+      )
+        throw claudeAgentUnsupported("a Pi wakeup");
       return await serialized(async () => {
         await assertActive(id, requestSignal);
         return json(

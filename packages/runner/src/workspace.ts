@@ -224,8 +224,6 @@ export class Workspace {
   private readonly wakeupTask: ReturnType<
     typeof createScheduleExtension
   >["wakeupTask"];
-  /** A bot's own Claude Code (adm claude on a bot), for agent reports and wakeups. */
-  private botClaudeSession?: ClaudeCodeSession;
   private commitObservation: { detach(): void };
   private sandbox?: CodemodeSandbox;
   private connectors?: WorkspaceConnectors;
@@ -730,6 +728,17 @@ export class Workspace {
     }
   }
 
+  /** The bot's armed wakeup (TASK-225), for a Claude bot's status. */
+  async wakeup() {
+    return publicSchedule(
+      await this.harness.snapshot(
+        scheduleDocument,
+        this.conversation.id,
+        context,
+      ),
+    ).wakeup;
+  }
+
   async status() {
     const inspection = await this.harness.inspect(context);
     const schedule = publicSchedule(
@@ -1174,12 +1183,15 @@ export class Workspace {
     );
   }
 
-  /** The Claude Code a bot runs beside its Pi agent (adm claude on a bot). */
+  /** A Claude bot's Claude Code (harness claude, TASK-255), for wakeups. */
   botClaude() {
-    if (this.config.role !== "bot")
-      throw new Error(`${this.config.id} is not a bot`);
-    this.botClaudeSession ??= new ClaudeCodeSession(this.config);
-    return this.botClaudeSession;
+    if (this.config.role !== "bot" || !this.claudeCode)
+      throw new ApiError(
+        409,
+        "NOT_A_CLAUDE_BOT",
+        `${this.config.id} is not a Claude Code bot (harness claude)`,
+      );
+    return this.claudeCode;
   }
 
   /**

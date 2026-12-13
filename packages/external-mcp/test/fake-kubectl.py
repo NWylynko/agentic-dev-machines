@@ -131,6 +131,9 @@ elif args[0] == 'exec':
     command = args[args.index('--') + 1:]
     if command == ['cat', '/var/run/secrets/kubernetes.io/serviceaccount/token']:
         print('fixture-pod-token'); sys.exit(0)
+    # The lifecycle starting a Claude Code agent: nothing runs Claude here.
+    if command[:2] == ['adm-claude', 'start']:
+        sys.stdin.read(); sys.exit(0)
     # Any other command runs here, standing in for the workspace container,
     # whose browser script is the fixture's (TASK-245).
     browser = str(pathlib.Path(__file__).resolve().parent / 'fake-browser.mjs')

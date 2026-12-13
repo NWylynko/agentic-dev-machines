@@ -7349,6 +7349,313 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
     stop_http_stub(authority_port, authority);
 }
 
+// TASK-255: `adm settings` holds the installation's default harness on the
+// lifecycle, so every create that names none follows it: the CLI (and the
+// external MCP's in-Pod adm, which is the same CLI), and a bot's createAgent.
+// `--harness pi` still wins. Settings are revisioned: a set against an old
+// revision gets 409. A Claude create needs a task unless a person attaches
+// to it; a bot's always does.
+#[test]
+fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
+    fs::write(root.path().join("claude-login"), "authenticated").unwrap();
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let adm = |arguments: &[&str]| {
+        adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let operator = |method: &str, path: &str, body: Option<&Value>| {
+        request_with_token(&url, method, path, body, Some("synthetic-lifecycle-token")).unwrap()
+    };
+    let created = |output: std::process::Output| -> Value {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+
+    // Unset, the default harness is pi.
+    let listed = adm(&["settings"]);
+    let stdout = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        listed.status.success() && stdout.contains("default-harness") && stdout.contains("pi"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let got = adm(&["settings", "get", "default-harness"]);
+    assert_eq!(String::from_utf8_lossy(&got.stdout).trim(), "pi");
+    let settings: Value = operator("GET", "/v1/settings", None).json().unwrap();
+    assert_eq!(settings["revision"], 0, "{settings}");
+
+    // Bad keys and values fail loudly and change nothing.
+    for (arguments, expected) in [
+        (
+            ["settings", "set", "default-harness", "codex"],
+            "default-harness must be one of pi, claude",
+        ),
+        (
+            ["settings", "set", "no-such-setting", "pi"],
+            "unknown setting no-such-setting",
+        ),
+    ] {
+        let refused = adm(&arguments);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            !refused.status.success() && stderr.contains(expected),
+            "{stderr}"
+        );
+    }
+    let refused = adm(&["settings", "get", "no-such-setting"]);
+    assert!(!refused.status.success());
+
+    let set = adm(&["settings", "set", "default-harness", "claude"]);
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let got = adm(&["settings", "get", "default-harness"]);
+    assert_eq!(String::from_utf8_lossy(&got.stdout).trim(), "claude");
+    let settings: Value = operator("GET", "/v1/settings", None).json().unwrap();
+    assert_eq!(settings["revision"], 1, "{settings}");
+
+    // Two sets from the same revision: the second gets 409.
+    let first = operator(
+        "PUT",
+        "/v1/settings/default-harness",
+        Some(&json!({"value":"claude","baseRevision":1})),
+    );
+    assert_eq!(first.status(), 200, "{}", first.text().unwrap());
+    let second = operator(
+        "PUT",
+        "/v1/settings/default-harness",
+        Some(&json!({"value":"pi","baseRevision":1})),
+    );
+    assert_eq!(second.status(), 409);
+    let second: Value = second.json().unwrap();
+    assert_eq!(second["error"]["code"], "SETTINGS_CONFLICT", "{second}");
+    let got = adm(&["settings", "get", "default-harness"]);
+    assert_eq!(String::from_utf8_lossy(&got.stdout).trim(), "claude");
+
+    // In a terminal, a bare `adm settings` lists them, then picks one and a
+    // new value.
+    let dialogue = support::without_host_adm_environment(&mut Command::new("python3"))
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/pty-dialogue.py"
+        ))
+        .arg(
+            json!([
+                ["Change which setting?", "1\r"],
+                ["New default-harness?", "1\r"]
+            ])
+            .to_string(),
+        )
+        .arg("--")
+        .arg(env!("CARGO_BIN_EXE_adm"))
+        .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+        .arg("--state-dir")
+        .arg(root.path().join("client-state"))
+        .arg("--kubectl")
+        .arg(root.path().join("kubectl"))
+        .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+        .arg(root.path().join("token"))
+        .arg("settings")
+        .output()
+        .unwrap();
+    let screen = String::from_utf8_lossy(&dialogue.stdout);
+    assert!(
+        dialogue.status.success()
+            && screen.contains("1. default-harness = claude")
+            && screen.contains("2. claude (current)")
+            && screen.contains("default-harness is now pi"),
+        "{screen}"
+    );
+    let got = adm(&["settings", "get", "default-harness"]);
+    assert_eq!(String::from_utf8_lossy(&got.stdout).trim(), "pi");
+    let set = adm(&["settings", "set", "default-harness", "claude"]);
+    assert!(set.status.success());
+
+    // Every CLI create without --harness is now a Claude Code agent.
+    let agent = created(adm(&[
+        "create",
+        "w",
+        "--no-repositories",
+        "--prompt",
+        "hi",
+        "--no-attach",
+    ]));
+    assert_eq!(agent["harness"], "claude", "{agent}");
+    // --harness pi still wins.
+    let pi = created(adm(&[
+        "create",
+        "w-pi",
+        "--no-repositories",
+        "--harness",
+        "pi",
+        "--no-attach",
+    ]));
+    assert!(pi["harness"].is_null(), "Pi is stored as no harness: {pi}");
+    // Without a terminal nobody would type to Claude, so a create that
+    // follows the setting needs its task too.
+    let refused = adm(&["create", "w-no-task", "--no-repositories", "--no-attach"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success()
+            && stderr.contains("needs its task as prompt")
+            && stderr.contains("default-harness"),
+        "{stderr}"
+    );
+
+    // A Claude bot: created by a person with --role bot --harness claude,
+    // started in its bot container, and listed with HARNESS claude.
+    let bot = created(adm(&[
+        "create",
+        "boss-bot",
+        "--role",
+        "bot",
+        "--harness",
+        "claude",
+        "--prompt",
+        "watch the agents",
+        "--no-attach",
+    ]));
+    assert_eq!(bot["harness"], "claude", "{bot}");
+    assert_eq!(bot["role"], "bot", "{bot}");
+    let applied: Value =
+        serde_json::from_str(&fs::read_to_string(root.path().join("applied")).unwrap()).unwrap();
+    let workspace_json: Value = applied["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "ConfigMap" && item["metadata"]["name"] == "workspace-runtime")
+        .map(|item| serde_json::from_str(item["data"]["workspace.json"].as_str().unwrap()).unwrap())
+        .unwrap();
+    assert_eq!(workspace_json["harness"], "claude", "{workspace_json}");
+    let exec_log = fs::read_to_string(root.path().join("exec-log")).unwrap();
+    let bot_start = exec_log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|exec| exec["args"].as_array().unwrap().contains(&bot["namespace"]))
+        .unwrap_or_else(|| panic!("no Claude start in the bot: {exec_log}"));
+    let args = bot_start["args"].as_array().unwrap();
+    assert!(
+        args.windows(2)
+            .any(|pair| pair == [json!("-c"), json!("bot")])
+            && args.ends_with(&[json!("adm-claude"), json!("start"), json!("--task")]),
+        "{args:?}"
+    );
+    assert_eq!(bot_start["stdin"], "watch the agents");
+    let list = adm(&["list"]);
+    let table = String::from_utf8_lossy(&list.stdout);
+    let row = table
+        .lines()
+        .find(|line| line.starts_with("boss-bot"))
+        .unwrap_or_else(|| panic!("{table}"));
+    assert!(
+        row.contains("claude") && !row.contains("claude+pi"),
+        "{row}"
+    );
+
+    // A bot's createAgent follows the setting too, and needs a task for it.
+    let bot_id = bot["id"].as_str().unwrap().to_owned();
+    let bot_uid = "7a2b3c4d-1e2f-4a5b-8c6d-9e0f1a2b3c4e";
+    fs::write(
+        root.path().join("expected-bot-namespace"),
+        bot["namespace"].as_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(root.path().join("expected-bot-token-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-bot-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-namespace"), "adm-none").unwrap();
+    assert_eq!(
+        request_with_token(
+            &url,
+            "POST",
+            &format!("/v1/workspaces/{bot_id}/runtime/lease"),
+            Some(&json!({"holder":bot_uid})),
+            Some("bot-token"),
+        )
+        .unwrap()
+        .status(),
+        200
+    );
+    let bot_create = |operation_id: &str, spec: &Value| {
+        request_with_token(
+            &url,
+            "POST",
+            "/v1/runtime/operations",
+            Some(&json!({"operationId":operation_id,"kind":"create","spec":spec})),
+            Some("bot-token"),
+        )
+        .unwrap()
+    };
+    let refused = bot_create(
+        "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e01",
+        &workspace_spec("bot-made-no-task"),
+    );
+    assert_eq!(refused.status(), 400);
+    assert!(refused.text().unwrap().contains("needs its task as prompt"));
+    let mut with_task = workspace_spec("bot-made");
+    with_task["prompt"] = json!("fix the build");
+    let admitted = bot_create("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e02", &with_task);
+    assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+    let receipt: Value = admitted.json().unwrap();
+    let made: Value = operator(
+        "GET",
+        &format!(
+            "/v1/workspaces/{}",
+            receipt["workspaceId"].as_str().unwrap()
+        ),
+        None,
+    )
+    .json()
+    .unwrap();
+    assert_eq!(made["harness"], "claude", "{made}");
+    // Naming pi still makes a Pi agent.
+    let mut pi_spec = workspace_spec("bot-made-pi");
+    pi_spec["harness"] = json!("pi");
+    let admitted = bot_create("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e03", &pi_spec);
+    assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+
+    stop_http_stub(runner_port, runner);
+    stop_http_stub(authority_port, authority);
+}
+
 // TASK-238 trust boundary: the external MCP runs adm as cluster-admin, so
 // whoever can approve a connector, mint its tokens or read and revoke its
 // grants holds cluster-admin. Those routes take the operator token only. A

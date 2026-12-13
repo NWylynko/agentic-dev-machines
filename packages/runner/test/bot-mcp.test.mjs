@@ -145,7 +145,7 @@ test(
     );
 
     // TASK-161: adopting an agent whose manager bot is gone makes its
-    // reports come to this Claude (the same marker createAgent leaves).
+    // reports come to this Claude.
     workspaces.push({
       id: "gone-bot",
       name: "gone-bot",
@@ -155,15 +155,6 @@ test(
     });
     const alpha = workspaces.find((workspace) => workspace.id === "alpha");
     alpha.manager = "gone-bot";
-    const marker = join(
-      directory,
-      "bot-home",
-      ".adm",
-      "claude",
-      "agents",
-      "alpha",
-    );
-    await assert.rejects(access(marker), "no marker before adopting");
     const adopted = await rpc("tools/call", {
       name: "adoptAgent",
       arguments: { agentId: "alpha" },
@@ -175,7 +166,11 @@ test(
       manager: "claude-bot",
       previousManagers: ["gone-bot"],
     });
-    await access(marker);
+    // One harness per workspace (TASK-255): every report reaches the
+    // Claude bot's Claude, so adopting leaves no per-agent marker file.
+    await assert.rejects(
+      access(join(directory, "bot-home", ".adm", "claude", "agents")),
+    );
     const listedAgain = await rpc("tools/call", {
       name: "listAgents",
       arguments: {},

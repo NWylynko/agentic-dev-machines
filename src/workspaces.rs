@@ -281,20 +281,14 @@ pub struct CreateOptions {
     /// Give the workspace only these installation MCP connectors (see `adm mcp list`); omitted gives it every one.
     #[arg(long, value_name = "NAME[,NAME...]", value_delimiter = ',')]
     pub mcp: Option<Vec<String>>,
-    /// Which agent works here: pi (default), or claude for a Claude Code agent that takes
-    /// adm prompt instead of Pi (needs adm login claude and --prompt).
+    /// Which agent works here: pi, or claude for a Claude Code agent that takes adm prompt
+    /// instead of Pi (needs adm login claude; --prompt unless you attach). Default: the
+    /// installation's default-harness (adm settings).
     #[arg(long, value_parser = ["pi", "claude"], conflicts_with = "herdr")]
     pub harness: Option<String>,
-    /// A Claude Code agent's first task (--harness claude).
+    /// A Claude Code agent's first task (harness claude, named or from default-harness).
     #[arg(long, value_name = "TEXT")]
     pub prompt: Option<String>,
-}
-
-impl CreateOptions {
-    /// `--harness claude`: Claude Code works here instead of Pi (TASK-243).
-    pub fn claude_harness(&self) -> bool {
-        self.harness.as_deref() == Some(crate::claude_agents::CLAUDE_HARNESS)
-    }
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
@@ -504,7 +498,9 @@ impl CreateOptions {
             manager: self.manager.clone(),
             previous_managers: Vec::new(),
             // Pi is the default and stored as none, like a bot's createAgent.
-            harness: self.claude_harness().then(|| "claude".to_owned()),
+            // An explicit --harness pi is sent as pi, so the lifecycle does
+            // not apply the installation's default-harness (TASK-255).
+            harness: self.harness.clone(),
             prompt: self.prompt.clone(),
             connectors: self.mcp.clone(),
             created_at: now(),
@@ -638,6 +634,7 @@ impl WorkspaceStore {
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY,name TEXT NOT NULL,phase TEXT NOT NULL,spec TEXT NOT NULL,fencing_token INTEGER NOT NULL DEFAULT 0);CREATE UNIQUE INDEX IF NOT EXISTS active_workspace_names ON workspaces(name) WHERE phase!='deleted'; CREATE TABLE IF NOT EXISTS lifecycle_operations(operation_id TEXT PRIMARY KEY,kind TEXT NOT NULL,request TEXT NOT NULL,workspace_id TEXT NOT NULL,status TEXT NOT NULL,accepted_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,stage TEXT,last_error TEXT,timings TEXT NOT NULL DEFAULT '{}',fencing_token INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS runtime_leases(workspace_id TEXT PRIMARY KEY,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,expires_at INTEGER NOT NULL,lifecycle_fencing_token INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS runtime_lease_revocations(workspace_id TEXT NOT NULL,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,operation_id TEXT NOT NULL,PRIMARY KEY(workspace_id,holder)); CREATE TABLE IF NOT EXISTS runtime_maintenance(singleton INTEGER PRIMARY KEY CHECK(singleton=1),maintenance_id TEXT NOT NULL,expires_at INTEGER NOT NULL,lifecycle_fencing_token INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS runtime_maintenance_leases(maintenance_id TEXT NOT NULL,workspace_id TEXT NOT NULL,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,expires_at INTEGER NOT NULL,acknowledged INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(maintenance_id,workspace_id)); CREATE TABLE IF NOT EXISTS lifecycle_owner(singleton INTEGER PRIMARY KEY CHECK(singleton=1),fencing_token INTEGER NOT NULL);")?;
         connection.execute_batch(crate::repo_registry::REGISTRY_TABLES)?;
         connection.execute_batch(crate::external_mcp::EXTERNAL_MCP_TABLES)?;
+        connection.execute_batch(crate::settings::SETTINGS_TABLES)?;
         connection.execute(
             "INSERT INTO lifecycle_owner(singleton,fencing_token) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET fencing_token=MAX(lifecycle_owner.fencing_token,excluded.fencing_token)",
             [fencing_token as i64],
@@ -2021,13 +2018,15 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
     });
     workspace_config["localRoot"] = json!("/workspace");
     workspace_config["cwd"] = json!(agent_working_directory(w));
-    if w.role == "coding" {
-        if let Some(manager) = &w.manager {
-            workspace_config["manager"] = json!(manager);
-        }
-        if let Some(harness) = &w.harness {
-            workspace_config["harness"] = json!(harness);
-        }
+    if w.role == "coding"
+        && let Some(manager) = &w.manager
+    {
+        workspace_config["manager"] = json!(manager);
+    }
+    // Coding agents and bots alike run one harness (TASK-255); Pi is the
+    // runner's default and is never written.
+    if w.harness.as_deref() == Some(crate::claude_agents::CLAUDE_HARNESS) {
+        workspace_config["harness"] = json!(crate::claude_agents::CLAUDE_HARNESS);
     }
     let runtime_config = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":metadata(w,"workspace-runtime"),"data":{"workspace.json":serde_json::to_string(&workspace_config)?}});
     let service = json!({"apiVersion":"v1","kind":"Service","metadata":metadata(w,"workspace"),"spec":{"selector":labels,"ports":[{"name":"http","port":7432,"targetPort":7432}]}});
@@ -2496,7 +2495,7 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
             prepare_repository(cli, &w, repository)?;
         }
         // A Claude Code agent starts in its checkout, so after it exists (TASK-141).
-        if w.harness.is_some() {
+        if w.harness.as_deref() == Some(crate::claude_agents::CLAUDE_HARNESS) {
             lifecycle_stage(cli, "create", &w.name, "starting Claude Code", || {
                 crate::claude_agents::start_claude_agent(cli, &w)
             })?;

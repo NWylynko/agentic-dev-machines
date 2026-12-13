@@ -69,7 +69,7 @@ async function startRunnerStub() {
     if (path === "/v1/provider-auth/providers")
       return reply(
         200,
-        ["anthropic", "openai"].map((provider) => ({
+        ["anthropic", "openai", "claude"].map((provider) => ({
           provider,
           status: "authenticated",
         })),

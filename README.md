@@ -43,6 +43,7 @@ adm list                     # every workspace, its node and what the agent is d
 adm attach my-project        # talk to the agent
 adm shell my-project         # zsh in the workspace, starting in the repo
 adm login claude             # once: Claude Code's login for every workspace
+adm settings set default-harness claude  # optional: new agents run Claude Code instead of Pi
 adm claude my-project        # Claude Code in the workspace, also reachable from the Claude apps
 adm port my-project 3000     # forward a dev server to localhost
 adm destroy my-project

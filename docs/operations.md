@@ -235,7 +235,11 @@ adm create my-project --claude --no-attach  # create with Claude running next to
 adm create fixer --repo OWNER/REPO --harness claude --prompt "Fix issue #12"  # a Claude Code agent instead of Pi
 ```
 
-`--harness claude --prompt TASK` makes the same Claude Code agent a bot's `createAgent` with `harness: "claude"` does: refused without `adm login claude` or a task, then Claude starts on the task and `adm prompt`, `adm abort`, `adm history` and `adm status` drive Claude, not Pi (Pi takes no turns there). With a terminal and without `--no-attach` it attaches to Claude afterwards. `--claude` alone keeps Pi in charge and warns: `Claude Code runs next to Pi here; adm prompt still goes to Pi (use --harness claude for a Claude agent)`.
+`--harness claude --prompt TASK` makes the same Claude Code agent a bot's `createAgent` with `harness: "claude"` does: refused without `adm login claude`, then Claude starts on the task and `adm prompt`, `adm abort`, `adm history` and `adm status` drive Claude, not Pi (Pi takes no turns there). With a terminal and without `--no-attach` it attaches to Claude afterwards. `--claude` alone keeps Pi in charge and warns: `Claude Code runs next to Pi here; adm prompt still goes to Pi (use --harness claude for a Claude agent)`.
+
+A create without `--harness` uses the installation's `default-harness` setting (see [Settings](#settings)), so after `adm settings set default-harness claude` a plain `adm create NAME --prompt TASK` makes a Claude Code agent, and `--harness pi` makes a Pi one. A Claude create needs `--prompt` unless you attach to it: without a terminal, or with `--no-attach`, nobody would type to Claude, so it fails with `needs its task as prompt` and creates nothing (this covers the external MCP, whose `adm` has no terminal). In a terminal a Claude create without `--prompt` starts Claude with no task and attaches you to it.
+
+One workspace runs one harness. `adm create NAME --role bot --harness claude [--prompt TASK]` makes a Claude bot: its Claude Code runs in the bot container in `~`, there is no Pi agent, and every coding agent it manages (created by it, adopted, or made with `adm create --manager BOT`) reports back to its Claude, typed into the session as `[agent NAME ID] text`. If Claude isn't running the report fails back to the agent (409). Its control tools are the `mcp__bot__*` tools (no `sendMessage` or `saveProfile`: it talks to you in its own session and its purpose comes from its prompt and files). Goals, loops, model change and resume answer 409 `CLAUDE_CODE_AGENT`; it paces itself with `scheduleWakeup`.
 
 Every coding image (`adm-code`) ships Claude Code (pinned, auto-update off) and tmux. `adm claude NAME` runs `adm-claude attach` in the dev container: it starts one `claude --remote-control NAME` in the tmux session `claude`, in the workspace's working directory, if none is running, then attaches your terminal. Detach with `Ctrl-b d`; Claude keeps running with no terminal attached, so the Claude desktop/mobile apps and claude.ai/code can keep using it through Remote Control. Without a terminal, or with `--no-attach`, the command only starts Claude and prints the workspace JSON.
 
@@ -248,6 +252,22 @@ Claude Code runs **alongside** the Pi agent, in the same Pod and the same checko
 Log Claude in once per installation with `adm login claude`: open the printed claude.ai URL, sign in, and paste the code it shows. This is Claude Code's own login, separate from Pi's `adm login anthropic`; logging in or out of one never touches the other. Remote Control needs this full claude.ai login, because `claude setup-token` / `CLAUDE_CODE_OAUTH_TOKEN` tokens are refused ([research/claude-code](../research/claude-code/README.md)). The provider-auth authority keeps the refresh token and refreshes it (10 min before expiry, logged as `refresh_*` with `provider: "claude"` in `adm system-log --service provider-auth`). Before Claude starts, `adm-claude` writes `config/.credentials.json` with only a current access token and the account in `config/.claude.json` (`adm-claude-credentials write`, through `POST /v1/runtime/claude/credentials`, coding Pods only). The tmux session `claude-credentials` then rewrites the file 10 min before each expiry, and Claude re-reads it. Each write or failure is a JSON line in `/workspace/.adm/claude/credentials.log`. Without `adm login claude`, `adm claude` fails with `run adm login claude`. After `adm logout claude`, a running Claude keeps its current token until it expires, then shows the login as expired. On first attach Claude still asks once whether to trust the folder.
 
 Claude gets the installation MCP connectors (`adm mcp`). Every `adm-claude start`/`attach` rewrites `/workspace/.adm/claude/mcp.json` from the token-free catalog (`adm-claude-mcp config`) and Claude runs with `--mcp-config` on it. Each connector's `headersHelper` is `adm-claude-mcp headers`, which asks the lifecycle (`/v1/runtime/connectors/token`, Pod identity) for a current access token; Claude runs it on every connection and again after a 401/403, so no connector grant is ever written in the Pod. A connector that is signed out or removed fails on Claude's next connection to it, and one signed in later works from the next connection. Claude reads the config only when it starts: a connector **added** while Claude is running appears after Claude restarts (exit Claude, then `adm claude NAME`).
+
+## Settings
+
+Installation settings live on the lifecycle, so every client, the external MCP and bots see the same values, and a change applies to the next create at once (no `adm update`).
+
+```sh
+adm settings                                   # list them; in a terminal, pick one and a new value
+adm settings get default-harness               # pi
+adm settings set default-harness claude        # every create that names no --harness is now Claude Code
+```
+
+| Setting | Values | Default | Meaning |
+| --- | --- | --- | --- |
+| `default-harness` | `pi`, `claude` | `pi` | The agent of every `adm create`, external MCP create and bot `createAgent` that names no harness. |
+
+An unknown setting or value fails and changes nothing. The settings are one revisioned document (`GET /v1/settings`, `PUT /v1/settings/KEY` with `baseRevision`): a change made from an older revision than the current one gets 409 `SETTINGS_CONFLICT`; run the command again. The default model and timezone still come from `adm setup` (TASK-261 moves them here).
 
 ## Built-in browser
 

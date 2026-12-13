@@ -273,6 +273,38 @@ test("a workspace Claude creates gets the installation's timezone and default mo
   assert.deepEqual(explicit.model, { provider: "openai", id: "gpt-6" });
 });
 
+// TASK-255: the installation's default-harness reaches the in-Pod adm like any
+// client's; a Claude create from Claude has nobody to type to it, so it needs
+// its task, and --harness pi still wins.
+test("a workspace Claude creates follows the installation's default-harness and needs a task for Claude", async (t) => {
+  const cluster = await startCluster(t);
+  const { replicas } = await cluster.startServers();
+  const session = await connect(cluster, new URL(replicas[0].url).origin);
+  const call = async (code) =>
+    (await execute(replicas[0].url, session.access_token, code)).value;
+  const set = await call(
+    'return await adm(["settings","set","default-harness","claude"])',
+  );
+  assert.equal(set.exitCode, 0, set.stderr);
+  const got = await call('return await adm(["settings","get","default-harness"])');
+  assert.equal(got.stdout.trim(), "claude");
+
+  const untasked = await call('return await adm(["create","no-task"])');
+  assert.equal(untasked.exitCode, 1);
+  assert.match(untasked.stderr, /needs its task as prompt/);
+  assert.match(untasked.stderr, /default-harness/);
+
+  const created = await call(
+    'return await adm(["create","claude-agent","--prompt","Fix the build."])',
+  );
+  assert.equal(created.exitCode, 0, created.stderr);
+  assert.equal(JSON.parse(created.stdout).harness, "claude");
+
+  const pi = await call('return await adm(["create","pi-agent","--harness","pi"])');
+  assert.equal(pi.exitCode, 0, pi.stderr);
+  assert.equal(JSON.parse(pi.stdout).harness ?? null, null);
+});
+
 // TASK-244: adm prompt --wait must answer inside the call's timeoutSeconds,
 // so the server gives it a --timeout that fits unless the script set one.
 test("adm prompt --wait through MCP waits only as long as the call may run", async (t) => {
