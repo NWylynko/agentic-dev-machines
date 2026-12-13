@@ -87,7 +87,13 @@ import {
   applyWakeup,
   type WakeupRecord,
 } from "./schedule.ts";
-import { ApiError, type RunnerEvent, type WorkspaceConfig } from "./types.ts";
+import { coalesced } from "./coalesce.ts";
+import {
+  ApiError,
+  type RunnerEvent,
+  type TurnOutcome,
+  type WorkspaceConfig,
+} from "./types.ts";
 import {
   parseWorkspaceSettingsPatch,
   WorkspaceBehaviorSettings,
@@ -252,8 +258,13 @@ export class Workspace {
     this.loopTask = loopTask;
     this.wakeupTask = wakeupTask;
     this.connectors = connectors;
+    // Every Durable commit: `waitForTurn` re-checks on it (TASK-244).
+    this.events.setMaxListeners(0);
     this.commitObservation = harness.observeCommits({
-      advance: (publication) => this.cacheWarming.observeCommit(publication),
+      advance: (publication) => {
+        this.events.emit("commit");
+        return this.cacheWarming.observeCommit(publication);
+      },
       // The Session ended: close() is already under way or the storage failed,
       // which closes the Harness and fails every later call loudly.
       end: () => {},
@@ -824,6 +835,101 @@ export class Workspace {
         context,
       );
       return { submissionId: Number(submission.id), status: "admitted" };
+    });
+  }
+
+  /** The newest entry of the active conversation, 0 when it has none. */
+  async latestEntryId() {
+    const page = await this.conversation.entries(
+      { order: "descending" },
+      1,
+      undefined,
+      context,
+    );
+    return Number(page.items[0]?.id ?? 0);
+  }
+
+  /**
+   * How the turn after entry `after` ended, or undefined while it has not:
+   * the agent is busy, or no assistant message came after `after` yet.
+   */
+  private async turnOutcome(after: number): Promise<TurnOutcome | undefined> {
+    const inspection = await this.harness.inspect(context);
+    if (inspection.tasks.some((task) => agentIsBusy(task))) return undefined;
+    const recent = await this.conversation.entries(
+      { order: "descending" },
+      100,
+      undefined,
+      context,
+    );
+    const entry = recent.items.find(
+      (item) => item.model?.[0]?.role === "assistant",
+    );
+    const message = entry?.model?.[0];
+    if (!entry || Number(entry.id) <= after || message?.role !== "assistant")
+      return undefined;
+    const seq = Number(entry.id);
+    if (message.stopReason === "error")
+      return {
+        status: "failed",
+        seq,
+        error: message.errorMessage ?? "The provider request failed",
+      };
+    if (message.stopReason === "aborted")
+      return { status: "failed", seq, error: "The turn was aborted" };
+    if (message.stopReason === "toolUse") return undefined;
+    return { status: "completed", seq, reply: textContent(message.content) };
+  }
+
+  /**
+   * Waits for the turn after entry `after` to end (`adm prompt --wait`,
+   * TASK-244), re-checking on every Durable commit rather than on a timer.
+   * `waitMs` only bounds the wait: the turn keeps running past it.
+   */
+  waitForTurn(
+    after: number,
+    waitMs: number,
+    signal?: AbortSignal,
+  ): Promise<TurnOutcome> {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const finish = (settle: () => void) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        this.events.off("commit", recheck);
+        this.events.off("close", closed);
+        signal?.removeEventListener("abort", aborted);
+        settle();
+      };
+      // Commits can outpace a check: coalesce, never queue one per commit.
+      const recheck = coalesced(
+        async () => {
+          if (done) return;
+          const outcome = await this.turnOutcome(after);
+          if (outcome) finish(() => resolve(outcome));
+        },
+        (error) => finish(() => reject(error)),
+      );
+      const closed = () =>
+        finish(() =>
+          reject(
+            new ApiError(
+              503,
+              "WORKSPACE_CLOSED",
+              "The workspace closed before the turn ended",
+            ),
+          ),
+        );
+      const aborted = () => finish(() => reject(signal?.reason));
+      const timer = setTimeout(
+        () => finish(() => resolve({ status: "running" })),
+        waitMs,
+      );
+      this.events.on("commit", recheck);
+      this.events.once("close", closed);
+      signal?.addEventListener("abort", aborted, { once: true });
+      recheck();
     });
   }
 

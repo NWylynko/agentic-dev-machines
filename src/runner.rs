@@ -2,16 +2,18 @@ use anyhow::{Context, Result};
 use serde_json::{Value, json};
 use std::time::Duration;
 
-pub fn request_authenticated(
+/// A runtime request that may take up to `timeout`, e.g. `adm prompt --wait`.
+pub fn request_authenticated_within(
     url: &str,
     method: &str,
     path: &str,
     body: Option<&Value>,
     token: &str,
+    timeout: Duration,
 ) -> Result<Value> {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(60))
+        .timeout(timeout)
         .build()?;
     let method = reqwest::Method::from_bytes(method.as_bytes())?;
     let mut request = client

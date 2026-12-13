@@ -220,10 +220,29 @@ pub fn request(
     path: &str,
     body: Option<&Value>,
 ) -> Result<Value> {
+    request_within(
+        cli,
+        workspace,
+        method,
+        path,
+        body,
+        std::time::Duration::from_secs(60),
+    )
+}
+
+/// A runtime request that may take up to `timeout` (`adm prompt --wait`).
+pub fn request_within(
+    cli: &Cli,
+    workspace: &Workspace,
+    method: &str,
+    path: &str,
+    body: Option<&Value>,
+    timeout: std::time::Duration,
+) -> Result<Value> {
     let (pod, _, container) = pod_identity(cli, workspace)?;
     let token = projected_token(cli, workspace, &pod, &container)?;
     let (forward, url) = forward(cli, workspace, &pod)?;
-    let result = runner::request_authenticated(&url, method, path, body, &token);
+    let result = runner::request_authenticated_within(&url, method, path, body, &token, timeout);
     drop(forward);
     result
 }

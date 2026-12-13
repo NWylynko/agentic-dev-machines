@@ -276,6 +276,68 @@ try {
     lifecycleRequests.some((entry) => entry.path.endsWith("/runtime/lease")),
     "the pod runner acquires its durable lifecycle fence",
   );
+
+  // TASK-244: adm prompt --wait waits for the turn this prompt started and
+  // prints its final reply; a failed turn is an error; --timeout leaves a
+  // still-running turn running.
+  const runCliResult = async (args) => {
+    try {
+      const { stdout, stderr } = await runCli(args);
+      return { code: 0, stdout, stderr };
+    } catch (error) {
+      return { code: error.code, stdout: error.stdout, stderr: error.stderr };
+    }
+  };
+  const replied = await runCliResult(["prompt", "fixture-bot", "say hi", "--wait"]);
+  assert.equal(replied.code, 0, replied.stderr);
+  assert.equal(replied.stdout, "Echo: say hi\n");
+
+  const failed = await runCliResult([
+    "prompt",
+    "fixture-bot",
+    "/faux-fail-once boom",
+    "--wait",
+  ]);
+  assert.equal(failed.code, 1, failed.stdout);
+  assert.match(failed.stderr, /Authentication credentials are invalid \(faux injected failure\)/);
+
+  const fifo = join(root, "hold-turn");
+  await exec("mkfifo", [fifo]);
+  const blocked =
+    "/faux " +
+    JSON.stringify({
+      calls: [{ tool: "bash", args: { command: `cat ${fifo}` } }],
+      answer: "Released at last.",
+    });
+  const started = Date.now();
+  const timedOut = await runCliResult([
+    "prompt",
+    "fixture-bot",
+    blocked,
+    "--wait",
+    "--timeout",
+    "1s",
+  ]);
+  assert.equal(timedOut.code, 1, timedOut.stdout);
+  assert.match(timedOut.stderr, /still running after 1s/);
+  assert.ok(Date.now() - started < 20_000, "the timeout ends the wait");
+  // The turn keeps running: release it and its reply arrives.
+  await writeFile(fifo, "go\n");
+  const released = Date.now() + 15_000;
+  for (;;) {
+    const replies = await fetch(
+      `${url}/v1/workspaces/${workspaceId}/history?diagnostics=true&after=0&limit=1000`,
+      { headers: { authorization: `Bearer ${runtimeToken}` } },
+    ).then((response) => response.json());
+    if (
+      replies.events.some(
+        (event) => event.kind === "assistant" && event.data.text === "Released at last.",
+      )
+    )
+      break;
+    assert.ok(Date.now() < released, "the timed-out turn finished on its own");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
   console.log("Pod-owned bot prompt and lifecycle routing scenario passed");
 } finally {
   podRunner.kill("SIGTERM");

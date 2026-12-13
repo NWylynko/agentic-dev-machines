@@ -69,7 +69,37 @@ function validate(args: unknown, options: unknown) {
     );
   const refusal = admRefusal(args);
   if (refusal) throw new AdmRefused(refusal);
-  return { args: args as string[], stdin, timeoutSeconds };
+  return {
+    args: withPromptWaitTimeout(args as string[], timeoutSeconds),
+    stdin,
+    timeoutSeconds,
+  };
+}
+
+/** Seconds `adm prompt --wait` leaves for adm's own setup and output. */
+const PROMPT_WAIT_MARGIN_SECONDS = 15;
+
+/**
+ * `adm prompt --wait` without `--timeout` waits up to 10 minutes, past this
+ * call's own limit, which would kill it with no answer (TASK-244). Give it a
+ * `--timeout` inside the limit, so a long turn ends as "still running".
+ */
+function withPromptWaitTimeout(args: string[], timeoutSeconds: number) {
+  const end = args.includes("--") ? args.indexOf("--") : args.length;
+  const options = args.slice(0, end);
+  if (
+    options[0] !== "prompt" ||
+    !options.includes("--wait") ||
+    options.some(
+      (argument) => argument === "--timeout" || argument.startsWith("--timeout="),
+    )
+  )
+    return args;
+  const seconds = Math.max(
+    1,
+    Math.floor(timeoutSeconds) - PROMPT_WAIT_MARGIN_SECONDS,
+  );
+  return [...options, "--timeout", `${seconds}s`, ...args.slice(end)];
 }
 
 function collector() {
