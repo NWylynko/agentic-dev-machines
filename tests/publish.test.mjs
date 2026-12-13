@@ -12,7 +12,7 @@ const execute = promisify(execFile);
 const assetNames = [
   "adm-linux-amd64.tar.gz", "adm-linux-arm64.tar.gz", "adm-darwin-amd64.tar.gz", "adm-darwin-arm64.tar.gz",
   "install.sh", "LICENSE", "adm-linux-amd64", "adm-linux-arm64", "adm-darwin-amd64", "adm-darwin-arm64",
-  "adm-repositories-linux-amd64", "adm-repositories-linux-arm64", "SHA256SUMS",
+  "adm-repositories-linux-amd64", "adm-repositories-linux-arm64", "SHA256SUMS", "CHANGELOG.md",
 ];
 // History is oldest first. newerCommit is the later main commit, but its prefix
 // sorts before olderCommit, so hexadecimal order cannot choose the default download.
@@ -36,6 +36,18 @@ async function releaseFixture(t) {
     statePath = join(directory, "github.json");
   await mkdir(commands);
   await mkdir(join(directory, "dist"));
+  // The release job runs in a full checkout of the build's commit: a git
+  // repository with the release-notes script and the change notes it collects.
+  const git = (...args) =>
+    execute("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { cwd: directory });
+  await mkdir(join(directory, "scripts"));
+  await writeFile(join(directory, "scripts/release-notes.mjs"), await readFile("scripts/release-notes.mjs"));
+  await mkdir(join(directory, "changes"));
+  await writeFile(join(directory, "changes/TASK-1.md"), "feature\nRelease notes say what changed.\n");
+  await writeFile(join(directory, ".gitignore"), "dist/\ncommands/\ngithub.json\nrelease-notes.md\n");
+  await git("init", "-q", "-b", "main");
+  await git("add", "-A");
+  await git("commit", "-q", "-m", "fixture");
   await writeFile(
     statePath,
     JSON.stringify({ releases: {}, latest: null, commits: [olderCommit, newerCommit], creations: 0 }),
@@ -188,6 +200,34 @@ else:
   };
 }
 
+test("the release job reads the whole history and writes notes from scripts/release-notes.mjs", () => {
+  const steps = workflow.jobs.release.steps;
+  const checkout = steps.find((entry) => entry.uses?.startsWith("actions/checkout@"));
+  assert.equal(checkout.with?.["fetch-depth"], 0, "previous release tags must be in the checkout");
+  const publish = steps.find((entry) => entry.name === "Publish GitHub release").run;
+  const notes = publish.indexOf('node scripts/release-notes.mjs --tag "$tag" > release-notes.md');
+  const install = publish.indexOf("## Install or update");
+  assert.ok(notes >= 0 && install > notes, "What's new is written before the install section");
+  assert.match(publish, /cat >> release-notes\.md <<EOF/);
+  assert.match(publish, /node scripts\/release-notes\.mjs --all --tag "\$tag" > dist\/release\/CHANGELOG\.md/);
+  assert.match(publish, /dist\/release\/CHANGELOG\.md/);
+});
+
+test("pull requests, and only pull requests, must add a change note when they touch shipped code", () => {
+  const job = workflow.jobs["change-note"];
+  assert.ok(job, "a change-note job exists");
+  assert.equal(job.if, "github.event_name == 'pull_request'");
+  assert.equal(job.needs, undefined);
+  const checkout = job.steps.find((entry) => entry.uses?.startsWith("actions/checkout@"));
+  assert.equal(checkout.with?.["fetch-depth"], 0);
+  const run = job.steps.map((entry) => entry.run ?? "").join("\n");
+  assert.match(run, /node scripts\/release-notes\.mjs --check "\$BASE" --shipped src\/,packages\/,image\/,deploy\/,install\.sh/);
+  const step = job.steps.find((entry) => entry.run?.includes("--check"));
+  assert.equal(step.env?.BASE, "${{ github.event.pull_request.base.sha }}");
+  for (const name of ["release", "promote", "cluster"])
+    assert.ok(!(workflow.jobs[name].needs ?? []).includes("change-note"), `${name} does not wait for a PR-only job`);
+});
+
 test("main and version builds publish only after verify, the image, the binaries and the cluster tests succeed", () => {
   const release = workflow.jobs.release;
   const eligible = new Function("github", "startsWith", `return (${release.if});`);
@@ -238,6 +278,10 @@ test("main publishes a complete immutable release and rerunning keeps its existi
   for (const role of ["adm-control", "adm-repositories", "adm-workspace", "adm-code", "adm-bot", "adm-dev"])
     assert.match(release.body, new RegExp(`agentic-dev-machines/${role}:sha-0123456789ab`));
   assert.match(release.body, /releases\/download\/sha-0123456789ab\/install\.sh/);
+  // What's new comes first, above the install section, and the full changelog
+  // is attached as an asset (never committed by CI).
+  assert.match(release.body, /^## What's new\n\n### New\n\n- Release notes say what changed\.\n\n## Install or update\n/);
+  assert.match(release.assets["CHANGELOG.md"], /^# Changelog\n\n## sha-0123456789ab \(\d{4}-\d{2}-\d{2}\)\n\n### New\n\n- Release notes say what changed\.\n/);
   await fixture.artifacts("rerun must not replace published bytes");
   await fixture.publish(newerCommit);
   state = await fixture.state();
