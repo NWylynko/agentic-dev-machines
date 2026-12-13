@@ -489,7 +489,11 @@ test(
     assert.equal(createSpec.repositories, false);
     // The lifecycle fills the image from the cluster's release.
     assert.equal("image" in createSpec, false);
-    assert.equal("harness" in createSpec, false, "Pi is the default harness");
+    assert.equal(
+      "harness" in createSpec,
+      false,
+      "no harness: the lifecycle applies the installation's default-harness (TASK-255)",
+    );
     // A Claude Code agent (TASK-141) starts on its task.
     const claudeCreated = JSON.parse(
       (
@@ -510,6 +514,22 @@ test(
     assert.equal(claudeSpec.harness, "claude");
     assert.equal(claudeSpec.prompt, "Fix issue #131 and open a PR.");
     assert.deepEqual(claudeSpec.model, { provider: "claude", id: "sonnet" });
+    // A named pi is sent, so the default-harness setting cannot override it;
+    // a task without a harness goes as is, for a claude default (TASK-255).
+    const specOf = async (args, taskId) =>
+      lifecycle.operations.get(
+        JSON.parse((await call("createAgent", args, taskId)).text).operationId,
+      ).request.spec;
+    assert.equal(
+      (await specOf({ name: "pi-agent", harness: "pi" }, "create-pi")).harness,
+      "pi",
+    );
+    const defaultSpec = await specOf(
+      { name: "default-agent", prompt: "Fix the build." },
+      "create-default",
+    );
+    assert.equal("harness" in defaultSpec, false);
+    assert.equal(defaultSpec.prompt, "Fix the build.");
     // Without a repository the agent sees every registered repository in
     // /repos, like `adm create` (2026-12-08: a bot-created agent found /repos
     // empty and cloned both repos by hand).

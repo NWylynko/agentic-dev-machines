@@ -418,7 +418,7 @@ export function botExtension(
           harness: opt(
             oneOf(["pi", "claude"], {
               description:
-                "Agent to run: pi (default) or claude, Claude Code on the installation's adm login claude. A claude agent starts on prompt at once and reports back with messageManager; it has no goals, loops or model changes, and model.id picks its Claude model (opus, sonnet or a full ID).",
+                "Agent to run: pi or claude (Claude Code on the installation's adm login claude). Omitted, the installation's default-harness setting (adm settings) picks it. A claude agent starts on prompt at once and reports back with messageManager; it has no goals, loops or model changes, and model.id picks its Claude model (opus, sonnet or a full ID).",
             }),
           ),
           prompt: opt(
@@ -426,7 +426,7 @@ export function botExtension(
               minLength: 1,
               maxLength: 100000,
               description:
-                "The initial task; required for harness claude, not taken for pi (use promptAgent).",
+                "The initial task; required for a claude agent (named, or from default-harness), not taken for pi (use promptAgent).",
             }),
           ),
           image: opt(
@@ -514,11 +514,10 @@ export function botExtension(
             base: args.base,
             cwd: args.repository ? `/repos/${args.repository}` : "/repos",
             model: args.model,
-            ...(args.harness === "claude"
-              ? { harness: "claude", prompt: args.prompt }
-              : args.prompt === undefined
-                ? {}
-                : { prompt: args.prompt }),
+            // No harness: the lifecycle applies the installation's
+            // default-harness setting (TASK-255).
+            ...(args.harness === undefined ? {} : { harness: args.harness }),
+            ...(args.prompt === undefined ? {} : { prompt: args.prompt }),
             credential_env: [],
             herdr_space: null,
           };

@@ -19,9 +19,12 @@ pub const CLAUDE_HARNESS: &str = "claude";
 const MAX_CLAUDE_TASK_CHARS: usize = 100_000;
 
 /// Validates a create's harness and task, and returns the harness to store:
-/// `None` for Pi (the default), `Some("claude")` for Claude Code.
+/// `None` for Pi, `Some("claude")` for Claude Code. One harness per workspace
+/// (TASK-255): a coding agent or a bot runs either Pi or Claude Code. A
+/// Claude create may come without a task when a person attaches to it; the
+/// callers that nobody types to require one (`require_claude_task`, and the
+/// CLI without a terminal).
 pub(crate) fn admit_harness(
-    role: &str,
     harness: Option<String>,
     prompt: &Option<String>,
 ) -> Result<Option<String>> {
@@ -34,18 +37,36 @@ pub(crate) fn admit_harness(
             Ok(None)
         }
         Some(CLAUDE_HARNESS) => {
-            ensure!(role == "coding", "only coding workspaces run Claude Code");
             ensure!(
                 prompt
                     .as_deref()
-                    .is_some_and(|prompt| !prompt.trim().is_empty()
+                    .is_none_or(|prompt| !prompt.trim().is_empty()
                         && prompt.chars().count() <= MAX_CLAUDE_TASK_CHARS),
-                "a Claude Code agent (harness claude) needs its task as prompt (1-{MAX_CLAUDE_TASK_CHARS} characters)"
+                "{}",
+                missing_claude_task()
             );
-            Ok(harness)
+            Ok(harness.filter(|harness| harness == CLAUDE_HARNESS))
         }
         Some(other) => bail!("harness must be pi or claude, not {other}"),
     }
+}
+
+pub(crate) fn missing_claude_task() -> String {
+    format!(
+        "a Claude Code agent (harness claude) needs its task as prompt (1-{MAX_CLAUDE_TASK_CHARS} characters)"
+    )
+}
+
+/// A bot's createAgent has nobody to type to the agent, so a Claude agent
+/// must start on its task.
+pub(crate) fn require_claude_task(spec: &crate::lifecycle::CreateIntent) -> Result<()> {
+    let harness = spec.harness.as_deref();
+    ensure!(
+        harness != Some(CLAUDE_HARNESS) || spec.prompt.is_some(),
+        "{}",
+        missing_claude_task()
+    );
+    Ok(())
 }
 
 /// The installation's provider logins as provider auth reports them.
@@ -138,36 +159,35 @@ the blocker or the question.\n\nYour task:\n\n{task}"
     })
 }
 
-/// Starts Claude Code in a ready Claude workspace with its task on stdin.
-/// `adm-claude start` keeps the task on the volume only until Claude has a
-/// conversation, and is a no-op while Claude already runs, so a retried create
-/// never sends the task twice.
+/// Starts Claude Code in a ready Claude workspace (coding agent or bot), with
+/// its task on stdin when it has one. `adm-claude start` keeps the task on the
+/// volume only until Claude has a conversation, and is a no-op while Claude
+/// already runs, so a retried create never sends the task twice. Without a
+/// task Claude starts idle, for the person who attaches.
 pub(crate) fn start_claude_agent(cli: &Cli, workspace: &Workspace) -> Result<()> {
     if workspace.harness.as_deref() != Some(CLAUDE_HARNESS) {
         return Ok(());
     }
-    let Some(task) = initial_claude_prompt(workspace) else {
-        bail!(
-            "Claude Code workspace {} has no task to start with",
-            workspace.name
-        );
-    };
+    let task = initial_claude_prompt(workspace);
+    let mut arguments = vec![
+        "exec",
+        "-i",
+        "-n",
+        &workspace.namespace,
+        "deployment/workspace",
+        "-c",
+        crate::workspaces::workspace_container_name(&workspace.role),
+        "--",
+        "adm-claude",
+        "start",
+    ];
+    if task.is_some() {
+        arguments.push("--task");
+    }
     crate::workspaces::kubectl(
         cli,
-        &[
-            "exec",
-            "-i",
-            "-n",
-            &workspace.namespace,
-            "deployment/workspace",
-            "-c",
-            "dev",
-            "--",
-            "adm-claude",
-            "start",
-            "--task",
-        ],
-        Some(task.as_bytes()),
+        &arguments,
+        Some(task.as_deref().unwrap_or("").as_bytes()),
     )
     .map(|_| ())
 }

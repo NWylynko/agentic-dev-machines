@@ -20,6 +20,7 @@ mod repo_registry;
 mod repos;
 mod runner;
 mod runtime_access;
+mod settings;
 mod setup;
 mod setup_connection;
 mod setup_control_plane;
@@ -29,7 +30,7 @@ mod system_log;
 mod update;
 mod workspaces;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum, parser::ValueSource};
 use serde_json::{Value, json};
 use std::{
@@ -351,6 +352,11 @@ pub enum Action {
         /// Print the saved document and its revision instead of editing it.
         #[arg(long)]
         show: bool,
+    },
+    /// Show and change installation settings (default-harness); no arguments lists them, and edits one in a terminal.
+    Settings {
+        #[command(subcommand)]
+        action: Option<settings::SettingsAction>,
     },
     /// Bridge explicit Herdr lifecycle events to workspace ownership.
     Herdr {
@@ -1342,8 +1348,35 @@ fn print_inspect(status: &Value) -> Result<()> {
     Ok(())
 }
 
+/// A Claude Code agent nobody attaches to must start on a task (TASK-255):
+/// without a terminal, or with --no-attach, a Claude create needs --prompt,
+/// whether it names --harness claude or follows the installation's
+/// default-harness. The external MCP's adm has no terminal, so this covers it.
+fn require_task_without_terminal(cli: &Cli, options: &CreateOptions) -> Result<()> {
+    if options.prompt.is_some() || attaches_terminal(options) {
+        return Ok(());
+    }
+    match options.harness.as_deref() {
+        Some(claude_agents::CLAUDE_HARNESS) => bail!(
+            "{}; without a terminal nobody types to it, so pass --prompt",
+            claude_agents::missing_claude_task()
+        ),
+        Some(_) => Ok(()),
+        None if settings::default_harness(cli)? == claude_agents::CLAUDE_HARNESS => bail!(
+            "{}: the installation's default-harness is claude, and without a terminal nobody types to it; pass --prompt, or --harness pi",
+            claude_agents::missing_claude_task()
+        ),
+        None => Ok(()),
+    }
+}
+
+fn is_claude(workspace: &workspaces::Workspace) -> bool {
+    workspace.harness.as_deref() == Some(claude_agents::CLAUDE_HARNESS)
+}
+
 fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Workspace> {
     let workspace = options.workspace()?;
+    require_task_without_terminal(cli, options)?;
     if let Some(repository) = &options.new_repo {
         repos::create_repository(cli, repository)?;
     } else if let Some(repository) = &workspace.repository {
@@ -1451,16 +1484,16 @@ fn run(cli: &Cli) -> Result<()> {
             open_claude(cli, &workspace, options)
         }
         Action::Create(options) => {
-            if options.claude && !options.claude_harness() {
+            let workspace = create_workspace(cli, options)?;
+            if options.claude && !is_claude(&workspace) {
                 eprintln!("{CLAUDE_NEXT_TO_PI_WARNING}");
             }
-            let workspace = create_workspace(cli, options)?;
-            // A Claude Code agent was started with its task by the lifecycle;
-            // a terminal attaches to it, never to Pi.
-            if options.claude_harness() && !attaches_terminal(options) {
+            // A Claude Code agent (named or from default-harness) was started
+            // by the lifecycle; a terminal attaches to it, never to Pi.
+            if is_claude(&workspace) && !attaches_terminal(options) {
                 return print_json(&workspace);
             }
-            if options.claude || options.claude_harness() {
+            if options.claude || is_claude(&workspace) {
                 return open_claude(cli, &workspace, options);
             }
             if options.herdr {
@@ -1875,6 +1908,7 @@ fn run(cli: &Cli) -> Result<()> {
         Action::Infisical { command } => infisical::run(cli, command),
         Action::ExternalMcp { command } => external_mcp::run(cli, command),
         Action::AgentsFile { show } => agents_file::run(cli, *show),
+        Action::Settings { action } => settings::run(cli, action.as_ref()),
         Action::Herdr { command } => {
             herdr::run(cli, command.as_ref().unwrap_or(&herdr::HerdrAction::Hook))
         }

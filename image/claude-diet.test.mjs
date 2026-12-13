@@ -103,7 +103,7 @@ test(
     const botMcp = new URL("../packages/runner/src/bot-mcp.ts", import.meta.url).pathname;
     await writeFile(join(state, "mcp.json"), JSON.stringify({ mcpServers: { bot: { type: "stdio", command: "node", args: [botMcp] } } }));
     const workspace = join(directory, "workspace.json");
-    await writeFile(workspace, JSON.stringify({ name: "diet-bot", role: "bot", cwd: directory, repositories: false }));
+    await writeFile(workspace, JSON.stringify({ name: "diet-bot", role: "bot", harness: "claude", cwd: directory, repositories: false }));
     const child = spawn(admClaude, ["run", "-p", "hello"], {
       cwd: directory,
       env: {
@@ -131,7 +131,8 @@ test(
     assert.ok(sent.includes("own folder under ~"), "the storage note is in the prompt");
     assert.ok(!sent.includes("built-in browser"), "a bot has no browser");
     assert.ok(!sent.includes("kept on this machine's local disk"), "a bot has no /repos");
-    assert.ok(sent.includes("report back to you here"), "the bot's Claude is told its agents report to it");
+    // A Claude bot (TASK-255) gets every report, not only its own agents'.
+    assert.ok(sent.includes("Every coding agent you manage"), "the bot's Claude is told its agents report to it");
     const tools = turn.tools.map((tool) => tool.name);
     for (const name of ["mcp__bot__listAgents", "mcp__bot__promptAgent", "mcp__bot__createAgent"])
       assert.ok(tools.includes(name), `${name} in ${tools}`);

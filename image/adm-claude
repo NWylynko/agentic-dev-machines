@@ -25,11 +25,11 @@ case "$action" in
       prompt="$prompt Docker's state (containers, images, volumes and any database in them) is on its own scratch disk: it survives updates but is wiped when this workspace moves to another machine, so keep databases seeded from scripts."
     fi
     if [ "$role" = bot ]; then
-      # Agent reports reach this Claude (packages/runner/src/main.ts
-      # agent-messages) only for agents it created itself.
+      # A Claude bot (harness claude, TASK-255) gets every report from the
+      # agents it manages (packages/runner/src/main.ts agent-messages).
       prompt="$prompt
 
-You are a bot: you drive coding agents with the mcp__bot__* tools (listAgents, createAgent, promptAgent, monitorAgent, abortAgent, ...). Coding agents you create with mcp__bot__createAgent report back to you here, as messages starting [agent NAME ID]."
+You are a bot: you drive coding agents with the mcp__bot__* tools (listAgents, createAgent, promptAgent, monitorAgent, abortAgent, ...). Every coding agent you manage (created with mcp__bot__createAgent, adopted, or made with you as its manager) reports back to you here, as messages starting [agent NAME ID]."
     fi
     if [ "$role" = coding ]; then
       # Bots have no browser (adm-claude-mcp config leaves it out for them).

@@ -1,18 +1,18 @@
-// A bot's control tools for its Claude Code (adm claude on a bot): the same
+// A Claude bot's control tools (harness claude, TASK-255): the same
 // tools its Pi agent gets from botExtension (listAgents, promptAgent,
 // createAgent, ...), served as a stdio MCP server that `adm-claude-mcp bot`
 // starts. It acts on the bot Pod's identity, like the runner. sendMessage and
-// saveProfile are Pi-only: Claude talks to the user in its own terminal.
+// saveProfile are Pi-only: Claude talks to the user in its own terminal, and
+// its purpose comes from its creation prompt and its own files. Every report
+// from an agent the bot manages reaches this Claude (main.ts agent-messages).
 // scheduleWakeup arms this Claude's own next check-in on the bot's runner
 // (TASK-225). Tests: test/bot-mcp.test.mjs, test/bot-wakeup.test.mjs.
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
 import { botAgentManagementFromEnvironment } from "./bot-management.ts";
 import { botExtension } from "./bot.ts";
-import { claudeCreatedAgentFile } from "./claude-agent.ts";
 import {
   maximumWakeupDelaySeconds,
   minimumWakeupDelaySeconds,
@@ -141,18 +141,6 @@ async function callBotTool(name: string, args: unknown) {
   const result = await tool.execute(args ?? {}, api, {
     abortSignal: new AbortController().signal,
   });
-  if (name === "createAgent" || name === "adoptAgent") {
-    // Its reports (messageManager) come to this Claude, not the Pi agent.
-    const receipt = JSON.parse(result.output[0]?.text ?? "{}");
-    const agentId = name === "createAgent" ? receipt.workspaceId : receipt.id;
-    if (typeof agentId !== "string")
-      throw new Error(
-        `${name} returned no agent workspace ID: ${result.output[0]?.text}`,
-      );
-    const marker = claudeCreatedAgentFile(config, agentId);
-    await mkdir(dirname(marker), { recursive: true });
-    await writeFile(marker, "");
-  }
   return result.output
     .filter((part) => part.type === "text")
     .map((part) => ({ type: "text", text: part.text ?? "" }));

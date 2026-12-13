@@ -1,13 +1,14 @@
-// A coding agent created by a bot's Claude Code reports back to that Claude,
-// not to the bot's Pi agent: its messageManager text is typed into Claude's
-// session. Agents the Pi agent created still report to Pi. Runs the real bot
+// A Claude bot (harness claude, TASK-255) runs no Pi agent: every coding
+// agent it manages reports back to its Claude, typed into Claude's session,
+// whether the bot's Claude created it or `adm create --manager` named the
+// bot, and with no per-agent marker file. Pi-only routes answer 409. Runs the real bot
 // and coding runners against the bot lifecycle fixture, the real bot MCP
 // server, and the real `adm-claude` and `claude` in a private tmux server
 // against the fake Anthropic API.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -37,7 +38,7 @@ const within = (promise, what, ms = 20000) =>
   ]);
 
 test(
-  "an agent made by a bot's Claude reports to that Claude, and one made by its Pi agent reports to Pi",
+  "every agent a Claude bot manages reports to its Claude, and the bot refuses Pi-only routes",
   { timeout: 90000, skip },
   async (t) => {
     const directory = await mkdtemp(join(tmpdir(), "adm-bot-claude-reports-"));
@@ -67,6 +68,7 @@ test(
       host: "127.0.0.1",
       port,
       podUid: "11111111-1111-4111-8111-111111111111",
+      harness: "claude",
       env: podEnv,
     });
     const botToken = join(directory, "management", `${botId}-token`);
@@ -78,6 +80,7 @@ test(
         id: botId,
         name: "claude-bot",
         role: "bot",
+        harness: "claude",
         environment: "pod",
         localRoot: join(directory, botId),
         cwd: home,
@@ -160,7 +163,8 @@ test(
     assert.equal(created.result.isError, false, JSON.stringify(created));
     const claudeMade = JSON.parse(created.result.content[0].text).workspaceId;
 
-    // Both agents run with the bot as their manager; only one is Claude's.
+    // Both agents run with the bot as their manager: one its Claude created,
+    // one named the bot with adm create --manager.
     for (const [id, name, host, podUid] of [
       [
         claudeMade,
@@ -169,8 +173,8 @@ test(
         "22222222-2222-4222-8222-222222222222",
       ],
       [
-        "pi-made",
-        "pi-made",
+        "named-bot",
+        "named-bot",
         "127.0.0.3",
         "33333333-3333-4333-8333-333333333333",
       ],
@@ -198,13 +202,20 @@ test(
         status: response.status,
         body: await response.text(),
       }));
-    const botHistory = async () =>
-      JSON.stringify(
-        await fetch(
-          `${bot.runner.url}/v1/workspaces/${botId}/history?limit=1000`,
-          { headers: { authorization: `Bearer ${bot.token}` } },
-        ).then((response) => response.json()),
+    const bot409 = async (path, payload) => {
+      const response = await fetch(
+        `${bot.runner.url}/v1/workspaces/${botId}/${path}`,
+        {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${bot.token}`,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify(payload),
+        },
       );
+      return { status: response.status, body: await response.json() };
+    };
 
     const toClaude = await report(claudeMade, "Release notes shipped.");
     assert.equal(toClaude.status, 202, toClaude.body);
@@ -213,24 +224,37 @@ test(
       api.waitFor((line) => line.text === expected),
       "the bot's Claude reads the report",
     );
-    assert.ok(!(await botHistory()).includes("Release notes shipped."));
 
-    const toPi = await report("pi-made", "Tests are green.");
-    assert.equal(toPi.status, 202, toPi.body);
+    const named = await report("named-bot", "Tests are green.");
+    assert.equal(named.status, 202, named.body);
     await within(
-      (async () => {
-        while (
-          !(await botHistory()).includes(
-            "[agent pi-made pi-made] Tests are green.",
-          )
-        )
-          await new Promise((resolve) => setTimeout(resolve, 100));
-      })(),
-      "the bot's Pi agent reads the report",
+      api.waitFor(
+        (line) => line.text === "[agent named-bot named-bot] Tests are green.",
+      ),
+      "the bot's Claude reads the report of an agent it did not create",
     );
-    assert.ok(
-      !api.requests.some((line) => line.text?.includes("Tests are green.")),
-      "the Pi agent's report never reaches Claude",
+    await assert.rejects(
+      access(join(state, "agents")),
+      "no per-agent marker files",
     );
+
+    // The bot's status and history are its Claude's.
+    const status = await fetch(`${bot.runner.url}/v1/workspaces/${botId}`, {
+      headers: { authorization: `Bearer ${bot.token}` },
+    }).then((response) => response.json());
+    assert.equal(status.harness, "claude", JSON.stringify(status));
+
+    // Pi-only routes refuse; a Pi wakeup too (Claude's own, target claude,
+    // is test/bot-wakeup.test.mjs).
+    for (const [path, payload] of [
+      ["goals", { value: { objective: "x" } }],
+      ["loops", { value: { prompt: "x", intervalMs: 60000 } }],
+      ["model", { provider: "faux", modelId: "faux-1" }],
+      ["wakeup", { delaySeconds: 60, reason: "x", prompt: "x" }],
+    ]) {
+      const refused = await bot409(path, payload);
+      assert.equal(refused.status, 409, `${path}: ${JSON.stringify(refused)}`);
+      assert.equal(refused.body.error.code, "CLAUDE_CODE_AGENT", path);
+    }
   },
 );

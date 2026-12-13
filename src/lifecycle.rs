@@ -161,7 +161,7 @@ impl CreateIntent {
 
     pub(crate) fn allocate(self, operation_id: &str) -> Result<Workspace> {
         crate::workspaces::validate_name(&self.name)?;
-        let harness = crate::claude_agents::admit_harness(&self.role, self.harness, &self.prompt)?;
+        let harness = crate::claude_agents::admit_harness(self.harness, &self.prompt)?;
         crate::connectors::validate_workspace_connectors(&self.connectors)?;
         ensure!(
             self.role == "coding" || self.manager.is_none(),
@@ -1126,6 +1126,9 @@ fn route(
     {
         cli.check_lifecycle_fence()?;
     }
+    if let Some(result) = crate::settings::operator_route(cli, &mut store, method, path, body) {
+        return result;
+    }
     if let Some(result) = crate::repo_registry::operator_route(&mut store, method, path, body) {
         return result;
     }
@@ -1300,6 +1303,7 @@ fn route(
             "runtime caller is not authorized for lifecycle operations"
         );
         let mut value: Value = serde_json::from_slice(body)?;
+        crate::settings::apply_default_harness(&store, &mut value)?;
         crate::installation_defaults::apply_to_request(&mut value)?;
         if value["kind"] == "create" {
             crate::client_release::apply_release_images_to_bot_create(&mut value["spec"])?;
@@ -1313,6 +1317,8 @@ fn route(
                     spec.role == "coding",
                     "runtime caller is not authorized to create this workspace role"
                 );
+                // Nobody types to a bot's agent: its Claude starts on the task.
+                crate::claude_agents::require_claude_task(spec)?;
                 crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
                 crate::claude_agents::require_model_login(spec)?;
                 crate::connectors::validate_workspace_connectors(&spec.connectors)?;
@@ -1358,6 +1364,7 @@ fn route(
     if method == "POST" && path == "/v1/operations" {
         cli.check_lifecycle_fence()?;
         let mut value: Value = serde_json::from_slice(body)?;
+        crate::settings::apply_default_harness(&store, &mut value)?;
         crate::installation_defaults::apply_to_request(&mut value)?;
         crate::manager_messages::resolve_create_manager(&store, &mut value)?;
         let request = request_from_json(&value)?;

@@ -121,20 +121,6 @@ export function claudeStateDirectory(config: WorkspaceConfig) {
   );
 }
 
-/**
- * One empty file per coding agent a bot's Claude created (bot-mcp.ts
- * createAgent): that agent's messageManager reports go to the bot's Claude,
- * not its Pi agent.
- */
-export function claudeCreatedAgentFile(
-  config: WorkspaceConfig,
-  agentId: string,
-) {
-  if (!workspaceIdPattern.test(agentId))
-    throw new Error(`Invalid agent workspace ID ${agentId}`);
-  return join(claudeStateDirectory(config), "agents", agentId);
-}
-
 export class ClaudeCodeSession {
   readonly config: WorkspaceConfig;
   readonly state: string;

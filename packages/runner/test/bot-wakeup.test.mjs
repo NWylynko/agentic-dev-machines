@@ -27,7 +27,7 @@ import {
 } from "../../../image/claude-under-test.mjs";
 import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
-async function startBot(t, name) {
+async function startBot(t, name, extra = {}) {
   const directory = await mkdtemp(join(tmpdir(), `adm-runner-${name}-`));
   const runner = await startRunner(directory);
   t.after(() => runner.stop());
@@ -39,6 +39,7 @@ async function startBot(t, name) {
     localRoot: join(directory, "bot"),
     environment: "local",
     model: { provider: "faux", id: "faux-1" },
+    ...extra,
   };
   assert.equal((await runner.request(path, "PUT", config)).status, 200);
   return { directory, runner, path, id: name, config };
@@ -208,8 +209,8 @@ test(
   "a Claude wakeup that cannot be typed into Claude is kept as failed with the reason, not dropped",
   { timeout: 20000 },
   async (t) => {
-    // No Claude runs in this bot, so typing the wakeup in is refused.
-    const bot = await startBot(t, "wakeup-claude-down");
+    // A Claude bot whose Claude is not running: typing the wakeup in fails.
+    const bot = await startBot(t, "wakeup-claude-down", { harness: "claude" });
     const armed = await bot.runner.request(bot.path + "/wakeup", "POST", {
       delaySeconds: 60,
       at: Date.now() + 1000,
@@ -245,7 +246,7 @@ const within = (promise, what, ms = 20000) =>
   ]);
 
 test(
-  "a bot's Claude Code arms its own wakeup through the bot MCP server and the prompt is typed into that Claude",
+  "a Claude bot's Claude Code arms its own wakeup through the bot MCP server and the prompt is typed into that Claude",
   { timeout: 90000, skip: noClaude },
   async (t) => {
     const directory = await mkdtemp(join(tmpdir(), "adm-bot-claude-wakeup-"));
@@ -273,6 +274,7 @@ test(
       host: "127.0.0.1",
       port,
       podUid: "11111111-1111-4111-8111-111111111111",
+      harness: "claude",
       env: podEnv,
     });
     const workspaceFile = join(directory, "bot-workspace.json");
@@ -283,6 +285,7 @@ test(
         id: botId,
         name: botId,
         role: "bot",
+        harness: "claude",
         environment: "pod",
         localRoot: join(directory, botId),
         cwd: home,
@@ -414,11 +417,12 @@ test(
       })(),
       "the delivered wakeup clears",
     );
-    const piHistory = await fetch(
+    // A Claude bot has no Pi agent (TASK-255): its history is Claude's.
+    const history = await fetch(
       `${bot.runner.url}/v1/workspaces/${botId}/history?limit=1000`,
       { headers: { authorization: `Bearer ${bot.token}` } },
     ).then((response) => response.text());
-    assert.ok(!piHistory.includes(prompt), "the Pi agent never sees it");
+    assert.ok(history.includes(prompt), history);
 
     const stopped = await mcp("tools/call", {
       name: "scheduleWakeup",
