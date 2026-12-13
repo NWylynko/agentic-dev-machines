@@ -383,3 +383,8 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
   - clubhouse's image (sets `GOCACHE=/workspace/.adm/go-build-cache`): `adm status` and `adm doctor` show the warning, then rebuilding without that ENV clears it;
   - the nodes' filesystem under `/var/lib/adm` is not mounted `noatime` (the sweep logs `mounted noatime` and evicts nothing if it is);
   - the cluster tests ran only on CI's single-node cluster: no multi-node run, and no run at the real 30Gi cap.
+
+## 2026-12-13 — adm storage's read-only test counted the lifecycle fixture's Lease renewals (TASK-171 test)
+
+- PR #19's verify (run 49046800490) failed `tests/cli.rs` `storage_shows_each_nodes_room_what_uses_it_and_what_can_be_removed`: `adm storage must only read: ["replace", "-f", "-"]`. Not #19 and not `adm storage`: the `fixture()` lifecycle runs on the same fake kubectl and renews its Lease (`lease::acquire`, every `DURATION_SECONDS / 3` = 5 s, with `replace -f -`), and the test's call log is the whole fixture's. When the stretch between clearing and reading the log spans a renewal (slow CI), the test fails. Passed locally every time; reproduced on main by sleeping 6 s before the read.
+- Fix: the fake kubectl writes `{"caller": <parent pid>, "args": [...]}` to `kubectl-all-calls`, and the test skips `root.lifecycle.id()`'s calls and asserts it checked some. Proofs: with the 6 s sleep it passes; a `replace` issued from another process still fails it.
