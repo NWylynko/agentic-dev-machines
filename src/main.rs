@@ -110,8 +110,15 @@ pub enum Action {
     Create(CreateOptions),
     /// Print provisioning resources without mutating the cluster.
     Manifest(CreateOptions),
-    /// Attach to Claude Code (with Remote Control) in a workspace, creating it first if missing.
-    Claude(CreateOptions),
+    /// Removed (TASK-255): prints `adm create NAME --harness claude` and `adm NAME`.
+    #[command(hide = true, disable_help_flag = true)]
+    Claude {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// `adm NAME`: open agent NAME in its own harness, like `adm attach NAME`.
+    #[command(external_subcommand)]
+    Open(Vec<String>),
     /// List cluster-owned workspaces.
     List {
         #[arg(long)]
@@ -447,7 +454,6 @@ impl Cli {
             "abort",
             "history",
             "browser",
-            "claude",
         ];
         let mut command = Self::command();
         command.build();
@@ -471,6 +477,10 @@ impl Cli {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        let workspace = format!(
+            "  {:<16} {}\n{workspace}",
+            "NAME", "Open agent NAME in its own harness (Pi or Claude Code), like adm attach NAME"
+        );
         let management = command
             .get_subcommands()
             .filter(|subcommand| {
@@ -801,7 +811,7 @@ fn finish_prompt_wait(name: &str, turn: &Value, timeout: Duration) -> Result<()>
             format_wait(timeout)
         ),
         Some("waiting") => anyhow::bail!(
-            "{name} is waiting on its own question; answer it with adm claude {name}: {}",
+            "{name} is waiting on its own question; answer it with adm {name}: {}",
             serde_json::to_string(&turn["pendingQuestions"]).unwrap_or_default()
         ),
         _ => anyhow::bail!(
@@ -840,8 +850,9 @@ fn workspace_list_value(workspace: &workspaces::Workspace) -> Result<Value> {
 
 /// Which agent works in a workspace (TASK-240): `claude` for a Claude Code
 /// agent (spec `harness`, Pi takes no turns), `claude+pi` when Claude Code was
-/// started next to Pi (`adm claude`/`--claude`; the runner reports the in-Pod
-/// marker as `claudeCode`), else `pi`.
+/// started next to Pi (the removed `adm claude`/`--claude`; the runner reports
+/// the in-Pod marker as `claudeCode`), else `pi`. `adm update` refuses while a
+/// `claude+pi` workspace exists (TASK-255).
 fn workspace_harness(workspace: &Value) -> &'static str {
     if workspace["harness"] == "claude" {
         "claude"
@@ -869,7 +880,7 @@ const WORKSPACE_SUMMARY_HEADERS: [&str; 11] = [
 /// The ADM release a workspace runs (TASK-226): the tag of its
 /// `workspace_image`, which is always the release's stock `adm-workspace`
 /// image, even when the role image is custom. `None` for an untagged image.
-fn workspace_release(workspace_image: &str) -> Option<&str> {
+pub(crate) fn workspace_release(workspace_image: &str) -> Option<&str> {
     let image = workspace_image
         .split_once('@')
         .map_or(workspace_image, |(name, _)| name);
@@ -1097,10 +1108,10 @@ fn print_status(status: &Value) {
     let name = status["workspace"]["name"].as_str().unwrap_or("NAME");
     match status["workspace"]["harness"].as_str() {
         Some("claude") => println!(
-            "Harness: claude (Claude Code in tmux session claude, not Pi; watch it with adm claude {name})"
+            "Harness: claude (Claude Code in tmux session claude, not Pi; open it with adm {name})"
         ),
         Some("claude+pi") => println!(
-            "Harness: claude+pi (Claude Code runs next to Pi in tmux session claude; open it with adm claude {name}. adm prompt and the model shown go to Pi)"
+            "Harness: claude+pi (Claude Code runs next to Pi, which ADM no longer supports: adm update refuses to run until it is gone. Copy what you need, then adm destroy {name} and recreate it with adm create {name} --harness claude or pi)"
         ),
         _ => {}
     }
@@ -1140,7 +1151,7 @@ fn pending_question_lines(workspace: &Value, activity: &Value) -> Vec<String> {
     };
     let name = workspace["name"].as_str().unwrap_or("NAME");
     let mut lines = vec![format!(
-        "Waiting on its own question (answer it with adm claude {name}):"
+        "Waiting on its own question (answer it with adm {name}):"
     )];
     for question in questions {
         let header = question["header"]
@@ -1410,91 +1421,105 @@ fn attaches_terminal(options: &CreateOptions) -> bool {
     !options.no_attach && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
 }
 
-/// Start the workspace's long-lived Claude Code (image/adm-claude) and, with a
-/// terminal and without --no-attach, attach to it; otherwise print the record.
-fn open_claude(
+/// `adm NAME` and `adm attach NAME` (TASK-255): open the workspace's agent in
+/// its own harness, the Pi terminal or Claude Code's tmux session.
+fn open_agent(
     cli: &Cli,
     workspace: &workspaces::Workspace,
-    options: &CreateOptions,
+    options: runtime_access::AttachOptions,
 ) -> Result<()> {
+    anyhow::ensure!(
+        workspace.phase != "deleting",
+        "workspace {} ({}) is being deleted",
+        workspace.name,
+        workspace.id
+    );
+    anyhow::ensure!(
+        workspace.agent_enabled,
+        "workspace has no agent; use adm shell"
+    );
+    if !is_claude(workspace) {
+        return runtime_access::attach(cli, workspace, options);
+    }
+    for (given, option) in [
+        (options.new_conversation, "--new"),
+        (options.diagnostics, "--diagnostics"),
+    ] {
+        anyhow::ensure!(
+            !given,
+            "{option} is for a Pi agent; {} runs Claude Code, whose chats are its own (/clear, /resume)",
+            workspace.name
+        );
+    }
+    anyhow::ensure!(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "{} runs Claude Code, which opens only in a terminal; use adm status, adm prompt or adm history {} instead",
+        workspace.name,
+        workspace.name
+    );
+    attach_claude(cli, workspace)
+}
+
+/// Attach this terminal to the workspace's long-lived Claude Code
+/// (image/adm-claude), starting it first if it isn't running.
+fn attach_claude(cli: &Cli, workspace: &workspaces::Workspace) -> Result<()> {
     workspaces::verify_ownership(cli, workspace)?;
-    let attach = attaches_terminal(options);
     let mut child = cli.kubectl_command()?;
     child.args([
         "exec",
+        "-it",
         "-n",
         &workspace.namespace,
         "deployment/workspace",
         "-c",
         workspaces::workspace_container_name(&workspace.role),
+        "--",
+        "adm-claude",
+        "attach",
     ]);
-    if attach {
-        eprintln!(
-            "adm: attaching to Claude Code in {}; detach with Ctrl-b d, it keeps running",
-            workspace.name
-        );
-        child.arg("-it");
-    }
-    child.args(["--", "adm-claude", if attach { "attach" } else { "start" }]);
+    eprintln!(
+        "adm: attaching to Claude Code in {}; detach with Ctrl-b d, it keeps running",
+        workspace.name
+    );
     let status = child
         .status()
         .context("connect to the development container")?;
     anyhow::ensure!(
         status.success(),
-        "Claude Code in workspace {} ({}) exited with {status}; retry with `adm claude {}`",
+        "Claude Code in workspace {} ({}) exited with {status}; retry with `adm {}`",
         workspace.name,
         workspace.id,
         workspace.name
     );
-    if attach {
-        Ok(())
-    } else {
-        print_json(workspace)
-    }
+    Ok(())
 }
-
-/// `--claude` without `--harness claude` (TASK-243): Claude Code is added next
-/// to Pi, which still owns the workspace's prompts.
-const CLAUDE_NEXT_TO_PI_WARNING: &str = "Claude Code runs next to Pi here; adm prompt still goes to Pi (use --harness claude for a Claude agent)";
 
 fn run(cli: &Cli) -> Result<()> {
     match &cli.command {
-        Action::Claude(options) => {
-            // A bare `adm claude NAME` on an existing workspace adds Claude to it.
-            // Spec options always go through create admission, which re-admits the
-            // same spec and refuses a changed one (TASK-73).
-            let existing = if options.explicit_spec {
-                None
-            } else {
-                cli.workspaces(false)?
-                    .into_iter()
-                    .find(|workspace| workspace.name == options.name)
+        Action::Claude { .. } => unreachable!("refused in refuse_removed_commands"),
+        Action::Open(words) => {
+            let [name] = words.as_slice() else {
+                bail!(
+                    "adm NAME takes no options; use adm attach {} [--new] [--diagnostics] for a Pi agent's options",
+                    words[0]
+                );
             };
-            let workspace = match existing {
-                Some(workspace) => {
-                    anyhow::ensure!(
-                        workspace.phase != "deleting",
-                        "workspace {} has been deleted",
-                        workspace.name
-                    );
-                    workspace
-                }
-                None => create_workspace(cli, options)?,
-            };
-            open_claude(cli, &workspace, options)
+            let workspace = cli
+                .workspaces(false)?
+                .into_iter()
+                .find(|workspace| &workspace.name == name || &workspace.id == name)
+                .with_context(|| format!("no agent {name}; create it with adm create {name}"))?;
+            open_agent(cli, &workspace, runtime_access::AttachOptions::default())
         }
         Action::Create(options) => {
             let workspace = create_workspace(cli, options)?;
-            if options.claude && !is_claude(&workspace) {
-                eprintln!("{CLAUDE_NEXT_TO_PI_WARNING}");
-            }
             // A Claude Code agent (named or from default-harness) was started
             // by the lifecycle; a terminal attaches to it, never to Pi.
-            if is_claude(&workspace) && !attaches_terminal(options) {
-                return print_json(&workspace);
-            }
-            if options.claude || is_claude(&workspace) {
-                return open_claude(cli, &workspace, options);
+            if is_claude(&workspace) {
+                if !attaches_terminal(options) {
+                    return print_json(&workspace);
+                }
+                return attach_claude(cli, &workspace);
             }
             if options.herdr {
                 eprintln!(
@@ -1656,11 +1681,7 @@ fn run(cli: &Cli) -> Result<()> {
             new_conversation,
         } => {
             let workspace = cli.active_workspace(name)?;
-            anyhow::ensure!(
-                workspace.agent_enabled,
-                "workspace has no agent; use adm shell"
-            );
-            runtime_access::attach(
+            open_agent(
                 cli,
                 &workspace,
                 runtime_access::AttachOptions {
@@ -2241,50 +2262,96 @@ fn main() {
     }
     let matches = Cli::help_command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches).expect("validated CLI arguments");
-    if let Err(error) = configure_defaults(&mut cli, &matches).and_then(|()| {
-        client_release::identify_client_release(
-            &cli.project_dir,
-            matches!(
-                cli.command,
-                Action::Update { .. } | Action::UpdateServices { .. }
-            ),
-        )?;
-        if let Action::Create(options) | Action::Claude(options) = &cli.command {
-            workspaces::validate_name(&options.name)?;
-        }
-        let _connection = if cli.lifecycle_forward
-            && !matches!(
-                cli.command,
-                Action::Connect
-                    | Action::SystemLog { .. }
-                    | Action::Update { .. }
-                    | Action::UpdateServices { .. }
-                    | Action::Herdr {
-                        command: Some(herdr::HerdrAction::RouteShell { .. }),
-                    }
-            ) {
-            match setup_connection::connect(&cli) {
-                Ok(connection) => {
-                    cli.lifecycle_url = connection.url.clone();
-                    Some(connection)
-                }
-                Err(error) if matches!(cli.command, Action::Doctor { .. }) => {
-                    cli.lifecycle_connect_error = Some(format!("{error:#}"));
-                    None
-                }
-                Err(error) if matches!(cli.command, Action::List { .. }) => {
-                    return Err(diagnostics::explain_unreachable_lifecycle(&cli, error));
-                }
-                Err(error) => return Err(error),
+    if let Err(error) = refuse_removed_commands(&cli)
+        .and_then(|()| configure_defaults(&mut cli, &matches))
+        .and_then(|()| {
+            client_release::identify_client_release(
+                &cli.project_dir,
+                matches!(
+                    cli.command,
+                    Action::Update { .. } | Action::UpdateServices { .. }
+                ),
+            )?;
+            if let Action::Create(options) = &cli.command {
+                workspaces::validate_name(&options.name)?;
             }
-        } else {
-            None
-        };
-        run(&cli)
-    }) {
+            let _connection = if cli.lifecycle_forward
+                && !matches!(
+                    cli.command,
+                    Action::Connect
+                        | Action::SystemLog { .. }
+                        | Action::Update { .. }
+                        | Action::UpdateServices { .. }
+                        | Action::Herdr {
+                            command: Some(herdr::HerdrAction::RouteShell { .. }),
+                        }
+                ) {
+                match setup_connection::connect(&cli) {
+                    Ok(connection) => {
+                        cli.lifecycle_url = connection.url.clone();
+                        Some(connection)
+                    }
+                    Err(error) if matches!(cli.command, Action::Doctor { .. }) => {
+                        cli.lifecycle_connect_error = Some(format!("{error:#}"));
+                        None
+                    }
+                    Err(error) if matches!(cli.command, Action::List { .. }) => {
+                        return Err(diagnostics::explain_unreachable_lifecycle(&cli, error));
+                    }
+                    Err(error) => return Err(error),
+                }
+            } else {
+                None
+            };
+            run(&cli)
+        })
+    {
         eprintln!("adm: {error:#}");
         std::process::exit(1);
     }
+}
+
+/// Whether `name` is a built-in `adm` command (hidden ones too), which wins
+/// over `adm NAME`, so no workspace may take it (TASK-255).
+pub(crate) fn is_adm_command(name: &str) -> bool {
+    name == "help"
+        || Cli::command().get_subcommands().any(|command| {
+            command.get_name() == name || command.get_all_aliases().any(|alias| alias == name)
+        })
+}
+
+/// What TASK-255 removed fails with its replacement before reading any
+/// configuration or reaching the cluster.
+fn refuse_removed_commands(cli: &Cli) -> Result<()> {
+    match &cli.command {
+        Action::Claude { args } => bail!(
+            "{}",
+            removed_adm_claude(
+                args.first()
+                    .map(String::as_str)
+                    .filter(|name| !name.starts_with('-'))
+            )
+        ),
+        Action::Create(options) | Action::Manifest(options) if options.claude => {
+            bail!("{}", removed_create_claude(&options.name))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `adm claude` made a workspace run Claude Code next to Pi, or added it to
+/// one. A workspace runs one harness now (TASK-255).
+fn removed_adm_claude(name: Option<&str>) -> String {
+    let name = name.unwrap_or("NAME");
+    format!(
+        "adm claude was removed: a workspace runs one harness now. Create a Claude Code agent with `adm create {name} --harness claude` (or make claude the default with `adm settings set default-harness claude`), and open any agent with `adm {name}`"
+    )
+}
+
+fn removed_create_claude(name: &str) -> String {
+    format!(
+        "--claude was removed: a workspace runs one harness now, so Claude Code can't run next to Pi. Use `adm create {name} --harness claude` (or `adm settings set default-harness claude`), and open it later with `adm {name}`"
+    )
 }
 
 fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
@@ -2298,7 +2365,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
     );
     let workspace_defaults = matches!(
         cli.command,
-        Action::Create(_) | Action::Manifest(_) | Action::Claude(_) | Action::Doctor { .. }
+        Action::Create(_) | Action::Manifest(_) | Action::Doctor { .. }
     );
     let update_connection_defaults = matches!(
         cli.command,
@@ -2380,14 +2447,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
     let repositories_default = setup::default_role_image(cli, "REPOSITORIES_IMAGE")?;
     let renders_manifest = matches!(cli.command, Action::Manifest(_));
     match &mut cli.command {
-        Action::Create(options) | Action::Manifest(options) | Action::Claude(options) => {
-            // Global options also show up in `arguments`, so only look at create's own.
-            let create = <CreateOptions as clap::Args>::augment_args(clap::Command::new("create"));
-            options.explicit_spec = create.get_arguments().any(|argument| {
-                let id = argument.get_id().as_str();
-                !matches!(id, "name" | "no_attach" | "operation_id" | "claude")
-                    && arguments.value_source(id) == Some(ValueSource::CommandLine)
-            });
+        Action::Create(options) | Action::Manifest(options) => {
             let role_was_explicit =
                 arguments.value_source("role") != Some(ValueSource::DefaultValue);
             let image_was_explicit =

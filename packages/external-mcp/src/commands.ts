@@ -20,7 +20,6 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   abort: "exposed",
   history: "exposed",
   browser: "exposed",
-  claude: "blocked: interactive: it attaches to Claude Code in a terminal",
   manifest:
     "blocked: local machine: it prints manifests from the client's defaults",
   start: "blocked: local machine: it only explains the host runtime",

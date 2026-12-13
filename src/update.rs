@@ -29,6 +29,25 @@ pub fn run(
     operation_id: Option<&str>,
 ) -> Result<()> {
     refuse_workspace_selection(workspaces, operation_id)?;
+    // Before the installer, so a blocked update leaves the client matching
+    // the cluster and `adm destroy` still works.
+    let blocking = {
+        let mut connected = cli.clone_for_lifecycle();
+        let _connection = if cli.lifecycle_forward {
+            let connection = setup_connection::connect(cli)
+                .context("connect to lifecycle service to check workspaces before updating")?;
+            connected.lifecycle_url = connection.url.clone();
+            Some(connection)
+        } else {
+            None
+        };
+        workspaces_blocking_update(&connected)?
+    };
+    ensure!(
+        blocking.is_empty(),
+        "{}\nNothing was changed.",
+        blocked_update_message(&blocking)
+    );
     let old_client = env!("CARGO_PKG_VERSION");
     let mut installer = Command::new("sh");
     installer.args(["-s", "--", "--no-setup"]);
@@ -94,6 +113,59 @@ pub fn run(
         "ADM client updated from {old_client}, but the controller update failed; retry the same update with `{retry}`"
     );
     Ok(())
+}
+
+/// One harness per workspace (TASK-255): the workspaces `adm update` must not
+/// run past, one line each with name and ID. A workspace whose runtime reports
+/// `claudeCode` while its spec harness is Pi runs Claude Code next to Pi
+/// (`claude+pi`, made by the removed `adm claude`/`--claude`). One whose
+/// runtime can't be read (not ready, Pod missing, runner unreachable) could be
+/// one too, so it blocks as unknown rather than slipping through. A Claude
+/// Code agent runs one harness by its spec, and a workspace being deleted is
+/// on its way out, so neither needs checking.
+fn workspaces_blocking_update(cli: &Cli) -> Result<Vec<String>> {
+    let blocking = cli
+        .workspaces(false)
+        .context("list workspaces to check that each runs one harness before updating")?
+        .into_iter()
+        .filter(|workspace| {
+            workspace.phase != "deleting"
+                && workspace.harness.as_deref() != Some(crate::claude_agents::CLAUDE_HARNESS)
+        })
+        .filter_map(|workspace| {
+            let label = format!("{} ({})", workspace.name, workspace.id);
+            let status = workspace.runtime_status.as_ref();
+            let activity = status.map(|status| &status["activity"]);
+            if workspace.phase != "ready" {
+                Some(format!(
+                    "  {label}: unknown, it is {} so its harness can't be checked",
+                    workspace.phase
+                ))
+            } else if status.is_some_and(|status| status["claudeCode"] == true) {
+                Some(format!(
+                    "  {label}: claude+pi, Claude Code runs next to Pi; copy what you need from it, then adm destroy {} and recreate it with adm create {} --harness claude or pi",
+                    workspace.name, workspace.name
+                ))
+            } else if activity.is_none_or(|activity| activity["status"] == "unavailable") {
+                Some(format!(
+                    "  {label}: unknown, its runtime could not be checked ({}); wait until it answers, or destroy it",
+                    activity
+                        .and_then(|activity| activity["error"].as_str())
+                        .unwrap_or("no runtime status")
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    Ok(blocking)
+}
+
+fn blocked_update_message(blocking: &[String]) -> String {
+    format!(
+        "adm update is blocked: ADM runs one harness per workspace now, so it can't update while these workspaces remain:\n{}",
+        blocking.join("\n")
+    )
 }
 
 /// `adm update` updated workspaces with `--workspace` until TASK-226; that
@@ -203,6 +275,18 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
     } else {
         None
     };
+    // An older client's `adm update` reaches this release only here, after
+    // installing it, so this check is what guards the cluster on the update
+    // that brings it.
+    let blocking = workspaces_blocking_update(&connected)?;
+    ensure!(
+        blocking.is_empty(),
+        "{}\nThe cluster was not changed. If an older adm update just installed this client, other adm commands answer `run adm update` until the cluster matches it; to destroy these workspaces first, put back the client that matches the cluster: curl -fsSL https://raw.githubusercontent.com/NWylynko/agentic-dev-machines/main/install.sh | sh -s -- --version {} --no-setup",
+        blocked_update_message(&blocking),
+        old.iter()
+            .find_map(|image| crate::workspace_release(image))
+            .unwrap_or("<the cluster's release>")
+    );
     let maintenance_id = open_update_maintenance_id(cli)?;
     let extension = connected.request_lifecycle(
         "POST",

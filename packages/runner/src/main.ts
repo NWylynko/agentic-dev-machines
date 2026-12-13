@@ -1161,8 +1161,9 @@ function importedPiTree(value: unknown, selectedLeafId: unknown) {
   return { branches, selectedLeafId };
 }
 /**
- * Whether Claude Code was ever started here (`adm claude`, `--claude`, a
- * Claude agent): image/adm-claude's `enabled` marker on the volume (TASK-240).
+ * Whether Claude Code was ever started here (a Claude agent, or the removed
+ * `adm claude`/`--claude`, which adm update now refuses to run past (TASK-255)):
+ * image/adm-claude's `enabled` marker on the volume (TASK-240).
  */
 async function claudeCodeEnabled(workspace: Workspace) {
   if (!workspace.config.localRoot) return false;

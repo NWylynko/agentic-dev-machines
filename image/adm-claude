@@ -1,5 +1,5 @@
 #!/bin/sh
-# adm claude (TASK-90): one long-lived Claude Code per workspace, with Remote
+# adm-claude (TASK-90; `adm NAME` opens it for a Claude Code agent, TASK-255): one long-lived Claude Code per workspace, with Remote
 # Control on, inside the tmux session "claude". It runs whether or not a
 # terminal is attached; detaching (Ctrl-b d) leaves it running.
 #   start   mark Claude enabled on the workspace volume; start it if not running
@@ -57,7 +57,7 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
       CLAUDE_CODE_DISABLE_BUNDLED_SKILLS=1 ENABLE_CLAUDEAI_MCP_SERVERS=false
     harness=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).harness ?? "pi"' "$config")
     # Every start trusts /workspace, /repos, ~ and the physical cwd (TASK-159):
-    # a person's `adm claude` on a bot opens in ~ and stopped on "trust this
+    # a person's Claude on a bot (formerly `adm claude`) opens in ~ and stopped on "trust this
     # folder". A bot's Claude Code agent (harness claude, TASK-141) runs with
     # nobody to answer a screen, so it also gets onboarding done and its
     # CLAUDE.md imports approved; a person answers those. Every permission is

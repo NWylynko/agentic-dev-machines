@@ -40,11 +40,11 @@ adm create my-project --repo OWNER/REPO
 
 ```sh
 adm list                     # every workspace, its node and what the agent is doing
-adm attach my-project        # talk to the agent
+adm my-project               # talk to the agent (Pi or Claude Code); same as adm attach my-project
 adm shell my-project         # zsh in the workspace, starting in the repo
 adm login claude             # once: Claude Code's login for every workspace
 adm settings set default-harness claude  # optional: new agents run Claude Code instead of Pi
-adm claude my-project        # Claude Code in the workspace, also reachable from the Claude apps
+adm create helper --harness claude  # a Claude Code agent, also reachable from the Claude apps
 adm port my-project 3000     # forward a dev server to localhost
 adm destroy my-project
 ```
@@ -61,7 +61,7 @@ On another laptop, `adm connect` uses an existing installation without installin
 - **Browser:** coding agents have a built-in headless Chromium they drive with `browser_*` Playwright tools (navigate, snapshot, click, screenshot), including your dev servers on `localhost`. Bots do not get it. See [Built-in browser](docs/operations.md#built-in-browser).
 - **MCP servers:** `adm mcp add NAME URL` gives every agent a remote MCP server, signed in through your browser. See [MCP connectors](docs/operations.md#mcp-connectors).
 - **Shared instructions:** `adm agents-file` edits one `AGENTS.md` that is prepended for every coding agent. See [shared agents file](docs/operations.md#shared-agents-file).
-- **Claude Code:** `adm claude my-project` creates the workspace if needed and attaches to a Claude Code that keeps running with Remote Control on, next to the Pi agent, with the installation MCP connectors. See [Claude Code](docs/operations.md#claude-code).
+- **Claude Code:** `adm create my-project --harness claude` (or `adm settings set default-harness claude`) makes a Claude Code agent instead of Pi, which keeps running with Remote Control on and has the installation MCP connectors; `adm my-project` opens it again. See [Claude Code](docs/operations.md#claude-code).
 - **Project toolchains:** build an image on top of `adm-code` with your project's tools and pass `adm create --image`. See [custom coding images](docs/custom-images.md).
 - **Bots:** `adm create supervisor --role bot` runs an agent that watches and directs your coding agents. See [bot workspaces](docs/operations.md#bot-workspaces).
 - **Herdr:** `adm create my-project --herdr` opens the workspace in a new Herdr space. Optional close-event cleanup destroys the workspace when you close the space. See [Herdr](docs/operations.md#herdr-ownership-and-deletion).
