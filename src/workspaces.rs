@@ -212,12 +212,9 @@ pub struct CreateOptions {
     /// Open a new stock Herdr space and run `adm attach` in its initial pane.
     #[arg(long, conflicts_with_all = ["no_attach", "herdr_space"])]
     pub herdr: bool,
-    /// Also run Claude Code with Remote Control in the workspace and attach to it (see `adm claude`).
-    #[arg(long, conflicts_with = "herdr")]
+    /// Removed (TASK-255): Claude next to Pi. Refused with the replacement.
+    #[arg(long, hide = true)]
     pub claude: bool,
-    /// Set when the command line gave any workspace spec option (TASK-90).
-    #[arg(skip)]
-    pub explicit_spec: bool,
     /// Stable lifecycle operation UUID used to replay this create request.
     #[arg(long)]
     pub operation_id: Option<String>,
@@ -302,6 +299,11 @@ pub fn validate_name(name: &str) -> Result<()> {
             && name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
             && name.ends_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit()),
         "invalid workspace name: {name}"
+    );
+    // `adm NAME` opens agent NAME, and built-in commands win (TASK-255).
+    ensure!(
+        !crate::is_adm_command(name),
+        "{name} is an adm command, so adm {name} could not open it; pick another workspace name"
     );
     Ok(())
 }

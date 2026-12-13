@@ -235,7 +235,7 @@ export class ClaudeCodeSession {
       return started
         ? {
             status: "error",
-            error: `Claude Code is not running: its tmux session claude ended. See why with adm claude ${this.config.name}`,
+            error: `Claude Code is not running: its tmux session claude ended. See why with adm ${this.config.name}`,
           }
         : { status: "unavailable" };
     }
@@ -314,7 +314,7 @@ export class ClaudeCodeSession {
       throw new ApiError(
         409,
         "CLAUDE_CODE_WAITING",
-        `Claude Code is waiting for an answer to its own question (${status.waitingFor ?? "input needed"}): a prompt would be typed into that question. Abort it first, or answer it with adm claude ${this.config.name}`,
+        `Claude Code is waiting for an answer to its own question (${status.waitingFor ?? "input needed"}): a prompt would be typed into that question. Abort it first, or answer it with adm ${this.config.name}`,
       );
     if (status.status === "error" || status.status === "unavailable")
       throw new ApiError(
@@ -364,7 +364,7 @@ export class ClaudeCodeSession {
     const directory = transcript
       ? dirname(transcript)
       : this.transcriptDirectory();
-    // A Claude with no conversation yet (a bot's, opened by adm claude) has
+    // A Claude with no conversation yet (a bot's, opened by adm NAME) has
     // no transcript directory to watch; Claude creates the same one.
     await mkdir(directory, { recursive: true });
     await whenDirectoryShows(
@@ -686,7 +686,7 @@ export class ClaudeCodeSession {
       return {
         status: "failed",
         seq: before,
-        error: `Claude Code is not running: its tmux session claude ended. See why with adm claude ${this.config.name}`,
+        error: `Claude Code is not running: its tmux session claude ended. See why with adm ${this.config.name}`,
       };
     const sessions = join(this.configDir, "sessions");
     await mkdir(sessions, { recursive: true });
@@ -706,7 +706,7 @@ export class ClaudeCodeSession {
 
   /**
    * The bot's view of the conversation (TASK-142): prompts (typed by anyone,
-   * including Nick attached with adm claude or the app) and the final reply
+   * including Nick attached with adm NAME or the app) and the final reply
    * of each turn, never tool calls or results, so the bot's context stays
    * small. `seq` is the position in that list.
    */
@@ -916,7 +916,7 @@ export function claudePendingQuestions(
     )
   )
     return {
-      error: `Claude's AskUserQuestion input is not the shape this ADM release knows (questions with question and options): Claude changed its transcript. Read it with adm claude`,
+      error: `Claude's AskUserQuestion input is not the shape this ADM release knows (questions with question and options): Claude changed its transcript. Read it by opening the agent with adm NAME`,
     };
   return {
     questions: questions.map(

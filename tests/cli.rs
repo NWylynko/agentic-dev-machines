@@ -158,12 +158,14 @@ fn interactive_cli(
         .arg("--kubectl")
         .arg(root.join("kubectl"))
         .args(["--runner-url"])
-        .arg(fs::read_to_string(root.join("runner-url")).unwrap())
+        .arg(fs::read_to_string(root.join("runner-url")).unwrap());
+    // Global options go first: everything after `adm NAME` is NAME's.
+    configure_lifecycle(&mut command, root);
+    command
         .args(arguments)
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave))
         .stderr(Stdio::piped());
-    configure_lifecycle(&mut command, root);
     let mut child = command.spawn().expect("start interactive public CLI");
     let status = child.wait().unwrap();
     let mut stderr = String::new();
@@ -262,6 +264,13 @@ fn start_runner_stub(upstreams: PathBuf) -> (String, u16, std::thread::JoinHandl
                 }
             } else if first_line.starts_with("GET /health ") {
                 ("200 OK", r#"{"status":"ok"}"#.to_owned())
+            } else if first_line.starts_with("GET /v1/provider-auth/providers ") {
+                // Claude Code is logged in, so `--harness claude` is admitted.
+                (
+                    "200 OK",
+                    r#"[{"provider":"claude","name":"Claude Code","authTypes":["oauth"],"status":"authenticated"}]"#
+                        .to_owned(),
+                )
             } else if first_line.starts_with("GET /v1/connectors ") {
                 // Two installation MCP connectors (TASK-230).
                 ("200 OK", r#"[{"name":"a","url":"https://a.example/mcp"},{"name":"b","url":"https://b.example/mcp"}]"#.to_owned())
@@ -378,7 +387,6 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
         "abort",
         "history",
         "browser",
-        "claude",
         "manifest",
         "setup",
         "update",
@@ -410,7 +418,10 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
     assert!(run(&["help", "create"], true).status.success());
     assert!(run(&["create", "--help"], true).status.success());
     assert!(run(&["herdr", "--help"], true).status.success());
-    assert_eq!(run(&["missing-command"], true).status.code(), Some(2));
+    // An unknown word is `adm NAME` (TASK-255): it looks for that agent.
+    assert!(help.contains("  NAME "), "{help}");
+    assert!(!help.contains("  claude "), "{help}");
+    assert_eq!(run(&["missing-command"], true).status.code(), Some(1));
     assert_eq!(run(&["list", "--bad-flag"], true).status.code(), Some(2));
 }
 
@@ -780,6 +791,16 @@ else: print('unexpected kubectl arguments: '+repr(args),file=sys.stderr);sys.exi
         .args(["--lifecycle-token-file"])
         .arg(root.path().join("lifecycle-token"))
         .env("ADM_PROVIDER_AUTH_URL", &default_runner_url)
+        // The lifecycle starts a Claude Code agent with the Pod's adm-claude,
+        // which `install_fake_adm_claude` puts here.
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                herdr_bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
         // Shared repository bases (TASK-113) are cloned from a directory of
         // bare repositories standing in for github.com.
         .env("ADM_REPOSITORY_BASES", root.path().join("bases"))
@@ -2696,7 +2717,7 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
     let waiting = String::from_utf8_lossy(&waiting.stdout);
     assert!(
         waiting.contains(
-            "Waiting on its own question (answer it with adm claude worker):\n  Merge: Should I squash-merge PR #14?\n    - Merge: squash-merge now\n    - Wait\n"
+            "Waiting on its own question (answer it with adm worker):\n  Merge: Should I squash-merge PR #14?\n    - Merge: squash-merge now\n    - Wait\n"
         ),
         "{waiting}"
     );
@@ -4667,7 +4688,7 @@ fn home_directory_lives_on_the_work_volume_seeded_once_from_the_image() {
 #[test]
 fn repository_sidecar_runs_as_the_development_user_and_catalog_is_the_repos_view() {
     let root = tempfile::tempdir().unwrap();
-    let manifest = assert_ok(adm(root.path(), &["manifest", "repos"]));
+    let manifest = assert_ok(adm(root.path(), &["manifest", "repos-view"]));
     let items = manifest["items"].as_array().unwrap();
     let deployment = items
         .iter()
@@ -6889,20 +6910,18 @@ fn exec_command(root: &Path) -> Vec<String> {
     serde_json::from_slice(&fs::read(root.join("exec-args.json")).unwrap()).unwrap()
 }
 
+// TASK-255: `adm create` makes agents, `adm NAME` opens one in its own
+// harness: the Pi terminal for Pi, `adm-claude attach` for Claude Code. It
+// never creates, and `adm attach NAME` does the same.
 #[test]
-fn claude_creates_a_missing_workspace_then_attaches_and_reuses_an_existing_one() {
+fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
     let root = fixture();
     let project = install_terminal_fixture(root.path());
     install_fake_adm_claude(root.path());
-
-    // A new name takes `adm create`'s options, creates, then attaches.
-    let (status, stderr) = interactive_cli(
+    assert_ok(adm(
         root.path(),
-        &project,
-        &["claude", "claude-new", "--no-repositories", "--cpu", "3"],
-    );
-    assert!(status.success(), "{stderr}");
-    assert_eq!(claude_calls(root.path()), ["attach"]);
+        &["create", "plain", "--no-repositories", "--no-attach"],
+    ));
     let manifest: Value =
         serde_json::from_slice(&fs::read(root.path().join("last-manifest.json")).unwrap()).unwrap();
     let deployment = manifest["items"]
@@ -6911,10 +6930,6 @@ fn claude_creates_a_missing_workspace_then_attaches_and_reuses_an_existing_one()
         .iter()
         .find(|item| item["kind"] == "Deployment")
         .unwrap();
-    assert_eq!(
-        deployment["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["cpu"],
-        "3"
-    );
     assert_eq!(
         deployment["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"],
         "4Gi",
@@ -6930,111 +6945,135 @@ fn claude_creates_a_missing_workspace_then_attaches_and_reuses_an_existing_one()
         work["spec"]["resources"]["requests"]["storage"], "8Gi",
         "the work volume holds only important files; 8Gi is a tripwire, thin so blank costs nothing (TASK-87)"
     );
-    let exec = exec_command(root.path());
-    assert!(exec.contains(&"-it".to_owned()), "{exec:?}");
-    assert!(
-        exec.contains(&"deployment/workspace".to_owned()),
-        "{exec:?}"
-    );
-    assert_eq!(exec[exec.len() - 2..], ["adm-claude", "attach"]);
-    assert!(
-        !root.path().join("attach-invocations.jsonl").exists(),
-        "adm claude opens Claude Code, not the Pi terminal"
-    );
-
-    // The same name again: no create, just attach.
-    fs::remove_file(root.path().join("last-manifest.json")).unwrap();
-    let (status, stderr) = interactive_cli(root.path(), &project, &["claude", "claude-new"]);
-    assert!(status.success(), "{stderr}");
-    assert_eq!(claude_calls(root.path()), ["attach"]);
-    assert!(!root.path().join("last-manifest.json").exists());
-
-    // A workspace made without Claude gets it added; with --no-attach (or no
-    // terminal) Claude is started and the record printed.
-    assert_ok(adm(
-        root.path(),
-        &["create", "plain", "--no-repositories", "--no-attach"],
-    ));
-    assert!(claude_calls(root.path()).is_empty());
-    fs::remove_file(root.path().join("last-manifest.json")).unwrap();
-    let workspace = assert_ok(adm(root.path(), &["claude", "plain", "--no-attach"]));
-    assert_eq!(workspace["name"], "plain");
-    assert_eq!(claude_calls(root.path()), ["start"]);
-    assert!(!root.path().join("last-manifest.json").exists());
-    let exec = exec_command(root.path());
-    assert!(!exec.contains(&"-it".to_owned()), "{exec:?}");
-
-    // adm create --claude: the same kind of workspace, Claude started, no attach.
-    let workspace = assert_ok(adm(
+    let claude = assert_ok(adm(
         root.path(),
         &[
             "create",
-            "with-claude",
+            "clauded",
             "--no-repositories",
-            "--claude",
-            "--no-attach",
-        ],
-    ));
-    assert_eq!(workspace["name"], "with-claude");
-    assert_eq!(workspace["phase"], "ready");
-    assert_eq!(claude_calls(root.path()), ["start"]);
-    fs::remove_file(root.path().join("last-manifest.json")).unwrap();
-
-    // Create options on an existing workspace go through admission, which
-    // refuses a changed spec rather than ignoring it.
-    let changed = adm(
-        root.path(),
-        &[
+            "--harness",
             "claude",
-            "plain",
-            "--no-repositories",
-            "--cpu",
-            "4",
-            "--no-attach",
-        ],
-    );
-    assert!(!changed.status.success(), "{changed:?}");
-    assert!(claude_calls(root.path()).is_empty());
-
-    // A bot runs Claude Code too, in its own container: create one with
-    // --claude, or add Claude to it with adm claude.
-    let bot = assert_ok(adm(
-        root.path(),
-        &[
-            "create",
-            "bot-claude",
-            "--role",
-            "bot",
-            "--claude",
+            "--prompt",
+            "fix the build",
             "--no-attach",
         ],
     ));
-    assert_eq!(bot["role"], "bot");
-    assert_eq!(claude_calls(root.path()), ["start"]);
-    let exec = exec_command(root.path());
-    let container = exec.iter().position(|arg| arg == "-c").unwrap();
-    assert_eq!(exec[container + 1], "bot", "{exec:?}");
+    assert_eq!(claude["harness"], "claude", "{claude}");
+    assert_eq!(
+        claude_calls(root.path()),
+        ["start --task"],
+        "the lifecycle started Claude on its task"
+    );
     fs::remove_file(root.path().join("last-manifest.json")).unwrap();
-    assert_ok(adm(root.path(), &["claude", "bot-claude", "--no-attach"]));
-    assert_eq!(claude_calls(root.path()), ["start"]);
+
+    // A Pi agent: the Pi terminal, never Claude.
+    let (status, stderr) = interactive_cli(root.path(), &project, &["plain"]);
+    assert!(status.success(), "{stderr}");
+    let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
+    assert_eq!(attached.lines().count(), 1, "{attached}");
+    assert!(claude_calls(root.path()).is_empty());
+
+    // A Claude Code agent: Claude's tmux session, never the Pi terminal.
+    for command in [&["clauded"][..], &["attach", "clauded"][..]] {
+        let (status, stderr) = interactive_cli(root.path(), &project, command);
+        assert!(status.success(), "{command:?}: {stderr}");
+        assert_eq!(claude_calls(root.path()), ["attach"], "{command:?}");
+        let exec = exec_command(root.path());
+        assert!(exec.contains(&"-it".to_owned()), "{exec:?}");
+        assert_eq!(exec[exec.len() - 2..], ["adm-claude", "attach"]);
+        let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
+        assert_eq!(attached.lines().count(), 1, "{command:?}: {attached}");
+    }
+    // Pi's chat options mean nothing to Claude.
+    let (status, stderr) = interactive_cli(root.path(), &project, &["attach", "clauded", "--new"]);
+    assert!(!status.success());
+    assert!(stderr.contains("--new is for a Pi agent"), "{stderr}");
+    assert!(claude_calls(root.path()).is_empty());
+
+    // An unknown name is never created.
+    let missing = adm(root.path(), &["nosuch"]);
+    assert!(!missing.status.success(), "{missing:?}");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr)
+            .contains("no agent nosuch; create it with adm create nosuch"),
+        "{missing:?}"
+    );
     assert!(!root.path().join("last-manifest.json").exists());
+    // `adm NAME` takes no create or attach options.
+    let options = adm(root.path(), &["plain", "--cpu", "3"]);
+    assert!(!options.status.success(), "{options:?}");
+    assert!(
+        String::from_utf8_lossy(&options.stderr).contains("adm NAME takes no options"),
+        "{options:?}"
+    );
+
+    // A workspace can't be named after an adm command, so `adm NAME` is never
+    // ambiguous.
+    for name in ["list", "claude", "settings"] {
+        let refused = adm(
+            root.path(),
+            &["create", name, "--no-repositories", "--no-attach"],
+        );
+        assert!(!refused.status.success(), "{name}: {refused:?}");
+        assert!(
+            String::from_utf8_lossy(&refused.stderr).contains(&format!(
+                "{name} is an adm command, so adm {name} could not open it"
+            )),
+            "{name}: {refused:?}"
+        );
+    }
+    assert!(!root.path().join("last-manifest.json").exists());
+}
+
+// TASK-255: `adm claude` and `adm create --claude` are gone; what's left
+// prints the replacement and fails, without asking the cluster anything.
+#[test]
+fn adm_claude_and_create_claude_print_their_replacement() {
+    let root = tempfile::tempdir().unwrap();
+    let run = |args: &[&str]| {
+        adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("state"))
+            .args(["--kubectl", "/missing/kubectl"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &["claude", "w"][..],
+        &["claude", "w", "--repo", "owner/repo", "--no-attach"][..],
+    ] {
+        let output = run(args);
+        assert!(!output.status.success(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("adm claude was removed"), "{stderr}");
+        assert!(stderr.contains("adm create w --harness claude"), "{stderr}");
+        assert!(stderr.contains("adm w"), "{stderr}");
+        assert!(!stderr.contains("kubectl"), "{stderr}");
+    }
+    let output = run(&["create", "w", "--claude", "--no-attach"]);
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--claude was removed"), "{stderr}");
+    assert!(stderr.contains("--harness claude"), "{stderr}");
+    assert!(!stderr.contains("kubectl"), "{stderr}");
 }
 
 // TASK-240: whether Claude Code runs in a workspace is the runner's
 // `claudeCode` (the in-Pod marker adm-claude writes), shown as HARNESS
-// `claude+pi` beside `pi`, in the table, --json, status and inspect. A bare
-// `adm claude EXISTING` shows up once the runner reports it.
+// `claude+pi` beside `pi`, in the table, --json, status and inspect. ADM no
+// longer makes such workspaces (TASK-255), but old ones still show up.
 #[test]
 fn list_status_and_inspect_show_which_workspaces_run_claude_code() {
     let root = fixture();
-    install_fake_adm_claude(root.path());
     let plain = assert_ok(adm(
         root.path(),
         &["create", "plain-bot", "--role", "bot", "--no-attach"],
     ));
     let claude = assert_ok(adm(
         root.path(),
-        &["claude", "claude-bot", "--role", "bot", "--no-attach"],
+        &["create", "claude-bot", "--role", "bot", "--no-attach"],
     ));
     let runner_reports = |workspace: &Value, status: Value| {
         fs::write(
@@ -7097,6 +7136,10 @@ fn list_status_and_inspect_show_which_workspaces_run_claude_code() {
         status.contains("Harness: claude+pi (Claude Code runs next to Pi"),
         "{status}"
     );
+    assert!(
+        status.contains("adm update refuses to run until it is gone"),
+        "{status}"
+    );
     let status = assert_ok(adm(root.path(), &["status", "claude-bot", "--json"]));
     assert_eq!(status["workspace"]["harness"], "claude+pi", "{status}");
     let plain_status = adm(root.path(), &["status", "plain-bot"]);
@@ -7108,81 +7151,42 @@ fn list_status_and_inspect_show_which_workspaces_run_claude_code() {
     let inspect = String::from_utf8_lossy(&inspect.stdout).into_owned();
     assert!(inspect.contains("  Harness: claude+pi\n"), "{inspect}");
     assert!(inspect.contains("  Pi model: "), "{inspect}");
-
-    // A bare `adm claude plain-bot` adds Claude; the runner then reports it.
-    assert_ok(adm(root.path(), &["claude", "plain-bot", "--no-attach"]));
-    runner_reports(
-        &plain,
-        json!({"activity":{"status":"idle"},"selectedModel":pi_model,"claudeCode":true}),
-    );
-    let listed = assert_ok(adm(root.path(), &["list", "--json"]));
-    assert_eq!(harness_of(&listed, "plain-bot"), "claude+pi", "{listed}");
 }
 
-// TASK-243: `adm create --claude` keeps Pi in charge, and says so.
+// TASK-230: `adm create NAME --harness claude --mcp a` gives the Claude Code
+// agent only connector a.
 #[test]
-fn create_claude_warns_that_adm_prompt_still_goes_to_pi() {
-    let root = fixture();
-    install_fake_adm_claude(root.path());
-    let output = adm(
-        root.path(),
-        &[
-            "create",
-            "both",
-            "--no-repositories",
-            "--claude",
-            "--no-attach",
-        ],
-    );
-    assert!(output.status.success(), "{output:?}");
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains(
-            "Claude Code runs next to Pi here; adm prompt still goes to Pi (use --harness claude for a Claude agent)"
-        ),
-        "{output:?}"
-    );
-    assert_eq!(claude_calls(root.path()), ["start"]);
-    let plain = adm(
-        root.path(),
-        &["create", "plain", "--no-repositories", "--no-attach"],
-    );
-    assert!(
-        !String::from_utf8_lossy(&plain.stderr).contains("next to Pi"),
-        "{plain:?}"
-    );
-}
-
-// TASK-230: `adm claude NAME --mcp a` creates the workspace with only
-// connector a, like `adm create --mcp a`, then starts Claude in it.
-#[test]
-fn claude_passes_mcp_through_to_create() {
+fn a_claude_agent_gets_only_the_connectors_named_with_mcp() {
     let root = fixture();
     install_fake_adm_claude(root.path());
     let workspace = assert_ok(adm(
         root.path(),
         &[
-            "claude",
+            "create",
             "limited",
             "--no-repositories",
+            "--harness",
+            "claude",
+            "--prompt",
+            "hi",
             "--mcp",
             "a",
             "--no-attach",
         ],
     ));
     assert_eq!(workspace["connectors"], json!(["a"]), "{workspace}");
-    assert_eq!(claude_calls(root.path()), ["start"]);
-    // A bare `adm claude limited` starts Claude in the existing workspace.
-    let again = assert_ok(adm(root.path(), &["claude", "limited", "--no-attach"]));
-    assert_eq!(again["id"], workspace["id"]);
-    assert_eq!(again["connectors"], json!(["a"]), "{again}");
-    assert_eq!(claude_calls(root.path()), ["start"]);
-    // Another --mcp is a create option, so it goes through admission and is refused.
+    assert_eq!(claude_calls(root.path()), ["start --task"]);
+    // Another --mcp for the same name goes through admission and is refused.
     let changed = adm(
         root.path(),
         &[
-            "claude",
+            "create",
             "limited",
             "--no-repositories",
+            "--harness",
+            "claude",
+            "--prompt",
+            "hi",
             "--mcp",
             "b",
             "--no-attach",

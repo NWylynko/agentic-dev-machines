@@ -71,11 +71,12 @@ test("a new coding workspace commits as the cluster's GitHub account, and again 
   await destroyPassed("ci-git-author");
 });
 
+// A Claude Code agent (TASK-255: one harness per workspace, no --claude).
 test("Claude Code comes back by itself after its workspace Pod restarts", async () => {
-  await adm("create", "ci-claude", "--claude", ...small);
+  await adm("create", "ci-claude", "--harness", "claude", "--prompt", "Say hello.", ...small);
   const claudeRunning = async () =>
     assert.equal((await inWorkspace("ci-claude", "tmux display-message -p -t =claude: '#{pane_current_command}'")).trim(), "claude");
-  await eventually("Claude running after adm create --claude", claudeRunning);
+  await eventually("Claude running after adm create --harness claude", claudeRunning);
   await restartPod("ci-claude");
   await eventually("Claude running after a restart", claudeRunning);
   await destroyPassed("ci-claude");

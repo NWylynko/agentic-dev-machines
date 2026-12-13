@@ -208,11 +208,14 @@ fn stop_http_stub(port: u16, server: thread::JoinHandle<()>) {
 /// While `root/runtime-status-hold` exists, the stub never answers: it reads until the
 /// lifecycle gives up on the request, like a runtime whose status read is too slow.
 /// While `root/runtime-status-starting` exists, it answers like a runner still
-/// waiting for its lifecycle lease.
+/// waiting for its lifecycle lease. `root/runtime-status-ID.json` is workspace
+/// ID's own report, and while `root/runtime-status-down-ID` exists that
+/// workspace's runner answers like one that can't be reached.
 fn start_runtime_status_server(root: &Path) -> (u16, thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
+    let root = root.to_path_buf();
     let hold_path = root.join("runtime-status-hold");
     let starting_path = root.join("runtime-status-starting");
     let server = thread::spawn(move || {
@@ -243,6 +246,24 @@ fn start_runtime_status_server(root: &Path) -> (u16, thread::JoinHandle<()>) {
             );
             if hold_path.exists() {
                 while stream.read(&mut chunk).is_ok_and(|count| count > 0) {}
+                continue;
+            }
+            let workspace_id = request
+                .strip_prefix("GET /v1/workspaces/")
+                .and_then(|rest| rest.split_once('/'))
+                .map_or("", |(id, _)| id);
+            if root
+                .join(format!("runtime-status-down-{workspace_id}"))
+                .exists()
+            {
+                let body = r#"{"error":{"code":"RUNTIME_UNAVAILABLE","message":"runner is not answering"}}"#;
+                write!(stream, "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                continue;
+            }
+            if let Ok(body) =
+                fs::read_to_string(root.join(format!("runtime-status-{workspace_id}.json")))
+            {
+                write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).unwrap();
                 continue;
             }
             if starting_path.exists() {
@@ -4264,6 +4285,9 @@ struct MaintenanceFixture {
     port: u16,
     service: ServiceProcess,
     runner: Option<(u16, thread::JoinHandle<()>)>,
+    /// Every workspace's runner answering its runtime status (TASK-255:
+    /// `adm update` reads them all before it changes anything).
+    runtime_status: Option<(u16, thread::JoinHandle<()>)>,
     /// The cluster's release (`ADM_RELEASE`), which `admin` claims as its own.
     release: Option<String>,
     /// Last, so it is dropped after the service prints its log on a panic.
@@ -4274,6 +4298,9 @@ impl Drop for MaintenanceFixture {
     fn drop(&mut self) {
         if let Some((port, server)) = self.runner.take() {
             stop_http_stub(port, server);
+        }
+        if let Some((port, server)) = self.runtime_status.take() {
+            stop_runtime_status_server(port, server);
         }
     }
 }
@@ -4304,6 +4331,13 @@ fn start_maintenance_fixture_on_release(release: Option<&str>) -> MaintenanceFix
     .unwrap();
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (status_port, status_server) = start_runtime_status_server(root.path());
+    fs::write(
+        root.path().join("runtime-status-port"),
+        status_port.to_string(),
+    )
+    .unwrap();
+    fs::write(root.path().join("runtime-ip"), "127.0.0.1").unwrap();
     let (url, port) = lifecycle_url();
     fs::write(root.path().join("lifecycle-url"), &url).unwrap();
     let service = start_service(root.path(), port);
@@ -4314,6 +4348,7 @@ fn start_maintenance_fixture_on_release(release: Option<&str>) -> MaintenanceFix
         port,
         service,
         runner: Some((runner_port, runner)),
+        runtime_status: Some((status_port, status_server)),
         release: release.map(str::to_owned),
     }
 }
@@ -4608,7 +4643,9 @@ fn a_maintenance_ack_after_the_window_ended_is_answered_without_fencing_a_valid_
 ///   fake kubectl writes 1 on every controller rollout.
 /// - `proxy-drop-after-extend`: once a maintenance extend is seen, close every
 ///   later connection (`proxy-dropping`) until the test removes both files.
-/// - `proxy-reject-workspace-list`: answer `GET /v1/workspaces` with 401.
+/// - `proxy-reject-workspace-list`: once a maintenance extend is seen, answer
+///   `GET /v1/workspaces` with 401 (the list `adm update` reads before the
+///   window, to check every workspace runs one harness, goes through).
 fn start_lifecycle_proxy(root: &Path, upstream: u16) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -4657,8 +4694,12 @@ fn proxy_lifecycle_connection(root: &Path, mut client: std::net::TcpStream, upst
     if root.join("proxy-dropping").exists() {
         return log("dropped (lifecycle unreachable)");
     }
+    if request_line.contains("/v1/runtime/maintenance/extend ") {
+        fs::write(root.join("proxy-saw-extend"), "").unwrap();
+    }
     if request_line.starts_with("GET /v1/workspaces ")
         && root.join("proxy-reject-workspace-list").exists()
+        && root.join("proxy-saw-extend").exists()
     {
         let body = r#"{"error":{"message":"injected controller verification failure"}}"#;
         write!(client, "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -4983,6 +5024,102 @@ fn update_services_still_updates_a_workspace_selected_by_an_older_client() {
     let (_, receipt) = fixture.admin("GET", &format!("/v1/operations/{operation_id}"), None);
     assert_eq!(receipt["kind"], "update", "{receipt}");
     assert_eq!(receipt["status"], "completed", "{receipt}");
+}
+
+/// TASK-255: one harness per workspace. `adm update` refuses while a workspace
+/// runs Claude Code next to Pi (`claude+pi`, made by the removed `adm claude`)
+/// or can't be checked, names each by name and ID, and changes nothing: not
+/// the client (`adm update` checks before its installer) and not the cluster
+/// (`__update-services`, which an older client's `adm update` runs, checks
+/// before the maintenance window). With neither left, it updates.
+#[test]
+fn adm_update_refuses_while_a_workspace_runs_two_harnesses_or_cannot_be_checked() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.8"));
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let root = fixture.root.path();
+    let both = fixture.ready_workspace(workspace_spec("both"));
+    let gone = fixture.ready_workspace(workspace_spec("gone"));
+    let fine = fixture.ready_workspace(workspace_spec("fine"));
+    let id = |workspace: &Value| workspace["id"].as_str().unwrap().to_owned();
+    fs::write(
+        root.join(format!("runtime-status-{}.json", id(&both))),
+        json!({"activity":{"status":"idle"},"selectedModel":null,"claudeCode":true}).to_string(),
+    )
+    .unwrap();
+    fs::write(root.join(format!("runtime-status-down-{}", id(&gone))), "").unwrap();
+
+    let assert_blocked = |output: &std::process::Output| {
+        let report = update_report(&fixture, output);
+        assert!(!output.status.success(), "{report}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("one harness per workspace"), "{report}");
+        let line = |workspace: &Value| {
+            stderr
+                .lines()
+                .find(|line| {
+                    line.contains(&format!(
+                        "{} ({})",
+                        workspace["name"].as_str().unwrap(),
+                        id(workspace)
+                    ))
+                })
+                .unwrap_or_else(|| panic!("{report}"))
+                .to_owned()
+        };
+        assert!(line(&both).contains("claude+pi"), "{report}");
+        assert!(line(&gone).contains("unknown"), "{report}");
+        assert!(
+            !stderr.contains(&format!("fine ({})", id(&fine))),
+            "{report}"
+        );
+        assert_ne!(
+            fs::read_to_string(root.join("controller-image")).unwrap_or_default(),
+            "ghcr.io/example/adm-control:v9.9.9",
+            "{report}"
+        );
+        assert_eq!(
+            open_maintenance_windows(&fixture),
+            Vec::<String>::new(),
+            "{report}"
+        );
+        assert!(
+            !root.join("client-state/update-maintenance.json").exists(),
+            "{report}"
+        );
+        stderr.into_owned()
+    };
+
+    // This release's `adm update`: refused before its installer runs (which
+    // would fail fast on this base URL), so the client stays as it is.
+    let output = run_released_adm(
+        &fixture,
+        "v9.9.8",
+        proxy,
+        &["update", "--base-url", "http://127.0.0.1:9"],
+    );
+    let stderr = assert_blocked(&output);
+    assert!(stderr.contains("Nothing was changed"), "{stderr}");
+    assert!(!root.join("home/.local/bin/adm").exists(), "{stderr}");
+
+    // An older client's `adm update` installs this client, then runs its
+    // `__update-services`: refused before the cluster changes, with the way
+    // back to a client that matches the cluster.
+    let output = run_adm_update_services(&fixture, proxy);
+    let stderr = assert_blocked(&output);
+    assert!(stderr.contains("The cluster was not changed"), "{stderr}");
+    assert!(stderr.contains("--version"), "{stderr}");
+
+    // Recreated and back up: the update goes ahead.
+    fs::remove_file(root.join(format!("runtime-status-{}.json", id(&both)))).unwrap();
+    fs::remove_file(root.join(format!("runtime-status-down-{}", id(&gone)))).unwrap();
+    let output = run_adm_update_services(&fixture, proxy);
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    assert_eq!(
+        fs::read_to_string(root.join("controller-image")).unwrap(),
+        "ghcr.io/example/adm-control:v9.9.9",
+        "{report}"
+    );
 }
 
 /// TASK-92: a controller rollout replaces the lifecycle Pod, which always
