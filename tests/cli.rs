@@ -544,7 +544,9 @@ args = sys.argv[1:]
 args = [arg for arg in args if not arg.startswith('--request-timeout=')]
 if args[:2] == ['get','pods']:
     with open(pathlib.Path(__file__).parent / 'kubectl-pod-calls', 'a') as calls: calls.write(json.dumps(args)+'\n')
-with open(pathlib.Path(__file__).parent / 'kubectl-all-calls', 'a') as calls: calls.write(json.dumps(args)+'\n')
+# The caller's PID tells the lifecycle fixture's own calls (Lease renewals
+# every 5 s) from those of the adm command under test.
+with open(pathlib.Path(__file__).parent / 'kubectl-all-calls', 'a') as calls: calls.write(json.dumps({'caller':os.getppid(),'args':args})+'\n')
 def wait_for_release(stage):
     if not (pathlib.Path(__file__).parent / ('delay-'+stage)).exists(): return
     entered=pathlib.Path(__file__).parent / ('entered-'+stage)
@@ -6459,15 +6461,29 @@ fn storage_shows_each_nodes_room_what_uses_it_and_what_can_be_removed() {
         "{listed}"
     );
 
+    // The lifecycle fixture renews its Lease (`replace`) every 5 s through the
+    // same kubectl, so only the adm commands' own calls count: a renewal landing
+    // in this window failed CI (run 49046800490).
+    let lifecycle = root.lifecycle.id();
     let calls = fs::read_to_string(root.path().join("kubectl-all-calls")).unwrap();
-    for call in calls.lines() {
-        let call: Vec<String> = serde_json::from_str(call).unwrap();
+    let mut checked = 0;
+    for line in calls.lines() {
+        let entry: Value = serde_json::from_str(line).unwrap();
+        if entry["caller"] == lifecycle {
+            continue;
+        }
+        checked += 1;
+        let call: Vec<String> = serde_json::from_value(entry["args"].clone()).unwrap();
         let verb = if call[0] == "-n" { &call[2] } else { &call[0] };
         assert!(
             matches!(verb.as_str(), "get" | "port-forward"),
             "adm storage must only read: {call:?}"
         );
     }
+    assert!(
+        checked > 0,
+        "no kubectl call from adm storage was seen:\n{calls}"
+    );
 }
 
 fn human_bytes(bytes: u64) -> String {
