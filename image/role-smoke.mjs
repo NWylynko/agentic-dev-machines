@@ -293,22 +293,26 @@ const smokeBrowserMcp = async () => {
 // cargo registry and Go module caches on the work volume so a restarted Pod does not refetch them.
 const smokeDevToolchainsBuildOnTheVolume = async () => {
   const volume = `adm-dev-${process.pid}`;
-  const onVolume = (user, script) => execute("docker", ["run", "--rm", "--user", user, "--mount", `type=volume,src=${volume},dst=/workspace`, "--entrypoint", "/bin/sh", image, "-ec", script], { maxBuffer: 4 * 1024 * 1024 });
+  const onVolume = (user, script) => execute("docker", ["run", "--rm", "--user", user, "--mount", `type=volume,src=${volume},dst=/workspace`, "--mount", `type=volume,src=${volume}-node,dst=/var/lib/adm-node-cache`, "--entrypoint", "/bin/sh", image, "-ec", script], { maxBuffer: 4 * 1024 * 1024 });
   await execute("docker", ["volume", "create", volume]);
   try {
     await onVolume("0", "/usr/local/bin/adm-init-workspace plain");
     await onVolume("1000:1000", [
+      // What adm-dev-entrypoint does before the runner starts (TASK-176).
+      "/usr/local/bin/adm-node-cache-links",
+      'test "$(readlink "$CARGO_HOME/registry")" = /var/lib/adm-node-cache/cargo/registry && test "$(readlink "$CARGO_HOME/git")" = /var/lib/adm-node-cache/cargo/git',
       "cargo clippy --version >/dev/null && cargo fmt --version >/dev/null && kubectl version --client >/dev/null",
       "cd /workspace && cargo new -q hello && cd hello && cargo build -q && ./target/debug/hello | grep -q 'Hello, world!'",
       "mkdir /workspace/gohello && cd /workspace/gohello && go mod init example.com/gohello >/dev/null 2>&1 && printf 'package main\\nfunc main() { println(\"go ok\") }\\n' > main.go && go build && ./gohello 2>&1 | grep -q 'go ok'",
-      // TASK-87: installed tools stay on the work volume; caches go to scratch.
+      // TASK-87: installed tools stay on the work volume. TASK-176: Go's caches are in the node's
+      // shared cache folder; CARGO_HOME is on scratch, its registry linked to the shared folder.
       'test "$(go env GOPATH)" = /workspace/.adm/go && test "$CARGO_INSTALL_ROOT" = /workspace/.adm/cargo',
-      'test "$(go env GOMODCACHE)" = /var/lib/adm-scratch/cache/go-mod && test "$(go env GOCACHE)" = /var/lib/adm-scratch/cache/go-build && test "$CARGO_HOME" = /var/lib/adm-scratch/cache/cargo',
-      "test -d /var/lib/adm-scratch/cache/go-mod && ! test -e /workspace/.adm/go/pkg/mod && ! test -e /workspace/.adm/cargo/registry",
+      'test "$(go env GOMODCACHE)" = /var/lib/adm-node-cache/go-mod && test "$(go env GOCACHE)" = /var/lib/adm-node-cache/go-build && test "$CARGO_HOME" = /var/lib/adm-scratch/cache/cargo',
+      "test -d /var/lib/adm-node-cache/go-build && ! test -e /workspace/.adm/go/pkg/mod && ! test -e /workspace/.adm/cargo/registry",
       "cargo install -q --path /workspace/hello && test -x /workspace/.adm/cargo/bin/hello",
     ].join(" && "));
   } finally {
-    await execute("docker", ["volume", "rm", "-f", volume]).catch(() => {});
+    await execute("docker", ["volume", "rm", "-f", volume, `${volume}-node`]).catch(() => {});
   }
 };
 
@@ -320,7 +324,10 @@ const smokeCachesGoToScratch = async () => {
   await user([
     'test "$XDG_CACHE_HOME" = /var/lib/adm-scratch/cache',
     'test "$(stat -c %u /var/lib/adm-scratch)" = 1000',
-    'test "$(npm config get cache)" = /var/lib/adm-scratch/cache/npm',
+    // TASK-176: the language caches are in the node's shared cache folder.
+    'test "$(npm config get cache)" = /var/lib/adm-node-cache/npm',
+    'test "$GOCACHE" = /var/lib/adm-node-cache/go-build && test "$GOMODCACHE" = /var/lib/adm-node-cache/go-mod',
+    'test "$(stat -c %u /var/lib/adm-node-cache)" = 1000',
     'test "$COREPACK_HOME" = /var/lib/adm-scratch/cache/corepack',
     'test "$FNM_DIR" = /workspace/.adm/fnm',
     '! find /home/node -type l -lname "/var/lib/adm-scratch*" | grep -q .',
@@ -329,11 +336,12 @@ const smokeCachesGoToScratch = async () => {
   const volume = `adm-scratch-${process.pid}`;
   await execute("docker", ["volume", "create", volume]);
   try {
-    const { stdout } = await execute("docker", ["run", "--rm", "--network", "none", "--user", "0", "--mount", `type=volume,src=${volume},dst=/var/lib/adm-scratch,volume-nocopy`, "--entrypoint", "/bin/sh", image, "-ec", "test $(stat -c %u /var/lib/adm-scratch) = 0 && /usr/local/bin/adm-init-workspace repositories >/dev/null && stat -c '%n %u:%g' /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-scratch/ignored"]);
-    const expected = "/var/lib/adm-scratch 1000:1000\n/var/lib/adm-scratch/cache 1000:1000\n/var/lib/adm-scratch/ignored 1000:1000\n";
+    // TASK-176: so is the node's shared cache folder, which the kubelet creates as root (only its top folders).
+    const { stdout } = await execute("docker", ["run", "--rm", "--network", "none", "--user", "0", "--mount", `type=volume,src=${volume},dst=/var/lib/adm-scratch,volume-nocopy`, "--mount", `type=volume,src=${volume}-node,dst=/var/lib/adm-node-cache,volume-nocopy`, "--entrypoint", "/bin/sh", image, "-ec", "test $(stat -c %u /var/lib/adm-scratch) = 0 && test $(stat -c %u /var/lib/adm-node-cache) = 0 && /usr/local/bin/adm-init-workspace repositories >/dev/null && stat -c '%n %u:%g' /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-scratch/ignored /var/lib/adm-scratch/node-cache /var/lib/adm-node-cache /var/lib/adm-node-cache/go-build /var/lib/adm-node-cache/cargo/registry"]);
+    const expected = ["/var/lib/adm-scratch", "/var/lib/adm-scratch/cache", "/var/lib/adm-scratch/ignored", "/var/lib/adm-scratch/node-cache", "/var/lib/adm-node-cache", "/var/lib/adm-node-cache/go-build", "/var/lib/adm-node-cache/cargo/registry"].map((path) => `${path} 1000:1000\n`).join("");
     if (stdout !== expected) throw new Error(`scratch after adm-init-workspace:\n${stdout}expected:\n${expected}`);
   } finally {
-    await execute("docker", ["volume", "rm", "-f", volume]).catch(() => {});
+    await execute("docker", ["volume", "rm", "-f", volume, `${volume}-node`]).catch(() => {});
   }
   // pnpm must not guess: on a different filesystem from the project it puts .pnpm-store at that
   // filesystem's root (an agent's /workspace/.pnpm-store on homelab, 2026-12-04).

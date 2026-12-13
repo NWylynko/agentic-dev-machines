@@ -217,13 +217,20 @@ else: sys.exit(2)
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
-            for _ in 0..6 {
+            // Two doctor runs of four requests: health, providers, Infisical and
+            // the workspaces whose caches it checks (TASK-176).
+            for _ in 0..8 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = [0u8; 4096];
                 let received = stream.read(&mut request).unwrap();
                 assert!(received > 0, "doctor must send a lifecycle health request");
                 let headers = String::from_utf8_lossy(&request[..received]);
                 if headers.starts_with("GET /v1/provider-auth/providers ") {
+                    let body = "[]";
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    continue;
+                }
+                if headers.starts_with("GET /v1/workspaces ") {
                     let body = "[]";
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                     continue;
@@ -418,7 +425,7 @@ else: sys.exit(2)
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let mut requests = Vec::new();
-        for _ in 0..8 {
+        for _ in 0..10 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0u8; 8192];
             let received = stream.read(&mut request).unwrap();

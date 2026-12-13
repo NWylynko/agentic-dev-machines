@@ -24,18 +24,53 @@ docker run --rm --user 1000:1000 --entrypoint sh ghcr.io/nwylynko/agentic-dev-ma
 - Rebuild on every `adm update`, with `docker build --pull` so Docker fetches the new `latest` rather than reusing its cached copy. Your image includes the agent runtime, Claude Code and the Docker CLI from the release you built on. Workspaces created from an old build keep running that old runtime.
 - Push the image to a registry that every cluster node can pull from. ttl.sh images expire (24 h at most). A private GHCR package pulls with the cluster GitHub login: run `adm repos login github` with an account that can read the package (logins from before the `read:packages` scope was added need logging in again), then create the workspace. Other private registries are not supported.
 
-### Only `/workspace` survives
+### Only `/workspace` and `~` survive
 
-- The workspace volume is mounted at `/workspace`. Everything else, including `/home/node`, `/usr` and `/opt`, comes from the image and resets when the Pod restarts or moves to another node. Anything an agent installs at runtime with `sudo apt`, `rustup` or `pip install --user` is gone after a restart.
+- The workspace volume is mounted at `/workspace`, and `~` (`/home/node`) is a folder on it. Everything else, including `/usr` and `/opt`, comes from the image and resets when the Pod restarts or moves to another node. Anything an agent installs at runtime with `sudo apt` is gone after a restart.
 - So put toolchains in the image.
-- Put download and build caches on the volume with `ENV`, under `/workspace/.adm/`. Put their `bin` directories on `PATH` too, so tools installed with `cargo install` or `go install` persist:
+- Put tools installed with `cargo install` or `go install` on the volume, with their `bin` directories on `PATH`:
 
   ```dockerfile
-  ENV CARGO_HOME=/workspace/.adm/cargo \
+  ENV CARGO_INSTALL_ROOT=/workspace/.adm/cargo \
       GOPATH=/workspace/.adm/go \
-      PIP_CACHE_DIR=/workspace/.adm/pip-cache \
       PATH=/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:$PATH
   ```
+
+- Don't put caches on the volume. It keeps up to 3 copies of everything, and a cache can always be downloaded or rebuilt. See the next section.
+
+### Use ADM's shared cache
+
+Coding workspaces on the same node share one cache folder, `/var/lib/adm-node-cache`. A second workspace on the same repository then starts with a warm build. `adm-code` already points these caches there with `ENV`, so an image built on it gets this unless it sets the variable itself:
+
+| Cache | Set by `adm-code` |
+| --- | --- |
+| Go build cache | `GOCACHE=/var/lib/adm-node-cache/go-build` |
+| Go module cache | `GOMODCACHE=/var/lib/adm-node-cache/go-mod` |
+| npm cache | `npm_config_cache=/var/lib/adm-node-cache/npm` |
+| Cargo registry and git checkouts | links in `CARGO_HOME` to `/var/lib/adm-node-cache/cargo/registry` and `cargo/git` |
+
+Cargo has no setting of its own for the registry, so the entrypoint makes those links when the container starts. It does this only when `CARGO_HOME` is unset (`~/.cargo`) or under `/var/lib/adm-scratch`, the Pod's own scratch disk. An existing `registry` folder is never replaced.
+
+What that means for your image:
+
+- **Don't set** `GOCACHE`, `GOMODCACHE` or `npm_config_cache`. If you already do, delete the line.
+- **Set `CARGO_HOME` only under `/var/lib/adm-scratch`**, as `adm-dev` does (`CARGO_HOME=/var/lib/adm-scratch/cache/cargo`), or leave it unset. Set `CARGO_INSTALL_ROOT` so `cargo install` still lands on the volume.
+- **Don't write into `/var/lib/adm-node-cache` at build time.** The node's folder is mounted over it, so anything the image puts there is hidden. Run build-time installs with their own cache, e.g. `RUN --mount=type=cache,target=/root/.npm npm ci`.
+- Other caches (pip, Gradle, Maven) are not shared yet. Put them under `/var/lib/adm-scratch/cache`, the Pod's scratch disk, not on the volume.
+
+The image wins. ADM doesn't override a location your image sets. If that location is on the volume (under `/workspace` or `~`), `adm status NAME` and `adm doctor` print a warning naming the variable and what to set instead:
+
+```text
+Warning: GOCACHE is /workspace/.adm/go-build-cache, on the replicated work volume: up to 3 copies of a cache that can be rebuilt, shared with no other workspace; set GOCACHE=/var/lib/adm-node-cache/go-build in the image (docs/custom-images.md)
+```
+
+Check your image before pushing it:
+
+```sh
+docker run --rm --user 1000:1000 --entrypoint sh "$IMAGE" -c 'echo "$GOCACHE $GOMODCACHE $npm_config_cache ${CARGO_HOME:-~/.cargo}"'
+```
+
+The folder is capped per node (30Gi by default) and least recently used entries are deleted first, so a cache entry can disappear. The tools download or rebuild it. Bots never get the folder. Workspaces on a node trust each other's build caches (see [operations](operations.md)).
 
 ### Leave the base alone
 
@@ -74,13 +109,14 @@ COPY --from=rust:1-bookworm /usr/local/rustup /usr/local/rustup
 COPY --from=rust:1-bookworm /usr/local/cargo/bin /usr/local/cargo/bin
 COPY --from=go-toolchain /usr/local/go /usr/local/go
 ENV RUSTUP_HOME=/usr/local/rustup \
-    CARGO_HOME=/workspace/.adm/cargo \
+    CARGO_HOME=/var/lib/adm-scratch/cache/cargo \
+    CARGO_INSTALL_ROOT=/workspace/.adm/cargo \
     GOPATH=/workspace/.adm/go \
     PATH=/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:$PATH
 RUN rustup component add clippy rustfmt && cargo --version && go version
 ```
 
-`RUSTUP_HOME` stays in the image. The toolchain is part of the image, and the `rustup component add` at build time is what puts clippy and rustfmt there.
+`RUSTUP_HOME` stays in the image. The toolchain is part of the image, and the `rustup component add` at build time is what puts clippy and rustfmt there. Go's caches come from `adm-code`'s `ENV`, and `CARGO_HOME`'s registry is linked to the shared cache at start (see [Use ADM's shared cache](#use-adms-shared-cache)).
 
 ## Testing
 

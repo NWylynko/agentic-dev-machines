@@ -283,3 +283,117 @@ test("a bot sees the question its Claude Code agent is waiting on", async () => 
   assert.match(await adm("status", "ci-question-agent"), /Colour: Which colour\?\n {4}- Red: red\n {4}- Blue: blue/);
   await destroyPassed("ci-question-agent", "ci-question-bot");
 });
+
+// TASK-176: coding workspaces on one node share one cache folder for Go's
+// build and module caches, Cargo's registry and git checkouts, and npm's
+// cache. adm-dev has Go and Rust; the CI cluster has one node, so both
+// workspaces are on it.
+const devImage = () =>
+  readFileSync(join(dirname(dirname(realpathSync(admBin))), "CODE_IMAGE"), "utf8").trim().replace("/adm-code", "/adm-dev");
+const writeInWorkspace = (name, path, text) =>
+  inWorkspace(name, `mkdir -p "$(dirname ${path})" && printf %s ${Buffer.from(text).toString("base64")} | base64 -d > ${path}`);
+const GO_PROBE = {
+  "~/probe/go/go.mod": "module example.com/probe\n\ngo 1.22\n",
+  "~/probe/go/main.go":
+    'package main\n\nimport (\n\t"encoding/json"\n\t"fmt"\n\t"net/http"\n)\n\nfunc main() {\n\tb, _ := json.Marshal(map[string]int{"ok": http.StatusOK})\n\tfmt.Println(string(b))\n}\n',
+};
+const CARGO_TOML = '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nitoa = "=1.0.11"\n';
+
+test("a second coding workspace on the node builds Go, fetches crates and installs npm packages from the shared cache", async () => {
+  const image = devImage();
+  for (const name of ["ci-node-cache-a", "ci-node-cache-b"]) {
+    await adm("create", name, ...small, "--role", "coding", "--image", image);
+    for (const [path, text] of Object.entries(GO_PROBE)) await writeInWorkspace(name, path, text);
+    await writeInWorkspace(name, "~/probe/rust/Cargo.toml", CARGO_TOML);
+    await writeInWorkspace(name, "~/probe/rust/src/main.rs", "fn main() { println!(\"{}\", itoa::Buffer::new().format(7)); }\n");
+  }
+  // The image's defaults put every cache in the node folder.
+  assert.equal(
+    (await inWorkspace("ci-node-cache-b", "go env GOCACHE GOMODCACHE && readlink \"$CARGO_HOME/registry\" \"$CARGO_HOME/git\" && echo \"$npm_config_cache\"")).trim(),
+    [
+      "/var/lib/adm-node-cache/go-build",
+      "/var/lib/adm-node-cache/go-mod",
+      "/var/lib/adm-node-cache/cargo/registry",
+      "/var/lib/adm-node-cache/cargo/git",
+      "/var/lib/adm-node-cache/npm",
+    ].join("\n"),
+  );
+
+  // Go: the second build compiles nothing.
+  assert.match(await inWorkspace("ci-node-cache-a", "cd ~/probe/go && go build -x ./... 2>&1"), /\/compile /);
+  const second = await inWorkspace("ci-node-cache-b", "cd ~/probe/go && go build -x ./... 2>&1 && ./probe");
+  assert.doesNotMatch(second, /\/compile /, second);
+  assert.match(second, /\{"ok":200\}/);
+
+  // Cargo: the second workspace fetches the same Cargo.lock offline.
+  await inWorkspace("ci-node-cache-a", "cd ~/probe/rust && cargo generate-lockfile -q && cargo fetch -q");
+  const lock = await inWorkspace("ci-node-cache-a", "cat ~/probe/rust/Cargo.lock");
+  await writeInWorkspace("ci-node-cache-b", "~/probe/rust/Cargo.lock", lock);
+  await inWorkspace("ci-node-cache-b", "cd ~/probe/rust && cargo fetch --offline --locked");
+  assert.equal((await inWorkspace("ci-node-cache-b", "cd ~/probe/rust && cargo run -q --offline --locked")).trim(), "7");
+
+  // npm: the second workspace installs the same lockfile offline.
+  await inWorkspace("ci-node-cache-a", "mkdir -p ~/probe/npm && cd ~/probe/npm && npm init -y >/dev/null && npm install --no-audit --no-fund is-number@7.0.0 >/dev/null");
+  for (const file of ["package.json", "package-lock.json"]) {
+    await writeInWorkspace("ci-node-cache-b", `~/probe/npm/${file}`, await inWorkspace("ci-node-cache-a", `cat ~/probe/npm/${file}`));
+  }
+  await inWorkspace("ci-node-cache-b", "cd ~/probe/npm && npm ci --offline --no-audit --no-fund >/dev/null && test -f node_modules/is-number/package.json");
+
+  // Nothing above landed on the replicated work volume, so adm status warns about nothing.
+  assert.doesNotMatch(await adm("status", "ci-node-cache-b"), /Warning: .* replicated work volume/);
+});
+
+test("a bot has no access to the coding workspaces' node cache", async () => {
+  await adm("create", "ci-node-cache-bot", "--role", "bot", "--no-attach", "--storage-size", "2Gi", "--cpu", "1", "--memory", "2Gi");
+  await inWorkspace("ci-node-cache-a", "echo coding > /var/lib/adm-node-cache/ci-marker");
+  const namespace = await namespaceOf("ci-node-cache-bot");
+  const pods = JSON.parse(await kubectl("-n", namespace, "get", "pods", "-o", "json"));
+  for (const pod of pods.items) {
+    assert.ok(!(pod.spec.volumes ?? []).some((volume) => volume.hostPath), `${pod.metadata.name} mounts a host folder`);
+  }
+  assert.equal((await inWorkspace("ci-node-cache-bot", "test -e /var/lib/adm-node-cache/ci-marker && echo seen || echo absent")).trim(), "absent");
+  await destroyPassed("ci-node-cache-bot");
+});
+
+test("a workspace whose dev container puts GOCACHE on the work volume keeps it, and adm status warns", async () => {
+  // Stands in for a project image's ENV (clubhouse sets this one): the dev
+  // container's environment is what agent shells get either way.
+  const namespace = await namespaceOf("ci-node-cache-b");
+  await kubectl("-n", namespace, "set", "env", "deployment/workspace", "-c", "dev", "GOCACHE=/workspace/.adm/go-build-cache");
+  await kubectl("-n", namespace, "rollout", "status", "deployment/workspace", "--timeout=300s");
+  await eventually("the new GOCACHE in the workspace", async () =>
+    assert.equal((await inWorkspace("ci-node-cache-b", "go env GOCACHE")).trim(), "/workspace/.adm/go-build-cache"),
+  );
+  assert.match(
+    await adm("status", "ci-node-cache-b"),
+    /Warning: GOCACHE is \/workspace\/\.adm\/go-build-cache, on the replicated work volume/,
+  );
+  assert.match(await adm("doctor"), /ci-node-cache-b: GOCACHE is \/workspace\/\.adm\/go-build-cache, on the replicated work volume/);
+  await destroyPassed("ci-node-cache-b");
+});
+
+test("the node cache evicts its least recently used entries past a small cap", async () => {
+  const dir = "/var/lib/adm-node-cache/npm/_cacache/content-v2/sha512/ci";
+  await inWorkspace("ci-node-cache-a", [
+    `mkdir -p ${dir}`,
+    `head -c 10485760 /dev/urandom > ${dir}/oldest`,
+    `head -c 10485760 /dev/urandom > ${dir}/older`,
+    `touch -d '3 days ago' ${dir}/oldest`,
+    `touch -d '2 days ago' ${dir}/older`,
+  ].join(" && "));
+  const used = Number((await inWorkspace("ci-node-cache-a", "du -s --block-size=1 /var/lib/adm-node-cache | cut -f1")).trim());
+  // Room for everything but 5 MiB: deleting the oldest 10 MiB entry is enough.
+  const cap = used - 5 * 2 ** 20;
+  await kubectl("-n", "adm-system", "set", "env", "daemonset/adm-node-cache", `ADM_NODE_CACHE_CAP=${cap}`, "ADM_NODE_CACHE_INTERVAL_SECONDS=5");
+  try {
+    await kubectl("-n", "adm-system", "rollout", "status", "daemonset/adm-node-cache", "--timeout=300s");
+    await eventually("the oldest entry evicted", async () =>
+      assert.equal((await inWorkspace("ci-node-cache-a", `test -e ${dir}/oldest && echo kept || echo evicted`)).trim(), "evicted"),
+    );
+    assert.equal((await inWorkspace("ci-node-cache-a", `test -e ${dir}/older && echo kept || echo evicted`)).trim(), "kept");
+    assert.match(await adm("system-log", "--service", "node-cache", "--since", "10m"), /evicted 1 entry/);
+  } finally {
+    await kubectl("-n", "adm-system", "set", "env", "daemonset/adm-node-cache", "ADM_NODE_CACHE_CAP=30Gi", "ADM_NODE_CACHE_INTERVAL_SECONDS-");
+  }
+  await destroyPassed("ci-node-cache-a");
+});

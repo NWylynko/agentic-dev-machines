@@ -96,17 +96,22 @@ COPY image/adm-dev-entrypoint /usr/local/bin/adm-dev-entrypoint
 COPY image/adm-after-lease /usr/local/bin/adm-after-lease
 COPY image/adm-init-workspace /usr/local/bin/adm-init-workspace
 COPY image/adm-shell-session /usr/local/bin/adm-shell-session
-RUN chown root:root /usr/local/bin/adm-dev-entrypoint /usr/local/bin/adm-after-lease /usr/local/bin/adm-init-workspace /usr/local/bin/adm-shell-session /usr/local/share/adm/zshrc /usr/local/share/adm/zsh-identity.zsh \
- && chmod 755 /usr/local/bin/adm-dev-entrypoint /usr/local/bin/adm-after-lease /usr/local/bin/adm-init-workspace /usr/local/bin/adm-shell-session \
+COPY image/adm-node-cache-links /usr/local/bin/adm-node-cache-links
+RUN chown root:root /usr/local/bin/adm-dev-entrypoint /usr/local/bin/adm-after-lease /usr/local/bin/adm-init-workspace /usr/local/bin/adm-shell-session /usr/local/bin/adm-node-cache-links /usr/local/share/adm/zshrc /usr/local/share/adm/zsh-identity.zsh \
+ && chmod 755 /usr/local/bin/adm-dev-entrypoint /usr/local/bin/adm-after-lease /usr/local/bin/adm-init-workspace /usr/local/bin/adm-shell-session /usr/local/bin/adm-node-cache-links \
  && ln -sfn /workspace/.adm/catalog /repos \
  && ln -sfn /workspace/.adm/zsh/.zshrc /home/node/.zshrc \
  && printf '\n# ADM interactive workspace shells.\n. /usr/local/share/adm/zsh-identity.zsh\n' >> /etc/zsh/zshrc
 # TASK-87: caches go on the Pod's scratch disk (/var/lib/adm-scratch, one Longhorn copy on the
 # Pod's node, deleted with the Pod); installed tools (fnm's Node versions, ~/.local) stay on the
 # replicated work volume. The directory is in the image too, so tools work without the mount.
+# TASK-176: the content-addressed language caches (Go build and modules, npm; Cargo's registry
+# through adm-node-cache-links) go in /var/lib/adm-node-cache instead: one host folder per node,
+# shared by the coding workspaces there and kept under a cap by the adm-node-cache DaemonSet.
+# A bot's is its own scratch disk. Set here, not on the Pod, so a project image's own ENV wins.
 # pnpm 11 reads pnpm_config_store_dir (below); pnpm 8-10 only this rc, seeded into a new workspace's
 # ~. Not npm_config_store_dir or an npmrc: npm warns about store-dir on every command.
-RUN install -d -o 1000 -g 1000 -m 0755 /var/lib/adm-scratch /var/lib/adm-scratch/cache /home/node/.config /home/node/.config/pnpm \
+RUN install -d -o 1000 -g 1000 -m 0755 /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-node-cache /home/node/.config /home/node/.config/pnpm \
  && printf 'store-dir=/var/lib/adm-scratch/cache/pnpm-store\n' > /home/node/.config/pnpm/rc \
  && chown 1000:1000 /home/node/.config/pnpm/rc
 # TASK-205/206: agent shells (Pi's bash tool, Claude's Bash, `adm exec`, `adm shell -- CMD`) are
@@ -121,7 +126,9 @@ ENV SHELL=/usr/bin/zsh \
     ADM_NODE_VERSION=${NODE_VERSION} \
     FNM_DIR=/workspace/.adm/fnm \
     XDG_CACHE_HOME=/var/lib/adm-scratch/cache \
-    npm_config_cache=/var/lib/adm-scratch/cache/npm \
+    npm_config_cache=/var/lib/adm-node-cache/npm \
+    GOCACHE=/var/lib/adm-node-cache/go-build \
+    GOMODCACHE=/var/lib/adm-node-cache/go-mod \
     pnpm_config_store_dir=/var/lib/adm-scratch/cache/pnpm-store \
     COREPACK_HOME=/var/lib/adm-scratch/cache/corepack \
     LANG=C.UTF-8
@@ -189,18 +196,18 @@ RUN find /usr/local/go/src \( -name testdata -type d -o -name '*_test.go' \) -pr
  && rm /usr/local/go/src/crypto/x509/platform_root_key.pem
 
 # A coding workspace for working on ADM itself: `adm create --role coding --image .../adm-dev:<tag>`.
-# Rust tracks stable like CI; registry and module caches live on scratch (TASK-87).
+# Rust tracks stable like CI. Go's caches are in the shared node cache from adm-workspace's ENV;
+# CARGO_HOME is on the per-Pod scratch disk with its registry and git linked there (TASK-176).
 FROM adm-code AS adm-dev
 COPY --from=rust:1-bookworm /usr/local/rustup /usr/local/rustup
 COPY --from=rust:1-bookworm /usr/local/cargo/bin /usr/local/cargo/bin
 COPY --from=go-toolchain /usr/local/go /usr/local/go
 COPY --from=kubectl-build /usr/local/bin/kubectl /usr/local/bin/kubectl
-# Registry and module caches on scratch; `cargo install`/`go install` binaries on the work volume.
+# `cargo install`/`go install` binaries on the work volume.
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/var/lib/adm-scratch/cache/cargo \
     CARGO_INSTALL_ROOT=/workspace/.adm/cargo \
     GOPATH=/workspace/.adm/go \
-    GOMODCACHE=/var/lib/adm-scratch/cache/go-mod \
     PATH=/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:$PATH
 RUN rustup component add clippy rustfmt && cargo --version && cargo clippy --version && go version && kubectl version --client
 

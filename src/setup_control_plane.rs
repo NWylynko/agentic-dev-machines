@@ -85,17 +85,22 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
             }
         }
     }
-    let failover = resources
-        .iter_mut()
-        .find(|resource| {
-            resource["kind"] == "Deployment" && resource["metadata"]["name"] == "adm-failover"
-        })
-        .context("lifecycle manifest has no adm-failover Deployment")?;
-    for container in failover["spec"]["template"]["spec"]["containers"]
-        .as_array_mut()
-        .context("adm-failover Deployment has no containers")?
-    {
-        container["image"] = json!(image);
+    // The failover sweep (TASK-91) and the node cache's LRU sweep (TASK-176)
+    // run the release's control image too.
+    for (kind, name) in [
+        ("Deployment", "adm-failover"),
+        ("DaemonSet", "adm-node-cache"),
+    ] {
+        let workload = resources
+            .iter_mut()
+            .find(|resource| resource["kind"] == kind && resource["metadata"]["name"] == name)
+            .with_context(|| format!("lifecycle manifest has no {name} {kind}"))?;
+        for container in workload["spec"]["template"]["spec"]["containers"]
+            .as_array_mut()
+            .with_context(|| format!("{name} {kind} has no containers"))?
+        {
+            container["image"] = json!(image);
+        }
     }
 
     eprintln!("adm: setup: provisioning lifecycle control plane");
