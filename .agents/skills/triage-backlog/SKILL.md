@@ -102,4 +102,4 @@ A ticket moves Backlog → **Todo** only when the work needed is 100% understood
 
 ## Grooming the existing backlog
 
-Grooming revisits tickets that are already triaged: re-prioritise, bundle, find duplicates, mark `PARKED:`. Use comments for this, not description edits. Only outage and data-safety work stays High.
+Grooming revisits tickets that are already triaged: re-prioritise, bundle, find duplicates, mark `PARKED:`.
