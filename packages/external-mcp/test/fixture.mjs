@@ -10,6 +10,7 @@ import {
   copyFile,
   mkdir,
   mkdtemp,
+  readFile,
   rm,
   writeFile,
 } from "node:fs/promises";
@@ -131,12 +132,23 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
   });
   const kubectl = join(root, "kubectl");
   await copyFile(new URL("./fake-kubectl.py", import.meta.url), kubectl);
+  await copyFile(
+    new URL("./fake-browser.mjs", import.meta.url),
+    join(root, "fake-browser.mjs"),
+  );
   await chmod(kubectl, 0o755);
   // `kubectl` on the external MCP's PATH, as in its image.
   await mkdir(join(root, "bin"));
   await writeFile(
     join(root, "bin", "kubectl"),
     `#!/bin/sh\nexec ${kubectl} "$@"\n`,
+    { mode: 0o755 },
+  );
+  // The servers' adm, logging each run so a test can tell adm never started.
+  const admRuns = join(root, "adm-runs");
+  await writeFile(
+    join(root, "bin", "adm-logged"),
+    `#!/bin/sh\nprintf '%s\\n' "$*" >> '${admRuns}'\nexec '${admBinary}' "$@"\n`,
     { mode: 0o755 },
   );
   const token = "operator-lifecycle-token";
@@ -239,7 +251,7 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
         ADM_STATE_DIR: join(home, "adm"),
         KUBECONFIG: join(home, "kubeconfig"),
         ADM_LIFECYCLE_NAMESPACE: "adm-system",
-        ADM_EXTERNAL_MCP_ADM: admBinary,
+        ADM_EXTERNAL_MCP_ADM: join(root, "bin", "adm-logged"),
         ADM_EXTERNAL_MCP_HOST: "127.0.0.1",
         ADM_EXTERNAL_MCP_PORT: String(port),
         ADM_EXTERNAL_MCP_LIFECYCLE_URL: lifecycleUrl,
@@ -296,6 +308,12 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
     client,
     startServer,
     startServers,
+    /** Every argv the servers ran adm with, one line each. */
+    admRuns: () =>
+      readFile(admRuns, "utf8").then(
+        (text) => text.split("\n").filter(Boolean),
+        () => [],
+      ),
     database: join(root, "lifecycle-state", "workspaces.sqlite"),
   };
 }

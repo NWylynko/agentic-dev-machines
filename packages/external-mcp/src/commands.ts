@@ -93,6 +93,6 @@ export function admRefusal(args: string[]): string | undefined {
     command === "browser" &&
     own.some((a) => a === "--screenshot" || a.startsWith("--screenshot="))
   )
-    return "adm browser --screenshot writes the PNG on the external MCP server, where you cannot read it; run the browser without --screenshot";
+    return "adm browser --screenshot writes the PNG on the external MCP server, where you cannot read it; call screenshot(name, url) instead, which returns the picture";
   return undefined;
 }
