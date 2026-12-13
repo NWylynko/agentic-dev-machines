@@ -326,6 +326,9 @@ esac
         herdr_space: null,
         created_at: 1,
         last_error: null,
+        // Its runner answers, as Pi only: `adm update` refuses to run past a
+        // workspace it can't check or one running Claude next to Pi (TASK-255).
+        runtime_status: { activity: { status: "idle" }, selectedModel: null },
       };
       if (request.method === "GET" && request.url === "/v1/workspaces") {
         response.writeHead(200, { "content-type": "application/json" });
