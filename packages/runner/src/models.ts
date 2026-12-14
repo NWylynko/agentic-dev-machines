@@ -152,13 +152,18 @@ export async function workspaceModels(
       const plan = JSON.parse(text.slice(planPrefix.length)) as {
         calls?: { tool: string; args: Record<string, JsonValue> }[];
         answer?: string;
+        /** When the model call happened, for tests of an idle prompt cache (TASK-149). */
+        timestamp?: number;
       };
       const call = plan.calls?.[turns];
       if (call)
         return fauxAssistantMessage(fauxToolCall(call.tool, call.args), {
           stopReason: "toolUse",
         });
-      return fauxAssistantMessage(plan.answer ?? "Synthetic task complete.");
+      return fauxAssistantMessage(
+        plan.answer ?? "Synthetic task complete.",
+        plan.timestamp === undefined ? {} : { timestamp: plan.timestamp },
+      );
     }
     return fauxAssistantMessage(`Echo: ${text}`);
   };
