@@ -15,14 +15,12 @@ const minute = 60_000;
  * xai: undocumented. 20 min from emails-dev's usage on 2026-11-18, where every
  * idle gap of 20 min or more missed (TASK-149); it leans late on purpose,
  * since switching early throws away a warm cache.
- * faux: the runner tests' model, timed like anthropic.
  * Any other provider never switches.
  */
 const promptCacheLifetimeMs: Record<string, number> = {
   anthropic: 5 * minute,
   openai: 5 * minute,
   xai: 20 * minute,
-  faux: 5 * minute,
 };
 
 export const freshConversationNotice =

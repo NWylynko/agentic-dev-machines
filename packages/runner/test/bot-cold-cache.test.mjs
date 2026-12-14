@@ -1,8 +1,9 @@
 // A Pi bot whose prompt cache has expired starts its next turn in a new
 // conversation instead of resending the whole history uncached (TASK-149).
 // Its goals, loops and pending wakeup move with it. Runs the real runner with
-// the faux model; the idle gap is the last assistant message's timestamp,
-// set by the faux turn plan, so nothing sleeps through a cache lifetime.
+// the faux model. A faux turn plan sets its answer's timestamp and provider,
+// so a test makes the last model call old, on any provider, without sleeping
+// through a cache lifetime.
 import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { mkdtemp } from "node:fs/promises";
@@ -34,41 +35,37 @@ async function startAgent(t, name, role = "bot") {
   return { runner, path, id: name };
 }
 
-// One finished turn whose model call happened `idleMs` ago.
-async function oldTurn(agent, idleMs) {
-  const answer = `answered ${idleMs} ms ago`;
-  await agent.runner.request(agent.path + "/input", "POST", {
-    message:
-      "/faux " + JSON.stringify({ answer, timestamp: Date.now() - idleMs }),
-  });
-  await nextEvent(
-    agent.runner,
-    agent.id,
-    (event) => event.kind === "assistant" && event.data.text === answer,
-    0,
-    true,
-    10000,
-  );
-  return (await agent.runner.request(agent.path)).body.conversationId;
-}
-
 // The attach stream ends when the bot switches conversations: follow the
 // new one from its start.
-async function nextUserText(agent, text) {
+async function nextEventAcrossSwitch(agent, predicate) {
   for (;;) {
     try {
-      return await nextEvent(
-        agent.runner,
-        agent.id,
-        (event) => event.kind === "user" && event.data.text === text,
-        0,
-        true,
-        10000,
-      );
+      return await nextEvent(agent.runner, agent.id, predicate, 0, true, 10000);
     } catch (error) {
       if (!/Event stream ended/.test(error.message)) throw error;
     }
   }
+}
+
+const nextUserText = (agent, text) =>
+  nextEventAcrossSwitch(
+    agent,
+    (event) => event.kind === "user" && event.data.text === text,
+  );
+
+// One finished turn whose model call happened `idleMs` ago on `provider`.
+async function oldTurn(agent, idleMs, provider = "anthropic", answer) {
+  answer ??= `${provider} answered ${idleMs} ms ago`;
+  await agent.runner.request(agent.path + "/input", "POST", {
+    message:
+      "/faux " +
+      JSON.stringify({ answer, provider, timestamp: Date.now() - idleMs }),
+  });
+  await nextEventAcrossSwitch(
+    agent,
+    (event) => event.kind === "assistant" && event.data.text === answer,
+  );
+  return (await agent.runner.request(agent.path)).body.conversationId;
 }
 
 const userTexts = async (agent, after = 0) =>
@@ -85,20 +82,12 @@ const branches = async (agent) =>
 
 const occurrences = (text, part) => text.split(part).length - 1;
 
-test("the cache lifetimes: anthropic and openai 5 min, xai 20 min, others unknown", () => {
-  const at = (provider, idle) =>
-    promptCacheDecision(provider, Date.now() - idle, Date.now());
-  assert.equal(at("anthropic", minutes(6)).fresh, true);
-  assert.equal(at("anthropic", minutes(4)).fresh, false);
-  assert.equal(at("openai", minutes(6)).fresh, true);
-  assert.equal(at("openai", minutes(4)).fresh, false);
-  assert.equal(at("xai", minutes(19)).fresh, false);
-  const xai = at("xai", minutes(21));
-  assert.equal(xai.fresh, true);
-  assert.equal(xai.lifetimeMs, minutes(20));
-  const unknown = at("mystery", minutes(120));
-  assert.equal(unknown.fresh, false);
-  assert.equal(unknown.lifetimeMs, undefined);
+// openai has no end-to-end case: it is timed like anthropic.
+test("openai's prompt cache lives 5 min, like anthropic's", () => {
+  const at = (idle) =>
+    promptCacheDecision("openai", Date.now() - idle, Date.now()).fresh;
+  assert.equal(at(minutes(6)), true);
+  assert.equal(at(minutes(4)), false);
 });
 
 test(
@@ -147,7 +136,7 @@ test(
     assert.equal(fresh.wakeup.at, wakeup.at);
     assert.match(
       bot.runner.errors,
-      /adm runner: bot cold-prompt started a new conversation after 6 min idle \(cache lifetime 5 min for faux\)/,
+      /adm runner: bot cold-prompt started a new conversation after 6 min idle \(cache lifetime 5 min for anthropic\)/,
     );
 
     // The old conversation is in /resume and kept nothing. Switching back
@@ -313,6 +302,54 @@ test(
     assert.equal(
       (await agent.runner.request(agent.path)).body.conversationId,
       old,
+    );
+  },
+);
+
+test(
+  "an xai bot keeps its conversation at 19 min idle and starts a new one at 21 min",
+  { timeout: 30000 },
+  async (t) => {
+    const bot = await startAgent(t, "xai-bot");
+    const first = await oldTurn(bot, minutes(19), "xai");
+    const kept = await oldTurn(bot, minutes(21), "xai", "second answer");
+    assert.equal(kept, first, "19 min idle: the same conversation");
+    assert.doesNotMatch(bot.runner.errors, /new conversation/);
+    await bot.runner.request(bot.path + "/input", "POST", {
+      message: "after 21 min",
+    });
+    await nextUserText(bot, `${freshConversationNotice}\n\nafter 21 min`);
+    assert.notEqual(
+      (await bot.runner.request(bot.path)).body.conversationId,
+      first,
+      "21 min idle: a new conversation",
+    );
+    assert.match(
+      bot.runner.errors,
+      /adm runner: bot xai-bot started a new conversation after 21 min idle \(cache lifetime 20 min for xai\)/,
+    );
+  },
+);
+
+test(
+  "a bot on a provider with no known cache lifetime keeps its conversation and says so once",
+  { timeout: 30000 },
+  async (t) => {
+    const bot = await startAgent(t, "unknown-cache");
+    const first = await oldTurn(bot, minutes(120), "someone-else");
+    // Two more turns, each after the last answer was 2 h old.
+    await oldTurn(bot, minutes(120), "someone-else", "second answer");
+    const last = await oldTurn(bot, minutes(120), "someone-else", "third");
+    assert.equal(last, first);
+    assert.equal((await branches(bot)).length, 1);
+    assert.equal(
+      bot.runner.errors.match(/no prompt-cache lifetime known/g)?.length,
+      1,
+      bot.runner.errors,
+    );
+    assert.match(
+      bot.runner.errors,
+      /adm runner: bot unknown-cache keeps its conversation after 120 min idle: no prompt-cache lifetime known for someone-else/,
     );
   },
 );
