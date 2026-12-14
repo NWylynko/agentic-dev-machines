@@ -28,10 +28,11 @@ rules:
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
   # adm resize (TASK-310): a running Pod's resources change in place through
-  # the resize subresource; the Pod itself stays read-only.
+  # the resize subresource (kubectl patch reads it first); the Pod itself
+  # stays read-only.
   - apiGroups: [""]
     resources: ["pods/resize"]
-    verbs: ["patch"]
+    verbs: ["get", "patch"]
   # A workspace's size lives in its namespace's LimitRange (TASK-310).
   - apiGroups: [""]
     resources: ["limitranges"]

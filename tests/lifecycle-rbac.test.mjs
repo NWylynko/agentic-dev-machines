@@ -96,8 +96,8 @@ test("lifecycle may request tokens only for workspace runtime service accounts",
   );
   assert.deepEqual(
     rulesFor("pods/resize").map(({ resources, verbs }) => ({ resources, verbs })),
-    [{ resources: ["pods/resize"], verbs: ["patch"] }],
-    "resize patches only the resize subresource",
+    [{ resources: ["pods/resize"], verbs: ["get", "patch"] }],
+    "resize reads and patches only the resize subresource (kubectl patch reads it first)",
   );
   assert.deepEqual(
     rulesFor("pods").flatMap(({ verbs }) => verbs),
