@@ -357,6 +357,12 @@ jobs:
         run: |
           set -eu
           for run in $(seq 1 "$RUNS"); do
+            # adm destroy returns before the name is free: wait until the
+            # previous run's workspaces are gone.
+            for i in $(seq 1 150); do
+              [ "$(~/.local/bin/adm list --json | jq length)" = 0 ] && break
+              sleep 2
+            done
             echo "== run $run of $RUNS: $PATTERN"
             node --test --test-concurrency=1 --test-name-pattern "$PATTERN" tests/cluster/cluster.test.mjs
           done
