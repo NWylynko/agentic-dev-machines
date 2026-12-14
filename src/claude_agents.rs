@@ -16,6 +16,9 @@ use crate::workspaces::Workspace;
 use anyhow::{Result, bail, ensure};
 
 pub const CLAUDE_HARNESS: &str = "claude";
+/// A coding workspace with no agent, just a shell (TASK-268): the runner holds
+/// the lease and opens no Pi, and nothing agent-related starts.
+pub const NO_AGENT_HARNESS: &str = "none";
 const MAX_CLAUDE_TASK_CHARS: usize = 100_000;
 
 /// Validates a create's harness and task, and returns the harness to store:
@@ -47,7 +50,14 @@ pub(crate) fn admit_harness(
             );
             Ok(harness.filter(|harness| harness == CLAUDE_HARNESS))
         }
-        Some(other) => bail!("harness must be pi or claude, not {other}"),
+        Some(NO_AGENT_HARNESS) => {
+            ensure!(
+                prompt.is_none(),
+                "harness none runs no agent, so it takes no --prompt"
+            );
+            Ok(harness)
+        }
+        Some(other) => bail!("harness must be pi, claude or none, not {other}"),
     }
 }
 
@@ -55,6 +65,58 @@ pub(crate) fn missing_claude_task() -> String {
     format!(
         "a Claude Code agent (harness claude) needs its task as prompt (1-{MAX_CLAUDE_TASK_CHARS} characters)"
     )
+}
+
+/// Refuses what only an agent uses on a workspace with no agent (TASK-268):
+/// a model, connectors, a manager bot, and the bot role itself. `defaulted`
+/// says the harness came from the installation's default-harness.
+pub(crate) fn require_no_agent_options(
+    spec: &crate::lifecycle::CreateIntent,
+    defaulted: bool,
+) -> Result<()> {
+    if spec.harness.as_deref() != Some(NO_AGENT_HARNESS) {
+        return Ok(());
+    }
+    if spec.role != "coding" {
+        if defaulted {
+            bail!(
+                "the installation's default-harness is none, which runs no agent, and a bot is an agent: pass --harness pi or claude"
+            );
+        }
+        bail!(
+            "harness none is only for coding workspaces; a bot is an agent: pass --harness pi or claude"
+        );
+    }
+    for (given, option) in [
+        (spec.model.is_some(), "--model"),
+        (spec.connectors.is_some(), "--mcp"),
+        (spec.manager.is_some(), "--manager"),
+        (spec.prompt.is_some(), "--prompt"),
+    ] {
+        ensure!(
+            !given,
+            "harness none runs no agent, so it takes no {option}"
+        );
+    }
+    Ok(())
+}
+
+/// A bot's createAgent makes agents, never a workspace with no agent
+/// (TASK-268), whether it names harness none or the installation's
+/// default-harness is none.
+pub(crate) fn refuse_no_agent_from_bot(
+    spec: &crate::lifecycle::CreateIntent,
+    defaulted: bool,
+) -> Result<()> {
+    if spec.harness.as_deref() != Some(NO_AGENT_HARNESS) {
+        return Ok(());
+    }
+    if defaulted {
+        bail!(
+            "the installation's default-harness is none, which runs no agent; createAgent makes agents: pass harness pi or claude"
+        );
+    }
+    bail!("createAgent makes agents, and harness none runs no agent: pass harness pi or claude");
 }
 
 /// A bot's createAgent has nobody to type to the agent, so a Claude agent

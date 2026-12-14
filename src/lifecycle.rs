@@ -162,6 +162,7 @@ impl CreateIntent {
     pub(crate) fn allocate(self, operation_id: &str) -> Result<Workspace> {
         crate::workspaces::validate_name(&self.name)?;
         let harness = crate::claude_agents::admit_harness(self.harness, &self.prompt)?;
+        let agent_enabled = harness.as_deref() != Some(crate::claude_agents::NO_AGENT_HARNESS);
         crate::connectors::validate_workspace_connectors(&self.connectors)?;
         ensure!(
             self.role == "coding" || self.manager.is_none(),
@@ -287,7 +288,7 @@ impl CreateIntent {
             storage_size: self.storage_size,
             cpu: self.cpu,
             memory: self.memory,
-            agent_enabled: true,
+            agent_enabled,
             allow_node_local_storage: self.allow_node_local_storage,
             repositories: self.repositories,
             repository_bases: None,
@@ -1303,7 +1304,7 @@ fn route(
             "runtime caller is not authorized for lifecycle operations"
         );
         let mut value: Value = serde_json::from_slice(body)?;
-        crate::settings::apply_default_harness(&store, &mut value)?;
+        let defaulted = crate::settings::apply_default_harness(&store, &mut value)?;
         crate::installation_defaults::apply_to_request(&mut value)?;
         if value["kind"] == "create" {
             crate::client_release::apply_release_images_to_bot_create(&mut value["spec"])?;
@@ -1317,6 +1318,7 @@ fn route(
                     spec.role == "coding",
                     "runtime caller is not authorized to create this workspace role"
                 );
+                crate::claude_agents::refuse_no_agent_from_bot(spec, defaulted)?;
                 // Nobody types to a bot's agent: its Claude starts on the task.
                 crate::claude_agents::require_claude_task(spec)?;
                 crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
@@ -1364,11 +1366,12 @@ fn route(
     if method == "POST" && path == "/v1/operations" {
         cli.check_lifecycle_fence()?;
         let mut value: Value = serde_json::from_slice(body)?;
-        crate::settings::apply_default_harness(&store, &mut value)?;
+        let defaulted = crate::settings::apply_default_harness(&store, &mut value)?;
         crate::installation_defaults::apply_to_request(&mut value)?;
         crate::manager_messages::resolve_create_manager(&store, &mut value)?;
         let request = request_from_json(&value)?;
         if let OperationRequest::Create { spec, .. } = &request {
+            crate::claude_agents::require_no_agent_options(spec, defaulted)?;
             crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
             crate::claude_agents::require_model_login(spec)?;
             crate::connectors::validate_workspace_connectors(&spec.connectors)?;
@@ -2003,6 +2006,8 @@ fn valid_runtime_status_report(report: &Value) -> bool {
             "idle",
             "unavailable",
             "waiting",
+            // A workspace with no agent (harness none, TASK-268).
+            "none",
         ]
         .contains(&status)
     }) {

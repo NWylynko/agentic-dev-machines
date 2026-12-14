@@ -45,6 +45,7 @@ adm shell my-project         # zsh in the workspace, starting in the repo
 adm login claude             # once: Claude Code's login for every workspace
 adm settings set default-harness claude  # optional: new agents run Claude Code instead of Pi
 adm create helper --harness claude  # a Claude Code agent, also reachable from the Claude apps
+adm create scratch --harness none   # no agent, just a shell: adm scratch opens it
 adm port my-project 3000     # forward a dev server to localhost
 adm destroy my-project
 ```
@@ -62,6 +63,7 @@ On another laptop, `adm connect` uses an existing installation without installin
 - **MCP servers:** `adm mcp add NAME URL` gives every agent a remote MCP server, signed in through your browser. See [MCP connectors](docs/operations.md#mcp-connectors).
 - **Shared instructions:** `adm agents-file` edits one `AGENTS.md` that is prepended for every coding agent. See [shared agents file](docs/operations.md#shared-agents-file).
 - **Claude Code:** `adm create my-project --harness claude` (or `adm settings set default-harness claude`) makes a Claude Code agent instead of Pi, which keeps running with Remote Control on and has the installation MCP connectors; `adm my-project` opens it again. See [Claude Code](docs/operations.md#claude-code).
+- **Just a shell:** `adm create scratch --harness none` makes a coding workspace with no agent (`/repos`, Docker, `adm exec`, `adm port`), and `adm scratch` opens a shell in it. See [Workspaces with no agent](docs/operations.md#workspaces-with-no-agent).
 - **Project toolchains:** build an image on top of `adm-code` with your project's tools and pass `adm create --image`. See [custom coding images](docs/custom-images.md).
 - **Bots:** `adm create supervisor --role bot` runs an agent that watches and directs your coding agents. See [bot workspaces](docs/operations.md#bot-workspaces).
 - **Herdr:** `adm create my-project --herdr` opens the workspace in a new Herdr space. Optional close-event cleanup destroys the workspace when you close the space. See [Herdr](docs/operations.md#herdr-ownership-and-deletion).
