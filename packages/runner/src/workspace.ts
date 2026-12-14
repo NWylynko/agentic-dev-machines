@@ -15,7 +15,10 @@ import {
   Harness,
   ToolTask,
   type EntryRecord,
+  type Conversation,
   type ConversationId,
+  type ConversationInit,
+  type SubmissionDraft,
   type TaskInspection,
   type UserInput,
   type Cursor,
@@ -85,8 +88,14 @@ import {
   publicSchedule,
   scheduleDocument,
   applyWakeup,
+  carrySchedule,
   type WakeupRecord,
 } from "./schedule.ts";
+import {
+  FreshConversationDocument,
+  promptCacheDecision,
+  withFreshConversationNotice,
+} from "./fresh-conversation.ts";
 import { coalesced } from "./coalesce.ts";
 import {
   ApiError,
@@ -834,7 +843,9 @@ export class Workspace {
           "MODEL_REQUIRED",
           "Select a model before submitting input",
         );
-      const submission = await this.conversation.submit(
+      await this.freshConversationIfCacheExpired(this.conversation.id);
+      const submissionId = await this.submitTurn(
+        this.conversation,
         {
           type: "input",
           content: message,
@@ -843,8 +854,116 @@ export class Workspace {
         },
         context,
       );
-      return { submissionId: Number(submission.id), status: "admitted" };
+      return { submissionId: Number(submissionId), status: "admitted" };
     });
+  }
+
+  /**
+   * A Pi bot about to start a turn after its prompt cache expired starts a
+   * new conversation instead (TASK-149), taking its goals, loops and wakeup
+   * along. Only from the active conversation while no run is going; the
+   * last model call (an answer or a cache warm) is what the cache lives
+   * from. Returns whether it switched. Runs while admitted.
+   */
+  private async freshConversationIfCacheExpired(from: ConversationId) {
+    if (this.config.role !== "bot" || this.claudeCode) return false;
+    if (Number(from) !== Number(this.conversation.id)) return false;
+    const inspection = await this.harness.inspect(context);
+    if (
+      inspection.tasks.some(
+        (task) =>
+          agentIsBusy(task) &&
+          task.record.kind !== "adm.loop" &&
+          task.record.kind !== "adm.wakeup",
+      )
+    )
+      return false;
+    const lastCall = await this.lastModelCall();
+    if (!lastCall) return false;
+    const decision = promptCacheDecision(
+      lastCall.provider,
+      lastCall.at,
+      Date.now(),
+    );
+    const idle = Math.round(decision.idleMs / 60_000);
+    const bot = this.config.name ?? this.config.id;
+    if (decision.lifetimeMs === undefined) {
+      if (!this.unknownCacheProviders.has(lastCall.provider)) {
+        this.unknownCacheProviders.add(lastCall.provider);
+        console.error(
+          `adm runner: bot ${bot} keeps its conversation after ${idle} min idle: no prompt-cache lifetime known for ${lastCall.provider}`,
+        );
+      }
+      return false;
+    }
+    if (!decision.fresh) return false;
+    await this.startConversation(async (tx, conversationId) => {
+      await carrySchedule(
+        tx,
+        from,
+        conversationId,
+        this.loopTask,
+        this.wakeupTask,
+      );
+      const fresh = await tx.doc(FreshConversationDocument, conversationId);
+      fresh.noticePending = true;
+    });
+    console.error(
+      `adm runner: bot ${bot} started a new conversation after ${idle} min idle (cache lifetime ${Math.round(decision.lifetimeMs / 60_000)} min for ${lastCall.provider})`,
+    );
+    return true;
+  }
+
+  private unknownCacheProviders = new Set<string>();
+
+  /** The active conversation's newest model call: an answer or a cache warm. */
+  private async lastModelCall() {
+    const page = await this.conversation.entries(
+      { order: "descending" },
+      1000,
+      undefined,
+      context,
+    );
+    for (const entry of page.items) {
+      if (entry.kind === "adm.cache_warm") {
+        const data = entry.data as { provider?: unknown; timestamp?: unknown };
+        if (
+          typeof data?.provider === "string" &&
+          typeof data.timestamp === "string"
+        )
+          return { provider: data.provider, at: Date.parse(data.timestamp) };
+      }
+      const message = entry.model?.find((item) => item.role === "assistant");
+      if (message?.role === "assistant")
+        return { provider: message.provider, at: message.timestamp };
+    }
+    return undefined;
+  }
+
+  /**
+   * Submits a turn's input, with the fresh-conversation notice in front of
+   * the first one in a conversation started for an expired cache.
+   */
+  private async submitTurn(
+    owner: Conversation,
+    draft: SubmissionDraft,
+    call: Context,
+  ) {
+    const fresh = await this.harness.snapshot(
+      FreshConversationDocument,
+      owner.id,
+      call,
+    );
+    if (!fresh?.noticePending) return (await owner.submit(draft, call)).id;
+    return owner.commit(async (tx) => {
+      const doc = await tx.doc(FreshConversationDocument, owner.id);
+      const notice = doc.noticePending;
+      doc.noticePending = false;
+      return owner.submit(
+        tx,
+        notice ? withFreshConversationNotice(draft) : draft,
+      );
+    }, call);
   }
 
   /** The newest entry of the active conversation, 0 when it has none. */
@@ -1222,10 +1341,13 @@ export class Workspace {
           schedule.wakeup.pendingRequestId !== requestId
         )
           return;
+        // The wakeup moves to the new conversation, whose task delivers it.
+        if (await this.freshConversationIfCacheExpired(conversationId)) return;
         const owner = await this.harness.conversation(conversationId, call);
         if (!owner)
           throw new Error(`conversation ${conversationId} no longer exists`);
-        await owner.submit(
+        await this.submitTurn(
+          owner,
           {
             type: "input",
             content: wakeup.prompt,
@@ -1266,9 +1388,14 @@ export class Workspace {
         loop.pendingRequestId !== requestId
       )
         return false;
+      // The loop moves to the new conversation, whose task delivers this
+      // occurrence (its pendingRequestId moved along).
+      if (await this.freshConversationIfCacheExpired(conversationId))
+        return false;
       const owner = await this.harness.conversation(conversationId, call);
       if (!owner) return false;
-      await owner.submit(
+      await this.submitTurn(
+        owner,
         { type: "input", content: message, requestId, whenBusy: "followUp" },
         call,
       );
@@ -1369,47 +1496,57 @@ export class Workspace {
   async newSession() {
     return this.withAdmission(async () => {
       await this.assertIdleForNavigation();
-      const active = this.conversation;
-      const agent = await active.agent(context);
-      const botProfile =
-        this.config.role === "bot"
-          ? await this.harness.snapshot(BotProfileDocument, active.id, context)
-          : undefined;
-      const result = await createWorkspaceConversation(
-        this.harness,
-        Number(active.id),
-        {
-          ...(agent.model
-            ? {
-                model: {
-                  provider: agent.model.provider,
-                  modelId: agent.model.modelId,
-                },
-              }
-            : {}),
-          thinkingLevel: agent.thinkingLevel,
-        },
-        botProfile
-          ? async (tx, conversationId) => {
-              const profile = await tx.doc(BotProfileDocument, conversationId);
-              profile.state = botProfile.state;
-              profile.identity = botProfile.identity;
-              profile.purpose = botProfile.purpose;
-            }
-          : undefined,
-      );
-      this.conversation = await activeWorkspaceConversation(this.harness);
-      await this.cacheWarming.attachConversation(this.conversation);
-      const selected = (await this.conversation.agent(context)).model;
-      this.config = {
-        ...this.config,
-        model: selected
-          ? { provider: selected.provider, id: selected.modelId }
-          : undefined,
-      };
-      this.events.emit("branch");
-      return { ...result, model: this.config.model };
+      return this.startConversation();
     });
+  }
+
+  /**
+   * Starts a new active conversation with the current model, thinking level
+   * and bot profile; `initialize` runs in the same commit. Runs while
+   * admitted.
+   */
+  private async startConversation(initialize?: ConversationInit) {
+    const active = this.conversation;
+    const agent = await active.agent(context);
+    const botProfile =
+      this.config.role === "bot"
+        ? await this.harness.snapshot(BotProfileDocument, active.id, context)
+        : undefined;
+    const result = await createWorkspaceConversation(
+      this.harness,
+      Number(active.id),
+      {
+        ...(agent.model
+          ? {
+              model: {
+                provider: agent.model.provider,
+                modelId: agent.model.modelId,
+              },
+            }
+          : {}),
+        thinkingLevel: agent.thinkingLevel,
+      },
+      async (tx, conversationId) => {
+        if (botProfile) {
+          const profile = await tx.doc(BotProfileDocument, conversationId);
+          profile.state = botProfile.state;
+          profile.identity = botProfile.identity;
+          profile.purpose = botProfile.purpose;
+        }
+        await initialize?.(tx, conversationId);
+      },
+    );
+    this.conversation = await activeWorkspaceConversation(this.harness);
+    await this.cacheWarming.attachConversation(this.conversation);
+    const selected = (await this.conversation.agent(context)).model;
+    this.config = {
+      ...this.config,
+      model: selected
+        ? { provider: selected.provider, id: selected.modelId }
+        : undefined,
+    };
+    this.events.emit("branch");
+    return { ...result, model: this.config.model };
   }
 
   async importMessages(

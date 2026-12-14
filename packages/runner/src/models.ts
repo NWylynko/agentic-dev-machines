@@ -1,4 +1,9 @@
 import { createModels, type Models } from "@earendil-works/pi-ai/models";
+import {
+  lazyStream,
+  type AssistantMessage,
+  type AssistantMessageEventStream,
+} from "@earendil-works/pi-ai";
 import type { JsonValue } from "@earendil-works/chord";
 import {
   fauxProvider,
@@ -48,6 +53,17 @@ export async function workspaceProviderMetadata(
       };
     }),
   );
+}
+
+const fauxProviderLabel = "faux-provider:";
+
+function relabelFauxAnswer(message: AssistantMessage): AssistantMessage {
+  return message.responseId?.startsWith(fauxProviderLabel)
+    ? {
+        ...message,
+        provider: message.responseId.slice(fauxProviderLabel.length),
+      }
+    : message;
 }
 
 export async function workspaceModels(
@@ -152,17 +168,47 @@ export async function workspaceModels(
       const plan = JSON.parse(text.slice(planPrefix.length)) as {
         calls?: { tool: string; args: Record<string, JsonValue> }[];
         answer?: string;
+        /** When the model call happened, for tests of an idle prompt cache (TASK-149). */
+        timestamp?: number;
+        /** The provider the answer is labelled with, e.g. "xai" (TASK-149). */
+        provider?: string;
       };
       const call = plan.calls?.[turns];
       if (call)
         return fauxAssistantMessage(fauxToolCall(call.tool, call.args), {
           stopReason: "toolUse",
         });
-      return fauxAssistantMessage(plan.answer ?? "Synthetic task complete.");
+      return fauxAssistantMessage(plan.answer ?? "Synthetic task complete.", {
+        ...(plan.timestamp === undefined ? {} : { timestamp: plan.timestamp }),
+        ...(plan.provider === undefined
+          ? {}
+          : { responseId: fauxProviderLabel + plan.provider }),
+      });
     }
     return fauxAssistantMessage(`Echo: ${text}`);
   };
   faux.setResponses([answer]);
+  // The faux core stamps every answer with provider "faux": a plan's
+  // `provider` travels in responseId and is put on the finished answer here.
+  const labelled =
+    <A extends unknown[]>(
+      stream: (
+        model: Parameters<typeof lazyStream>[0],
+        ...rest: A
+      ) => AssistantMessageEventStream,
+    ) =>
+    (model: Parameters<typeof lazyStream>[0], ...rest: A) =>
+      lazyStream(model, async () => {
+        const events = stream(model, ...rest);
+        return (async function* () {
+          for await (const event of events)
+            yield event.type === "done"
+              ? { ...event, message: relabelFauxAnswer(event.message) }
+              : event;
+        })();
+      });
+  faux.provider.stream = labelled(faux.provider.stream);
+  faux.provider.streamSimple = labelled(faux.provider.streamSimple);
   models.setProvider(faux.provider);
   return models;
 }

@@ -606,6 +606,48 @@ export function publicSchedule(state: ScheduleState | undefined) {
 export const scheduleDocument = Schedule;
 
 /**
+ * Moves a bot's active goals, active loops and pending wakeup from one
+ * conversation to another (TASK-149, a new conversation after its prompt
+ * cache expired), in the commit that creates the new one. Each moved loop
+ * and the wakeup get a task in the new conversation, keeping their
+ * pendingRequestId, so an occurrence that was being delivered is delivered
+ * there. The old conversation's tasks find their record gone when they wake
+ * and end without firing.
+ */
+export async function carrySchedule(
+  tx: Tx,
+  from: ConversationId,
+  to: ConversationId,
+  loopTask: ReturnType<typeof createLoopTask>,
+  wakeupTask: ReturnType<typeof createWakeupTask>,
+) {
+  const source = await tx.doc(Schedule, from);
+  const target = await tx.doc(Schedule, to);
+  const options = {
+    ownership: { kind: "conversation" as const },
+    conversationId: to,
+    background: true,
+  };
+  for (const goal of source.goals.filter((item) => item.status === "active"))
+    target.goals.push({ ...goal });
+  source.goals = source.goals.filter((item) => item.status !== "active");
+  for (const loop of source.loops.filter((item) => item.status === "active")) {
+    target.loops.push({ ...loop, taskStatus: "running" });
+    await tx.createTask(
+      loopTask,
+      { loopId: loop.id, generation: loop.generation ?? 1 },
+      options,
+    );
+  }
+  source.loops = source.loops.filter((item) => item.status !== "active");
+  if (source.wakeup?.status === "pending") {
+    target.wakeup = { ...source.wakeup };
+    source.wakeup = null;
+    await tx.createTask(wakeupTask, { wakeupId: target.wakeup.id }, options);
+  }
+}
+
+/**
  * Pacing guidance for the model, adapted from Claude Code's ScheduleWakeup
  * (dynamic /loop). Shared with the bot MCP server's scheduleWakeup.
  */
