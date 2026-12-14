@@ -76,6 +76,12 @@ fn adm(root: &Path, arguments: &[&str]) -> Output {
 }
 
 fn adm_from(root: &Path, current_dir: Option<&Path>, arguments: &[&str]) -> Output {
+    adm_in(root, current_dir, arguments)
+        .output()
+        .expect("run public CLI")
+}
+
+fn adm_in(root: &Path, current_dir: Option<&Path>, arguments: &[&str]) -> Command {
     let mut command = adm_command();
     let herdr_bin = root.join("herdr-bin");
     let fixture_path = format!(
@@ -101,7 +107,7 @@ fn adm_from(root: &Path, current_dir: Option<&Path>, arguments: &[&str]) -> Outp
     }
     configure_lifecycle(&mut command, root);
     command.args(arguments);
-    command.output().expect("run public CLI")
+    command
 }
 
 fn configure_lifecycle(command: &mut Command, root: &Path) {
@@ -764,11 +770,49 @@ elif args and args[0] == 'exec':
         result = subprocess.run(command, cwd=workdir, env=env)
         sys.exit(result.returncode)
 elif args and args[0] == 'port-forward':
-    (pathlib.Path(__file__).parent / 'port-forward-args.json').write_text(json.dumps(args))
-    if (pathlib.Path(__file__).parent / 'port-forward-exit').exists():
-        sys.exit(0)
-    print('Forwarding from 127.0.0.1:43127 -> 7432', flush=True)
-    __import__('time').sleep(60)
+    # Forwards like kubectl: listens on the asked address (":REMOTE" picks a
+    # free port), says where, and pipes each connection to the "Pod" port, the
+    # host port in `port-forward-target` (default: REMOTE itself). Like kubectl
+    # it exits on the first refused connection ("lost connection to pod"), and
+    # `port-forward-drop` simulates the stream to the Pod dropping (TASK-317).
+    import socket, threading, time
+    here = pathlib.Path(__file__).parent
+    (here / 'port-forward-args.json').write_text(json.dumps(args))
+    with open(here / 'port-forward-starts', 'a') as starts: starts.write(json.dumps(args) + '\n')
+    address = args[args.index('--address') + 1] if '--address' in args else '127.0.0.1'
+    local, remote = args[-1].split(':')
+    target = int((here / 'port-forward-target').read_text()) if (here / 'port-forward-target').exists() else int(remote)
+    server = socket.socket(); server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    server.bind((address, int(local or 0))); server.listen(16)
+    print(f'Forwarding from {address}:{server.getsockname()[1]} -> {remote}', flush=True)
+    def pipe(source, sink):
+        try:
+            while True:
+                data = source.recv(65536)
+                if not data: break
+                sink.sendall(data)
+        except OSError: pass
+        try: sink.shutdown(socket.SHUT_WR)
+        except OSError: pass
+    def serve():
+        while True:
+            client, _ = server.accept()
+            print(f'Handling connection for {remote}', flush=True)
+            try:
+                pod = socket.create_connection(('127.0.0.1', target))
+            except OSError as error:
+                print(f'E1214 portforward.go:549] "Unhandled Error" err="an error occurred forwarding {local} -> {remote}: error forwarding port {remote} to pod, uid : failed to execute portforward in network namespace: failed to connect to localhost:{remote} inside namespace: dial tcp4 127.0.0.1:{remote}: connect: connection refused"', file=sys.stderr, flush=True)
+                print('error: lost connection to pod', file=sys.stderr, flush=True)
+                client.close(); os._exit(1)
+            threading.Thread(target=pipe, args=(client, pod), daemon=True).start()
+            threading.Thread(target=pipe, args=(pod, client), daemon=True).start()
+    threading.Thread(target=serve, daemon=True).start()
+    while True:
+        if (here / 'port-forward-drop').exists():
+            (here / 'port-forward-drop').unlink()
+            print('error: lost connection to pod', file=sys.stderr, flush=True)
+            os._exit(1)
+        time.sleep(0.05)
 else: print('unexpected kubectl arguments: '+repr(args),file=sys.stderr);sys.exit(2)
 "##).unwrap();
     fs::set_permissions(kubectl, fs::Permissions::from_mode(0o755)).unwrap();
@@ -2494,6 +2538,122 @@ fn public_cli_rejects_unsafe_names_before_touching_the_cluster() {
     }
 }
 
+/// A free loopback port for a test's `--local-port` (TASK-317: `adm port`
+/// binds it itself).
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A running `adm port`, killed when dropped; its stderr goes to a file.
+struct PortSession {
+    child: std::process::Child,
+    stderr: std::path::PathBuf,
+}
+
+impl PortSession {
+    fn start(root: &Path, arguments: &[&str]) -> Self {
+        let stderr = root.join(format!("port-stderr-{}", free_port()));
+        let child = adm_in(root, None, arguments)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .expect("start adm port");
+        PortSession { child, stderr }
+    }
+
+    fn stderr(&self) -> String {
+        fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+
+    /// Waits for `ready`, failing with the session's stderr.
+    #[track_caller]
+    fn wait_for(&mut self, what: &str, mut ready: impl FnMut(&Self) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while !ready(self) {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!(
+                    "adm port exited ({status}) before {what}: {}",
+                    self.stderr()
+                );
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {what}: {}",
+                self.stderr()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Waits for adm port to exit by itself and returns its stderr.
+    #[track_caller]
+    fn exited(mut self) -> (std::process::ExitStatus, String) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return (status, self.stderr());
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "adm port did not exit: {}",
+                self.stderr()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for PortSession {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// One request through `adm port`: sends `message`, returns what came back
+/// (empty when the connection was refused or reset).
+fn round_trip(host: &str, port: u16, message: &str) -> String {
+    let Ok(mut stream) = std::net::TcpStream::connect((host, port)) else {
+        return String::new();
+    };
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    if stream.write_all(message.as_bytes()).is_err() {
+        return String::new();
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut answer = String::new();
+    let _ = stream.read_to_string(&mut answer);
+    answer
+}
+
+/// The workspace's dev server: echoes each connection, on a host port.
+fn start_echo_server(port: u16) -> std::thread::JoinHandle<()> {
+    let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            std::thread::spawn(move || {
+                let mut reader = stream.try_clone().unwrap();
+                let _ = std::io::copy(&mut reader, &mut stream);
+            });
+        }
+    })
+}
+
+fn port_forward_starts(root: &Path) -> usize {
+    fs::read_to_string(root.join("port-forward-starts"))
+        .unwrap_or_default()
+        .lines()
+        .count()
+}
+
 #[test]
 fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
     let root = fixture();
@@ -2501,27 +2661,34 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
         root.path(),
         &["create", "preview", "--no-repositories"],
     ));
-    fs::write(root.path().join("port-forward-exit"), "1").unwrap();
 
-    let lan = adm(root.path(), &["port", "preview", "3000", "--lan"]);
-    assert!(
-        lan.status.success(),
-        "stdout={} stderr={}",
-        String::from_utf8_lossy(&lan.stdout),
-        String::from_utf8_lossy(&lan.stderr)
+    // adm binds the address itself; kubectl only forwards on loopback behind it.
+    let local = free_port();
+    let local_arg = local.to_string();
+    let mut lan = PortSession::start(
+        root.path(),
+        &[
+            "port",
+            "preview",
+            "3000",
+            "--lan",
+            "--local-port",
+            &local_arg,
+        ],
     );
+    lan.wait_for("the forward", |_| port_forward_starts(root.path()) == 1);
+    lan.wait_for("the LAN listener", |_| {
+        std::net::TcpStream::connect(("127.0.0.1", local)).is_ok()
+    });
     let lan_args = port_forward_args(root.path());
     assert!(
         lan_args
             .windows(2)
-            .any(|pair| pair == ["--address", "0.0.0.0"]),
+            .any(|pair| pair == ["--address", "127.0.0.1"]),
         "{lan_args:?}"
     );
-    assert!(
-        lan_args.iter().any(|arg| arg == "3000:3000"),
-        "{lan_args:?}"
-    );
-    let lan_err = String::from_utf8(lan.stderr).unwrap();
+    assert_eq!(lan_args.last().unwrap(), ":3000", "{lan_args:?}");
+    let lan_err = lan.stderr();
     assert!(
         lan_err.contains("anyone on this network can open this port with no authentication"),
         "{lan_err}"
@@ -2532,40 +2699,46 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
             .any(|host| host != "127.0.0.1" && host != "::1" && host != "localhost"),
         "expected a non-loopback URL in: {lan_err}"
     );
+    drop(lan);
 
-    let bound = adm(
+    let local = free_port();
+    let local_arg = local.to_string();
+    let mut bound = PortSession::start(
         root.path(),
-        &["port", "preview", "3000", "--bind", "192.168.1.5"],
+        &[
+            "port",
+            "preview",
+            "3000",
+            "--bind",
+            "127.0.0.2",
+            "--local-port",
+            &local_arg,
+        ],
     );
+    bound.wait_for("the bound listener", |_| {
+        std::net::TcpStream::connect(("127.0.0.2", local)).is_ok()
+    });
     assert!(
-        bound.status.success(),
+        bound
+            .stderr()
+            .contains(&format!("http://127.0.0.2:{local}")),
         "{}",
-        String::from_utf8_lossy(&bound.stderr)
+        bound.stderr()
     );
-    let bound_args = port_forward_args(root.path());
-    assert!(
-        bound_args
-            .windows(2)
-            .any(|pair| pair == ["--address", "192.168.1.5"]),
-        "{bound_args:?}"
-    );
+    drop(bound);
 
-    let default = adm(root.path(), &["port", "preview", "3000"]);
-    assert!(
-        default.status.success(),
-        "{}",
-        String::from_utf8_lossy(&default.stderr)
+    let local = free_port();
+    let local_arg = local.to_string();
+    let mut default = PortSession::start(
+        root.path(),
+        &["port", "preview", "3000", "--local-port", &local_arg],
     );
-    let default_args = port_forward_args(root.path());
+    default.wait_for("the loopback listener", |_| {
+        std::net::TcpStream::connect(("127.0.0.1", local)).is_ok()
+    });
+    let default_err = default.stderr();
     assert!(
-        default_args
-            .windows(2)
-            .any(|pair| pair == ["--address", "127.0.0.1"]),
-        "{default_args:?}"
-    );
-    let default_err = String::from_utf8(default.stderr).unwrap();
-    assert!(
-        default_err.contains("http://127.0.0.1:3000"),
+        default_err.contains(&format!("http://127.0.0.1:{local}")),
         "{default_err}"
     );
     assert!(!default_err.contains("no authentication"), "{default_err}");
@@ -2578,13 +2751,19 @@ fn port_docker_forwards_from_the_docker_engine_not_the_workspace() {
         root.path(),
         &["create", "preview", "--no-repositories"],
     ));
-    fs::write(root.path().join("port-forward-exit"), "1").unwrap();
-    let docker = adm(root.path(), &["port", "preview", "8080", "--docker"]);
-    assert!(
-        docker.status.success(),
-        "{}",
-        String::from_utf8_lossy(&docker.stderr)
+    let local = free_port().to_string();
+    let mut docker = PortSession::start(
+        root.path(),
+        &[
+            "port",
+            "preview",
+            "8080",
+            "--docker",
+            "--local-port",
+            &local,
+        ],
     );
+    docker.wait_for("the forward", |_| port_forward_starts(root.path()) == 1);
     let args = port_forward_args(root.path());
     assert!(
         args.iter().any(|arg| arg == "deployment/docker"),
@@ -2594,7 +2773,99 @@ fn port_docker_forwards_from_the_docker_engine_not_the_workspace() {
         !args.iter().any(|arg| arg == "deployment/workspace"),
         "{args:?}"
     );
-    assert!(args.iter().any(|arg| arg == "8080:8080"), "{args:?}");
+    assert_eq!(args.last().unwrap(), ":8080", "{args:?}");
+}
+
+/// TASK-317: kubectl port-forward exits on one refused connection, which
+/// killed `adm port` whenever the dev server restarted. Now a refused
+/// connection fails only itself, a dropped stream reconnects by itself, the
+/// local port stays bound throughout, and only a workspace that is gone ends
+/// the session.
+#[test]
+fn port_survives_a_refused_connection_and_a_dropped_stream_and_stops_when_the_workspace_goes() {
+    let root = fixture();
+    let first = assert_ok(adm(
+        root.path(),
+        &["create", "preview", "--no-repositories"],
+    ));
+    // Nothing listens on the "Pod" port yet: the dev server is restarting.
+    let pod_port = free_port();
+    fs::write(
+        root.path().join("port-forward-target"),
+        pod_port.to_string(),
+    )
+    .unwrap();
+    let local = free_port();
+    let local_arg = local.to_string();
+    let mut session = PortSession::start(
+        root.path(),
+        &["port", "preview", "3000", "--local-port", &local_arg],
+    );
+    session.wait_for("the forward", |_| port_forward_starts(root.path()) == 1);
+
+    // A refused connection fails only that request...
+    assert_eq!(round_trip("127.0.0.1", local, "early"), "");
+    session.wait_for("the refusal to be reported", |session| {
+        session.stderr().contains("connection refused")
+    });
+    // ...and once the server is up, the same adm port serves the next one.
+    let _server = start_echo_server(pod_port);
+    session.wait_for("a served request", |_| {
+        round_trip("127.0.0.1", local, "hello") == "hello"
+    });
+    assert!(session.child.try_wait().unwrap().is_none());
+    assert!(port_forward_starts(root.path()) >= 2);
+
+    // The stream to the Pod drops: adm port reconnects and keeps serving.
+    let before = port_forward_starts(root.path());
+    fs::write(root.path().join("port-forward-drop"), "").unwrap();
+    session.wait_for("the reconnect", |_| {
+        port_forward_starts(root.path()) > before
+    });
+    assert_eq!(round_trip("127.0.0.1", local, "again"), "again");
+    let stderr = session.stderr();
+    assert!(
+        stderr.contains("lost connection to pod") && stderr.contains("reconnecting"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("rerun adm port"),
+        "it never asked to be rerun: {stderr}"
+    );
+
+    // The workspace is deleted and a new one takes its name: the forward
+    // stops at its next reconnect, naming both.
+    assert_ok_text(adm(root.path(), &["destroy", "preview", "--wait"]));
+    let second = assert_ok(adm(
+        root.path(),
+        &["create", "preview", "--no-repositories"],
+    ));
+    fs::write(root.path().join("port-forward-drop"), "").unwrap();
+    let (status, stderr) = session.exited();
+    assert!(!status.success(), "{stderr}");
+    let first_id = first["id"].as_str().unwrap();
+    let second_id = second["id"].as_str().unwrap();
+    assert!(
+        stderr.contains(&format!("workspace preview ({first_id}) was deleted"))
+            && stderr.contains(second_id),
+        "{stderr}"
+    );
+
+    // Deleted with nothing in its place.
+    let mut session = PortSession::start(
+        root.path(),
+        &["port", "preview", "3000", "--local-port", &local_arg],
+    );
+    let before = port_forward_starts(root.path());
+    session.wait_for("the forward", |_| port_forward_starts(root.path()) > before);
+    assert_ok_text(adm(root.path(), &["destroy", "preview", "--wait"]));
+    fs::write(root.path().join("port-forward-drop"), "").unwrap();
+    let (status, stderr) = session.exited();
+    assert!(!status.success(), "{stderr}");
+    assert!(
+        stderr.contains(&format!("workspace preview ({second_id}) was deleted")),
+        "{stderr}"
+    );
 }
 
 fn port_forward_args(root: &Path) -> Vec<String> {
