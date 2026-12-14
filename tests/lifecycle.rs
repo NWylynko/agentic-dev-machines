@@ -9365,3 +9365,266 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     stop_http_stub(runner_port, runner);
     stop_http_stub(authority_port, authority);
 }
+
+// TASK-312: a Claude Code agent's effort level (`claude --effort`) is chosen
+// at create, else from setting default-claude-effort (medium unless set), and
+// reaches workspace.json, which adm-claude passes to Claude on every start.
+// Only the pinned Claude Code's levels are taken; Pi and none take no effort.
+#[test]
+fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
+    fs::write(root.path().join("claude-login"), "authenticated").unwrap();
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let adm = |arguments: &[&str]| {
+        adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let operator = |method: &str, path: &str, body: Option<&Value>| {
+        request_with_token(&url, method, path, body, Some("synthetic-lifecycle-token")).unwrap()
+    };
+    let ok = |arguments: &[&str]| -> String {
+        let output = adm(arguments);
+        assert!(
+            output.status.success(),
+            "adm {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let refused = |arguments: &[&str], expected: &str| {
+        let output = adm(arguments);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "adm {arguments:?} should fail with {expected:?}: {stderr}"
+        );
+    };
+    // A create's stored effort, and the effort in the workspace.json it
+    // applied (what adm-claude passes to Claude as --effort).
+    let create = |arguments: &[&str]| -> (Value, Value) {
+        let record: Value = serde_json::from_str(&ok(arguments)).unwrap();
+        let applied: Value =
+            serde_json::from_str(&fs::read_to_string(root.path().join("applied")).unwrap())
+                .unwrap();
+        let workspace_json: Value = applied["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| {
+                item["kind"] == "ConfigMap"
+                    && item["metadata"]["name"] == "workspace-runtime"
+                    && item["metadata"]["namespace"] == record["namespace"]
+            })
+            .map(|item| {
+                serde_json::from_str(item["data"]["workspace.json"].as_str().unwrap()).unwrap()
+            })
+            .unwrap_or_else(|| panic!("no workspace.json for {record}"));
+        (record["effort"].clone(), workspace_json["effort"].clone())
+    };
+    let claude = |name: &'static str, extra: &[&'static str]| -> Vec<&'static str> {
+        let mut arguments = vec![
+            "create",
+            name,
+            "--no-repositories",
+            "--harness",
+            "claude",
+            "--prompt",
+            "hi",
+            "--no-attach",
+        ];
+        arguments.extend_from_slice(extra);
+        arguments
+    };
+
+    // The setting is listed with its default, the pinned Claude's levels.
+    let listed = ok(&["settings"]);
+    let line = listed
+        .lines()
+        .find(|line| line.contains(" default-claude-effort = "))
+        .unwrap_or_else(|| panic!("default-claude-effort not listed: {listed}"));
+    assert!(line.contains("medium"), "{line}");
+    assert_eq!(
+        ok(&["settings", "get", "default-claude-effort"]).trim(),
+        "medium"
+    );
+
+    // An explicit --effort is stored and applied.
+    let (stored, applied) = create(&claude("claude-high", &["--effort", "high"]));
+    assert_eq!(stored, json!("high"));
+    assert_eq!(applied, json!("high"));
+    let shown = ok(&["inspect", "claude-high"]);
+    assert!(shown.contains("  Effort: high
+"), "{shown}");
+    let status = ok(&["status", "claude-high"]);
+    assert!(status.contains("Effort: high"), "{status}");
+
+    // No --effort: the setting, medium while it is unset.
+    let (stored, applied) = create(&claude("claude-medium", &[]));
+    assert_eq!(stored, json!("medium"));
+    assert_eq!(applied, json!("medium"));
+    refused(
+        &["settings", "set", "default-claude-effort", "bogus"],
+        "default-claude-effort must be one of low, medium, high, xhigh, max",
+    );
+    ok(&["settings", "set", "default-claude-effort", "xhigh"]);
+    let (stored, applied) = create(&claude("claude-xhigh", &[]));
+    assert_eq!(stored, json!("xhigh"));
+    assert_eq!(applied, json!("xhigh"));
+
+    // An unknown level, and --effort with a harness that isn't Claude, are
+    // refused with nothing created.
+    refused(
+        &claude("claude-bogus", &["--effort", "extra"]),
+        "effort extra isn't a Claude Code effort level; claude takes low, medium, high, xhigh, max",
+    );
+    refused(
+        &[
+            "create",
+            "pi-effort",
+            "--no-repositories",
+            "--harness",
+            "pi",
+            "--effort",
+            "high",
+            "--no-attach",
+        ],
+        "harness pi takes no effort level; --effort is for harness claude",
+    );
+    refused(
+        &[
+            "create",
+            "none-effort",
+            "--no-repositories",
+            "--harness",
+            "none",
+            "--effort",
+            "high",
+            "--no-attach",
+        ],
+        "harness none takes no effort level; --effort is for harness claude",
+    );
+    let names = ok(&["list", "--json"]);
+    for name in ["claude-bogus", "pi-effort", "none-effort"] {
+        assert!(!names.contains(name), "{name} was created: {names}");
+    }
+    // A Pi agent is stored with no effort.
+    let (stored, applied) = create(&[
+        "create",
+        "pi-plain",
+        "--no-repositories",
+        "--harness",
+        "pi",
+        "--no-attach",
+    ]);
+    assert!(stored.is_null() && applied.is_null(), "{stored} {applied}");
+
+    // A bot's createAgent takes effort beside the model, held to the same rule.
+    let bot: Value = serde_json::from_str(&ok(&[
+        "create",
+        "effort-bot",
+        "--role",
+        "bot",
+        "--harness",
+        "claude",
+        "--prompt",
+        "watch the agents",
+        "--no-attach",
+    ]))
+    .unwrap();
+    let bot_id = bot["id"].as_str().unwrap().to_owned();
+    let bot_uid = "7a2b3c4d-1e2f-4a5b-8c6d-9e0f1a2b3c5f";
+    fs::write(
+        root.path().join("expected-bot-namespace"),
+        bot["namespace"].as_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(root.path().join("expected-bot-token-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-bot-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-namespace"), "adm-none").unwrap();
+    assert_eq!(
+        request_with_token(
+            &url,
+            "POST",
+            &format!("/v1/workspaces/{bot_id}/runtime/lease"),
+            Some(&json!({"holder":bot_uid})),
+            Some("bot-token"),
+        )
+        .unwrap()
+        .status(),
+        200
+    );
+    let bot_create = |operation_id: &str, spec: &Value| {
+        request_with_token(
+            &url,
+            "POST",
+            "/v1/runtime/operations",
+            Some(&json!({"operationId":operation_id,"kind":"create","spec":spec})),
+            Some("bot-token"),
+        )
+        .unwrap()
+    };
+    let mut bogus = workspace_spec("bot-claude-bogus");
+    bogus["harness"] = json!("claude");
+    bogus["prompt"] = json!("fix the build");
+    bogus["effort"] = json!("ultra");
+    let answer = bot_create("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e21", &bogus);
+    assert_eq!(answer.status(), 400);
+    let message = answer.text().unwrap();
+    assert!(
+        message.contains("effort ultra isn't a Claude Code effort level"),
+        "{message}"
+    );
+    let mut low = workspace_spec("bot-claude-low");
+    low["harness"] = json!("claude");
+    low["prompt"] = json!("fix the build");
+    low["effort"] = json!("low");
+    let admitted = bot_create("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e22", &low);
+    assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+    let receipt: Value = admitted.json().unwrap();
+    let made: Value = operator(
+        "GET",
+        &format!(
+            "/v1/workspaces/{}",
+            receipt["workspaceId"].as_str().unwrap()
+        ),
+        None,
+    )
+    .json()
+    .unwrap();
+    assert_eq!(made["effort"], json!("low"), "{made}");
+
+    stop_http_stub(runner_port, runner);
+    stop_http_stub(authority_port, authority);
+}

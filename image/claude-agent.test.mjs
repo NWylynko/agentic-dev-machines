@@ -98,6 +98,7 @@ test(
         harness: "claude",
         manager: botId,
         model: { provider: "claude", id: "sonnet" },
+        effort: "xhigh",
       }),
     );
     const identity = join(directory, "identity-token");
@@ -171,6 +172,8 @@ test(
     const prompts = api.requests.filter((request) => request.text === task);
     assert.equal(prompts.length, 1, "the task is Claude's first prompt, sent once");
     assert.match(prompts[0].model, /sonnet/, "the workspace's model.id is Claude's --model");
+    // TASK-312: the workspace's effort is Claude's --effort, on every request.
+    assert.equal(prompts[0].effort, "xhigh", JSON.stringify(prompts[0]));
     assert.doesNotMatch(
       await screen(),
       /trust this folder|Bypass Permissions mode|text style|external CLAUDE\.md|Do you want/,
@@ -186,6 +189,11 @@ test(
     assert.notEqual(resumed.pid, first.pid);
     assert.equal(resumed.sessionId, first.sessionId, "boot continues the same conversation");
     assert.equal(api.requests.length, requestsBefore, "the task is never sent again");
+    // The restarted Claude keeps the workspace's effort (its command line).
+    const restartedCommand = await tmuxIn("display-message", "-p", "-t", "=claude:", "#{pane_pid}").then((pid) =>
+      readFile(`/proc/${pid.trim()}/cmdline`, "utf8"),
+    );
+    assert.match(restartedCommand.replaceAll("\0", " "), /--effort xhigh /, restartedCommand);
     assert.match(await screen(), /Fix issue #131/, "the conversation is back on screen");
     assert.equal(existsSync(join(state, "task")), false, "the task leaves the volume once Claude has it");
 

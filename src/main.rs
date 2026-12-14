@@ -1125,6 +1125,11 @@ fn print_status(status: &Value) {
         ),
         _ => {}
     }
+    if let Some(effort) = status["workspace"]["effort"].as_str() {
+        println!(
+            "Effort: {effort} (Claude Code's effort level; change it in the session with /effort)"
+        );
+    }
     if let Some(problem) = models::stored_model_problem(&status["workspace"]) {
         println!("Warning: {problem}");
     }
@@ -1295,6 +1300,7 @@ fn print_inspect(status: &Value) -> Result<()> {
         ("Herdr space", "herdr_space"),
         ("Manager", "manager"),
         ("Harness", "harness"),
+        ("Effort", "effort"),
         ("MCP connectors", "connectors"),
         ("Created at", "created_at"),
         ("Last error", "last_error"),

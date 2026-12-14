@@ -136,6 +136,10 @@ pub struct Workspace {
     /// A Claude Code agent's initial task, sent to Claude once at create.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// A Claude Code agent's effort level, passed as `claude --effort` on
+    /// every start (TASK-312, `src/models.rs`); none for other harnesses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// The installation MCP connectors this workspace gets (`adm create
     /// --mcp`, TASK-230): the lifecycle serves its Pod only these on the
     /// runtime connector routes. None means every connector.
@@ -293,6 +297,11 @@ pub struct CreateOptions {
     /// A Claude Code agent's first task (harness claude, named or from default-harness).
     #[arg(long, value_name = "TEXT")]
     pub prompt: Option<String>,
+    /// Claude Code's effort level (low, medium, high, xhigh, max); harness claude only.
+    /// Default: the installation's default-claude-effort (adm settings), medium unless set.
+    /// Change it in the session with Claude's /effort.
+    #[arg(long, value_name = "LEVEL")]
+    pub effort: Option<String>,
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
@@ -511,6 +520,7 @@ impl CreateOptions {
             // not apply the installation's default-harness (TASK-255).
             harness: self.harness.clone(),
             prompt: self.prompt.clone(),
+            effort: self.effort.clone(),
             connectors: self.mcp.clone(),
             created_at: now(),
             last_error: None,
@@ -2041,6 +2051,9 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
     {
         workspace_config["harness"] = json!(harness);
     }
+    if let Some(effort) = &w.effort {
+        workspace_config["effort"] = json!(effort);
+    }
     let runtime_config = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":metadata(w,"workspace-runtime"),"data":{"workspace.json":serde_json::to_string(&workspace_config)?}});
     let service = json!({"apiVersion":"v1","kind":"Service","metadata":metadata(w,"workspace"),"spec":{"selector":labels,"ports":[{"name":"http","port":7432,"targetPort":7432}]}});
     let mounts = vec![
@@ -2970,6 +2983,7 @@ fn same_creation_spec(existing: &Workspace, requested: &Workspace) -> bool {
         && existing.manager == requested.manager
         && existing.harness == requested.harness
         && existing.prompt == requested.prompt
+        && existing.effort == requested.effort
         && existing.connectors == requested.connectors
 }
 
