@@ -29,7 +29,7 @@ This installs the release CLI, workspace runtime and terminal into `~/.local/bin
 You need `kubectl` access to a cluster with a [StorageClass](deploy/storage.md) configured.
 
 ```sh
-adm setup                 # pick images, storage class, default model and timezone; install the controller
+adm setup                 # pick images, storage class and timezone; install the controller
 adm login                 # sign in to a model provider, once for the whole installation
 adm repos login           # connect GitHub so every workspace can clone, push and use gh
 adm infisical login       # optional: every workspace shell gets INFISICAL_TOKEN (dev secrets)
@@ -44,6 +44,7 @@ adm my-project               # talk to the agent (Pi or Claude Code); same as ad
 adm shell my-project         # zsh in the workspace, starting in the repo
 adm login claude             # once: Claude Code's login for every workspace
 adm settings set default-harness claude  # optional: new agents run Claude Code instead of Pi
+adm settings set default-model-claude sonnet  # optional: the model of Claude agents created without --model
 adm create helper --harness claude  # a Claude Code agent, also reachable from the Claude apps
 adm create scratch --harness none   # no agent, just a shell: adm scratch opens it
 adm port my-project 3000     # forward a dev server to localhost

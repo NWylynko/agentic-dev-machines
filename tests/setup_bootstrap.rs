@@ -135,6 +135,8 @@ elif args[:6]==['-n','adm-system','create','secret','generic','adm-lifecycle-tok
  if token.exists(): print('refusing token rotation',file=sys.stderr);sys.exit(1)
  token.write_bytes(sys.stdin.buffer.read());token.chmod(0o600)
  print('secret/adm-lifecycle-token created')
+elif args[:3]==['get','deployment','adm-lifecycle'] and '--ignore-not-found' in args:
+ pass  # a fresh cluster: no installed lifecycle, so no old default model to move (TASK-255)
 elif args[:3]==['get','pvc','adm-repository-bases']:
  print(json.dumps({'status':{'phase':'Pending' if (root/'bases-pending').exists() else 'Bound'}}))
 elif args[:2]==['get','events']:
@@ -174,7 +176,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     let output = assert_ok(invoke(
         root.path(),
         &arguments,
-        "registry.example/adm-code:v2\n\nreplicated-work\n\n\n\n",
+        "registry.example/adm-code:v2\n\nreplicated-work\n\n\n",
     ));
     let config_path = root.path().join("config/adm/config.json");
     let configured: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
@@ -330,7 +332,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"adm-external-mcp","namespace":"adm-system"},"data":{"url":"https://adm.example.com/mcp"}}).to_string(),
     )
     .unwrap();
-    let output = assert_ok(invoke(root.path(), &arguments, "\n\n\n\n\n\n"));
+    let output = assert_ok(invoke(root.path(), &arguments, "\n\n\n\n\n"));
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains("serving the external MCP at https://adm.example.com/mcp")
@@ -382,7 +384,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         "client-token",
         "setup",
     ];
-    assert_ok(invoke(root.path(), &explicit_arguments, "\n\n\n\n\n\n"));
+    assert_ok(invoke(root.path(), &explicit_arguments, "\n\n\n\n\n"));
     let configured: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
         configured["lifecycle"]["tokenFile"],
@@ -398,7 +400,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     assert!(!calls.contains(token.trim()));
     let saved = fs::read(&config_path).unwrap();
     fs::write(root.path().join("fail-rollout"), "").unwrap();
-    let output = invoke(root.path(), &arguments, "\n\n\n\n\n\n");
+    let output = invoke(root.path(), &arguments, "\n\n\n\n\n");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("ImagePullBackOff"));
     assert!(
@@ -427,7 +429,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         "{classes:?}"
     );
     fs::write(root.path().join("bases-pending"), "").unwrap();
-    let output = invoke(root.path(), &arguments, "\n\n\n\n\n\n");
+    let output = invoke(root.path(), &arguments, "\n\n\n\n\n");
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -446,7 +448,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         "synthetic-mismatched-token",
     )
     .unwrap();
-    let output = invoke(root.path(), &explicit_arguments, "\n\n\n\n\n\n");
+    let output = invoke(root.path(), &explicit_arguments, "\n\n\n\n\n");
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("does not match"), "{error}");
@@ -461,7 +463,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     fs::write(root.path().join("client-token"), &token).unwrap();
     fs::remove_file(root.path().join("longhorn-default-setting.json")).unwrap();
     fs::remove_file(root.path().join("applied.json")).unwrap();
-    let output = invoke(root.path(), &explicit_arguments, "\n\n\n\n\n\n");
+    let output = invoke(root.path(), &explicit_arguments, "\n\n\n\n\n");
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(

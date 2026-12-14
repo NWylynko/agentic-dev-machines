@@ -1306,6 +1306,7 @@ fn route(
         let mut value: Value = serde_json::from_slice(body)?;
         let defaulted = crate::settings::apply_default_harness(&store, &mut value)?;
         crate::installation_defaults::apply_to_request(&mut value)?;
+        crate::models::admit_create_model(&store, &mut value)?;
         if value["kind"] == "create" {
             crate::client_release::apply_release_images_to_bot_create(&mut value["spec"])?;
             // The creating bot manages the agent (TASK-140), whatever the spec says.
@@ -1368,6 +1369,7 @@ fn route(
         let mut value: Value = serde_json::from_slice(body)?;
         let defaulted = crate::settings::apply_default_harness(&store, &mut value)?;
         crate::installation_defaults::apply_to_request(&mut value)?;
+        crate::models::admit_create_model(&store, &mut value)?;
         crate::manager_messages::resolve_create_manager(&store, &mut value)?;
         let request = request_from_json(&value)?;
         if let OperationRequest::Create { spec, .. } = &request {

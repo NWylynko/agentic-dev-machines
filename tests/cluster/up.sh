@@ -93,8 +93,8 @@ step "ADM from $installer"
 curl -fsSL "$installer" | sh -s -- "$@" --no-setup
 adm="$HOME/.local/bin/adm"
 
-step "adm setup: release images, adm-replicated, no default model, this machine's timezone, install"
-printf '\n\n\n\n\nyes\n' | "$adm" setup
+step "adm setup: release images, adm-replicated, this machine's timezone, install"
+printf '\n\n\n\nyes\n' | "$adm" setup
 
 step "point ADM at the fakes and write the GitHub and Claude logins"
 fake="http://$node_ip:8080"

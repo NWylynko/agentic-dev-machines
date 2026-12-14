@@ -461,15 +461,15 @@ impl CreateOptions {
             "each credential environment name may be specified only once"
         );
         let id = Uuid::new_v4().simple().to_string();
-        let model = match &self.model {
-            Some(model) => {
-                let (provider, id) = model
-                    .split_once('/')
-                    .context("model must be provider/model-id")?;
-                Some(json!({"provider":provider,"id":id}))
-            }
-            None => None,
-        };
+        // A bare --model (sonnet) has no provider: admission checks it against
+        // the harness, which fills in Claude's (src/models.rs, TASK-255).
+        let model = self
+            .model
+            .as_ref()
+            .map(|model| match model.split_once('/') {
+                Some((provider, id)) => json!({"provider":provider,"id":id}),
+                None => json!({"id":model}),
+            });
         let cwd = self.selected_repo().map_or_else(
             || "/repos".to_owned(),
             |repository| format!("/repos/{repository}"),

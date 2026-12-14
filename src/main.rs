@@ -14,6 +14,7 @@ mod lease;
 mod lifecycle;
 mod longhorn_storage;
 mod manager_messages;
+mod models;
 mod node_cache;
 mod provider_auth;
 mod registry_pull;
@@ -1123,6 +1124,9 @@ fn print_status(status: &Value) {
         ),
         _ => {}
     }
+    if let Some(problem) = models::stored_model_problem(&status["workspace"]) {
+        println!("Warning: {problem}");
+    }
     print_summary_errors(status);
     for line in pending_question_lines(&status["workspace"], &status["activity"]) {
         println!("{line}");
@@ -1260,6 +1264,13 @@ fn print_summary_errors(status: &Value) {
     }
 }
 
+/// A stored model as `PROVIDER/ID`.
+fn model_text(model: &Value) -> Option<String> {
+    let provider = model.get("provider")?.as_str()?;
+    let id = model.get("id")?.as_str()?;
+    Some(format!("{provider}/{id}"))
+}
+
 fn print_inspect(status: &Value) -> Result<()> {
     let workspace = &status["workspace"];
     println!("Workspace");
@@ -1302,6 +1313,10 @@ fn print_inspect(status: &Value) -> Result<()> {
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
                 .join(", "),
+            // One form for every model (TASK-255): PROVIDER/ID, claude/ID for Claude.
+            Value::Object(_) if key == "model" && model_text(value).is_some() => {
+                model_text(value).expect("checked")
+            }
             Value::Null => "—".to_owned(),
             Value::String(text) => text.clone(),
             _ => serde_json::to_string(value)?,
@@ -1441,20 +1456,8 @@ fn open_no_agent_shell(cli: &Cli, workspace: &workspaces::Workspace) -> Result<(
 }
 
 fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Workspace> {
-    let mut workspace = options.workspace()?;
+    let workspace = options.workspace()?;
     require_task_without_terminal(cli, options)?;
-    // The client config's model is for agents: a workspace with no agent
-    // (named, or from default-harness none) doesn't send it. A --model typed
-    // with --harness none is sent, and admission refuses it (TASK-268).
-    if workspace.model.is_some() && !options.given.iter().any(|given| given == "model") {
-        let harness = match options.harness.clone() {
-            Some(harness) => harness,
-            None => settings::default_harness(cli)?,
-        };
-        if harness == claude_agents::NO_AGENT_HARNESS {
-            workspace.model = None;
-        }
-    }
     if let Some(repository) = &options.new_repo {
         repos::create_repository(cli, repository)?;
     } else if let Some(repository) = &workspace.repository {
@@ -1646,7 +1649,20 @@ fn run(cli: &Cli) -> Result<()> {
                 )
             })
         }
-        Action::Manifest(options) => print_json(&workspaces::manifest(&options.workspace()?)?),
+        Action::Manifest(options) => {
+            // Rendered here, so the model is checked here; a manifest's harness
+            // is the one named (Pi when none is).
+            let mut workspace = options.workspace()?;
+            if let Some(model) = &workspace.model {
+                let harness = workspace.harness.as_deref().unwrap_or("pi");
+                anyhow::ensure!(
+                    harness != claude_agents::NO_AGENT_HARNESS,
+                    "harness none runs no agent, so it takes no --model"
+                );
+                workspace.model = Some(models::fit_to_harness(harness, model)?);
+            }
+            print_json(&workspaces::manifest(&workspace)?)
+        }
         Action::List { all, json } => {
             let items = cli.workspaces(*all).map_err(|error| {
                 if diagnostics::is_lifecycle_transport_error(&error) {
@@ -2581,12 +2597,9 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
             if let Some(timezone) = &options.timezone {
                 setup::validate_timezone(timezone)?;
             }
-            if options.model.is_none() {
-                options.model = config.model;
-            }
-            if let Some(model) = &options.model {
-                setup::validate_model(model)?;
-            }
+            // The client never picks a model (TASK-255): admission fills one
+            // from the harness's default-model setting and checks a typed
+            // --model against the harness, which only the lifecycle knows.
         }
         Action::Doctor { storage_class, .. } => {
             if arguments.value_source("storage_class") == Some(ValueSource::DefaultValue)

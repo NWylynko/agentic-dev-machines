@@ -103,12 +103,23 @@ pub fn doctor(cli: &Cli, storage_class: &str, json_output: bool) -> Result<()> {
             .cloned()
     };
     let disk = crate::longhorn_storage::disk_report(cli, workspace_name);
-    let caches = if lifecycle_reachable {
-        replicated_caches(cli)
+    let workspaces = if lifecycle_reachable {
+        cli.request_lifecycle("GET", "/v1/workspaces", None)
+            .map_err(|error| format!("{error:#}"))
     } else {
-        json!({"status":"unavailable","error":"the lifecycle service is unreachable"})
+        Err("the lifecycle service is unreachable".to_owned())
     };
-    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"lifecycle":lifecycle,"providers":providers,"infisical":infisical,"state":cli.state_path()});
+    let (caches, models) = match &workspaces {
+        Ok(workspaces) => (
+            replicated_caches(cli, workspaces),
+            models_harnesses_cannot_run(workspaces),
+        ),
+        Err(error) => {
+            let unavailable = json!({"status":"unavailable","error":error});
+            (unavailable.clone(), unavailable)
+        }
+    };
+    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"lifecycle":lifecycle,"providers":providers,"infisical":infisical,"state":cli.state_path()});
     if json_output {
         print_json(&report)
     } else {
@@ -120,11 +131,7 @@ pub fn doctor(cli: &Cli, storage_class: &str, json_output: bool) -> Result<()> {
 /// TASK-176: every running coding workspace's caches that sit on the
 /// replicated work volume (an image that set its own location), or the
 /// workspaces that could not be asked.
-fn replicated_caches(cli: &Cli) -> Value {
-    let workspaces = match cli.request_lifecycle("GET", "/v1/workspaces", None) {
-        Ok(list) => list,
-        Err(error) => return json!({"status":"unavailable","error":format!("{error:#}")}),
-    };
+fn replicated_caches(cli: &Cli, workspaces: &Value) -> Value {
     let mut found = Vec::new();
     for workspace in workspaces.as_array().into_iter().flatten() {
         if workspace["role"] != "coding" || workspace["phase"] != "ready" {
@@ -152,6 +159,45 @@ fn replicated_caches(cli: &Cli) -> Value {
         }
     }
     Value::Array(found)
+}
+
+/// TASK-255: live Claude agents created before admission checked models,
+/// carrying a model Claude can't run.
+fn models_harnesses_cannot_run(workspaces: &Value) -> Value {
+    Value::Array(
+        workspaces
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|workspace| workspace["phase"] != "deleted")
+            .filter_map(|workspace| {
+                let problem = crate::models::stored_model_problem(workspace)?;
+                Some(json!({"workspace":workspace["name"],"id":workspace["id"],"problem":problem}))
+            })
+            .collect(),
+    )
+}
+
+fn print_models_harnesses_cannot_run(models: &Value) {
+    println!("Models:");
+    let Some(models) = models.as_array() else {
+        println!(
+            "  unavailable: {}",
+            models["error"].as_str().unwrap_or("unknown error")
+        );
+        return;
+    };
+    if models.is_empty() {
+        println!("  every agent's model runs on its harness");
+    }
+    for model in models {
+        println!(
+            "  Warning: {} ({}): {}",
+            model["workspace"].as_str().unwrap_or("unknown"),
+            model["id"].as_str().unwrap_or("unknown"),
+            model["problem"].as_str().unwrap_or("")
+        );
+    }
 }
 
 fn print_replicated_caches(caches: &Value) {
@@ -237,6 +283,7 @@ fn print_doctor_report(report: &Value) {
     crate::longhorn_storage::print_disk_report(&report["disk"]);
 
     print_replicated_caches(&report["caches"]);
+    print_models_harnesses_cannot_run(&report["models"]);
 
     println!("Lifecycle service:");
     println!(

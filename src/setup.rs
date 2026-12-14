@@ -16,8 +16,11 @@ pub struct Config {
     pub bot_image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub storage_class: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<String>,
+    /// The default model `adm setup` used to ask for. Each harness's default
+    /// model is an installation setting now (TASK-255, `adm settings`), so it
+    /// is read from older config files and dropped on the next save.
+    #[serde(rename = "model", default, skip_serializing)]
+    _retired_model: Option<serde::de::IgnoredAny>,
     /// IANA timezone for workspace clocks (TZ in each workspace Pod).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
@@ -105,18 +108,6 @@ pub fn workspace_timezone(config: &Config) -> Option<String> {
     config.timezone.clone().or_else(local_timezone)
 }
 
-pub fn validate_model(model: &str) -> Result<()> {
-    validate_value(model, "model")?;
-    let (provider, id) = model
-        .split_once('/')
-        .context("model must be PROVIDER/MODEL_ID")?;
-    ensure!(
-        !provider.is_empty() && !id.is_empty(),
-        "model must be PROVIDER/MODEL_ID"
-    );
-    Ok(())
-}
-
 impl Config {
     fn validate(&self) -> Result<()> {
         if let Some(image) = &self.image {
@@ -127,9 +118,6 @@ impl Config {
         }
         if let Some(storage_class) = &self.storage_class {
             validate_value(storage_class, "storageClass")?;
-        }
-        if let Some(model) = &self.model {
-            validate_model(model)?;
         }
         if let Some(timezone) = &self.timezone {
             validate_timezone(timezone)?;
@@ -225,15 +213,6 @@ pub fn run(cli: &Cli) -> Result<()> {
         "StorageClass",
         config.storage_class.as_deref().unwrap_or("adm-replicated"),
     )?);
-    let model = prompt(
-        "Default model PROVIDER/MODEL_ID (optional; '-' clears)",
-        config.model.as_deref().unwrap_or(""),
-    )?;
-    config.model = if model.is_empty() || model == "-" {
-        None
-    } else {
-        Some(model)
-    };
     // '-' (no saved zone) keeps following this machine, so a client that
     // moves timezones moves its new workspaces too.
     let timezone = prompt(
@@ -288,6 +267,7 @@ pub fn run(cli: &Cli) -> Result<()> {
                     .request_lifecycle("GET", "/v1/workspaces", None)
                     .context("verify authenticated lifecycle connection after setup")?;
             }
+            crate::installation_defaults::move_default_model(&connection)?;
             config.lifecycle = Some(LifecycleConfig {
                 url: (!connection.lifecycle_forward).then_some(connection.lifecycle_url),
                 forward: connection.lifecycle_forward,

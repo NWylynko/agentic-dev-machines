@@ -418,7 +418,7 @@ export function botExtension(
           harness: opt(
             oneOf(["pi", "claude"], {
               description:
-                "Agent to run: pi or claude (Claude Code on the installation's adm login claude). Omitted, the installation's default-harness setting (adm settings) picks it; when that is none (a shell with no agent) createAgent is refused, so name pi or claude. A claude agent starts on prompt at once and reports back with messageManager; it has no goals, loops or model changes, and model.id picks its Claude model (opus, sonnet or a full ID).",
+                "Agent to run: pi or claude (Claude Code on the installation's adm login claude). Omitted, the installation's default-harness setting (adm settings) picks it; when that is none (a shell with no agent) createAgent is refused, so name pi or claude. A claude agent starts on prompt at once and reports back with messageManager; it has no goals, loops or model changes, and model.id picks its Claude model (opus, sonnet, haiku or a claude-* id).",
             }),
           ),
           prompt: opt(
@@ -461,10 +461,16 @@ export function botExtension(
             }),
           ),
           model: opt(
-            obj({
-              provider: str({ minLength: 1 }),
-              id: str({ minLength: 1 }),
-            }),
+            obj(
+              {
+                provider: str({ minLength: 1 }),
+                id: str({ minLength: 1 }),
+              },
+              {
+                description:
+                  "Omit it for the installation's default model of the agent's harness (adm settings default-model-pi or default-model-claude). A model the harness can't run is refused: Pi takes a logged-in provider's model, Claude takes opus, sonnet, haiku or a claude-* id (provider claude or anthropic).",
+              },
+            ),
           ),
           repository: opt(
             str({

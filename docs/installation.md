@@ -14,7 +14,7 @@ The script selects a native release archive (`adm-linux-amd64.tar.gz`, `adm-linu
 
 The commands are installed in `$HOME/.local/bin`. Add that directory to your PATH if needed. The installation lives under `$XDG_DATA_HOME/adm/install`, or `$HOME/.local/share/adm/install` when XDG_DATA_HOME is unset. Versioned runtime files are separate from workspace and lifecycle-service state.
 
-First interactive installation opens `adm setup`. With no terminal, or with `--no-setup`, installation prints the command to run later. Setup asks for the workspace image, storage class, and optional default model, then offers to install or update the cluster controller; the default answer is yes.
+First interactive installation opens `adm setup`. With no terminal, or with `--no-setup`, installation prints the command to run later. Setup asks for the workspace image, storage class and timezone, then offers to install or update the cluster controller; the default answer is yes.
 
 Settings are nonsecret JSON at `$XDG_CONFIG_HOME/adm/config.json`, normally `$HOME/.config/adm/config.json`. They include image/storage/model defaults and, after setup, whether the client should use its command-scoped Kubernetes forward, plus namespace, kubectl command, and selected kubeconfig paths. Explicit lifecycle URLs remain available for advanced connections and override saved settings. Setup saves settings only after rollout and an authenticated API check succeed. It keeps your selected Kubernetes context and saves an explicit image reference. `adm update` advances a saved image from the ADM release repository to the new release, so workspaces created afterwards run the updated runner; an image from any other repository is your own choice and is kept.
 

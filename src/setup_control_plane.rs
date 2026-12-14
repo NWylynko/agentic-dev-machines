@@ -103,6 +103,9 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
         }
     }
 
+    // The new lifecycle has no ADM_DEFAULT_MODEL: keep the installed one's
+    // to store as default-model-pi once it answers (TASK-255).
+    crate::installation_defaults::remember_model_to_move(cli)?;
     eprintln!("adm: setup: provisioning lifecycle control plane");
     workspaces::kubectl(
         cli,
