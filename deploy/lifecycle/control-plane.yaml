@@ -27,6 +27,20 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
+  # adm resize (TASK-310): a running Pod's resources change in place through
+  # the resize subresource; the Pod itself stays read-only.
+  - apiGroups: [""]
+    resources: ["pods/resize"]
+    verbs: ["patch"]
+  # A workspace's size lives in its namespace's LimitRange (TASK-310).
+  - apiGroups: [""]
+    resources: ["limitranges"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+  # The size check at create and resize reads each node's allocatable
+  # (TASK-310). Read-only: moving Pods off a dead node is adm-failover's job.
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list"]
   - apiGroups: [""]
     resources: ["serviceaccounts"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

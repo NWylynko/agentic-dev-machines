@@ -72,11 +72,42 @@ test("lifecycle may request tokens only for workspace runtime service accounts",
   assert.ok(
     role.rules.every(
       (rule) =>
-        !(rule.apiGroups.includes("") && rule.resources.includes("nodes")) &&
+        !(
+          rule.apiGroups.includes("") &&
+          rule.resources.includes("nodes") &&
+          rule.verbs.some((verb) => !["get", "list"].includes(verb))
+        ) &&
         !rule.resources.includes("volumeattachments") &&
         !(rule.resources.includes("pods") && rule.verbs.includes("delete")),
     ),
     "node failover belongs to adm-failover, not the lifecycle (TASK-91)",
+  );
+  // TASK-310: the fit check reads nodes (allocatable), and adm resize changes
+  // a workspace's LimitRange and its running Pods' resources in place. Each
+  // grant is exactly that, and nothing broader.
+  const rulesFor = (resource) =>
+    role.rules.filter(
+      (rule) => rule.apiGroups.includes("") && rule.resources.includes(resource),
+    );
+  assert.deepEqual(
+    rulesFor("nodes").map(({ resources, verbs }) => ({ resources, verbs })),
+    [{ resources: ["nodes"], verbs: ["get", "list"] }],
+    "the lifecycle only reads nodes",
+  );
+  assert.deepEqual(
+    rulesFor("pods/resize").map(({ resources, verbs }) => ({ resources, verbs })),
+    [{ resources: ["pods/resize"], verbs: ["patch"] }],
+    "resize patches only the resize subresource",
+  );
+  assert.deepEqual(
+    rulesFor("pods").flatMap(({ verbs }) => verbs),
+    ["get", "list", "watch"],
+    "Pods themselves stay read-only",
+  );
+  assert.deepEqual(
+    rulesFor("limitranges").map(({ resources }) => resources),
+    [["limitranges"]],
+    "LimitRanges have a rule of their own",
   );
   // TASK-87: real disk use and volume scheduling, read-only.
   assert.deepEqual(

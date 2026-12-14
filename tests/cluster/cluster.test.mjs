@@ -109,6 +109,77 @@ test("a workspace created with --harness none is a shell with no agent", async (
   await destroyPassed("ci-no-agent");
 });
 
+// TASK-310: adm resize changes a running workspace's limits in place, through
+// the namespace's LimitRange (which sizes every later Pod) and the Pod's resize
+// subresource, so the Pod, its scratch disk and ~ stay. Only the agent's and
+// the Docker engine's containers take their limits from the LimitRange.
+test("adm resize changes a workspace's memory in place, keeps it on a new Pod, and refuses a decrease below use", async () => {
+  await adm("create", "ci-resize", "--harness", "none", "--no-attach", "--no-repositories", "--storage-size", "2Gi", "--cpu", "1", "--memory", "1Gi");
+  const namespace = await namespaceOf("ci-resize");
+  const pods = async () => JSON.parse(await kubectl("-n", namespace, "get", "pods", "-o", "json")).items
+    .filter((pod) => pod.status.phase === "Running" && !pod.metadata.deletionTimestamp);
+  const podOf = async (deployment) => {
+    const found = (await pods()).filter((pod) => pod.metadata.name.startsWith(`${deployment}-`));
+    assert.equal(found.length, 1, found.map((pod) => pod.metadata.name).join(", "));
+    return found[0];
+  };
+  const container = (pod, name) => [...pod.spec.containers, ...(pod.spec.initContainers ?? [])].find((c) => c.name === name);
+  const applied = (pod, name) => pod.status.containerStatuses.find((c) => c.name === name).resources;
+  const resources = (cpu, memory) => ({ requests: { cpu: "500m", memory: "1Gi" }, limits: { cpu, memory } });
+
+  // What the LimitRange gave the Pods at admission: the agent's container gets
+  // TASK-251's requests and the workspace's limits, Docker the same limits and
+  // its own requests, and every other container keeps its own.
+  const workspace = await podOf("workspace");
+  const docker = await podOf("docker");
+  assert.deepEqual(container(workspace, "dev").resources, resources("1", "1Gi"));
+  assert.deepEqual(container(docker, "docker").resources, { requests: { cpu: "50m", memory: "128Mi" }, limits: { cpu: "1", memory: "1Gi" } });
+  for (const [pod, name] of [[workspace, "initialize"], [workspace, "home"], [docker, "prepare"]])
+    assert.notEqual(container(pod, name).resources.limits.memory, "1Gi", `${name} keeps its own limits`);
+
+  await inWorkspace("ci-resize", "echo kept > ~/resize-proof && echo kept > /var/lib/adm-scratch/resize-proof");
+  // Nothing fits a size bigger than every node.
+  await assert.rejects(adm("resize", "ci-resize", "--memory", "1000Gi"), /memory 1000Gi is more than any node can hold: the largest, \S+, has \S+ allocatable/);
+
+  // Up, in place: the same Pods, the new limit applied, the files still there.
+  assert.match(await adm("resize", "ci-resize", "--memory", "2Gi"), /in place/);
+  const grown = await podOf("workspace");
+  assert.equal(grown.metadata.uid, workspace.metadata.uid, "resized in place, not replaced");
+  assert.equal((await podOf("docker")).metadata.uid, docker.metadata.uid);
+  assert.deepEqual(container(grown, "dev").resources, resources("1", "2Gi"));
+  assert.equal(applied(grown, "dev").limits.memory, "2Gi");
+  assert.equal(container(await podOf("docker"), "docker").resources.limits.memory, "2Gi");
+  assert.equal((await inWorkspace("ci-resize", "cat ~/resize-proof /var/lib/adm-scratch/resize-proof")).trim(), "kept\nkept");
+  assert.match(await adm("status", "ci-resize"), /Size: 1 CPU, 2Gi memory/);
+
+  // Down below what the container uses: refused, and nothing changes or restarts.
+  await inWorkspace("ci-resize", "nohup node -e 'const kept=[];for(let i=0;i<14;i++)kept.push(Buffer.alloc(100<<20,1));setInterval(()=>kept.length,1e6)' >/dev/null 2>&1 & echo started");
+  await eventually("the memory holder using over 1.2Gi", async () =>
+    assert.ok(Number(await inWorkspace("ci-resize", "cat /sys/fs/cgroup/memory.current")) > 1.2 * 2 ** 30), 60_000);
+  const refused = await adm("resize", "ci-resize", "--memory", "1Gi").then(() => "", (error) => error.message);
+  console.log(`a memory decrease below use on this cluster: ${refused || "applied"}`);
+  assert.match(refused, /resize refused/);
+  const held = await podOf("workspace");
+  assert.equal(held.metadata.uid, workspace.metadata.uid);
+  assert.equal(held.status.containerStatuses.find((c) => c.name === "dev").restartCount, 0, "the container never restarted");
+  assert.equal(container(held, "dev").resources.limits.memory, "2Gi");
+  assert.match(await inWorkspace("ci-resize", "pgrep -f Buffer.alloc || true"), /\d/, "the memory holder still runs");
+
+  // Down above what it uses: in place.
+  await inWorkspace("ci-resize", "pkill -f Buffer.alloc; true");
+  await adm("resize", "ci-resize", "--memory", "1536Mi");
+  assert.equal(applied(await podOf("workspace"), "dev").limits.memory, "1536Mi");
+
+  // A new Pod gets the resized limits and exactly TASK-251's requests, and so
+  // does adm update-workspace's.
+  await restartPod("ci-resize");
+  assert.deepEqual(container(await podOf("workspace"), "dev").resources, resources("1", "1536Mi"));
+  await adm("update-workspace", "ci-resize");
+  assert.deepEqual(container(await podOf("workspace"), "dev").resources, resources("1", "1536Mi"));
+  assert.match(await adm("inspect", "ci-resize"), /^ {2}Memory: 1536Mi$/m);
+  await destroyPassed("ci-resize");
+});
+
 // TASK-317: kubectl port-forward exits on the first refused connection, which
 // ended adm port whenever the dev server in the workspace restarted. A
 // refused connection now fails only itself and the same adm port serves the

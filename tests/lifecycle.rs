@@ -397,6 +397,20 @@ def put(path, text):
     os.replace(scratch, path)
 def load_state():
     return json.loads(state_path.read_text()) if state_path.exists() else {}
+# A workspace Pod's resources (TASK-310): what the namespace's LimitRange gave it at
+# admission, then what resize patches asked for (spec) and what the kubelet applied
+# (status). With hold-resize the kubelet applies nothing and reports why.
+def limit_range(namespace):
+    path=root/('limitrange-'+namespace+'.json')
+    return json.loads(path.read_text()) if path.exists() else None
+def pod_resources(namespace):
+    path=root/('pod-resources-'+namespace+'.json')
+    if path.exists(): return json.loads(path.read_text())
+    lr=limit_range(namespace)
+    if not lr: return {'spec':{},'status':{}}
+    limits=lr['spec']['limits'][0]
+    resources={'requests':limits.get('defaultRequest',limits['default']),'limits':limits['default']}
+    return {'spec':resources,'status':resources}
 # Every invocation is recorded so tests can bound how many kubectl processes the lifecycle starts (TASK-96).
 with locked():
     with (root/'kubectl-invocations').open('a') as invocations: invocations.write(json.dumps(sys.argv[1:])+'\n')
@@ -544,8 +558,28 @@ elif args[:2] == ['get','pods']:
         if (root/'pod-image').exists(): image=(root/'pod-image').read_text()
         node_name=(root/('pod-node-'+namespace)).read_text() if (root/('pod-node-'+namespace)).exists() else 'test-node'
         container_name='bot' if resource['metadata']['labels'].get('adm.dev/role')=='bot' else 'dev'
-        items.append({'kind':'Pod','metadata':{'name':'workspace-pod','namespace':namespace,'uid':pod_uid,'labels':{'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id}},'spec':{'nodeName':node_name,'containers':[{'name':container_name,'image':image}]},'status':{'phase':'Running','podIP':runtime_ip,'conditions':[{'type':'Ready','status':'True'}],'containerStatuses':[{'name':container_name,'ready':True,'state':{'running':{}}}]}})
+        resources=pod_resources(namespace)
+        conditions=[{'type':'Ready','status':'True'}]
+        if resources['spec'] != resources['status']:
+            conditions.append({'type':'PodResizeInProgress','status':'True','reason':'Error','message':'attempting to set pod memory limit (1073741824) below current usage (3221225472)'})
+        items.append({'kind':'Pod','metadata':{'name':'workspace-pod','namespace':namespace,'uid':pod_uid,'labels':{'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id}},'spec':{'nodeName':node_name,'containers':[{'name':container_name,'image':image,'resources':resources['spec']}]},'status':{'phase':'Running','podIP':runtime_ip,'conditions':conditions,'containerStatuses':[{'name':container_name,'ready':True,'state':{'running':{}},'resources':resources['status']}]}})
+    # Other workloads' Pods, on the nodes of nodes.json (TASK-310's committed limits).
+    if not selected_namespace and not selected_workspace and (root/'cluster-pods.json').exists():
+        items.extend(json.loads((root/'cluster-pods.json').read_text()))
     print(json.dumps({'kind':'PodList','items':items}))
+elif args[:3] == ['get','limitrange','workspace-size']:
+    lr=limit_range(args[args.index('-n')+1])
+    if lr: print(json.dumps(lr))
+elif args[:3] == ['patch','pod','workspace-pod'] and '--subresource' in args:
+    namespace=args[args.index('-n')+1]
+    patch=json.loads(args[args.index('-p')+1])
+    with locked():
+        with (root/'resize-log').open('a') as log: log.write(json.dumps({'namespace':namespace,'patch':patch})+'\n')
+        resources=pod_resources(namespace)
+        resources['spec']=patch['spec']['containers'][0]['resources']
+        if not (root/'hold-resize').exists() or resources['spec']==resources['status']:
+            resources['status']=resources['spec']
+        put(root/('pod-resources-'+namespace+'.json'), json.dumps(resources))
 elif args[:3] == ['get','deployment','workspace']:
     namespace=args[args.index('-n')+1]
     with locked(): state=load_state()
@@ -597,6 +631,8 @@ elif args[0] == 'apply':
         put(root/'applied', json.dumps(doc))
         if doc.get('kind') == 'Deployment' and doc['metadata'].get('name') == 'workspace':
             put(root/'current-deployment.json', json.dumps(doc))
+        for item in doc.get('items',[doc]):
+            if item['kind']=='LimitRange': put(root/('limitrange-'+item['metadata']['namespace']+'.json'), json.dumps(item))
         for item in doc.get('items',[]):
             if item['kind']=='Namespace': state[item['metadata']['name']]=item
             if item['kind']=='Deployment' and item['metadata'].get('name') == 'workspace':
@@ -9817,4 +9853,339 @@ fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
 
     stop_http_stub(runner_port, runner);
     stop_http_stub(authority_port, authority);
+}
+
+
+// TASK-310: adm resize changes a running workspace's memory and CPU limits in
+// place, through the namespace's LimitRange (which every later Pod is admitted
+// with) and the Pod's resize subresource. Admission refuses a size no ready
+// node can hold, at create (CLI and a bot's createAgent) and at resize, and
+// warns when it overcommits limits.
+#[test]
+fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    // Two ready nodes and a NotReady one, which can't take anything.
+    let node = |name: &str, ready: &str, cpu: &str, memory: &str| {
+        json!({"metadata":{"name":name},"spec":{},"status":{
+            "conditions":[{"type":"Ready","status":ready}],
+            "allocatable":{"cpu":cpu,"memory":memory,"pods":"110"}}})
+    };
+    fs::write(
+        root.path().join("nodes.json"),
+        json!({"kind":"NodeList","items":[
+            node("test-node", "True", "4", "12Gi"),
+            node("big-node", "True", "8", "16Gi"),
+            node("down-node", "False", "64", "256Gi"),
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    // Another workspace already commits 6Gi and 3 CPU on test-node.
+    fs::write(
+        root.path().join("cluster-pods.json"),
+        json!([{"metadata":{"name":"workspace-other","namespace":"adm-other",
+            "labels":{"app.kubernetes.io/managed-by":"adm"}},
+            "spec":{"nodeName":"test-node","containers":[
+                {"name":"dev","resources":{"limits":{"cpu":"3","memory":"6Gi"}}}]},
+            "status":{"phase":"Running"}}])
+        .to_string(),
+    )
+    .unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let adm = |arguments: &[&str]| {
+        adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let operator = |method: &str, path: &str, body: Option<&Value>| {
+        request_with_token(&url, method, path, body, Some("synthetic-lifecycle-token")).unwrap()
+    };
+    // stdout and stderr of a command that must succeed.
+    let ok = |arguments: &[&str]| -> (String, String) {
+        let output = adm(arguments);
+        assert!(
+            output.status.success(),
+            "adm {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let refused = |arguments: &[&str], expected: &str| {
+        let output = adm(arguments);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "adm {arguments:?} should fail with {expected:?}: {stderr}"
+        );
+    };
+    let spec_of = |name: &str| -> Value {
+        let (stdout, _) = ok(&["list", "--json"]);
+        let list: Value = serde_json::from_str(&stdout).unwrap();
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|workspace| workspace["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no workspace {name}: {list}"))
+    };
+    let limit_range = |namespace: &str| -> Value {
+        serde_json::from_str(
+            &fs::read_to_string(root.path().join(format!("limitrange-{namespace}.json")))
+                .unwrap_or_else(|_| panic!("no LimitRange in {namespace}")),
+        )
+        .unwrap()
+    };
+    let resizes = || -> Vec<Value> {
+        fs::read_to_string(root.path().join("resize-log"))
+            .unwrap_or_default()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let create = |name: &str, extra: &[&str]| -> (String, String) {
+        let mut arguments = vec![
+            "create",
+            name,
+            "--no-repositories",
+            "--harness",
+            "pi",
+            "--no-attach",
+        ];
+        arguments.extend_from_slice(extra);
+        ok(&arguments)
+    };
+
+    // A size larger than every ready node's allocatable is refused at create,
+    // naming the largest node; a NotReady node doesn't count.
+    refused(
+        &[
+            "create",
+            "too-big",
+            "--no-repositories",
+            "--harness",
+            "pi",
+            "--memory",
+            "20Gi",
+            "--no-attach",
+        ],
+        "memory 20Gi is more than any node can hold: the largest, big-node, has 16Gi allocatable",
+    );
+    refused(
+        &[
+            "create",
+            "too-many",
+            "--no-repositories",
+            "--harness",
+            "pi",
+            "--cpu",
+            "9",
+            "--no-attach",
+        ],
+        "cpu 9 is more than any node can hold: the largest, big-node, has 8 allocatable",
+    );
+    let (listed, _) = ok(&["list", "--json"]);
+    assert!(
+        !listed.contains("too-big") && !listed.contains("too-many"),
+        "{listed}"
+    );
+
+    // A size that fits is created with no warning. Its limits live in the
+    // namespace's LimitRange, with TASK-251's requests as defaultRequest.
+    let (_, stderr) = create("sized", &["--memory", "1Gi", "--cpu", "1"]);
+    assert!(!stderr.contains("Warning"), "{stderr}");
+    let sized = spec_of("sized");
+    let namespace = sized["namespace"].as_str().unwrap().to_owned();
+    assert_eq!(
+        limit_range(&namespace)["spec"]["limits"],
+        json!([{"type":"Container",
+            "default":{"cpu":"1","memory":"1Gi"},
+            "defaultRequest":{"cpu":"500m","memory":"1Gi"}}])
+    );
+
+    // Resize: the Pod is patched in place with the new limits and TASK-251's
+    // requests for them, the LimitRange and the spec follow.
+    let (stdout, stderr) = ok(&["resize", "sized", "--memory", "2Gi"]);
+    assert!(!stderr.contains("Warning"), "{stderr}");
+    assert!(stdout.contains("in place"), "{stdout}");
+    assert_eq!(
+        resizes().last().unwrap()["patch"],
+        json!({"spec":{"containers":[{"name":"dev","resources":{
+            "requests":{"cpu":"500m","memory":"1Gi"},
+            "limits":{"cpu":"1","memory":"2Gi"}}}]}})
+    );
+    assert_eq!(
+        limit_range(&namespace)["spec"]["limits"][0]["default"],
+        json!({"cpu":"1","memory":"2Gi"})
+    );
+    assert_eq!(spec_of("sized")["memory"], "2Gi");
+    let (shown, _) = ok(&["inspect", "sized"]);
+    assert!(shown.contains("  Memory: 2Gi\n"), "{shown}");
+    let (status, _) = ok(&["status", "sized"]);
+    assert!(status.contains("Size: 1 CPU, 2Gi memory"), "{status}");
+
+    // Resize is held to the same refusal, and changes nothing.
+    let patches = resizes().len();
+    refused(
+        &["resize", "sized", "--memory", "20Gi"],
+        "memory 20Gi is more than any node can hold: the largest, big-node, has 16Gi allocatable",
+    );
+    assert_eq!(resizes().len(), patches);
+    assert_eq!(spec_of("sized")["memory"], "2Gi");
+
+    // Past the node's allocatable: a warning with the node, its allocatable
+    // and the committed limits before and after, and the resize goes ahead.
+    let (_, stderr) = ok(&["resize", "sized", "--memory", "7Gi"]);
+    assert!(
+        stderr.contains(
+            "Warning: test-node has 12Gi of memory allocatable, and its committed memory limits go from 8Gi to 13Gi"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(spec_of("sized")["memory"], "7Gi");
+
+    // The kubelet holds a decrease below what the container uses: the resize
+    // is put back and fails with the kubelet's reason; nothing changed.
+    fs::write(root.path().join("hold-resize"), "").unwrap();
+    refused(
+        &["resize", "sized", "--memory", "1Gi"],
+        "below current usage",
+    );
+    fs::remove_file(root.path().join("hold-resize")).unwrap();
+    assert_eq!(
+        resizes().last().unwrap()["patch"]["spec"]["containers"][0]["resources"]["limits"],
+        json!({"cpu":"1","memory":"7Gi"}),
+        "the Pod is patched back"
+    );
+    assert_eq!(spec_of("sized")["memory"], "7Gi");
+    assert_eq!(
+        limit_range(&namespace)["spec"]["limits"][0]["default"]["memory"],
+        "7Gi"
+    );
+
+    // A workspace from before in-place resize (no LimitRange) is refused up
+    // front, saying what adm update-workspace costs.
+    fs::remove_file(root.path().join(format!("limitrange-{namespace}.json"))).unwrap();
+    refused(
+        &["resize", "sized", "--cpu", "2"],
+        "adm update-workspace sized first; it replaces the Pod, which resets the scratch disk and Docker data",
+    );
+    // An update renders the LimitRange from the resized spec.
+    let update = operator(
+        "POST",
+        "/v1/operations",
+        Some(
+            &json!({"operationId":"5d0c1b9e-3f7a-4c2d-9e8b-1a2b3c4d5e6f","kind":"update",
+            "workspaceId":sized["id"],"image":sized["image"]}),
+        ),
+    );
+    assert_eq!(update.status(), 202, "{}", update.text().unwrap());
+    wait_for(|| {
+        let receipt: Value = operator(
+            "GET",
+            "/v1/operations/5d0c1b9e-3f7a-4c2d-9e8b-1a2b3c4d5e6f",
+            None,
+        )
+        .json()
+        .unwrap();
+        (receipt["status"] == "completed").then_some(())
+    });
+    assert_eq!(
+        limit_range(&namespace)["spec"]["limits"][0]["default"],
+        json!({"cpu":"1","memory":"7Gi"})
+    );
+    ok(&["resize", "sized", "--cpu", "2"]);
+    assert_eq!(spec_of("sized")["cpu"], "2");
+
+    // A create every node would be overcommitted by is warned about, with what
+    // a coding workspace commits, and made.
+    let (_, stderr) = create("crowded", &["--memory", "9Gi"]);
+    assert!(
+        stderr.contains("Warning: every node would be over its memory allocatable")
+            && stderr.contains("commits 18Gi of memory limits")
+            && stderr.contains("a 4Gi workspace commits about 8.5Gi"),
+        "{stderr}"
+    );
+    spec_of("crowded");
+
+    // A bot's createAgent gets the same refusal.
+    let (stdout, _) = ok(&[
+        "create",
+        "sizing-bot",
+        "--role",
+        "bot",
+        "--harness",
+        "pi",
+        "--memory",
+        "1Gi",
+        "--no-attach",
+    ]);
+    let bot: Value = serde_json::from_str(&stdout).unwrap();
+    let bot_id = bot["id"].as_str().unwrap().to_owned();
+    let bot_uid = "7a2b3c4d-1e2f-4a5b-8c6d-9e0f1a2b3c6a";
+    fs::write(
+        root.path().join("expected-bot-namespace"),
+        bot["namespace"].as_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(root.path().join("expected-bot-token-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-bot-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-namespace"), "adm-none").unwrap();
+    assert_eq!(
+        request_with_token(
+            &url,
+            "POST",
+            &format!("/v1/workspaces/{bot_id}/runtime/lease"),
+            Some(&json!({"holder":bot_uid})),
+            Some("bot-token"),
+        )
+        .unwrap()
+        .status(),
+        200
+    );
+    let mut huge = workspace_spec("bot-huge");
+    huge["memory"] = json!("20Gi");
+    let answer = request_with_token(
+        &url,
+        "POST",
+        "/v1/runtime/operations",
+        Some(&json!({"operationId":"7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e31","kind":"create","spec":huge})),
+        Some("bot-token"),
+    )
+    .unwrap();
+    assert_eq!(answer.status(), 400);
+    let message = answer.text().unwrap();
+    assert!(
+        message.contains("memory 20Gi is more than any node can hold: the largest, big-node, has 16Gi allocatable"),
+        "{message}"
+    );
+
+    stop_http_stub(runner_port, runner);
 }
