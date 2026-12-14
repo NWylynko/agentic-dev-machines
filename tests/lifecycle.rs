@@ -9484,8 +9484,7 @@ fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
     assert_eq!(stored, json!("high"));
     assert_eq!(applied, json!("high"));
     let shown = ok(&["inspect", "claude-high"]);
-    assert!(shown.contains("  Effort: high
-"), "{shown}");
+    assert!(shown.contains("  Effort: high\n"), "{shown}");
     let status = ok(&["status", "claude-high"]);
     assert!(status.contains("Effort: high"), "{status}");
 
