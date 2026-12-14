@@ -410,6 +410,8 @@ The document lives on the lifecycle deployment's persistent volume, next to prov
 
 A coding agent reads the document at the start of each provider request. A save during a turn that is already in flight shows up on the next turn. New agents and restarted runtimes read the same saved revision. The request lists the shared document first, then repository `AGENTS.md` files. `adm agents-file --show` prints `source: installation` and the revision. `adm status NAME` prints `Shared agents file: installation revision N`, or `Shared agents file unavailable` with the cause when the runtime could not read it. A failed read is left out of that turn, so an older copy is not presented as the current document.
 
+A Claude Code coding agent gets the same text, byte for byte. Each time Claude starts, the document is written as its user-level `CLAUDE.md` (in `/workspace/.adm/claude/config`, removed when the document is empty). Before each of Claude's turns, a hook checks the revision. When it has changed since Claude last saw it, the new text (or a note that the document is now empty) is added to that turn. So an edit reaches a running Claude agent on its next turn, as it does a Pi agent. The repository's own `AGENTS.md`/`CLAUDE.md` are read by Claude itself. A failed read changes nothing for Claude, which keeps the text it already has. The failure is logged in `/workspace/.adm/claude/agents-file.log`, and `adm status` does not show it for a Claude agent. Claude bots never get the document, like Pi bots.
+
 ## Errors and recovery
 
 The terminal supports `/status`, `/resume`, `/reconnect`, `/abort`, `/abort all`, `/newgoal DESCRIPTION`, and `/loop SECONDS PROMPT`. See the [terminal controls](../packages/terminal/README.md).

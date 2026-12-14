@@ -146,6 +146,21 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
         log "starting a new conversation (no task, no earlier prompt in $(pwd -P))"
       fi
     fi
+    # hooks.UserPromptSubmit: before every turn, an edited installation
+    # AGENTS.md is handed to Claude as the hook's additionalContext
+    # (TASK-313, image/adm-claude-agents-file turn), so it reaches the model
+    # on that turn, as Pi reads it per request. Logs to $state/agents-file.log.
+    settings=$(node -e '
+      const [home, state] = process.argv.slice(1);
+      // Double quotes for the hook shell: ADM state paths have no $ or backquote.
+      const quote = (value) => JSON.stringify(value);
+      process.stdout.write(JSON.stringify({
+        permissions: { additionalDirectories: [home] },
+        skipDangerousModePermissionPrompt: true,
+        skillOverrides: Object.fromEntries(["built-in-browser", "plugin-authoring", "chrome-browser", "computer-use", "deep-research", "docs", "docx", "pdf", "pptx", "xlsx"].map((name) => [name, "off"])),
+        hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: `adm-claude-agents-file turn ${quote(state)} 2>> ${quote(`${state}/agents-file.log`)}` }] }] },
+      }));
+    ' "$HOME" "$state")
     # skipDangerousModePermissionPrompt: --dangerously-skip-permissions starts
     # without its warning screen (harness claude only passes the flag).
     # additionalDirectories: ~ is where agents keep non-repository work, so it
@@ -153,7 +168,7 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
     # Not --add-dir, which asks to trust the directory first.
     exec claude --mcp-config "$state/mcp.json" --no-chrome \
       --tools "Bash,Read,Edit,Write,Glob,Grep,ToolSearch,Skill,AskUserQuestion" \
-      --settings '{"permissions":{"additionalDirectories":["'"$HOME"'"]},"skipDangerousModePermissionPrompt":true,"skillOverrides":{"built-in-browser":"off","plugin-authoring":"off","chrome-browser":"off","computer-use":"off","deep-research":"off","docs":"off","docx":"off","pdf":"off","pptx":"off","xlsx":"off"}}' \
+      --settings "$settings" \
       "$@"
     ;;
   credentials-loop)
@@ -176,6 +191,10 @@ fi
 # Installation MCP connectors, refreshed on every start and attach. Tokens are
 # fetched per connection by its headersHelper; none are written here.
 adm-claude-mcp config "$state/mcp.json"
+# The installation AGENTS.md as Claude's user-level CLAUDE.md (TASK-313),
+# coding workspaces only; an edit while Claude runs reaches it through the
+# UserPromptSubmit hook (adm-claude run). A failed read never stops Claude.
+adm-claude-agents-file start "$state" 2>> "$state/agents-file.log" || true
 # The installation's Claude login (adm login claude): an access token only,
 # rewritten before it expires by the claude-credentials session, whose log is
 # $state/credentials.log. Without a login this fails and Claude does not start.
