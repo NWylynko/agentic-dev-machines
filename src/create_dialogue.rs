@@ -5,7 +5,7 @@
 //! the same role used most recently (live or deleted), so nobody keeps image
 //! names elsewhere. A pipe, or `--no-attach`, never asks.
 
-use crate::{Cli, claude_agents, settings, setup, workspaces};
+use crate::{Cli, claude_agents, models, settings, workspaces};
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, Write};
 
@@ -26,13 +26,11 @@ pub fn ask_missing(cli: &Cli, options: &mut workspaces::CreateOptions) -> Result
     if options.harness.is_none() {
         options.harness = Some(ask_harness(cli, &options.role)?);
     }
-    // Only Pi takes a Pi model: not Claude, nor a workspace with no agent.
-    if !matches!(
-        options.harness.as_deref(),
-        Some(claude_agents::CLAUDE_HARNESS | claude_agents::NO_AGENT_HARNESS)
-    ) && !given("model")
-    {
-        options.model = ask_model(options.model.as_deref())?;
+    // Each harness is offered its own default model (TASK-255); a workspace
+    // with no agent takes none.
+    let harness = options.harness.clone().unwrap_or_else(|| "pi".to_owned());
+    if harness != claude_agents::NO_AGENT_HARNESS && !given("model") {
+        options.model = ask_model(cli, &harness)?;
     }
     if !given("image") {
         options.image = ask_image(cli, &options.role, &options.image)?;
@@ -137,15 +135,27 @@ fn ask_harness(cli: &Cli, role: &str) -> Result<String> {
     Ok(harnesses[pick("Harness?", &choices)?].clone())
 }
 
-fn ask_model(default: Option<&str>) -> Result<Option<String>> {
-    let shown = default.map_or("the installation's default".to_owned(), str::to_owned);
+/// Enter leaves the model to admission, which fills the harness's default.
+fn ask_model(cli: &Cli, harness: &str) -> Result<Option<String>> {
+    let (key, form) = if harness == claude_agents::CLAUDE_HARNESS {
+        (
+            models::DEFAULT_MODEL_CLAUDE,
+            "opus, sonnet, haiku or a claude-* id",
+        )
+    } else {
+        (models::DEFAULT_MODEL_PI, "PROVIDER/MODEL_ID")
+    };
+    let default = match settings::client_value(cli, key)? {
+        Some(model) => format!("{model}, the {key}"),
+        None => format!("none: {key} is not set"),
+    };
     loop {
-        let answer = ask(&format!("Model? (PROVIDER/MODEL_ID, Enter for {shown}) "))?;
+        let answer = ask(&format!("Model? ({form}, Enter for {default}) "))?;
         if answer.is_empty() {
-            return Ok(default.map(str::to_owned));
+            return Ok(None);
         }
-        match setup::validate_model(&answer) {
-            Ok(()) => return Ok(Some(answer)),
+        match models::setting_value(key, &answer) {
+            Ok(_) => return Ok(Some(answer)),
             Err(error) => println!("  {error:#}"),
         }
     }

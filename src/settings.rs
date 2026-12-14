@@ -5,8 +5,10 @@
 //! document: a set names the revision it read and gets 409 when another set
 //! landed first, like `adm agents-file`. Unknown keys and values fail loudly.
 //!
-//! The first setting is `default-harness`: the harness of every create that
-//! names none (CLI, external MCP, a bot's createAgent).
+//! `default-harness` is the harness of every create that names none (CLI,
+//! external MCP, a bot's createAgent). `default-model-pi` and
+//! `default-model-claude` are each harness's default model (unset by
+//! default), checked against what the harness can run (`src/models.rs`).
 
 use crate::Cli;
 use crate::workspaces::{WorkspaceStore, now};
@@ -22,16 +24,33 @@ pub const DEFAULT_HARNESS: &str = "default-harness";
 struct Setting {
     key: &'static str,
     description: &'static str,
+    /// The values it takes; empty for a model setting, whose values
+    /// `models::setting_value` checks.
     choices: &'static [&'static str],
-    default: &'static str,
+    /// `None`: unset until someone sets it, and `adm settings unset` clears it.
+    default: Option<&'static str>,
 }
 
-const SETTINGS: &[Setting] = &[Setting {
-    key: DEFAULT_HARNESS,
-    description: "the agent of every adm create, bot createAgent and external MCP create that names no --harness; none makes a shell with no agent (bots' createAgent refuses it)",
-    choices: &["pi", "claude", "none"],
-    default: "pi",
-}];
+const SETTINGS: &[Setting] = &[
+    Setting {
+        key: DEFAULT_HARNESS,
+        description: "the agent of every adm create, bot createAgent and external MCP create that names no --harness; none makes a shell with no agent (bots' createAgent refuses it)",
+        choices: &["pi", "claude", "none"],
+        default: Some("pi"),
+    },
+    Setting {
+        key: crate::models::DEFAULT_MODEL_PI,
+        description: "the model of every Pi agent created without --model, as PROVIDER/MODEL_ID from a logged-in provider; unset, Pi picks its own",
+        choices: &[],
+        default: None,
+    },
+    Setting {
+        key: crate::models::DEFAULT_MODEL_CLAUDE,
+        description: "the model of every Claude Code agent created without --model: opus, sonnet, haiku or a claude-* model id; unset, Claude picks its own",
+        choices: &[],
+        default: None,
+    },
+];
 
 fn setting(key: &str) -> Result<&'static Setting> {
     SETTINGS
@@ -49,14 +68,18 @@ fn setting(key: &str) -> Result<&'static Setting> {
         })
 }
 
-fn validate(key: &str, value: &str) -> Result<()> {
+/// Checks a value for `key` and returns the form it is stored in.
+fn validate(key: &str, value: &str) -> Result<String> {
     let setting = setting(key)?;
+    if setting.choices.is_empty() {
+        return crate::models::setting_value(key, value);
+    }
     ensure!(
         setting.choices.contains(&value),
         "{key} must be one of {}, not {value:?}",
         setting.choices.join(", ")
     );
-    Ok(())
+    Ok(value.to_owned())
 }
 
 /// The stored document: its revision (0 before the first set), the values
@@ -68,15 +91,15 @@ pub struct StoredSettings {
 }
 
 impl StoredSettings {
-    /// A setting's value, else its default.
-    pub fn value(&self, key: &str) -> Result<String> {
+    /// A setting's value, else its default; `None` when it has neither.
+    pub fn value(&self, key: &str) -> Result<Option<String>> {
         let setting = setting(key)?;
         Ok(self
             .values
             .get(key)
             .and_then(Value::as_str)
-            .unwrap_or(setting.default)
-            .to_owned())
+            .or(setting.default)
+            .map(str::to_owned))
     }
 
     fn to_json(&self) -> Result<Value> {
@@ -127,15 +150,15 @@ impl WorkspaceStore {
         })
     }
 
-    /// Sets one value when the document is still at `base_revision`; returns
-    /// the current revision instead when another set landed first.
+    /// Sets one value (`None` unsets it) when the document is still at
+    /// `base_revision`; returns the current revision instead when another set
+    /// landed first. `value` is already validated.
     fn set_installation_setting(
         &mut self,
         key: &str,
-        value: &str,
+        value: Option<&str>,
         base_revision: u64,
     ) -> Result<std::result::Result<(), u64>> {
-        validate(key, value)?;
         let transaction = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -157,7 +180,10 @@ impl WorkspaceStore {
         if revision != base_revision {
             return Ok(Err(revision));
         }
-        values.insert(key.to_owned(), value.into());
+        match value {
+            Some(value) => values.insert(key.to_owned(), value.into()),
+            None => values.remove(key),
+        };
         transaction.execute(
             "INSERT INTO installation_settings(singleton,revision,document,updated_at) VALUES(1,?1,?2,?3) ON CONFLICT(singleton) DO UPDATE SET revision=excluded.revision,document=excluded.document,updated_at=excluded.updated_at",
             params![
@@ -193,15 +219,37 @@ pub fn operator_route(
     Some((|| {
         cli.check_lifecycle_fence()?;
         let request: Value = serde_json::from_slice(body).context("invalid settings request")?;
-        let value = request["value"]
-            .as_str()
-            .context("a setting's value must be a string")?;
+        let value = match &request["value"] {
+            Value::Null => {
+                ensure!(
+                    setting(key)?.default.is_none(),
+                    "{key} always has a value; set it to one of its choices instead"
+                );
+                None
+            }
+            value => Some(validate(
+                key,
+                value
+                    .as_str()
+                    .context("a setting's value must be a string, or null to unset it")?,
+            )?),
+        };
+        // A Pi default nobody can use is refused now, not at every create.
+        if key == crate::models::DEFAULT_MODEL_PI
+            && let Some(model) = &value
+        {
+            let (provider, _) = model.split_once('/').expect("validated PROVIDER/MODEL_ID");
+            crate::claude_agents::require_provider_login(provider)?;
+        }
         let base = request["baseRevision"]
             .as_u64()
             .context("a settings change must name the baseRevision it read")?;
-        match store.set_installation_setting(key, value, base)? {
+        match store.set_installation_setting(key, value.as_deref(), base)? {
             Ok(()) => {
-                eprintln!("adm lifecycle: setting {key} is now {value}");
+                match &value {
+                    Some(value) => eprintln!("adm lifecycle: setting {key} is now {value}"),
+                    None => eprintln!("adm lifecycle: setting {key} is now unset"),
+                }
                 Ok((200, store.installation_settings()?.to_json()?))
             }
             Err(current) => Ok((
@@ -224,7 +272,10 @@ pub fn apply_default_harness(store: &WorkspaceStore, request: &mut Value) -> Res
     if request["kind"] != "create" || !unset(&request["spec"]["harness"]) {
         return Ok(false);
     }
-    let harness = store.installation_settings()?.value(DEFAULT_HARNESS)?;
+    let harness = store
+        .installation_settings()?
+        .value(DEFAULT_HARNESS)?
+        .context("default-harness has a default")?;
     let spec = request["spec"]
         .as_object_mut()
         .context("invalid lifecycle operation request: spec is not an object")?;
@@ -234,21 +285,24 @@ pub fn apply_default_harness(store: &WorkspaceStore, request: &mut Value) -> Res
 
 /// The installation's default harness, as a client reads it.
 pub fn default_harness(cli: &Cli) -> Result<String> {
-    let document = cli.request_lifecycle("GET", "/v1/settings", None)?;
-    document["settings"]
-        .as_array()
-        .and_then(|settings| settings.iter().find(|s| s["key"] == DEFAULT_HARNESS))
-        .and_then(|setting| setting["value"].as_str())
-        .map(str::to_owned)
+    client_value(cli, DEFAULT_HARNESS)?
         .context("the lifecycle's settings have no default-harness; run adm update")
+}
+
+/// One setting's value as a client reads it; `None` when it is not set.
+pub fn client_value(cli: &Cli, key: &str) -> Result<Option<String>> {
+    let document = cli.request_lifecycle("GET", "/v1/settings", None)?;
+    Ok(find(&document, key)?["value"].as_str().map(str::to_owned))
 }
 
 #[derive(clap::Subcommand)]
 pub enum SettingsAction {
-    /// Print one setting's value.
+    /// Print one setting's value (an empty line when it is not set).
     Get { key: String },
     /// Change one setting; it applies to the next create at once.
     Set { key: String, value: String },
+    /// Clear a setting that may be unset (a default model).
+    Unset { key: String },
 }
 
 pub fn run(cli: &Cli, action: Option<&SettingsAction>) -> Result<()> {
@@ -256,17 +310,21 @@ pub fn run(cli: &Cli, action: Option<&SettingsAction>) -> Result<()> {
         Some(SettingsAction::Get { key }) => {
             setting(key)?;
             let document = cli.request_lifecycle("GET", "/v1/settings", None)?;
-            let value = find(&document, key)?["value"]
-                .as_str()
-                .context("setting has no value")?
-                .to_owned();
-            println!("{value}");
+            println!("{}", find(&document, key)?["value"].as_str().unwrap_or(""));
             Ok(())
         }
         Some(SettingsAction::Set { key, value }) => {
-            validate(key, value)?;
+            let value = validate(key, value)?;
             let document = cli.request_lifecycle("GET", "/v1/settings", None)?;
-            set(cli, &document, key, value)
+            set(cli, &document, key, Some(&value))
+        }
+        Some(SettingsAction::Unset { key }) => {
+            ensure!(
+                setting(key)?.default.is_none(),
+                "{key} always has a value; set it to one of its choices instead"
+            );
+            let document = cli.request_lifecycle("GET", "/v1/settings", None)?;
+            set(cli, &document, key, None)
         }
         None => {
             let document = cli.request_lifecycle("GET", "/v1/settings", None)?;
@@ -286,7 +344,7 @@ fn find<'a>(document: &'a Value, key: &str) -> Result<&'a Value> {
         .with_context(|| format!("the lifecycle does not know setting {key}; run adm update"))
 }
 
-fn set(cli: &Cli, document: &Value, key: &str, value: &str) -> Result<()> {
+fn set(cli: &Cli, document: &Value, key: &str, value: Option<&str>) -> Result<()> {
     let revision = document["revision"]
         .as_u64()
         .context("installation settings have no revision")?;
@@ -295,8 +353,12 @@ fn set(cli: &Cli, document: &Value, key: &str, value: &str) -> Result<()> {
         &format!("/v1/settings/{key}"),
         Some(&json!({"value": value, "baseRevision": revision})),
     )?;
+    let now = find(&saved, key)?["value"]
+        .as_str()
+        .unwrap_or("not set")
+        .to_owned();
     println!(
-        "{key} is now {value} (revision {}). It applies to the next create.",
+        "{key} is now {now} (revision {}). It applies to the next create.",
         saved["revision"]
     );
     Ok(())
@@ -307,21 +369,26 @@ fn print_settings(document: &Value) -> Result<()> {
         .as_array()
         .context("installation settings are missing")?;
     for (index, setting) in settings.iter().enumerate() {
-        println!(
-            "{}. {} = {}  ({}; one of {}; default {})",
-            index + 1,
-            setting["key"].as_str().unwrap_or(""),
-            setting["value"].as_str().unwrap_or(""),
-            setting["description"].as_str().unwrap_or(""),
-            setting["choices"]
-                .as_array()
-                .map(|choices| choices
+        let choices = setting["choices"]
+            .as_array()
+            .map(|choices| {
+                choices
                     .iter()
                     .filter_map(Value::as_str)
                     .collect::<Vec<_>>()
-                    .join(", "))
-                .unwrap_or_default(),
-            setting["default"].as_str().unwrap_or(""),
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let takes = match setting["default"].as_str() {
+            Some(default) => format!("one of {choices}; default {default}"),
+            None => "unset by default; adm settings unset clears it".to_owned(),
+        };
+        println!(
+            "{}. {} = {}  ({}; {takes})",
+            index + 1,
+            setting["key"].as_str().unwrap_or(""),
+            setting["value"].as_str().unwrap_or("(not set)"),
+            setting["description"].as_str().unwrap_or(""),
         );
     }
     Ok(())
@@ -350,6 +417,16 @@ fn edit_interactively(cli: &Cli, document: &Value) -> Result<()> {
         bail!("no setting number {picked}; nothing changed");
     };
     let key = setting["key"].as_str().context("setting has no key")?;
+    if setting["default"].is_null() {
+        let answer = ask(&format!(
+            "New {key}? (a model, - to unset it, Enter to keep it) "
+        ))?;
+        return match answer.as_str() {
+            "" => Ok(()),
+            "-" => set(cli, document, key, None),
+            answer => set(cli, document, key, Some(&validate(key, answer)?)),
+        };
+    }
     let choices = setting["choices"]
         .as_array()
         .map(|choices| {
@@ -379,5 +456,5 @@ fn edit_interactively(cli: &Cli, document: &Value) -> Result<()> {
     else {
         bail!("no choice number {answer}; nothing changed");
     };
-    set(cli, document, key, value)
+    set(cli, document, key, Some(value))
 }

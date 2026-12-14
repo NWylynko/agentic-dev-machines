@@ -1,0 +1,290 @@
+//! Which model a harness runs (TASK-255). Each harness has its own default in
+//! `adm settings` (`default-model-pi`, `default-model-claude`), and the
+//! lifecycle refuses a model the harness can't run, at `adm settings set` and
+//! at every create, so the CLI, the external MCP and bots' createAgent are held
+//! to the same rule. The client never fills a model itself.
+//!
+//! Pi takes `PROVIDER/MODEL_ID` from a logged-in provider. Claude Code takes
+//! `opus`, `sonnet`, `haiku` or a `claude-*` id, given bare, as `claude/ID` or
+//! as `anthropic/claude-*`, and always stored one way: `{provider: "claude",
+//! id}` (shown `claude/ID`). `claude` is the login the model runs on (`adm
+//! login claude`), and `anthropic/claude-*` is also a valid Pi model, so
+//! storing that for Claude would read like a Pi model in `adm list`, `adm
+//! status` and `adm inspect`. A workspace with no agent takes no model.
+
+use crate::claude_agents::{CLAUDE_HARNESS, NO_AGENT_HARNESS};
+use crate::workspaces::WorkspaceStore;
+use anyhow::{Context, Result, bail, ensure};
+use serde_json::{Value, json};
+
+pub const DEFAULT_MODEL_PI: &str = "default-model-pi";
+pub const DEFAULT_MODEL_CLAUDE: &str = "default-model-claude";
+
+const CLAUDE_ALIASES: [&str; 3] = ["opus", "sonnet", "haiku"];
+
+/// The provider a Claude Code model is stored under.
+pub const CLAUDE_MODEL_PROVIDER: &str = "claude";
+
+/// A model as text: `PROVIDER/ID`, or a bare `ID`.
+fn shown(provider: Option<&str>, id: &str) -> String {
+    match provider {
+        Some(provider) => format!("{provider}/{id}"),
+        None => id.to_owned(),
+    }
+}
+
+fn split(model: &str) -> (Option<&str>, &str) {
+    match model.split_once('/') {
+        Some((provider, id)) => (Some(provider), id),
+        None => (None, model),
+    }
+}
+
+fn claude_refusal(model: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "model {model} can't run on harness claude; claude takes opus, sonnet, haiku or a claude-* model id"
+    )
+}
+
+/// A Claude Code model id, alias or full: `opus`, `sonnet[1m]`,
+/// `claude-opus-5-5`. Ids are short, with no spaces or slashes.
+fn is_claude_id(id: &str) -> bool {
+    let base = id.split_once('[').map_or(
+        id,
+        |(base, rest)| {
+            if rest.ends_with(']') { base } else { "" }
+        },
+    );
+    let well_formed = !id.is_empty()
+        && id.len() <= 100
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._[]".contains(&byte));
+    well_formed
+        && (CLAUDE_ALIASES.contains(&base)
+            || base
+                .strip_prefix("claude-")
+                .is_some_and(|rest| !rest.is_empty()))
+}
+
+/// The id Claude Code runs for a model given as `provider`/`id`, or why it
+/// can't run one.
+fn claude_model_id(provider: Option<&str>, id: &str) -> Result<String> {
+    let runs = match provider {
+        None | Some(CLAUDE_MODEL_PROVIDER) => is_claude_id(id),
+        Some("anthropic") => id.starts_with("claude-") && is_claude_id(id),
+        Some(_) => false,
+    };
+    if runs {
+        Ok(id.to_owned())
+    } else {
+        Err(claude_refusal(&shown(provider, id)))
+    }
+}
+
+fn pi_model(provider: Option<&str>, id: &str) -> Result<(String, String)> {
+    match provider {
+        Some(provider) if !provider.is_empty() && !id.is_empty() && !id.contains('/') => {
+            Ok((provider.to_owned(), id.to_owned()))
+        }
+        _ => bail!(
+            "harness pi takes a model as PROVIDER/MODEL_ID (for example anthropic/claude-sonnet-5-5), not {}",
+            shown(provider, id)
+        ),
+    }
+}
+
+/// Validates a value for a default-model setting and returns the form it is
+/// stored in: Pi's `PROVIDER/MODEL_ID`, Claude's bare id.
+pub fn setting_value(key: &str, value: &str) -> Result<String> {
+    let value = value.trim();
+    ensure!(
+        !value.is_empty() && !value.chars().any(char::is_whitespace),
+        "{key} must be a model name without spaces"
+    );
+    let (provider, id) = split(value);
+    match key {
+        DEFAULT_MODEL_PI => {
+            let (provider, id) = pi_model(provider, id)?;
+            Ok(format!("{provider}/{id}"))
+        }
+        DEFAULT_MODEL_CLAUDE => claude_model_id(provider, id),
+        _ => bail!("{key} is not a model setting"),
+    }
+}
+
+/// The setting that holds a harness's default model.
+fn default_key(harness: &str) -> Option<&'static str> {
+    match harness {
+        "pi" => Some(DEFAULT_MODEL_PI),
+        CLAUDE_HARNESS => Some(DEFAULT_MODEL_CLAUDE),
+        _ => None,
+    }
+}
+
+/// The model of a spec, as the CLI (`{"id"}` for a bare `--model sonnet`)
+/// or a bot (`{"provider","id"}`) sends it.
+fn spec_model(model: &Value) -> Result<(Option<String>, String)> {
+    let object = model
+        .as_object()
+        .context("model must be an object with provider and id")?;
+    ensure!(
+        object.keys().all(|key| key == "provider" || key == "id"),
+        "model accepts only provider and id"
+    );
+    let id = object
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .context("model must contain provider and id")?;
+    let provider = match object.get("provider") {
+        None | Some(Value::Null) => None,
+        Some(provider) => Some(
+            provider
+                .as_str()
+                .context("model provider must be a string")?
+                .to_owned(),
+        ),
+    };
+    Ok((provider, id.to_owned()))
+}
+
+/// Fills a create's model from its harness's default when it names none, and
+/// refuses one the harness can't run; a Claude model is stored as
+/// `{provider: claude, id}`. Runs after `apply_default_harness`, so the
+/// harness is final. `none` is left to `require_no_agent_options`.
+pub fn admit_create_model(store: &WorkspaceStore, request: &mut Value) -> Result<()> {
+    if request["kind"] != "create" {
+        return Ok(());
+    }
+    let spec = request["spec"]
+        .as_object_mut()
+        .context("invalid lifecycle operation request: spec is not an object")?;
+    let harness = match spec.get("harness").and_then(Value::as_str) {
+        None | Some("") | Some("pi") => "pi",
+        Some(harness) => harness,
+    }
+    .to_owned();
+    if harness == NO_AGENT_HARNESS {
+        return Ok(());
+    }
+    let Some(default_key) = default_key(&harness) else {
+        // admit_harness refuses an unknown harness.
+        return Ok(());
+    };
+    if spec.get("model").is_none_or(Value::is_null) {
+        let settings = store.installation_settings()?;
+        let Some(default) = settings.value(default_key)? else {
+            return Ok(());
+        };
+        let (provider, id) = split(&default);
+        spec.insert("model".into(), json!({"provider": provider, "id": id}));
+    }
+    let model = fit_to_harness(&harness, &spec["model"])?;
+    spec.insert("model".into(), model);
+    Ok(())
+}
+
+/// A model in the one form `harness` (`pi` or `claude`) stores it, or why
+/// that harness can't run it.
+pub fn fit_to_harness(harness: &str, model: &Value) -> Result<Value> {
+    let (provider, id) = spec_model(model)?;
+    Ok(if harness == CLAUDE_HARNESS {
+        json!({"provider": CLAUDE_MODEL_PROVIDER, "id": claude_model_id(provider.as_deref(), &id)?})
+    } else {
+        let (provider, id) = pi_model(provider.as_deref(), &id)?;
+        json!({"provider": provider, "id": id})
+    })
+}
+
+/// Why a stored workspace's model can't run on its harness, for `adm status`
+/// and `adm doctor`. Only Claude agents are checked: they are the ones that
+/// could be created with a Pi model before admission checked (TASK-255), and
+/// `adm-claude` still passes it to Claude as `--model`.
+pub fn stored_model_problem(workspace: &Value) -> Option<String> {
+    if workspace["harness"] != CLAUDE_HARNESS {
+        return None;
+    }
+    let (provider, id) = spec_model(workspace.get("model").filter(|m| !m.is_null())?).ok()?;
+    let error = claude_model_id(provider.as_deref(), &id).err()?;
+    let name = workspace["name"].as_str().unwrap_or("NAME");
+    Some(format!(
+        "{error}; Claude gets --model {id} and warns. Recreate it: adm destroy {name}, then adm create {name} --harness claude, with --model sonnet (or any Claude model) or none for default-model-claude"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn claude_models_are_stored_as_their_id() {
+        for (given, stored) in [
+            ("sonnet", "sonnet"),
+            ("opus[1m]", "opus[1m]"),
+            ("claude-opus-5-5", "claude-opus-5-5"),
+            ("claude/haiku", "haiku"),
+            ("anthropic/claude-opus-5-5", "claude-opus-5-5"),
+        ] {
+            assert_eq!(
+                setting_value(DEFAULT_MODEL_CLAUDE, given).unwrap(),
+                stored,
+                "{given}"
+            );
+        }
+        for refused in [
+            "grok-4.7",
+            "xai/grok-4.7",
+            "anthropic/sonnet",
+            "claude-",
+            "gpt-6",
+            "sonnet[1m",
+            "a/b/c",
+        ] {
+            let error = setting_value(DEFAULT_MODEL_CLAUDE, refused).unwrap_err();
+            assert!(
+                error.to_string().contains("can't run on harness claude"),
+                "{refused}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn pi_models_need_a_provider() {
+        assert_eq!(
+            setting_value(DEFAULT_MODEL_PI, "xai/grok-4.7").unwrap(),
+            "xai/grok-4.7"
+        );
+        for refused in ["opus", "/x", "xai/", "a/b/c"] {
+            assert!(
+                setting_value(DEFAULT_MODEL_PI, refused)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("PROVIDER/MODEL_ID"),
+                "{refused}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_claude_agent_with_a_model_claude_cannot_run_is_flagged() {
+        let workspace =
+            |harness: Value, model: Value| json!({"name":"w","harness":harness,"model":model});
+        let grok = json!({"provider":"xai","id":"grok-4.7"});
+        let problem = stored_model_problem(&workspace(json!("claude"), grok.clone())).unwrap();
+        assert!(
+            problem.contains("model xai/grok-4.7 can't run on harness claude")
+                && problem.contains("adm destroy w"),
+            "{problem}"
+        );
+        assert!(stored_model_problem(&workspace(Value::Null, grok)).is_none());
+        assert!(
+            stored_model_problem(&workspace(
+                json!("claude"),
+                json!({"provider":"anthropic","id":"claude-opus-5-5"})
+            ))
+            .is_none()
+        );
+        assert!(stored_model_problem(&workspace(json!("claude"), Value::Null)).is_none());
+    }
+}

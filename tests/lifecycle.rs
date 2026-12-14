@@ -326,6 +326,30 @@ fn workspace_spec(name: &str) -> Value {
     })
 }
 
+/// Sets the installation's Pi default model (TASK-255), as `adm settings set
+/// default-model-pi` does.
+fn set_default_model_pi(url: &str, model: &str) {
+    let settings: Value = request_with_token(
+        url,
+        "GET",
+        "/v1/settings",
+        None,
+        Some("synthetic-lifecycle-token"),
+    )
+    .unwrap()
+    .json()
+    .unwrap();
+    let set = request_with_token(
+        url,
+        "PUT",
+        "/v1/settings/default-model-pi",
+        Some(&json!({"value":model,"baseRevision":settings["revision"]})),
+        Some("synthetic-lifecycle-token"),
+    )
+    .unwrap();
+    assert_eq!(set.status(), 200, "{}", set.text().unwrap());
+}
+
 #[track_caller]
 fn wait_for<T>(mut read: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -401,7 +425,14 @@ elif args[:3] == ['get','namespace','adm-system']:
     print(json.dumps({'metadata':{'name':'adm-system','labels':{'app.kubernetes.io/part-of':'adm'}}}))
 elif args[:3] == ['get','deployment','adm-lifecycle']:
     image=(root/'controller-image').read_text() if (root/'controller-image').exists() else 'ghcr.io/example/adm:installed'
-    print(json.dumps({'metadata':{'name':'adm-lifecycle','namespace':'adm-system'},'spec':{'selector':{'matchLabels':{'app.kubernetes.io/name':'adm-lifecycle'}},'template':{'spec':{'serviceAccountName':'adm-lifecycle','volumes':[{'name':'state','persistentVolumeClaim':{'claimName':'adm-lifecycle-state'}}],'initContainers':[{'name':'init','image':image}],'containers':[{'name':'lifecycle','image':image}]}}}}))
+    # The installed lifecycle container's env: `controller-env.json` seeds an older install's,
+    # else the last applied controller's.
+    env=[]
+    if (root/'controller-env.json').exists():
+        env=json.loads((root/'controller-env.json').read_text())
+    elif (root/'controller-manifest.json').exists():
+        env=[c for c in json.loads((root/'controller-manifest.json').read_text())['spec']['template']['spec']['containers'] if c['name']=='lifecycle'][0].get('env',[])
+    print(json.dumps({'metadata':{'name':'adm-lifecycle','namespace':'adm-system'},'spec':{'selector':{'matchLabels':{'app.kubernetes.io/name':'adm-lifecycle'}},'template':{'spec':{'serviceAccountName':'adm-lifecycle','volumes':[{'name':'state','persistentVolumeClaim':{'claimName':'adm-lifecycle-state'}}],'initContainers':[{'name':'init','image':image}],'containers':[{'name':'lifecycle','image':image,'env':env}]}}}}))
 elif args[:3] == ['get','pvc','adm-lifecycle-state']:
     print(json.dumps({'metadata':{'name':'adm-lifecycle-state','namespace':'adm-system'},'spec':{'storageClassName':'lifecycle-storage'}}))
 elif args[:2] == ['create','--dry-run=client']:
@@ -5277,18 +5308,21 @@ fn adm_update_waits_for_the_replaced_lifecycle_and_completes_its_maintenance_win
             .contains(&json!({"name":"ADM_RELEASE","value":"v9.9.9"})),
         "the updated lifecycle knows its release, to turn away other clients: {lifecycle_container}"
     );
-    for (variable, value) in [
-        ("ADM_DEFAULT_TIMEZONE", "America/Toronto"),
-        ("ADM_DEFAULT_MODEL", "anthropic/claude-sonnet-5-5"),
-    ] {
-        assert!(
-            lifecycle_container["env"]
-                .as_array()
-                .unwrap()
-                .contains(&json!({"name":variable,"value":value})),
-            "the updated lifecycle applies the installation's defaults to every create (TASK-241): {lifecycle_container}"
-        );
-    }
+    assert!(
+        lifecycle_container["env"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name":"ADM_DEFAULT_TIMEZONE","value":"America/Toronto"})),
+        "the updated lifecycle applies the installation's timezone to every create (TASK-241): {lifecycle_container}"
+    );
+    // The default model is a setting now (TASK-255); the client config's
+    // model is never handed to the lifecycle.
+    assert!(
+        !lifecycle_container
+            .to_string()
+            .contains("ADM_DEFAULT_MODEL"),
+        "{lifecycle_container}"
+    );
     for (variable, role) in [
         ("ADM_CODE_IMAGE", "adm-code"),
         ("ADM_WORKSPACE_IMAGE", "adm-workspace"),
@@ -5331,6 +5365,102 @@ fn adm_update_waits_for_the_replaced_lifecycle_and_completes_its_maintenance_win
         rejections.is_empty(),
         "the workspace runtime was rejected: {rejections:#?}"
     );
+}
+
+/// TASK-255: the installation's default model moves once from the lifecycle's
+/// `ADM_DEFAULT_MODEL` env (written by adm setup before) to the
+/// `default-model-pi` setting, and the env var is gone after the update. An
+/// already-set setting is left alone, no env var moves nothing, and running
+/// `adm update` again changes nothing.
+#[test]
+fn adm_update_moves_the_default_model_env_into_the_pi_setting_once() {
+    let setting = |fixture: &MaintenanceFixture| {
+        let (status, settings) = fixture.admin("GET", "/v1/settings", None);
+        assert_eq!(status, 200, "{settings}");
+        settings["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|setting| setting["key"] == "default-model-pi")
+            .unwrap_or_else(|| panic!("{settings}"))["value"]
+            .clone()
+    };
+    let applied_env = |fixture: &MaintenanceFixture| {
+        let controller: Value = serde_json::from_slice(
+            &fs::read(fixture.root.path().join("controller-manifest.json")).unwrap(),
+        )
+        .unwrap();
+        controller["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|container| container["name"] == "lifecycle")
+            .unwrap()["env"]
+            .to_string()
+    };
+    let update = |fixture: &MaintenanceFixture, proxy: u16| {
+        let output = run_adm_update_services(fixture, proxy);
+        let report = update_report(fixture, &output);
+        assert!(output.status.success(), "{report}");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+
+    // Set: the value moves, and the env var is gone.
+    let fixture = start_maintenance_fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    fs::write(
+        fixture.root.path().join("controller-env.json"),
+        json!([{"name":"ADM_DEFAULT_MODEL","value":"faux/faux-default"}]).to_string(),
+    )
+    .unwrap();
+    assert!(setting(&fixture).is_null());
+    let stderr = update(&fixture, proxy);
+    assert_eq!(setting(&fixture), "faux/faux-default", "{stderr}");
+    assert!(
+        stderr.contains("moved the default model faux/faux-default to setting default-model-pi"),
+        "{stderr}"
+    );
+    assert!(!applied_env(&fixture).contains("ADM_DEFAULT_MODEL"));
+    // From now on the installed lifecycle has no env var: a second update
+    // changes nothing, even after the setting was changed by hand.
+    fs::remove_file(fixture.root.path().join("controller-env.json")).unwrap();
+    let (status, settings) = fixture.admin("GET", "/v1/settings", None);
+    let (status_set, changed) = fixture.admin(
+        "PUT",
+        "/v1/settings/default-model-pi",
+        Some(&json!({"value":"faux/faux-other","baseRevision":settings["revision"]})),
+    );
+    assert_eq!((status, status_set), (200, 200), "{changed}");
+    let stderr = update(&fixture, proxy);
+    assert_eq!(setting(&fixture), "faux/faux-other", "{stderr}");
+    assert!(!stderr.contains("default model"), "{stderr}");
+    assert!(
+        !fixture
+            .root
+            .path()
+            .join("client-state/default-model-migration")
+            .exists()
+    );
+
+    // Already set: an older install's env var does not overwrite it.
+    fs::write(
+        fixture.root.path().join("controller-env.json"),
+        json!([{"name":"ADM_DEFAULT_MODEL","value":"faux/faux-default"}]).to_string(),
+    )
+    .unwrap();
+    let stderr = update(&fixture, proxy);
+    assert_eq!(setting(&fixture), "faux/faux-other", "{stderr}");
+    assert!(
+        stderr.contains("default-model-pi is already faux/faux-other"),
+        "{stderr}"
+    );
+
+    // Absent: nothing to move, nothing set.
+    let fixture = start_maintenance_fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let stderr = update(&fixture, proxy);
+    assert!(setting(&fixture).is_null(), "{stderr}");
+    assert!(!stderr.contains("default model"), "{stderr}");
 }
 
 /// The client picks a new workspace's images, so a client on another release
@@ -5967,7 +6097,6 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
         root.path().join("service-env.json"),
         json!([
             ["ADM_DEFAULT_TIMEZONE", "America/Toronto"],
-            ["ADM_DEFAULT_MODEL", "faux/faux-default"],
             ["ADM_CODE_IMAGE", "ghcr.io/example/adm-code:v9.9.9"],
             [
                 "ADM_WORKSPACE_IMAGE",
@@ -5995,6 +6124,7 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
     fs::write(root.path().join("lifecycle-url"), &url).unwrap();
     let _service = start_service(root.path(), port);
     wait_for(|| request(&url, "GET", "/health", None).ok());
+    set_default_model_pi(&url, "faux/faux-default");
 
     let completed_workspace = |operation_id: &str| -> Value {
         let receipt: Value = wait_for(|| {
@@ -6963,12 +7093,15 @@ fn start_claude_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
                 let login = fs::read_to_string(root.join("claude-login")).unwrap();
                 let openai = fs::read_to_string(root.join("openai-login"))
                     .unwrap_or_else(|_| "unauthenticated".into());
+                let xai = fs::read_to_string(root.join("xai-login"))
+                    .unwrap_or_else(|_| "unauthenticated".into());
                 (
                     "200 OK",
                     json!([
                         {"provider":"anthropic","name":"Anthropic","authTypes":["oauth"],"authenticated":"oauth","status":"authenticated"},
                         {"provider":"claude","name":"Claude Code","authTypes":["oauth"],"authenticated":null,"status":login.trim()},
-                        {"provider":"openai","name":"OpenAI","authTypes":["oauth"],"authenticated":null,"status":openai.trim(),"cause":"invalid_grant"}
+                        {"provider":"openai","name":"OpenAI","authTypes":["oauth"],"authenticated":null,"status":openai.trim(),"cause":"invalid_grant"},
+                        {"provider":"xai","name":"xAI","authTypes":["api_key"],"authenticated":null,"status":xai.trim()}
                     ]),
                 )
             } else if first_line.starts_with("GET /v1/runtime/repos/token ") {
@@ -7277,8 +7410,7 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
         root.path().join("service-env.json"),
         json!([
             ["ADM_PROVIDER_AUTH_URL", authority_url],
-            ["ADM_DEFAULT_TIMEZONE", "America/Toronto"],
-            ["ADM_DEFAULT_MODEL", "anthropic/claude-sonnet-5-5"]
+            ["ADM_DEFAULT_TIMEZONE", "America/Toronto"]
         ])
         .to_string(),
     )
@@ -7297,6 +7429,7 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
     fs::write(root.path().join("lifecycle-url"), &url).unwrap();
     let _service = start_service(root.path(), port);
     wait_for(|| request(&url, "GET", "/health", None).ok());
+    set_default_model_pi(&url, "anthropic/claude-sonnet-5-5");
     let operator = |method: &str, path: &str, body: Option<&Value>| {
         request_with_token(&url, method, path, body, Some("synthetic-lifecycle-token")).unwrap()
     };
@@ -7828,6 +7961,345 @@ fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
     pi_spec["harness"] = json!("pi");
     let admitted = bot_create("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e03", &pi_spec);
     assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+
+    stop_http_stub(runner_port, runner);
+    stop_http_stub(authority_port, authority);
+}
+
+// TASK-255 (model fix): each harness has its own default model in
+// adm settings, the client never fills a model from its own config, and the
+// lifecycle refuses a model the harness can't run, at `adm settings set` and
+// at every create (CLI and a bot's createAgent). A Claude model is stored one
+// way, {provider: claude, id}, whatever form it was given in.
+#[test]
+fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
+    fs::write(root.path().join("claude-login"), "authenticated").unwrap();
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    // The client config from adm setup still names a Pi model; it must never
+    // reach a create.
+    let client_config = root.path().join("client-config/adm/config.json");
+    fs::create_dir_all(client_config.parent().unwrap()).unwrap();
+    fs::write(&client_config, r#"{"model":"xai/grok-4.7"}"#).unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let adm = |arguments: &[&str]| {
+        adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let operator = |method: &str, path: &str, body: Option<&Value>| {
+        request_with_token(&url, method, path, body, Some("synthetic-lifecycle-token")).unwrap()
+    };
+    let ok = |arguments: &[&str]| -> String {
+        let output = adm(arguments);
+        assert!(
+            output.status.success(),
+            "adm {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let refused = |arguments: &[&str], expected: &str| {
+        let output = adm(arguments);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "adm {arguments:?} should fail with {expected:?}: {stderr}"
+        );
+    };
+    // A create's stored model, and the model in the workspace.json it applied
+    // (what adm-claude passes to Claude as --model).
+    let create = |arguments: &[&str]| -> (Value, Value) {
+        let record: Value = serde_json::from_str(&ok(arguments)).unwrap();
+        let applied: Value =
+            serde_json::from_str(&fs::read_to_string(root.path().join("applied")).unwrap())
+                .unwrap();
+        let workspace_json: Value = applied["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| {
+                item["kind"] == "ConfigMap"
+                    && item["metadata"]["name"] == "workspace-runtime"
+                    && item["metadata"]["namespace"] == record["namespace"]
+            })
+            .map(|item| {
+                serde_json::from_str(item["data"]["workspace.json"].as_str().unwrap()).unwrap()
+            })
+            .unwrap_or_else(|| panic!("no workspace.json for {record}"));
+        (record["model"].clone(), workspace_json["model"].clone())
+    };
+    let revision = || {
+        operator("GET", "/v1/settings", None)
+            .json::<Value>()
+            .unwrap()["revision"]
+            .clone()
+    };
+
+    // Both defaults are listed, and unset.
+    let listed = ok(&["settings"]);
+    for key in ["default-model-pi", "default-model-claude"] {
+        let line = listed
+            .lines()
+            .find(|line| line.contains(&format!(" {key} = ")))
+            .unwrap_or_else(|| panic!("{key} not listed: {listed}"));
+        assert!(line.contains("(not set)"), "{line}");
+    }
+    assert_eq!(ok(&["settings", "get", "default-model-claude"]).trim(), "");
+
+    // A default the harness can't run is refused when it is set.
+    refused(
+        &["settings", "set", "default-model-claude", "grok-4.7"],
+        "model grok-4.7 can't run on harness claude; claude takes opus, sonnet, haiku or a claude-* model id",
+    );
+    refused(
+        &["settings", "set", "default-model-claude", "xai/grok-4.7"],
+        "model xai/grok-4.7 can't run on harness claude",
+    );
+    refused(
+        &["settings", "set", "default-model-pi", "opus"],
+        "harness pi takes a model as PROVIDER/MODEL_ID",
+    );
+    refused(
+        &["settings", "set", "default-model-pi", "xai/grok-4.7"],
+        "provider xai is not logged in",
+    );
+    assert_eq!(revision(), 0, "nothing was stored");
+
+    fs::write(root.path().join("xai-login"), "authenticated").unwrap();
+    ok(&["settings", "set", "default-model-pi", "xai/grok-4.7"]);
+    ok(&["settings", "set", "default-harness", "claude"]);
+
+    // The bug: default-harness claude, a Pi default and a client config model.
+    // Claude gets no model at all.
+    let (stored, applied) = create(&[
+        "create",
+        "claude-plain",
+        "--no-repositories",
+        "--prompt",
+        "hi",
+        "--no-attach",
+    ]);
+    assert!(stored.is_null(), "{stored}");
+    assert!(applied.is_null(), "{applied}");
+
+    // A Claude default, given in any form, is stored as its bare id and
+    // reaches Claude as {provider: claude, id}.
+    ok(&[
+        "settings",
+        "set",
+        "default-model-claude",
+        "anthropic/claude-opus-5-5",
+    ]);
+    assert_eq!(
+        ok(&["settings", "get", "default-model-claude"]).trim(),
+        "claude-opus-5-5"
+    );
+    ok(&["settings", "set", "default-model-claude", "sonnet"]);
+    let (stored, applied) = create(&[
+        "create",
+        "claude-default",
+        "--no-repositories",
+        "--prompt",
+        "hi",
+        "--no-attach",
+    ]);
+    let sonnet = json!({"provider":"claude","id":"sonnet"});
+    assert_eq!(stored, sonnet);
+    assert_eq!(applied, sonnet);
+    for (name, given) in [
+        ("claude-anthropic", "anthropic/claude-opus-5-5"),
+        ("claude-bare", "claude-opus-5-5"),
+        ("claude-prefixed", "claude/claude-opus-5-5"),
+    ] {
+        let (stored, _) = create(&[
+            "create",
+            name,
+            "--no-repositories",
+            "--prompt",
+            "hi",
+            "--model",
+            given,
+            "--no-attach",
+        ]);
+        assert_eq!(
+            stored,
+            json!({"provider":"claude","id":"claude-opus-5-5"}),
+            "{given}"
+        );
+    }
+    let shown = ok(&["inspect", "claude-anthropic"]);
+    assert!(shown.contains("claude/claude-opus-5-5"), "{shown}");
+
+    // Pi gets the Pi default.
+    let (stored, applied) = create(&[
+        "create",
+        "pi-default",
+        "--no-repositories",
+        "--harness",
+        "pi",
+        "--no-attach",
+    ]);
+    let grok = json!({"provider":"xai","id":"grok-4.7"});
+    assert_eq!(stored, grok);
+    assert_eq!(applied, grok);
+
+    // A model the harness can't run is refused at create, and nothing is made.
+    refused(
+        &[
+            "create",
+            "claude-grok",
+            "--no-repositories",
+            "--harness",
+            "claude",
+            "--prompt",
+            "hi",
+            "--model",
+            "xai/grok-4.7",
+            "--no-attach",
+        ],
+        "model xai/grok-4.7 can't run on harness claude; claude takes opus, sonnet, haiku or a claude-* model id",
+    );
+    refused(
+        &[
+            "create",
+            "pi-sonnet",
+            "--no-repositories",
+            "--harness",
+            "pi",
+            "--model",
+            "sonnet",
+            "--no-attach",
+        ],
+        "harness pi takes a model as PROVIDER/MODEL_ID",
+    );
+    let names = ok(&["list", "--json"]);
+    assert!(
+        !names.contains("claude-grok") && !names.contains("pi-sonnet"),
+        "{names}"
+    );
+
+    // A bot's createAgent is held to the same rule.
+    let bot: Value = serde_json::from_str(&ok(&[
+        "create",
+        "model-bot",
+        "--role",
+        "bot",
+        "--harness",
+        "claude",
+        "--prompt",
+        "watch the agents",
+        "--no-attach",
+    ]))
+    .unwrap();
+    let bot_id = bot["id"].as_str().unwrap().to_owned();
+    let bot_uid = "7a2b3c4d-1e2f-4a5b-8c6d-9e0f1a2b3c4e";
+    fs::write(
+        root.path().join("expected-bot-namespace"),
+        bot["namespace"].as_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(root.path().join("expected-bot-token-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-bot-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-namespace"), "adm-none").unwrap();
+    assert_eq!(
+        request_with_token(
+            &url,
+            "POST",
+            &format!("/v1/workspaces/{bot_id}/runtime/lease"),
+            Some(&json!({"holder":bot_uid})),
+            Some("bot-token"),
+        )
+        .unwrap()
+        .status(),
+        200
+    );
+    let bot_create = |operation_id: &str, spec: &Value| {
+        request_with_token(
+            &url,
+            "POST",
+            "/v1/runtime/operations",
+            Some(&json!({"operationId":operation_id,"kind":"create","spec":spec})),
+            Some("bot-token"),
+        )
+        .unwrap()
+    };
+    let mut grok_for_claude = workspace_spec("bot-claude-grok");
+    grok_for_claude["harness"] = json!("claude");
+    grok_for_claude["prompt"] = json!("fix the build");
+    grok_for_claude["model"] = grok.clone();
+    let answer = bot_create("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e11", &grok_for_claude);
+    assert_eq!(answer.status(), 400);
+    let message = answer.text().unwrap();
+    assert!(
+        message.contains("model xai/grok-4.7 can't run on harness claude"),
+        "{message}"
+    );
+    let mut bot_claude = workspace_spec("bot-claude-opus");
+    bot_claude["harness"] = json!("claude");
+    bot_claude["prompt"] = json!("fix the build");
+    bot_claude["model"] = json!({"provider":"anthropic","id":"claude-opus-5-5"});
+    let admitted = bot_create("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e12", &bot_claude);
+    assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+    let receipt: Value = admitted.json().unwrap();
+    let made: Value = operator(
+        "GET",
+        &format!(
+            "/v1/workspaces/{}",
+            receipt["workspaceId"].as_str().unwrap()
+        ),
+        None,
+    )
+    .json()
+    .unwrap();
+    assert_eq!(
+        made["model"],
+        json!({"provider":"claude","id":"claude-opus-5-5"}),
+        "{made}"
+    );
+
+    // Unset, Claude goes back to no model.
+    ok(&["settings", "unset", "default-model-claude"]);
+    assert_eq!(ok(&["settings", "get", "default-model-claude"]).trim(), "");
+    let (stored, _) = create(&[
+        "create",
+        "claude-unset",
+        "--no-repositories",
+        "--prompt",
+        "hi",
+        "--no-attach",
+    ]);
+    assert!(stored.is_null(), "{stored}");
 
     stop_http_stub(runner_port, runner);
     stop_http_stub(authority_port, authority);
@@ -8662,11 +9134,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     fs::write(root.path().join("claude-login"), "authenticated").unwrap();
     fs::write(
         root.path().join("service-env.json"),
-        json!([
-            ["ADM_PROVIDER_AUTH_URL", authority_url],
-            ["ADM_DEFAULT_MODEL", "faux/faux-default"]
-        ])
-        .to_string(),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
     )
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
@@ -8683,6 +9151,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     fs::write(root.path().join("lifecycle-url"), &url).unwrap();
     let _service = start_service(root.path(), port);
     wait_for(|| request(&url, "GET", "/health", None).ok());
+    set_default_model_pi(&url, "faux/faux-default");
     let adm = |arguments: &[&str]| {
         adm_command()
             .env("XDG_CONFIG_HOME", root.path().join("client-config"))

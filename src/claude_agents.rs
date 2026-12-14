@@ -183,10 +183,16 @@ pub(crate) fn require_model_login(spec: &crate::lifecycle::CreateIntent) -> Resu
     else {
         return Ok(());
     };
-    if spec.harness.as_deref() == Some(CLAUDE_HARNESS)
-        || provider == FAUX_PROVIDER
-        || !spec.credential_env.is_empty()
-    {
+    if spec.harness.as_deref() == Some(CLAUDE_HARNESS) || !spec.credential_env.is_empty() {
+        return Ok(());
+    }
+    require_provider_login(provider)
+}
+
+/// Refuses a Pi model whose provider is not logged in; the faux test
+/// provider needs no login. Also checked when `default-model-pi` is set.
+pub(crate) fn require_provider_login(provider: &str) -> Result<()> {
+    if provider == FAUX_PROVIDER {
         return Ok(());
     }
     let providers = provider_logins()?;

@@ -238,16 +238,20 @@ test("through MCP Claude creates, prompts, reads and destroys a workspace with t
 });
 
 // TASK-241: the in-Pod adm has no setup config, so the installation's
-// defaults (written into the lifecycle by adm setup/update) fill the create.
+// defaults fill the create: the timezone written into the lifecycle by adm
+// setup/update, and the default model from adm settings (TASK-255).
 test("a workspace Claude creates gets the installation's timezone and default model, not the server Pod's", async (t) => {
   const cluster = await startCluster(t, {
-    lifecycleEnv: {
-      ADM_DEFAULT_TIMEZONE: "America/Toronto",
-      ADM_DEFAULT_MODEL: "anthropic/claude-sonnet-5-5",
-    },
+    lifecycleEnv: { ADM_DEFAULT_TIMEZONE: "America/Toronto" },
   });
   const { replicas } = await cluster.startServers();
   const session = await connect(cluster, new URL(replicas[0].url).origin);
+  const set = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await adm(["settings","set","default-model-pi","anthropic/claude-sonnet-5-5"])',
+  );
+  assert.equal(set.value.exitCode, 0, set.value.stderr);
   const created = await execute(
     replicas[0].url,
     session.access_token,
@@ -303,6 +307,16 @@ test("a workspace Claude creates follows the installation's default-harness and 
   const pi = await call('return await adm(["create","pi-agent","--harness","pi"])');
   assert.equal(pi.exitCode, 0, pi.stderr);
   assert.equal(JSON.parse(pi.stdout).harness ?? null, null);
+
+  // A model Claude can't run is refused by the lifecycle, whoever asks.
+  const grok = await call(
+    'return await adm(["create","claude-grok","--prompt","Fix it.","--model","xai/grok-4.7"])',
+  );
+  assert.equal(grok.exitCode, 1);
+  assert.match(
+    grok.stderr,
+    /model xai\/grok-4\.7 can't run on harness claude; claude takes opus, sonnet, haiku or a claude-\* model id/,
+  );
 });
 
 // TASK-244: adm prompt --wait must answer inside the call's timeoutSeconds,

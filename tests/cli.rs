@@ -7195,21 +7195,39 @@ fn interactive_create_asks_only_for_what_flags_left_out_and_offers_recent_images
         "then it attaches, as before"
     );
 
-    // Flags answer their questions; a Claude agent asks no model.
+    // Flags answer their questions. A Claude agent is asked for a Claude
+    // model, offered default-model-claude (TASK-255).
+    assert_ok_text(adm(
+        root.path(),
+        &["settings", "set", "default-model-claude", "sonnet"],
+    ));
     let (status, screen) = dialogue_cli(
         root.path(),
         &project,
-        json!([["Repository to check out?", "1\r"], ["Image?", "\r"]]),
+        json!([
+            ["Repository to check out?", "1\r"],
+            ["Model?", "\r"],
+            ["Image?", "\r"]
+        ]),
         &["create", "clauded", "--harness", "claude"],
     );
     assert!(status.success(), "{screen}");
-    for question in ["Name for", "Harness?", "Model?"] {
+    for question in ["Name for", "Harness?"] {
         assert!(!screen.contains(question), "{question}: {screen}");
     }
+    assert!(
+        screen.contains("Enter for sonnet, the default-model-claude"),
+        "{screen}"
+    );
     assert_eq!(claude_calls(root.path()), ["start", "attach"]);
     let clauded = listed_workspace(root.path(), "clauded");
     assert_eq!(clauded["harness"], "claude", "{clauded}");
     assert_eq!(clauded["repository"], Value::Null, "{clauded}");
+    assert_eq!(
+        clauded["requested_model"],
+        json!({"provider":"claude","id":"sonnet"}),
+        "{clauded}"
+    );
 
     // Never asks without a terminal or with --no-attach.
     let (status, screen) = dialogue_cli(
@@ -7397,6 +7415,66 @@ fn a_claude_agent_gets_only_the_connectors_named_with_mcp() {
     );
     assert!(!changed.status.success(), "{changed:?}");
     assert!(claude_calls(root.path()).is_empty());
+}
+
+/// TASK-255: Claude agents created before the lifecycle checked models can
+/// carry a Pi model (Nick's grok-4.7). They are not migrated, so `adm status`
+/// and `adm doctor` say so and how to fix it; a Claude model is not flagged.
+#[test]
+fn status_and_doctor_flag_a_claude_agent_that_carries_a_model_claude_cannot_run() {
+    let root = fixture();
+    install_fake_adm_claude(root.path());
+    let create = |name: &str| {
+        assert_ok(adm(
+            root.path(),
+            &[
+                "create",
+                name,
+                "--no-repositories",
+                "--harness",
+                "claude",
+                "--prompt",
+                "hi",
+                "--model",
+                "sonnet",
+                "--no-attach",
+            ],
+        ))
+    };
+    let stale = create("stale-model");
+    create("good-model");
+    let database =
+        rusqlite::Connection::open(root.path().join("lifecycle-state/workspaces.sqlite")).unwrap();
+    database
+        .execute(
+            "UPDATE workspaces SET spec=json_set(spec,'$.model',json(?1)) WHERE id=?2",
+            rusqlite::params![
+                r#"{"provider":"xai","id":"grok-4.7"}"#,
+                stale["id"].as_str().unwrap()
+            ],
+        )
+        .unwrap();
+    let warning = "model xai/grok-4.7 can't run on harness claude";
+    let advice = "adm destroy stale-model";
+
+    let status = assert_ok_text(adm(root.path(), &["status", "stale-model"]));
+    assert!(
+        status.contains(warning) && status.contains(advice),
+        "{status}"
+    );
+    let good = assert_ok_text(adm(root.path(), &["status", "good-model"]));
+    assert!(!good.contains("can't run"), "{good}");
+
+    let doctor = adm(root.path(), &["doctor"]);
+    let report = String::from_utf8_lossy(&doctor.stdout);
+    assert!(
+        report.contains(&format!(
+            "stale-model ({}): {warning}",
+            stale["id"].as_str().unwrap()
+        )) && report.contains(advice)
+            && !report.contains("good-model ("),
+        "{report}"
+    );
 }
 
 /// TASK-91 scope 4: an unreachable lifecycle is explained from the kubeconfig,
