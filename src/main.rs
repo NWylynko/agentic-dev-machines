@@ -1264,6 +1264,13 @@ fn print_summary_errors(status: &Value) {
     }
 }
 
+/// A stored model as `PROVIDER/ID`.
+fn model_text(model: &Value) -> Option<String> {
+    let provider = model.get("provider")?.as_str()?;
+    let id = model.get("id")?.as_str()?;
+    Some(format!("{provider}/{id}"))
+}
+
 fn print_inspect(status: &Value) -> Result<()> {
     let workspace = &status["workspace"];
     println!("Workspace");
@@ -1307,14 +1314,8 @@ fn print_inspect(status: &Value) -> Result<()> {
                 .collect::<Vec<_>>()
                 .join(", "),
             // One form for every model (TASK-255): PROVIDER/ID, claude/ID for Claude.
-            Value::Object(model)
-                if key == "model"
-                    && let (Some(provider), Some(id)) = (
-                        model.get("provider").and_then(Value::as_str),
-                        model.get("id").and_then(Value::as_str),
-                    ) =>
-            {
-                format!("{provider}/{id}")
+            Value::Object(_) if key == "model" && model_text(value).is_some() => {
+                model_text(value).expect("checked")
             }
             Value::Null => "—".to_owned(),
             Value::String(text) => text.clone(),
