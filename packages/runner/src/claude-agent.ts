@@ -152,13 +152,49 @@ export class ClaudeCodeSession {
         "-p",
         "-t",
         "=claude:",
-        "#{pane_pid} #{session_created}",
+        "#{pane_pid} #{session_created} #{pane_dead}",
       );
     } catch {
       return undefined;
     }
-    const [pid, created] = output.trim().split(" ").map(Number);
-    return { pid: pid!, createdAt: created! * 1000 };
+    // tmux 3.3 answers a missing session with an empty line and exit 0 while
+    // another session (claude-credentials) exists; that read as pid 0 and
+    // "not ready after 60 s" (TASK-309). A dead pane is kept only until
+    // adm-claude's pane-died hook has saved its exit and ended the session.
+    const [pid, created, dead] = output.trim().split(" ").map(Number);
+    if (!pid || dead === 1) return undefined;
+    return { pid, createdAt: created! * 1000 };
+  }
+
+  /**
+   * How Claude last exited (TASK-309): from its dead pane while adm-claude's
+   * pane-died hook is still saving it, else from `$state/exit.json`, which
+   * that hook (`adm-claude exited`) writes before it ends the session.
+   */
+  async lastExit(): Promise<string | undefined> {
+    const dead = await this.tmux(
+      "display-message",
+      "-p",
+      "-t",
+      "=claude:",
+      "#{pane_dead} #{pane_dead_status}",
+    ).catch(() => "");
+    const [isDead, status] = dead.trim().split(" ");
+    if (isDead === "1") {
+      const screen = (await this.screen().catch(() => ""))
+        .split("\n")
+        .filter((line) => !line.startsWith("Pane is dead"))
+        .join("\n");
+      // tmux can mark the pane dead a moment before it has the status.
+      return `it exited${status ? ` with status ${status}` : ""}; its last screen:\n${screen}`;
+    }
+    let exit: { status?: number; at?: string; screen?: string };
+    try {
+      exit = JSON.parse(await readFile(join(this.state, "exit.json"), "utf8"));
+    } catch {
+      return undefined; // none yet, or being written: the next read sees it
+    }
+    return `it exited with status ${exit.status} at ${exit.at}; its last screen:\n${exit.screen}`;
   }
 
   async record(pid: number): Promise<ClaudeSessionRecord | undefined> {
@@ -232,12 +268,15 @@ export class ClaudeCodeSession {
         () => true,
         () => false,
       );
-      return started
-        ? {
-            status: "error",
-            error: `Claude Code is not running: its tmux session claude ended. See why with adm ${this.config.name}`,
-          }
-        : { status: "unavailable" };
+      if (!started) return { status: "unavailable" };
+      const exit = await this.lastExit();
+      return {
+        status: "error",
+        error: (exit
+          ? `Claude Code is not running: ${exit}`
+          : `Claude Code is not running: its tmux session claude ended. See why with adm ${this.config.name}`
+        ).slice(0, 2000),
+      };
     }
     const record = await this.record(pane.pid);
     if (!record) {

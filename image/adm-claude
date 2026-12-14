@@ -15,8 +15,33 @@ set -eu
 state=${ADM_CLAUDE_STATE:-/workspace/.adm/claude}
 config=${ADM_WORKSPACE_CONFIG:-/run/adm/workspace.json}
 action=${1:-}
+# Which way a start went, one line each, in $state/claude.log and on Claude's
+# screen (where an exit at start leaves it, see `exited`).
+log() {
+  echo "adm-claude: $*" >&2
+  mkdir -p "$state"
+  echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$state/claude.log"
+}
 case "$action" in
   start | attach | boot) ;;
+  exited)
+    # tmux's pane-died hook on session claude (below): Claude has exited and
+    # its pane is kept (remain-on-exit) so its last screen can be read. Keep
+    # status and screen in $state/exit.json for the runner, which shows them
+    # in adm list/status instead of a bare "not running" (TASK-309), then end
+    # the session as if the pane had closed.
+    screen=$(tmux capture-pane -p -t =claude: 2>/dev/null || true)
+    log "Claude Code exited with status ${2:-unknown}"
+    printf '%s' "$screen" | node -e '
+      const fs = require("fs");
+      const [file, status] = process.argv.slice(1);
+      const screen = fs.readFileSync(0, "utf8").split("\n").filter((line) => line.trim() && !line.startsWith("Pane is dead")).slice(-15).join("\n");
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify({ status: Number(status), at: new Date().toISOString(), screen }));
+      fs.renameSync(`${file}.tmp`, file);
+    ' "$state/exit.json" "${2:-}"
+    tmux kill-session -t =claude 2>/dev/null || true
+    exit 0
+    ;;
   run)
     shift
     prompt="Your home directory (~) and your work in /repos are on this workspace's volume: they survive crashes, restarts and moves to another node, including tools you install under ~ (~/.local, Node versions from fnm). Caches (package downloads, build caches, node_modules) are on a scratch disk that is wiped whenever this workspace restarts on a new Pod (an update or a move to another machine), so keep setup reproducible (lockfiles). The rest of this machine's filesystem outside ~ and /workspace (/tmp, /usr, /opt, anything installed with apt or sudo) is reset whenever this workspace's container restarts. Put work that is not in a repository checkout in its own folder under ~ (for example ~/promo-video)."
@@ -81,9 +106,20 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
       fs.mkdirSync(directory, { recursive: true });
       fs.writeFileSync(`${file}.adm-tmp`, JSON.stringify({ ...settings, projects }, null, 2));
       fs.renameSync(`${file}.adm-tmp`, file);
+      // A conversation is a transcript with a prompt in it (TASK-309). Claude
+      // creates the transcript at start, a second or two before it saves the
+      // first prompt: a Pod killed in between leaves one with only start-up
+      // lines (mode, permission-mode, session-owner, ...), and
+      // `claude --continue` on it prints "No conversation found to continue"
+      // and exits. So: "yes", "empty" (only such transcripts) or "no".
+      const projectDirectory = path.join(directory, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
       let transcripts = [];
-      try { transcripts = fs.readdirSync(path.join(directory, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"))); } catch (error) { if (error.code !== "ENOENT") throw error; }
-      process.stdout.write(transcripts.some((name) => name.endsWith(".jsonl")) ? "yes" : "no");
+      try { transcripts = fs.readdirSync(projectDirectory).filter((name) => name.endsWith(".jsonl")); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      const hasPrompt = (name) =>
+        fs.readFileSync(path.join(projectDirectory, name), "utf8").split("\n").some((line) => {
+          try { return JSON.parse(line).type === "user"; } catch { return false; } // a line cut off by the kill
+        });
+      process.stdout.write(transcripts.some(hasPrompt) ? "yes" : transcripts.length ? "empty" : "no");
     ' "$CLAUDE_CONFIG_DIR" "$harness")
     if [ "$harness" = claude ]; then
       model=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).model?.id ?? ""' "$config")
@@ -93,13 +129,21 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
         # A restarted Pod resumes the conversation; the task was delivered
         # with it and is never sent again.
         if [ -f "$state/task" ]; then rm "$state/task"; fi
+        log "continuing the conversation in $(pwd -P)"
         set -- "$@" --continue
       elif [ -f "$state/task" ]; then
         # First start: the task is Claude's first prompt, as an argument, so
         # it is submitted once Claude is ready with no paste race. It stays
         # on the volume until a conversation exists, so a Pod that dies first
         # still delivers it.
+        if [ "$conversation" = empty ]; then
+          log "starting a new conversation with the task: the transcript in $(pwd -P) has no prompt yet (the last Claude stopped before saving it)"
+        else
+          log "starting a new conversation with the task"
+        fi
         set -- "$@" "$(cat "$state/task")"
+      else
+        log "starting a new conversation (no task, no earlier prompt in $(pwd -P))"
       fi
     fi
     # skipDangerousModePermissionPrompt: --dangerously-skip-permissions starts
@@ -120,7 +164,7 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
       sleep "$due"
     done
     ;;
-  *) echo "usage: adm-claude start|attach|boot|run" >&2; exit 2 ;;
+  *) echo "usage: adm-claude start|attach|boot|run|exited" >&2; exit 2 ;;
 esac
 if [ "$action" = boot ] && [ ! -f "$state/enabled" ]; then exit 0; fi
 mkdir -p "$state/config"
@@ -142,11 +186,23 @@ if ! tmux has-session -t =claude-credentials 2>/dev/null; then
   tmux new-session -d -s claude-credentials \
     "exec adm-claude credentials-loop >> '$state/credentials.log' 2>&1"
 fi
+# A pane that died but whose hook has not ended the session yet is gone too.
+if [ "$(tmux display-message -p -t =claude: '#{pane_dead}' 2>/dev/null)" = 1 ]; then
+  tmux kill-session -t =claude
+fi
 if ! tmux has-session -t =claude 2>/dev/null; then
   name=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).name' "$config")
   cwd=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).cwd' "$config")
-  tmux new-session -d -s claude -x 200 -y 50 -c "$cwd" \
-    adm-claude run --remote-control "$name"
+  rm -f "$state/exit.json"
+  # The pane starts on a placeholder so remain-on-exit and the pane-died hook
+  # are set before Claude runs: a Claude that exits at once still leaves its
+  # status and screen (adm-claude exited). respawn-pane then execs Claude in
+  # the pane, so #{pane_pid} is Claude's pid (its session record's name).
+  self=$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")
+  tmux new-session -d -s claude -x 200 -y 50 -c "$cwd" "exec sleep 86400" \; \
+    set-option -w -t =claude: remain-on-exit on \; \
+    set-hook -w -t =claude: pane-died "run-shell \"ADM_CLAUDE_STATE='$state' '$self' exited #{pane_dead_status}\"" \; \
+    respawn-pane -k -t =claude: -c "$cwd" adm-claude run --remote-control "$name"
 fi
 if [ "$action" = attach ]; then
   # kubectl exec passes no TERM; tmux needs one to draw the client.
