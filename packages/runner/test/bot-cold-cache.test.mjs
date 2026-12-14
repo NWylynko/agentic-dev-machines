@@ -150,7 +150,17 @@ test(
       /adm runner: bot cold-prompt started a new conversation after 6 min idle \(cache lifetime 5 min for faux\)/,
     );
 
-    // The old conversation is in /resume and kept nothing.
+    // The old conversation is in /resume and kept nothing. Switching back
+    // waits for the new conversation's turn to end.
+    await nextEvent(
+      bot.runner,
+      bot.id,
+      (event) =>
+        event.kind === "assistant" && event.data.text.startsWith("Echo:"),
+      0,
+      true,
+      10000,
+    );
     const listed = await branches(bot);
     assert.ok(listed.some((branch) => branch.conversationId === old));
     assert.equal(
