@@ -5716,6 +5716,11 @@ fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
         &["create", "clubhouse", "--no-repositories"],
     ));
     let home = root.path().join("exec-home");
+    // The fake kubectl runs the placement script on this host, so a Cargo home
+    // on the Pod-local scratch disk is a fixture folder: inside a workspace Pod
+    // the real /var/lib/adm-scratch/cache/cargo/registry links to the node
+    // cache and reads as shared (TASK-123).
+    let cargo_home = root.path().join("scratch-cargo");
     fs::write(
         root.path().join("exec-env.json"),
         json!({
@@ -5723,7 +5728,7 @@ fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
             "GOCACHE": "/workspace/.adm/go-build-cache",
             "GOMODCACHE": "/var/lib/adm-node-cache/go-mod",
             "npm_config_cache": "/var/lib/adm-node-cache/npm",
-            "CARGO_HOME": "/var/lib/adm-scratch/cache/cargo",
+            "CARGO_HOME": cargo_home,
         })
         .to_string(),
     )
@@ -5735,7 +5740,7 @@ fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
             {"name":"GOCACHE","path":"/workspace/.adm/go-build-cache","placement":"replicated"},
             {"name":"GOMODCACHE","path":"/var/lib/adm-node-cache/go-mod","placement":"shared"},
             {"name":"npm cache","path":"/var/lib/adm-node-cache/npm","placement":"shared"},
-            {"name":"Cargo registry","path":"/var/lib/adm-scratch/cache/cargo/registry","placement":"local"},
+            {"name":"Cargo registry","path":cargo_home.join("registry"),"placement":"local"},
         ])
     );
     let warning =

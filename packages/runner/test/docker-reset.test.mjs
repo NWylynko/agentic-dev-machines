@@ -2,6 +2,7 @@
 // gone whenever that Pod is replaced (a move to another node, adm update
 // --workspace). A coding agent is told once Docker was reset, in its own
 // terms; caches and node_modules need no notice because tools rebuild them.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";

@@ -1,6 +1,7 @@
 // A bot's Claude Code drives coding agents with the same tools as its Pi
 // agent: `bot-mcp.ts` serves them over stdio MCP (adm-claude-mcp bot), on the
 // bot Pod's identity, against the lifecycle and the agents' runners.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { access, mkdtemp, writeFile } from "node:fs/promises";

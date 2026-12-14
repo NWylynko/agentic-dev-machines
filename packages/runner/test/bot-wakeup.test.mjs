@@ -3,6 +3,7 @@
 // one durable wakeup per bot and delivers its prompt once, as a follow-up turn.
 // Not re-arming ends the loop. Modelled on Claude Code's dynamic /loop
 // (ScheduleWakeup). Runs the real runner with the faux model.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";

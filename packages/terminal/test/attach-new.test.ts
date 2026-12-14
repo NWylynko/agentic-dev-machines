@@ -1,6 +1,7 @@
 // TASK-108: `adm attach NAME --new` opens straight into a fresh conversation,
 // the earlier one stays reachable through /resume, and the attach footer
 // names /new and /resume.
+import "../../runner/test/host-environment.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import {

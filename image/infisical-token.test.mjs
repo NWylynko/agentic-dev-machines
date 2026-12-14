@@ -3,12 +3,14 @@
 // `adm-infisical-env.sh`, which asks `adm-infisical-token` (projected Pod
 // identity → `GET /v1/runtime/infisical/token`). Here a fake lifecycle serves
 // that route and a fake Infisical serves the secrets the real CLI reads;
-// ZDOTDIR/.zshenv stands in for /etc/zsh/zshenv, which the host owns.
+// ZDOTDIR/.zshenv stands in for /etc/zsh/zshenv, which the host owns, unless
+// the host is an adm-code image whose /etc/zsh/zshenv already sources the hook
+// (see `hostZshHook`).
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -26,6 +28,12 @@ const which = (name) =>
 const zsh = await which("zsh");
 const infisicalCli = await which("infisical");
 const { claude, skip: noClaude } = await claudeUnderTest();
+// zsh reads /etc/zsh/zshenv first, always (`-f` and GLOBAL_RCS don't stop
+// it). In an adm-code workspace Pod that file already sources the hook, so a
+// second copy in ZDOTDIR/.zshenv made every zsh fetch two tokens and print
+// each failure twice (TASK-123). There the host's line is the hook under test.
+const hostZshHook = (await readFile("/etc/zsh/zshenv", "utf8").catch(() => ""))
+  .match(/^\. (\S*infisical-env\.sh)$/m)?.[1];
 
 // One server is both the lifecycle controller (runtime token route) and the
 // Infisical API (`GET /api/v4/secrets`, which only accepts tokens it issued).
@@ -86,7 +94,17 @@ async function setup(t) {
   // finds an insecure fpath directory and, with no terminal, prints
   // "compinit: initialization aborted" to stderr, so the test was checking the
   // host's zsh config instead of the hook.
-  await writeFile(join(zdotdir, ".zshenv"), `unsetopt GLOBAL_RCS\n. ${hook}\n`);
+  if (hostZshHook) {
+    assert.equal(
+      await readFile(hostZshHook, "utf8"),
+      await readFile(hook, "utf8"),
+      `/etc/zsh/zshenv sources ${hostZshHook}, which is not this checkout's hook, so zsh can't test it here`,
+    );
+  }
+  await writeFile(
+    join(zdotdir, ".zshenv"),
+    `unsetopt GLOBAL_RCS\n${hostZshHook ? "" : `. ${hook}\n`}`,
+  );
   t.after(async () => {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
