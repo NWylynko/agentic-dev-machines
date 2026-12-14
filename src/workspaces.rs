@@ -205,7 +205,13 @@ pub struct CredentialEnvRef {
 
 #[derive(Args)]
 pub struct CreateOptions {
+    /// In a terminal, adm create asks for it when left out (TASK-255).
+    #[arg(default_value = "", hide_default_value = true)]
     pub name: String,
+    /// Create options the command line gave, by argument ID: interactive
+    /// `adm create` asks only for the rest (TASK-255).
+    #[arg(skip)]
+    pub given: Vec<String>,
     /// Return the created workspace without opening an attached terminal.
     #[arg(long, conflicts_with_all = ["herdr", "herdr_space"])]
     pub no_attach: bool,

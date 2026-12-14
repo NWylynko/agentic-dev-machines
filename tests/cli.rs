@@ -167,6 +167,9 @@ fn interactive_cli(
         .stdout(Stdio::from(slave))
         .stderr(Stdio::piped());
     let mut child = command.spawn().expect("start interactive public CLI");
+    // A person pressing Enter at every question interactive `adm create` asks
+    // takes every default (TASK-255); other commands never read these.
+    (&master).write_all(&[b'\r'; 8]).unwrap();
     let status = child.wait().unwrap();
     let mut stderr = String::new();
     child
@@ -7023,6 +7026,201 @@ fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
         );
     }
     assert!(!root.path().join("last-manifest.json").exists());
+}
+
+/// Runs `adm ARGUMENTS` in a PTY like `interactive_cli`, answering its
+/// questions through `tests/support/pty-dialogue.py`; returns the screen.
+fn dialogue_cli(
+    root: &Path,
+    project: &Path,
+    dialogue: Value,
+    arguments: &[&str],
+) -> (std::process::ExitStatus, String) {
+    let mut command = Command::new("python3");
+    without_host_adm_environment(&mut command)
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/pty-dialogue.py"
+        ))
+        .arg(dialogue.to_string())
+        .arg("--")
+        .arg(env!("CARGO_BIN_EXE_adm"))
+        .env("XDG_CONFIG_HOME", root.join("config"))
+        .env("ADM_ATTACH_TEST_ROOT", root)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}:{}",
+                root.join("node-bin").display(),
+                root.join("herdr-bin").display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .arg("--project-dir")
+        .arg(project)
+        .arg("--state-dir")
+        .arg(root.join("state"))
+        .arg("--kubectl")
+        .arg(root.join("kubectl"))
+        .args(["--runner-url"])
+        .arg(fs::read_to_string(root.join("runner-url")).unwrap());
+    configure_lifecycle(&mut command, root);
+    let output = command.args(arguments).output().unwrap();
+    (
+        output.status,
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
+fn listed_workspace(root: &Path, name: &str) -> Value {
+    assert_ok(adm(root, &["list", "--json"]))
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|workspace| workspace["name"] == name)
+        .unwrap_or_else(|| panic!("no workspace {name}"))
+        .clone()
+}
+
+// TASK-255 part 3: in a terminal, `adm create` asks for what its flags left
+// out (name, repository, harness, model, image), each with its default. The
+// image question offers the release image, then the 5 images used most
+// recently for that role (live or deleted workspaces), newest first.
+#[test]
+fn interactive_create_asks_only_for_what_flags_left_out_and_offers_recent_images() {
+    let root = fixture();
+    let project = install_terminal_fixture(root.path());
+    install_fake_adm_claude(root.path());
+    fake_github_repository(root.path(), "owner/project", &["trunk"]);
+    assert_ok_text(adm(root.path(), &["repos", "clone", "owner/project"]));
+    // Earlier workspaces, oldest first. tool:a is used twice, x:1's workspace
+    // is deleted, and old:1 is the sixth most recent, so it drops off.
+    for (name, role, image) in [
+        ("a1", "coding", "ghcr.io/me/tool:a"),
+        ("old", "coding", "ghcr.io/me/old:1"),
+        ("b", "coding", "ghcr.io/me/tool:b"),
+        ("x1", "coding", "ghcr.io/me/x:1"),
+        ("x2", "coding", "ghcr.io/me/x:2"),
+        ("x3", "coding", "ghcr.io/me/x:3"),
+        ("a2", "coding", "ghcr.io/me/tool:a"),
+        ("helper", "bot", "ghcr.io/me/bot:1"),
+    ] {
+        let mut arguments = vec![
+            "create",
+            name,
+            "--no-attach",
+            "--role",
+            role,
+            "--image",
+            image,
+        ];
+        if role == "coding" {
+            arguments.push("--no-repositories");
+        }
+        assert_ok(adm(root.path(), &arguments));
+    }
+    assert_ok(adm(root.path(), &["destroy", "x1", "--wait"]));
+
+    let (status, screen) = dialogue_cli(
+        root.path(),
+        &project,
+        json!([
+            ["Name for the new agent?", "fresh\r"],
+            ["Repository to check out?", "2\r"],
+            ["Harness?", "\r"],
+            ["Model?", "faux/faux-1\r"],
+            ["Image?", "2\r"]
+        ]),
+        &["create"],
+    );
+    assert!(status.success(), "{screen}");
+    assert!(
+        screen.contains("1. none: every registered repository stays under /repos (default)"),
+        "{screen}"
+    );
+    assert!(screen.contains("2. owner/project"), "{screen}");
+    assert!(
+        screen.contains("1. pi (default-harness, default)"),
+        "{screen}"
+    );
+    assert!(screen.contains("2. claude"), "{screen}");
+    let images: Vec<&str> = screen
+        .lines()
+        .skip_while(|line| !line.contains("(release image, default)"))
+        .take_while(|line| !line.contains("Image?"))
+        .collect();
+    assert!(images[0].trim_start().starts_with("1. "), "{screen}");
+    let recent: Vec<&str> = images[1..images.len() - 1]
+        .iter()
+        .map(|line| line.split_whitespace().nth(1).unwrap())
+        .collect();
+    assert_eq!(
+        recent,
+        [
+            "ghcr.io/me/tool:a",
+            "ghcr.io/me/x:3",
+            "ghcr.io/me/x:2",
+            "ghcr.io/me/x:1",
+            "ghcr.io/me/tool:b"
+        ],
+        "{screen}"
+    );
+    assert!(images[1].contains("in use"), "{screen}");
+    // x:1's only workspace was deleted (just now, in this test).
+    assert!(images[4].contains("last created just now"), "{screen}");
+    assert!(
+        images.last().unwrap().contains("another: type an image"),
+        "{screen}"
+    );
+    assert!(
+        !screen.contains("old:1") && !screen.contains("bot:1"),
+        "{screen}"
+    );
+    let fresh = listed_workspace(root.path(), "fresh");
+    assert_eq!(fresh["repository"], "owner/project", "{fresh}");
+    assert_eq!(fresh["image"], "ghcr.io/me/tool:a", "{fresh}");
+    assert_eq!(
+        fresh["requested_model"],
+        json!({"provider":"faux","id":"faux-1"}),
+        "{fresh}"
+    );
+    assert_eq!(fresh["harness"], "pi", "{fresh}");
+    assert!(
+        fs::read_to_string(root.path().join("attach-invocations.jsonl")).is_ok(),
+        "then it attaches, as before"
+    );
+
+    // Flags answer their questions; a Claude agent asks no model.
+    let (status, screen) = dialogue_cli(
+        root.path(),
+        &project,
+        json!([["Repository to check out?", "1\r"], ["Image?", "\r"]]),
+        &["create", "clauded", "--harness", "claude"],
+    );
+    assert!(status.success(), "{screen}");
+    for question in ["Name for", "Harness?", "Model?"] {
+        assert!(!screen.contains(question), "{question}: {screen}");
+    }
+    assert_eq!(claude_calls(root.path()), ["start", "attach"]);
+    let clauded = listed_workspace(root.path(), "clauded");
+    assert_eq!(clauded["harness"], "claude", "{clauded}");
+    assert_eq!(clauded["repository"], Value::Null, "{clauded}");
+
+    // Never asks without a terminal or with --no-attach.
+    let (status, screen) = dialogue_cli(
+        root.path(),
+        &project,
+        json!([]),
+        &["create", "quiet", "--no-attach"],
+    );
+    assert!(status.success(), "{screen}");
+    assert!(!screen.contains('?'), "{screen}");
+    let unnamed = adm(root.path(), &["create"]);
+    assert!(!unnamed.status.success(), "{unnamed:?}");
+    assert!(
+        String::from_utf8_lossy(&unnamed.stderr).contains("adm create needs a workspace name"),
+        "{unnamed:?}"
+    );
 }
 
 // TASK-255: `adm claude` and `adm create --claude` are gone; what's left
