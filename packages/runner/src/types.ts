@@ -15,8 +15,11 @@ export type WorkspaceConfig = {
   repositories?: boolean;
   /** The bot (immutable ID) this coding agent reports to with messageManager. */
   manager?: string;
-  /** Claude Code works here instead of Pi (TASK-141, claude-agent.ts). */
-  harness?: "claude";
+  /**
+   * Claude Code works here instead of Pi (TASK-141, claude-agent.ts), or no
+   * agent at all (`none`, TASK-268): the runner holds the lease and opens no Pi.
+   */
+  harness?: "claude" | "none";
   /** Runner-managed flag persisted only for newly registered bot conversations. */
   onboardingRequired?: boolean;
 };

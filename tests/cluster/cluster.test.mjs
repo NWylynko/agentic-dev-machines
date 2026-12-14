@@ -82,6 +82,32 @@ test("Claude Code comes back by itself after its workspace Pod restarts", async 
   await destroyPassed("ci-claude");
 });
 
+// TASK-268: a workspace with no agent is just a shell. Its runner holds the
+// lease (so git gets the cluster's GitHub identity) but never opens Pi, and
+// nothing agent-related runs.
+test("a workspace created with --harness none is a shell with no agent", async () => {
+  await adm("create", "ci-no-agent", "--harness", "none", ...small);
+  const listed = JSON.parse(await adm("list", "--json")).find((w) => w.name === "ci-no-agent");
+  assert.equal(listed.harness, "none", JSON.stringify(listed));
+  assert.match(await adm("status", "ci-no-agent"), /Harness: none \(no agent; open a shell with adm ci-no-agent\)/);
+  await eventually("git author in the shell", async () => assert.equal(await author("ci-no-agent"), CI_AUTHOR));
+  const id = listed.id;
+  assert.equal(
+    (await inWorkspace("ci-no-agent", `ls -d /workspace/.adm/runtime/sessions/${id} 2>/dev/null; echo end`)).trim(),
+    "end",
+    "no Pi state in a workspace with no agent",
+  );
+  const processes = await inWorkspace(
+    "ci-no-agent",
+    "for p in /proc/[0-9]*; do tr '\\0' ' ' < $p/cmdline 2>/dev/null; echo; done",
+  );
+  assert.match(processes, /runner\.mjs/, "the runner still holds the lease");
+  // No browser MCP and no Claude Code (adm-claude run / claude --remote-control).
+  assert.doesNotMatch(processes, /playwright|remote-control|adm-claude run/, processes);
+  await assert.rejects(adm("prompt", "ci-no-agent", "hi"), /has no agent \(harness none\)/);
+  await destroyPassed("ci-no-agent");
+});
+
 test("a coding workspace runs Docker containers through its own rootless Docker", async () => {
   await adm("create", "ci-docker", ...small);
   await eventually("Docker answering in the workspace", async () =>

@@ -24,9 +24,14 @@ pub fn ask_missing(cli: &Cli, options: &mut workspaces::CreateOptions) -> Result
         options.repo = ask_repository(cli)?;
     }
     if options.harness.is_none() {
-        options.harness = Some(ask_harness(cli)?);
+        options.harness = Some(ask_harness(cli, &options.role)?);
     }
-    if options.harness.as_deref() != Some(claude_agents::CLAUDE_HARNESS) && !given("model") {
+    // Only Pi takes a Pi model: not Claude, nor a workspace with no agent.
+    if !matches!(
+        options.harness.as_deref(),
+        Some(claude_agents::CLAUDE_HARNESS | claude_agents::NO_AGENT_HARNESS)
+    ) && !given("model")
+    {
         options.model = ask_model(options.model.as_deref())?;
     }
     if !given("image") {
@@ -96,20 +101,33 @@ fn ask_repository(cli: &Cli) -> Result<Option<String>> {
     })
 }
 
-fn ask_harness(cli: &Cli) -> Result<String> {
+/// A coding workspace may have no agent (`none`, TASK-268); a bot is one.
+fn ask_harness(cli: &Cli, role: &str) -> Result<String> {
     let default = settings::default_harness(cli)?;
-    let mut harnesses = vec![default.clone()];
+    let offered: &[&str] = if role == "coding" {
+        &[
+            "pi",
+            claude_agents::CLAUDE_HARNESS,
+            claude_agents::NO_AGENT_HARNESS,
+        ]
+    } else {
+        &["pi", claude_agents::CLAUDE_HARNESS]
+    };
+    let mut harnesses = Vec::new();
+    if offered.contains(&default.as_str()) {
+        harnesses.push(default.clone());
+    }
     harnesses.extend(
-        ["pi", claude_agents::CLAUDE_HARNESS]
-            .into_iter()
+        offered
+            .iter()
+            .copied()
             .filter(|harness| *harness != default)
             .map(str::to_owned),
     );
     let choices: Vec<String> = harnesses
         .iter()
-        .enumerate()
-        .map(|(index, harness)| {
-            if index == 0 {
+        .map(|harness| {
+            if *harness == default {
                 format!("{harness} (default-harness, default)")
             } else {
                 harness.clone()

@@ -7628,3 +7628,119 @@ fn workspace_pods_reserve_real_resources_and_spread_across_nodes() {
     );
     assert_spreads(bot_pod);
 }
+
+fn install_fake_shell_session(root: &Path) {
+    let script = root.join("herdr-bin/adm-shell-session");
+    fs::write(
+        &script,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/../shell-session-calls\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// What the fake `adm-shell-session` was asked, first word of each call.
+fn shell_session_calls(root: &Path) -> Vec<String> {
+    let calls = fs::read_to_string(root.join("shell-session-calls")).unwrap_or_default();
+    let _ = fs::remove_file(root.join("shell-session-calls"));
+    calls.lines().map(str::to_owned).collect()
+}
+
+// TASK-268: a workspace with no agent (harness none) is just a shell. `adm
+// NAME`, `adm attach NAME` and `adm create` in a terminal open a shell session
+// there, never the Pi terminal or Claude Code.
+#[test]
+fn adm_name_opens_a_shell_in_a_workspace_with_no_agent() {
+    let root = fixture();
+    let project = install_terminal_fixture(root.path());
+    install_fake_adm_claude(root.path());
+    install_fake_shell_session(root.path());
+    let shell = assert_ok(adm(
+        root.path(),
+        &[
+            "create",
+            "shell-only",
+            "--no-repositories",
+            "--harness",
+            "none",
+            "--no-attach",
+        ],
+    ));
+    assert_eq!(shell["harness"], "none", "{shell}");
+    assert!(shell_session_calls(root.path()).is_empty());
+
+    for command in [&["shell-only"][..], &["attach", "shell-only"]] {
+        let (status, stderr) = interactive_cli(root.path(), &project, command);
+        assert!(status.success(), "{command:?}: {stderr}");
+        let calls = shell_session_calls(root.path());
+        assert_eq!(calls.len(), 2, "{command:?}: {calls:?}");
+        assert!(calls[0].starts_with("reserve "), "{calls:?}");
+        assert!(
+            calls[1].starts_with("attach ")
+                && calls[1].contains("-- env ZDOTDIR=/workspace/.adm/zsh zsh -l"),
+            "{calls:?}"
+        );
+        assert!(stderr.contains("adm: shell session"), "{stderr}");
+        assert!(
+            !root.path().join("attach-invocations.jsonl").exists(),
+            "{command:?} opened the Pi terminal"
+        );
+        assert!(claude_calls(root.path()).is_empty());
+    }
+    // Pi's chat options mean nothing here.
+    let (status, stderr) =
+        interactive_cli(root.path(), &project, &["attach", "shell-only", "--new"]);
+    assert!(!status.success());
+    assert!(
+        stderr.contains("--new is for a Pi agent; shell-only has no agent (harness none)"),
+        "{stderr}"
+    );
+    assert!(shell_session_calls(root.path()).is_empty());
+    // Without a terminal there is no shell to open.
+    let refused = adm(root.path(), &["shell-only"]);
+    assert!(!refused.status.success());
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("adm exec shell-only -- CMD"),
+        "{refused:?}"
+    );
+
+    // Listed and shown with harness none.
+    let table = assert_ok_text(adm(root.path(), &["list"]));
+    let row = table
+        .lines()
+        .find(|line| line.starts_with("shell-only"))
+        .unwrap_or_else(|| panic!("{table}"));
+    let columns: Vec<&str> = row.split_whitespace().collect();
+    assert_eq!(columns[2], "none", "HARNESS: {table}");
+    assert_eq!(
+        listed_workspace(root.path(), "shell-only")["harness"],
+        "none"
+    );
+    let status = assert_ok_text(adm(root.path(), &["status", "shell-only"]));
+    assert!(
+        status.contains("Harness: none (no agent; open a shell with adm shell-only)"),
+        "{status}"
+    );
+
+    // adm create in a terminal opens the new workspace's shell; the
+    // interactive create offers none and asks no model for it.
+    let (status, screen) = dialogue_cli(
+        root.path(),
+        &project,
+        json!([["Harness?", "3\r"], ["Image?", "\r"]]),
+        &["create", "shell-two", "--no-repositories"],
+    );
+    assert!(status.success(), "{screen}");
+    assert!(screen.contains("3. none"), "{screen}");
+    assert!(!screen.contains("Model?"), "{screen}");
+    assert_eq!(
+        listed_workspace(root.path(), "shell-two")["harness"],
+        "none"
+    );
+    let calls = shell_session_calls(root.path());
+    assert!(
+        calls.len() == 2 && calls[1].starts_with("attach "),
+        "{calls:?}"
+    );
+    assert!(!root.path().join("attach-invocations.jsonl").exists());
+}

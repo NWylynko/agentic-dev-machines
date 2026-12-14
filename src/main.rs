@@ -830,7 +830,8 @@ fn workspace_activity(workspace: &workspaces::Workspace) -> Value {
     if workspace.phase == "deleted" {
         json!({"status":"deleted"})
     } else if !workspace.agent_enabled {
-        json!({"status":"disabled"})
+        // Only a workspace with no agent (harness none, TASK-268).
+        json!({"status":"none"})
     } else {
         workspace
             .runtime_status
@@ -853,10 +854,13 @@ fn workspace_list_value(workspace: &workspaces::Workspace) -> Result<Value> {
 /// agent (spec `harness`, Pi takes no turns), `claude+pi` when Claude Code was
 /// started next to Pi (the removed `adm claude`/`--claude`; the runner reports
 /// the in-Pod marker as `claudeCode`), else `pi`. `adm update` refuses while a
-/// `claude+pi` workspace exists (TASK-255).
+/// `claude+pi` workspace exists (TASK-255). `none` is a workspace with no
+/// agent, just a shell (TASK-268).
 fn workspace_harness(workspace: &Value) -> &'static str {
     if workspace["harness"] == "claude" {
         "claude"
+    } else if workspace["harness"] == claude_agents::NO_AGENT_HARNESS {
+        claude_agents::NO_AGENT_HARNESS
     } else if workspace["runtime_status"]["claudeCode"] == true {
         "claude+pi"
     } else {
@@ -1111,6 +1115,9 @@ fn print_status(status: &Value) {
         Some("claude") => println!(
             "Harness: claude (Claude Code in tmux session claude, not Pi; open it with adm {name})"
         ),
+        Some(claude_agents::NO_AGENT_HARNESS) => {
+            println!("Harness: none (no agent; open a shell with adm {name})")
+        }
         Some("claude+pi") => println!(
             "Harness: claude+pi (Claude Code runs next to Pi, which ADM no longer supports: adm update refuses to run until it is gone. Copy what you need, then adm destroy {name} and recreate it with adm create {name} --harness claude or pi)"
         ),
@@ -1386,9 +1393,68 @@ fn is_claude(workspace: &workspaces::Workspace) -> bool {
     workspace.harness.as_deref() == Some(claude_agents::CLAUDE_HARNESS)
 }
 
+fn has_no_agent(workspace: &workspaces::Workspace) -> bool {
+    workspace.harness.as_deref() == Some(claude_agents::NO_AGENT_HARNESS)
+}
+
+/// `adm prompt`, `abort` and `history` need an agent (TASK-268).
+fn require_agent(workspace: &workspaces::Workspace) -> Result<()> {
+    anyhow::ensure!(
+        !has_no_agent(workspace),
+        "workspace {} has no agent (harness none); use adm shell {} or adm exec {} -- CMD",
+        workspace.name,
+        workspace.name,
+        workspace.name
+    );
+    Ok(())
+}
+
+/// The command an interactive `adm shell NAME` runs: a login zsh in the
+/// workspace's working directory.
+fn interactive_shell_launch(workspace: &workspaces::Workspace) -> [String; 8] {
+    [
+        "env",
+        "ZDOTDIR=/workspace/.adm/zsh",
+        "zsh",
+        "-l",
+        "-c",
+        "cd -- \"$1\" && export PWD=\"$1\" USER=\"$(id -un)\" SHELL=/usr/bin/zsh && exec zsh -l",
+        "adm-shell",
+        workspaces::agent_working_directory(workspace),
+    ]
+    .map(str::to_owned)
+}
+
+/// Opens a new interactive shell session in a workspace with no agent
+/// (harness none, TASK-268), as `adm shell NAME` does: what `adm NAME`,
+/// `adm attach NAME` and `adm create` open for it.
+fn open_no_agent_shell(cli: &Cli, workspace: &workspaces::Workspace) -> Result<()> {
+    anyhow::ensure!(
+        std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+        "{} has no agent (harness none), and its shell opens only in a terminal; run commands with adm exec {} -- CMD",
+        workspace.name,
+        workspace.name
+    );
+    workspaces::verify_ownership(cli, workspace)?;
+    eprintln!("{}", workspaces::navigation_guidance(workspace, true));
+    shell_sessions::open(cli, workspace, None, &interactive_shell_launch(workspace))
+}
+
 fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Workspace> {
-    let workspace = options.workspace()?;
+    let mut workspace = options.workspace()?;
     require_task_without_terminal(cli, options)?;
+    // The client config's model is for agents: a workspace with no agent
+    // (named, or from default-harness none) doesn't send it. A --model typed
+    // with --harness none is sent, and admission refuses it (TASK-268).
+    if workspace.model.is_some() && !options.given.iter().any(|given| given == "model") {
+        let harness = match options.harness.clone() {
+            Some(harness) => harness,
+            None => settings::default_harness(cli)?,
+        };
+        if harness == claude_agents::NO_AGENT_HARNESS {
+            workspace.model = None;
+        }
+    }
     if let Some(repository) = &options.new_repo {
         repos::create_repository(cli, repository)?;
     } else if let Some(repository) = &workspace.repository {
@@ -1435,10 +1501,19 @@ fn open_agent(
         workspace.name,
         workspace.id
     );
-    anyhow::ensure!(
-        workspace.agent_enabled,
-        "workspace has no agent; use adm shell"
-    );
+    if has_no_agent(workspace) {
+        for (given, option) in [
+            (options.new_conversation, "--new"),
+            (options.diagnostics, "--diagnostics"),
+        ] {
+            anyhow::ensure!(
+                !given,
+                "{option} is for a Pi agent; {} has no agent (harness none)",
+                workspace.name
+            );
+        }
+        return open_no_agent_shell(cli, workspace);
+    }
     if !is_claude(workspace) {
         return runtime_access::attach(cli, workspace, options);
     }
@@ -1521,6 +1596,13 @@ fn run(cli: &Cli) -> Result<()> {
                     return print_json(&workspace);
                 }
                 return attach_claude(cli, &workspace);
+            }
+            // No agent (TASK-268): a terminal gets the workspace's shell.
+            if has_no_agent(&workspace) {
+                if !attaches_terminal(options) {
+                    return print_json(&workspace);
+                }
+                return open_no_agent_shell(cli, &workspace);
             }
             if options.herdr {
                 eprintln!(
@@ -1715,17 +1797,7 @@ fn run(cli: &Cli) -> Result<()> {
                     command,
                 );
             }
-            let launch = [
-                "env",
-                "ZDOTDIR=/workspace/.adm/zsh",
-                "zsh",
-                "-l",
-                "-c",
-                "cd -- \"$1\" && export PWD=\"$1\" USER=\"$(id -un)\" SHELL=/usr/bin/zsh && exec zsh -l",
-                "adm-shell",
-                workspaces::agent_working_directory(&workspace),
-            ]
-            .map(str::to_owned);
+            let launch = interactive_shell_launch(&workspace);
             if let Some(session) = session {
                 return shell_sessions::open(cli, &workspace, Some(session), &[]);
             }
@@ -1822,7 +1894,7 @@ fn run(cli: &Cli) -> Result<()> {
             timeout,
         } => {
             let workspace = cli.active_workspace(name)?;
-            anyhow::ensure!(workspace.agent_enabled, "workspace has no agent");
+            require_agent(&workspace)?;
             let mut body = match request_id {
                 Some(request_id) => json!({"message":message,"requestId":request_id}),
                 None => json!({"message":message}),
@@ -1847,6 +1919,7 @@ fn run(cli: &Cli) -> Result<()> {
         }
         Action::Abort { name, background } => {
             let workspace = cli.active_workspace(name)?;
+            require_agent(&workspace)?;
             print_json(&cli.request(
                 "POST",
                 &format!("/v1/workspaces/{}/abort", workspace.id),
@@ -1855,6 +1928,7 @@ fn run(cli: &Cli) -> Result<()> {
         }
         Action::History { name, after } => {
             let workspace = cli.workspace(name, true)?;
+            require_agent(&workspace)?;
             print_json(&cli.request(
                 "GET",
                 &format!("/v1/workspaces/{}/history?after={after}", workspace.id),

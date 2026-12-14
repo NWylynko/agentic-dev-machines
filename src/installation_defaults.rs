@@ -74,8 +74,12 @@ pub fn apply_to_create(spec: &mut Value) -> Result<()> {
     {
         spec.insert("timezone".into(), timezone.into());
     }
+    // Not for Claude (its model is not Pi's) nor a workspace with no agent.
     if unset(spec, "model")
-        && spec.get("harness").and_then(Value::as_str) != Some(crate::claude_agents::CLAUDE_HARNESS)
+        && !matches!(
+            spec.get("harness").and_then(Value::as_str),
+            Some(crate::claude_agents::CLAUDE_HARNESS | crate::claude_agents::NO_AGENT_HARNESS)
+        )
         && let Some(model) = default_model()?
     {
         spec.insert("model".into(), model);

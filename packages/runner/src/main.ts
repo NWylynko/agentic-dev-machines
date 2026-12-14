@@ -522,6 +522,21 @@ async function authorizeRuntimeRequest(
       "A valid workspace runtime bearer token is required",
     );
 }
+/**
+ * A workspace with no agent (harness none, TASK-268) is never opened: no Pi
+ * Durable state, connectors, browser or wakeups. The runner only holds its
+ * lease and answers status; agent routes answer NO_AGENT.
+ */
+function hasNoAgent(id: string) {
+  return configs.get(id)?.harness === "none";
+}
+function noAgentError() {
+  return new ApiError(
+    409,
+    "NO_AGENT",
+    "This workspace has no agent (harness none); use adm shell or adm exec",
+  );
+}
 async function openWorkspace(
   config: WorkspaceConfig,
   passive = false,
@@ -776,12 +791,21 @@ function validateConfig(id: string, input: unknown): WorkspaceConfig {
     );
   if (
     config.harness !== undefined &&
-    (config.harness !== "claude" || !config.localRoot)
+    (!["claude", "none"].includes(config.harness) || !config.localRoot)
   )
     throw new ApiError(
       400,
       "INVALID_HARNESS",
-      "harness may only be claude, on a workspace with a localRoot",
+      "harness may only be claude or none, on a workspace with a localRoot",
+    );
+  if (
+    config.harness === "none" &&
+    (config.role !== "coding" || config.environment !== "pod")
+  )
+    throw new ApiError(
+      400,
+      "INVALID_HARNESS",
+      "harness none is only for a coding workspace's Pod; a bot is an agent",
     );
   if (Object.hasOwn(config, "mcpServers"))
     throw new ApiError(
@@ -1341,6 +1365,8 @@ const server = createServer(async (request, response) => {
         ? /^\/v1\/workspaces\/([^/]+)\/runtime-status$/.exec(url.pathname)?.[1]
         : undefined;
     if (runtimeStatusId !== undefined) {
+      if (hasNoAgent(runtimeStatusId))
+        return json(response, 200, { activity: { status: "none" } });
       const workspace = workspaces.get(runtimeStatusId);
       if (!workspace)
         throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
@@ -1357,7 +1383,9 @@ const server = createServer(async (request, response) => {
           [...configs.values()].map(async (config) =>
             (await isDeleted(config.id))
               ? { ...config, status: "deleted" }
-              : workspaces.get(config.id)!.status(),
+              : hasNoAgent(config.id)
+                ? { ...config, status: "none" }
+                : workspaces.get(config.id)!.status(),
           ),
         ),
       });
@@ -1381,6 +1409,7 @@ const server = createServer(async (request, response) => {
       /^extensions\/commands\/([^/]+)\/(events|ui|cancel)$/.exec(action ?? "");
     if (!workspaceIdPattern.test(id))
       throw new ApiError(400, "INVALID_ID", "Invalid immutable workspace ID");
+    if (hasNoAgent(id)) throw noAgentError();
     // A managed coding agent's message to this bot (TASK-140): a follow-up
     // turn after the current one, never a steer.
     if (action === "agent-messages" && request.method === "POST") {
@@ -2578,7 +2607,8 @@ await new Promise<void>((resolve, reject) => {
 if (lifecycleUrl) await acquireStartupRuntimeLease();
 if (!stopping) {
   for (const config of configs.values())
-    await openWorkspace(config, await isDeleted(config.id));
+    if (!hasNoAgent(config.id))
+      await openWorkspace(config, await isDeleted(config.id));
   if (lifecycleUrl) startRuntimeLeaseRenewal();
   runtimeServing = true;
   runAfterLeaseCommand();

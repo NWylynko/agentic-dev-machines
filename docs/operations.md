@@ -103,7 +103,7 @@ adm inspect my-project
 
 A workspace has one active chat (conversation) at a time, shared by every attached terminal. In `adm attach`, `/new` starts a new chat and `/resume` lists every chat (with its first message) to switch back; the footer shows both. `adm attach NAME --new` opens straight into a new chat, so the earlier one keeps its history and stays reachable through `/resume`. Switching chats, `--new` included, is refused while the agent is working: `adm attach --new` then exits with `Wait for active workspace work to finish before changing the conversation` instead of attaching to the old chat. For two chats working at once, create another workspace.
 
-In a terminal (stdin and stdout both terminals, no `--no-attach`), `adm create` asks for whatever its flags left out, each with its default, which Enter takes: the name (so a bare `adm create` works), the repository to check out (coding agents, from `adm repos list`, or none, or another `OWNER/REPO`; not asked with `--repo`, `--new-repo` or `--no-repositories`), the harness (the `default-harness` setting first), the model (Pi only; Enter keeps your setup's or the installation's default) and the image. The image question lists the release image, then up to 5 images that workspaces of the same role used most recently, live or deleted, newest first, each marked `in use` or `last created … ago`, then `another` to type one. Flags answer their questions, so a fully specified create asks nothing. A pipe or `--no-attach` never asks, and then the name is required.
+In a terminal (stdin and stdout both terminals, no `--no-attach`), `adm create` asks for whatever its flags left out, each with its default, which Enter takes: the name (so a bare `adm create` works), the repository to check out (coding agents, from `adm repos list`, or none, or another `OWNER/REPO`; not asked with `--repo`, `--new-repo` or `--no-repositories`), the harness (the `default-harness` setting first; `none` for coding workspaces), the model (Pi only; Enter keeps your setup's or the installation's default) and the image. The image question lists the release image, then up to 5 images that workspaces of the same role used most recently, live or deleted, newest first, each marked `in use` or `last created … ago`, then `another` to type one. Flags answer their questions, so a fully specified create asks nothing. A pipe or `--no-attach` never asks, and then the name is required.
 
 When both stdin and stdout are terminals, a successful `adm create NAME` attaches once to that workspace's durable agent. Without a default model, the normal `/model` selector remains available in the terminal. Pipes and redirected output stay creation-only and return the ready workspace JSON; use `--no-attach` to request that behavior explicitly from an interactive shell. If attachment fails after creation, the error includes the immutable workspace ID and the recovery command `adm attach IMMUTABLE_ID`. Closing or detaching the terminal leaves the workspace and agent running.
 
@@ -258,6 +258,18 @@ Log Claude in once per installation with `adm login claude`: open the printed cl
 
 Claude gets the installation MCP connectors (`adm mcp`). Every `adm-claude start`/`attach` rewrites `/workspace/.adm/claude/mcp.json` from the token-free catalog (`adm-claude-mcp config`) and Claude runs with `--mcp-config` on it. Each connector's `headersHelper` is `adm-claude-mcp headers`, which asks the lifecycle (`/v1/runtime/connectors/token`, Pod identity) for a current access token; Claude runs it on every connection and again after a 401/403, so no connector grant is ever written in the Pod. A connector that is signed out or removed fails on Claude's next connection to it, and one signed in later works from the next connection. Claude reads the config only when it starts: a connector **added** while Claude is running appears after Claude restarts (exit Claude, then `adm NAME`).
 
+## Workspaces with no agent
+
+```sh
+adm create scratch --harness none          # a coding workspace with no agent; in a terminal opens its shell
+adm create scratch --repo OWNER/REPO --harness none --no-attach
+adm scratch                                # a new shell session in it (adm attach scratch and adm shell scratch too)
+```
+
+`--harness none` (TASK-268) makes a coding workspace that is just a shell: the same Pod as any coding workspace (`/repos`, its own Docker, caches, `~` on the volume, git and gh signed in as the cluster's GitHub account), with no Pi and no Claude Code. Its runner only holds the workspace's lease, which the Pod's git, gh and Infisical credentials need, and answers status: it never opens Pi, so there is no conversation, connector catalog, browser or wakeup, and every agent route answers 409 `NO_AGENT`. The harness is fixed at create: to get an agent, create another workspace.
+
+`adm NAME`, `adm attach NAME` and `adm create` (in a terminal, without `--no-attach`) open a new shell session in it, as `adm shell NAME` does; without a terminal they point at `adm exec NAME -- CMD`. `adm list` shows HARNESS `none`, AGENT CONFIG `disabled` and ACTIVITY `none`, `adm status` adds `Harness: none`, and `adm prompt`, `adm abort` and `adm history` say it has no agent. `--prompt`, `--model`, `--mcp`, `--manager` and `--role bot` are refused with it, and the setup's default model is not sent. `adm settings set default-harness none` makes every create that names no harness a workspace with no agent; a bot is an agent, so `adm create --role bot` then needs `--harness pi` or `claude`, and a bot's `createAgent` is refused (with harness `none`, or with none named while the default is `none`). `adm update` doesn't wait on these workspaces, and `adm update-workspace` keeps them without an agent.
+
 ## Settings
 
 Installation settings live on the lifecycle, so every client, the external MCP and bots see the same values, and a change applies to the next create at once (no `adm update`).
@@ -270,7 +282,7 @@ adm settings set default-harness claude        # every create that names no --ha
 
 | Setting | Values | Default | Meaning |
 | --- | --- | --- | --- |
-| `default-harness` | `pi`, `claude` | `pi` | The agent of every `adm create`, external MCP create and bot `createAgent` that names no harness. |
+| `default-harness` | `pi`, `claude`, `none` | `pi` | The agent of every `adm create`, external MCP create and bot `createAgent` that names no harness. `none` makes workspaces with no agent; bots' `createAgent` is then refused unless it names `pi` or `claude`. |
 
 An unknown setting or value fails and changes nothing. The settings are one revisioned document (`GET /v1/settings`, `PUT /v1/settings/KEY` with `baseRevision`): a change made from an older revision than the current one gets 409 `SETTINGS_CONFLICT`; run the command again. The default model and timezone still come from `adm setup` (TASK-261 moves them here).
 

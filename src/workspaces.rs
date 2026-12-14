@@ -285,9 +285,10 @@ pub struct CreateOptions {
     #[arg(long, value_name = "NAME[,NAME...]", value_delimiter = ',')]
     pub mcp: Option<Vec<String>>,
     /// Which agent works here: pi, or claude for a Claude Code agent that takes adm prompt
-    /// instead of Pi (needs adm login claude; --prompt unless you attach). Default: the
-    /// installation's default-harness (adm settings).
-    #[arg(long, value_parser = ["pi", "claude"], conflicts_with = "herdr")]
+    /// instead of Pi (needs adm login claude; --prompt unless you attach), or none for a
+    /// coding workspace with no agent, just a shell. Default: the installation's
+    /// default-harness (adm settings).
+    #[arg(long, value_parser = ["pi", "claude", "none"], conflicts_with = "herdr")]
     pub harness: Option<String>,
     /// A Claude Code agent's first task (harness claude, named or from default-harness).
     #[arg(long, value_name = "TEXT")]
@@ -2032,9 +2033,13 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
         workspace_config["manager"] = json!(manager);
     }
     // Coding agents and bots alike run one harness (TASK-255); Pi is the
-    // runner's default and is never written.
-    if w.harness.as_deref() == Some(crate::claude_agents::CLAUDE_HARNESS) {
-        workspace_config["harness"] = json!(crate::claude_agents::CLAUDE_HARNESS);
+    // runner's default and is never written. With none (TASK-268) the runner
+    // opens no agent.
+    if let Some(
+        harness @ (crate::claude_agents::CLAUDE_HARNESS | crate::claude_agents::NO_AGENT_HARNESS),
+    ) = w.harness.as_deref()
+    {
+        workspace_config["harness"] = json!(harness);
     }
     let runtime_config = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":metadata(w,"workspace-runtime"),"data":{"workspace.json":serde_json::to_string(&workspace_config)?}});
     let service = json!({"apiVersion":"v1","kind":"Service","metadata":metadata(w,"workspace"),"spec":{"selector":labels,"ports":[{"name":"http","port":7432,"targetPort":7432}]}});

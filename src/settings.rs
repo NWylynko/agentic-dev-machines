@@ -28,8 +28,8 @@ struct Setting {
 
 const SETTINGS: &[Setting] = &[Setting {
     key: DEFAULT_HARNESS,
-    description: "the agent of every adm create, bot createAgent and external MCP create that names no --harness",
-    choices: &["pi", "claude"],
+    description: "the agent of every adm create, bot createAgent and external MCP create that names no --harness; none makes a shell with no agent (bots' createAgent refuses it)",
+    choices: &["pi", "claude", "none"],
     default: "pi",
 }];
 
@@ -218,17 +218,18 @@ fn unset(value: &Value) -> bool {
     value.is_null() || value.as_str().is_some_and(|value| value.trim().is_empty())
 }
 
-/// Gives a create that names no harness the installation's `default-harness`.
-pub fn apply_default_harness(store: &WorkspaceStore, request: &mut Value) -> Result<()> {
+/// Gives a create that names no harness the installation's `default-harness`,
+/// and says whether it did.
+pub fn apply_default_harness(store: &WorkspaceStore, request: &mut Value) -> Result<bool> {
     if request["kind"] != "create" || !unset(&request["spec"]["harness"]) {
-        return Ok(());
+        return Ok(false);
     }
     let harness = store.installation_settings()?.value(DEFAULT_HARNESS)?;
     let spec = request["spec"]
         .as_object_mut()
         .context("invalid lifecycle operation request: spec is not an object")?;
     spec.insert("harness".into(), harness.into());
-    Ok(())
+    Ok(true)
 }
 
 /// The installation's default harness, as a client reads it.

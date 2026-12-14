@@ -121,16 +121,24 @@ pub fn run(
 /// (`claude+pi`, made by the removed `adm claude`/`--claude`). One whose
 /// runtime can't be read (not ready, Pod missing, runner unreachable) could be
 /// one too, so it blocks as unknown rather than slipping through. A Claude
-/// Code agent runs one harness by its spec, and a workspace being deleted is
-/// on its way out, so neither needs checking.
+/// Code agent runs one harness by its spec, a workspace with no agent (harness
+/// none, TASK-268) runs none, and a workspace being deleted is on its way out,
+/// so none of these needs checking.
 fn workspaces_blocking_update(cli: &Cli) -> Result<Vec<String>> {
     let blocking = cli
         .workspaces(false)
         .context("list workspaces to check that each runs one harness before updating")?
         .into_iter()
         .filter(|workspace| {
+            // Claude and none (TASK-268) run one harness or none by spec.
             workspace.phase != "deleting"
-                && workspace.harness.as_deref() != Some(crate::claude_agents::CLAUDE_HARNESS)
+                && !matches!(
+                    workspace.harness.as_deref(),
+                    Some(
+                        crate::claude_agents::CLAUDE_HARNESS
+                            | crate::claude_agents::NO_AGENT_HARNESS
+                    )
+                )
         })
         .filter_map(|workspace| {
             let label = format!("{} ({})", workspace.name, workspace.id);

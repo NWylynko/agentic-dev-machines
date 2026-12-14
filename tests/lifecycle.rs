@@ -5040,6 +5040,12 @@ fn adm_update_refuses_while_a_workspace_runs_two_harnesses_or_cannot_be_checked(
     let both = fixture.ready_workspace(workspace_spec("both"));
     let gone = fixture.ready_workspace(workspace_spec("gone"));
     let fine = fixture.ready_workspace(workspace_spec("fine"));
+    // No agent (harness none, TASK-268): runs no harness by spec, so even an
+    // unreachable runtime never blocks.
+    let mut no_agent_spec = workspace_spec("shell-only");
+    no_agent_spec["harness"] = json!("none");
+    let no_agent = fixture.ready_workspace(no_agent_spec);
+    assert_eq!(no_agent["harness"], "none", "{no_agent}");
     let id = |workspace: &Value| workspace["id"].as_str().unwrap().to_owned();
     fs::write(
         root.join(format!("runtime-status-{}.json", id(&both))),
@@ -5047,6 +5053,11 @@ fn adm_update_refuses_while_a_workspace_runs_two_harnesses_or_cannot_be_checked(
     )
     .unwrap();
     fs::write(root.join(format!("runtime-status-down-{}", id(&gone))), "").unwrap();
+    fs::write(
+        root.join(format!("runtime-status-down-{}", id(&no_agent))),
+        "",
+    )
+    .unwrap();
 
     let assert_blocked = |output: &std::process::Output| {
         let report = update_report(&fixture, output);
@@ -5070,6 +5081,10 @@ fn adm_update_refuses_while_a_workspace_runs_two_harnesses_or_cannot_be_checked(
         assert!(line(&gone).contains("unknown"), "{report}");
         assert!(
             !stderr.contains(&format!("fine ({})", id(&fine))),
+            "{report}"
+        );
+        assert!(
+            !stderr.contains(&format!("shell-only ({})", id(&no_agent))),
             "{report}"
         );
         assert_ne!(
@@ -8633,4 +8648,251 @@ fn a_newer_workspace_update_supersedes_an_older_failed_or_unfinished_one() {
         !log.contains(&format!("operation {interrupted} failed")),
         "{log}"
     );
+}
+
+/// TASK-268: `adm create NAME --harness none` makes a coding workspace with no
+/// agent, just a shell. The runner never opens Pi there, admission refuses
+/// every option only an agent uses, `default-harness none` is allowed, and a
+/// bot's createAgent can never make one.
+#[test]
+fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
+    fs::write(root.path().join("claude-login"), "authenticated").unwrap();
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([
+            ["ADM_PROVIDER_AUTH_URL", authority_url],
+            ["ADM_DEFAULT_MODEL", "faux/faux-default"]
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let adm = |arguments: &[&str]| {
+        adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let created = |output: std::process::Output| -> Value {
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let names = || -> Vec<String> {
+        let listed = adm(&["list", "--json"]);
+        assert!(listed.status.success());
+        let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|workspace| workspace["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let shell = created(adm(&[
+        "create",
+        "shell-only",
+        "--no-repositories",
+        "--harness",
+        "none",
+        "--no-attach",
+    ]));
+    assert_eq!(shell["harness"], "none", "{shell}");
+    assert_eq!(shell["agent_enabled"], false, "{shell}");
+    assert!(
+        shell["model"].is_null(),
+        "no agent, so no default model: {shell}"
+    );
+    let applied: Value =
+        serde_json::from_str(&fs::read_to_string(root.path().join("applied")).unwrap()).unwrap();
+    let workspace_json: Value = applied["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "ConfigMap" && item["metadata"]["name"] == "workspace-runtime")
+        .map(|item| serde_json::from_str(item["data"]["workspace.json"].as_str().unwrap()).unwrap())
+        .unwrap();
+    assert_eq!(workspace_json["harness"], "none", "{workspace_json}");
+    let exec_log = fs::read_to_string(root.path().join("exec-log")).unwrap_or_default();
+    assert!(
+        !exec_log.contains(shell["namespace"].as_str().unwrap()),
+        "nothing is started in a workspace with no agent: {exec_log}"
+    );
+    let list = adm(&["list"]);
+    let table = String::from_utf8_lossy(&list.stdout);
+    let row = table
+        .lines()
+        .find(|line| line.starts_with("shell-only"))
+        .unwrap_or_else(|| panic!("{table}"));
+    assert!(row.split_whitespace().nth(2) == Some("none"), "{table}");
+    let listed = adm(&["list", "--json"]);
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let listed = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|workspace| workspace["name"] == "shell-only")
+        .unwrap();
+    assert_eq!(listed["harness"], "none", "{listed}");
+
+    // adm prompt, abort and history say there is no agent.
+    for arguments in [
+        &["prompt", "shell-only", "hi"][..],
+        &["abort", "shell-only"],
+        &["history", "shell-only"],
+    ] {
+        let refused = adm(arguments);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            !refused.status.success() && stderr.contains("shell-only has no agent (harness none)"),
+            "{arguments:?}: {stderr}"
+        );
+    }
+
+    // A Pi bot, so --manager names a live one.
+    let bot = created(adm(&[
+        "create",
+        "boss",
+        "--role",
+        "bot",
+        "--harness",
+        "pi",
+        "--no-attach",
+    ]));
+    // Every option only an agent uses is refused, and nothing is created.
+    for (name, extra) in [
+        ("with-prompt", &["--prompt", "hi"][..]),
+        ("with-model", &["--model", "faux/faux-1"]),
+        ("with-mcp", &["--mcp", "github"]),
+        ("with-manager", &["--manager", "boss"]),
+        ("as-bot", &["--role", "bot"]),
+    ] {
+        let mut arguments = vec!["create", name, "--harness", "none", "--no-attach"];
+        if extra[0] != "--role" {
+            arguments.push("--no-repositories");
+        }
+        arguments.extend_from_slice(extra);
+        let refused = adm(&arguments);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            !refused.status.success() && stderr.contains("harness none"),
+            "{name}: {stderr}"
+        );
+        assert!(!names().contains(&name.to_owned()), "{name} was created");
+    }
+
+    // default-harness none: a create that names no harness has no agent.
+    let set = adm(&["settings", "set", "default-harness", "none"]);
+    assert!(
+        set.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set.stderr)
+    );
+    let defaulted = created(adm(&[
+        "create",
+        "shell-by-default",
+        "--no-repositories",
+        "--no-attach",
+    ]));
+    assert_eq!(defaulted["harness"], "none", "{defaulted}");
+    assert!(defaulted["model"].is_null(), "{defaulted}");
+    // A bot is an agent: following default-harness none it is refused.
+    let refused = adm(&["create", "bot-by-default", "--role", "bot", "--no-attach"]);
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        !refused.status.success()
+            && stderr.contains("default-harness is none")
+            && stderr.contains("--harness pi or claude"),
+        "{stderr}"
+    );
+
+    // A bot's createAgent never makes a workspace with no agent.
+    let bot_id = bot["id"].as_str().unwrap().to_owned();
+    let bot_uid = "7a2b3c4d-1e2f-4a5b-8c6d-9e0f1a2b3c4f";
+    fs::write(
+        root.path().join("expected-bot-namespace"),
+        bot["namespace"].as_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(root.path().join("expected-bot-token-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-bot-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-namespace"), "adm-none").unwrap();
+    assert_eq!(
+        request_with_token(
+            &url,
+            "POST",
+            &format!("/v1/workspaces/{bot_id}/runtime/lease"),
+            Some(&json!({"holder":bot_uid})),
+            Some("bot-token"),
+        )
+        .unwrap()
+        .status(),
+        200
+    );
+    let bot_create = |operation_id: &str, spec: &Value| {
+        request_with_token(
+            &url,
+            "POST",
+            "/v1/runtime/operations",
+            Some(&json!({"operationId":operation_id,"kind":"create","spec":spec})),
+            Some("bot-token"),
+        )
+        .unwrap()
+    };
+    let mut named_none = workspace_spec("bot-made-none");
+    named_none["harness"] = json!("none");
+    let refused = bot_create("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e11", &named_none);
+    assert_eq!(refused.status(), 400);
+    let message = refused.text().unwrap();
+    assert!(
+        message.contains("createAgent makes agents") && message.contains("pi or claude"),
+        "{message}"
+    );
+    let refused = bot_create(
+        "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e12",
+        &workspace_spec("bot-made-default"),
+    );
+    assert_eq!(refused.status(), 400);
+    let message = refused.text().unwrap();
+    assert!(
+        message.contains("default-harness is none") && message.contains("pi or claude"),
+        "{message}"
+    );
+    let mut pi_spec = workspace_spec("bot-made-pi");
+    pi_spec["harness"] = json!("pi");
+    let admitted = bot_create("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e13", &pi_spec);
+    assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+
+    stop_http_stub(runner_port, runner);
+    stop_http_stub(authority_port, authority);
 }
