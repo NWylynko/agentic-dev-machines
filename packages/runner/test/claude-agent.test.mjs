@@ -139,9 +139,9 @@ async function claudeWorkspace(t, { readyDeadlineMs } = {}) {
     config,
   );
   assert.equal(registered.status, 200, JSON.stringify(registered.body));
-  const admClaude = async (args, input = "") => {
+  const admClaude = async (args, input = "", extraEnv = {}) => {
     const child = spawn(join(imageDir, "adm-claude"), args, {
-      env,
+      env: { ...env, ...extraEnv },
       stdio: ["pipe", "pipe", "pipe"],
     });
     child.stdin.end(input);
@@ -169,9 +169,123 @@ async function claudeWorkspace(t, { readyDeadlineMs } = {}) {
     activity,
     activityUntil,
     state: env.ADM_CLAUDE_STATE,
+    checkout,
     within: (promise, what) => within(promise, 20000, what),
   };
 }
+
+// TASK-309: Claude creates its transcript at start, a second or two before it
+// saves the first prompt. A Pod killed in between (the cluster test deletes
+// the Pod right after Claude starts) left a transcript with only these
+// start-up lines; `claude --continue` on it printed "No conversation found to
+// continue" and exited, and the task, deleted as delivered, was lost.
+test(
+  "a Claude stopped before it saved its task starts again on the task, and continues once it has",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    const earlier = "0c0c0c0c-0000-4000-8000-000000000309";
+    const transcripts = join(
+      c.state,
+      "config",
+      "projects",
+      c.checkout.replace(/[^a-zA-Z0-9]/g, "-"),
+    );
+    await mkdir(transcripts, { recursive: true });
+    // What Claude 2.1.337 had written 2.4 s after start (SIGKILL, measured).
+    await writeFile(
+      join(transcripts, `${earlier}.jsonl`),
+      [
+        { type: "mode", mode: "normal", sessionId: earlier },
+        {
+          type: "permission-mode",
+          permissionMode: "bypassPermissions",
+          sessionId: earlier,
+        },
+        {
+          type: "session-owner",
+          accountUuid: "acct-fixture",
+          organizationUuid: "org-fixture",
+          sessionId: earlier,
+        },
+      ]
+        .map((line) => JSON.stringify(line) + "\n")
+        .join(""),
+    );
+    await writeFile(join(c.state, "task"), "the task");
+    await writeFile(join(c.state, "enabled"), "");
+    await c.admClaude(["boot"]);
+    await c.within(
+      c.api.waitFor((line) => line.text === "the task"),
+      "the task reaches the model after the restart",
+    );
+    const first = await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "Claude idle on the task",
+    );
+    assert.equal(first.status, "idle");
+    const log = () => readFile(join(c.state, "claude.log"), "utf8");
+    assert.match(
+      await log(),
+      /starting a new conversation with the task: the transcript in .* has no prompt yet/,
+    );
+
+    // Now the conversation has the prompt: the next restart continues it and
+    // never sends the task again.
+    const requests = c.api.requests.length;
+    const pid = (
+      await c.tmux("display-message", "-p", "-t", "=claude:", "#{pane_pid}")
+    ).trim();
+    await c.tmux("kill-server");
+    await run("tail", ["--pid", pid, "-f", "/dev/null"]);
+    await c.admClaude(["boot"]);
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "Claude idle after the second restart",
+    );
+    assert.match(await log(), /continuing the conversation in /);
+    assert.equal(
+      c.api.requests.length,
+      requests,
+      "the task is never sent again",
+    );
+  },
+);
+
+// TASK-309: when Claude exits at start, adm list/status say how, not just that
+// it "has not become ready 60 s after it started".
+test(
+  "a Claude that exits at start reports that it exited, and its last screen",
+  { skip, timeout: 60000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    const bin = join(c.state, "..", "fake-bin");
+    await mkdir(bin, { recursive: true });
+    await writeFile(
+      join(bin, "claude"),
+      "#!/bin/sh\n# A real Claude takes a second or so to give up.\nsleep 0.3\necho 'No conversation found to continue' >&2\nexit 1\n",
+      { mode: 0o755 },
+    );
+    await c.admClaude(["start"], "", {
+      PATH: `${bin}:${imageDir}:${process.env.PATH}`,
+    });
+    // tmux can mark the pane dead a moment before it has the status and the
+    // last output, so wait for the report to settle.
+    const exited = await c.within(
+      c.activityUntil(
+        (a) =>
+          a.status === "error" &&
+          /No conversation found to continue/.test(a.error),
+      ),
+      "the exit is reported",
+    );
+    assert.match(
+      exited.error,
+      /^Claude Code is not running: it exited( with status 1)?[; ]/,
+    );
+    assert.doesNotMatch(exited.error, /has not become ready/);
+  },
+);
 
 test(
   "a Claude agent's status comes from Claude's session record, and Pi takes no turns",

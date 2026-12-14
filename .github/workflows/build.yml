@@ -18,6 +18,15 @@ on:
     paths-ignore:
       - "**/*.md"
   workflow_dispatch:
+    inputs:
+      cluster-test:
+        description: "Also run the cluster tests whose names match this pattern again, cluster-test-runs times in a row (flake hunting)"
+        required: false
+        default: ""
+      cluster-test-runs:
+        description: "How many times to run cluster-test"
+        required: false
+        default: "10"
 
 concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
@@ -337,6 +346,20 @@ jobs:
         env:
           ADM_RELEASE_BASE_URL: http://127.0.0.1:8765
         run: node --test --test-concurrency=1 tests/cluster/cluster.test.mjs
+
+      # A manual run can repeat one test on the same cluster: every run must pass.
+      - name: Repeat ${{ inputs.cluster-test }}
+        if: github.event_name == 'workflow_dispatch' && inputs.cluster-test != ''
+        env:
+          ADM_RELEASE_BASE_URL: http://127.0.0.1:8765
+          PATTERN: ${{ inputs.cluster-test }}
+          RUNS: ${{ inputs.cluster-test-runs }}
+        run: |
+          set -eu
+          for run in $(seq 1 "$RUNS"); do
+            echo "== run $run of $RUNS: $PATTERN"
+            node --test --test-concurrency=1 --test-name-pattern "$PATTERN" tests/cluster/cluster.test.mjs
+          done
 
       - name: Diagnose
         if: failure()
