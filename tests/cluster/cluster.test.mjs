@@ -163,10 +163,11 @@ test("adm resize changes a workspace's memory in place, keeps it on a new Pod, a
   assert.equal(held.metadata.uid, workspace.metadata.uid);
   assert.equal(held.status.containerStatuses.find((c) => c.name === "dev").restartCount, 0, "the container never restarted");
   assert.equal(container(held, "dev").resources.limits.memory, "2Gi");
-  assert.match(await inWorkspace("ci-resize", "pgrep -f Buffer.alloc || true"), /\d/, "the memory holder still runs");
+  // [.] keeps the pattern from matching this sh -c command line itself.
+  assert.match(await inWorkspace("ci-resize", "pgrep -f 'Buffer[.]alloc' || true"), /\d/, "the memory holder still runs");
 
   // Down above what it uses: in place.
-  await inWorkspace("ci-resize", "pkill -f Buffer.alloc; true");
+  await inWorkspace("ci-resize", "pkill -f 'Buffer[.]alloc'; true");
   await adm("resize", "ci-resize", "--memory", "1536Mi");
   assert.equal(applied(await podOf("workspace"), "dev").limits.memory, "1536Mi");
 
