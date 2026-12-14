@@ -2,6 +2,7 @@
 // the Pod's lifecycle lease, which git, gh and Infisical credentials need, and
 // runs the after-lease helpers, but never opens Pi. Every agent route answers
 // 409 NO_AGENT.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { chmod, mkdtemp, readdir, writeFile } from "node:fs/promises";
