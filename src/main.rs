@@ -2,6 +2,7 @@ mod agents_file;
 mod claude_agents;
 mod client_release;
 mod connectors;
+mod create_dialogue;
 mod diagnostics;
 mod external_mcp;
 mod failover;
@@ -2272,8 +2273,17 @@ fn main() {
                     Action::Update { .. } | Action::UpdateServices { .. }
                 ),
             )?;
-            if let Action::Create(options) = &cli.command {
-                workspaces::validate_name(&options.name)?;
+            match &cli.command {
+                // Only a terminal create asks for a missing name (TASK-255).
+                Action::Create(options) if options.name.is_empty() => anyhow::ensure!(
+                    attaches_terminal(options),
+                    "adm create needs a workspace name: adm create NAME (it asks for one only in a terminal, without --no-attach)"
+                ),
+                Action::Create(options) => workspaces::validate_name(&options.name)?,
+                Action::Manifest(options) if options.name.is_empty() => {
+                    bail!("adm manifest needs a workspace name: adm manifest NAME")
+                }
+                _ => {}
             }
             let _connection = if cli.lifecycle_forward
                 && !matches!(
@@ -2303,6 +2313,13 @@ fn main() {
             } else {
                 None
             };
+            // In a terminal, a create asks for what its flags left out (TASK-255).
+            let asker = cli.clone_for_lifecycle();
+            if let Action::Create(options) = &mut cli.command
+                && attaches_terminal(options)
+            {
+                create_dialogue::ask_missing(&asker, options)?;
+            }
             run(&cli)
         })
     {
@@ -2448,6 +2465,14 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
     let renders_manifest = matches!(cli.command, Action::Manifest(_));
     match &mut cli.command {
         Action::Create(options) | Action::Manifest(options) => {
+            // Global options also show up in `arguments`, so only look at create's own.
+            let create = <CreateOptions as clap::Args>::augment_args(clap::Command::new("create"));
+            options.given = create
+                .get_arguments()
+                .map(|argument| argument.get_id().as_str())
+                .filter(|id| arguments.value_source(id) == Some(ValueSource::CommandLine))
+                .map(str::to_owned)
+                .collect();
             let role_was_explicit =
                 arguments.value_source("role") != Some(ValueSource::DefaultValue);
             let image_was_explicit =

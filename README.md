@@ -33,7 +33,7 @@ adm setup                 # pick images, storage class, default model and timezo
 adm login                 # sign in to a model provider, once for the whole installation
 adm repos login           # connect GitHub so every workspace can clone, push and use gh
 adm infisical login       # optional: every workspace shell gets INFISICAL_TOKEN (dev secrets)
-adm create my-project --repo OWNER/REPO
+adm create my-project --repo OWNER/REPO   # or just adm create: it asks for what you leave out, recent images included
 ```
 
 `adm create` waits for the workspace to become ready, checks out the repo into `/repos/OWNER/REPO`, and drops you into the agent. Everyday commands:
