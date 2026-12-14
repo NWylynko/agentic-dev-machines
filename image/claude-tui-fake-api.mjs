@@ -73,7 +73,7 @@ export function startTuiFake({ log } = {}) {
     // A request carrying a tool result continues a turn (a mid-turn message
     // may ride along with it): it never asks for TOOL/HOLD/ASK.
     const fresh = afterTool ? "" : text;
-    note({ model: body.model, stream: !!body.stream, messages: body.messages.length, roles: body.messages.map((m) => m.role[0]).join(""), afterTool, text });
+    note({ model: body.model, effort: body.output_config?.effort, stream: !!body.stream, messages: body.messages.length, roles: body.messages.map((m) => m.role[0]).join(""), afterTool, text });
     const reply = `ECHO: ${text}`;
     // A prompt containing BIGCONTEXT reports a 150k-token prompt written to
     // the one-hour cache, as a long conversation would: the size a bot must

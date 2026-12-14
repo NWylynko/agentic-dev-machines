@@ -115,6 +115,10 @@ pub struct CreateIntent {
     /// A Claude Code agent's initial task (TASK-141).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// A Claude Code agent's effort level (TASK-312); admission fills it from
+    /// default-claude-effort and refuses it for other harnesses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
     /// The installation MCP connectors this workspace gets (`adm create
     /// --mcp`, TASK-230); none means every connector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -154,6 +158,7 @@ impl CreateIntent {
             manager: workspace.manager.clone(),
             harness: workspace.harness.clone(),
             prompt: workspace.prompt.clone(),
+            effort: workspace.effort.clone(),
             connectors: workspace.connectors.clone(),
             unknown_fields: serde_json::Map::new(),
         }
@@ -304,6 +309,7 @@ impl CreateIntent {
             previous_managers: Vec::new(),
             harness,
             prompt: self.prompt,
+            effort: self.effort,
             connectors: self.connectors,
             created_at: crate::workspaces::now(),
             last_error: None,
@@ -1307,6 +1313,7 @@ fn route(
         let defaulted = crate::settings::apply_default_harness(&store, &mut value)?;
         crate::installation_defaults::apply_to_request(&mut value)?;
         crate::models::admit_create_model(&store, &mut value)?;
+        crate::models::admit_create_effort(&store, &mut value)?;
         if value["kind"] == "create" {
             crate::client_release::apply_release_images_to_bot_create(&mut value["spec"])?;
             // The creating bot manages the agent (TASK-140), whatever the spec says.
@@ -1370,6 +1377,7 @@ fn route(
         let defaulted = crate::settings::apply_default_harness(&store, &mut value)?;
         crate::installation_defaults::apply_to_request(&mut value)?;
         crate::models::admit_create_model(&store, &mut value)?;
+        crate::models::admit_create_effort(&store, &mut value)?;
         crate::manager_messages::resolve_create_manager(&store, &mut value)?;
         let request = request_from_json(&value)?;
         if let OperationRequest::Create { spec, .. } = &request {

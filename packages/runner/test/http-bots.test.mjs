@@ -505,6 +505,7 @@ test(
             harness: "claude",
             prompt: "Fix issue #131 and open a PR.",
             model: { provider: "claude", id: "sonnet" },
+            effort: "xhigh",
           },
           "create-claude",
         )
@@ -515,6 +516,10 @@ test(
     assert.equal(claudeSpec.harness, "claude");
     assert.equal(claudeSpec.prompt, "Fix issue #131 and open a PR.");
     assert.deepEqual(claudeSpec.model, { provider: "claude", id: "sonnet" });
+    // Claude's effort level goes as given (TASK-312); omitted, the lifecycle
+    // fills default-claude-effort.
+    assert.equal(claudeSpec.effort, "xhigh");
+    assert.equal("effort" in createSpec, false);
     // A named pi is sent, so the default-harness setting cannot override it;
     // a task without a harness goes as is, for a claude default (TASK-255).
     const specOf = async (args, taskId) =>

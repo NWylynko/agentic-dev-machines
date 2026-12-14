@@ -11,6 +11,10 @@
 //! login claude`), and `anthropic/claude-*` is also a valid Pi model, so
 //! storing that for Claude would read like a Pi model in `adm list`, `adm
 //! status` and `adm inspect`. A workspace with no agent takes no model.
+//!
+//! Claude Code also takes an effort level (TASK-312): `--effort` at create,
+//! else setting `default-claude-effort` (medium unless set), one of the levels
+//! the pinned Claude Code takes. Other harnesses take none.
 
 use crate::claude_agents::{CLAUDE_HARNESS, NO_AGENT_HARNESS};
 use crate::workspaces::WorkspaceStore;
@@ -19,6 +23,15 @@ use serde_json::{Value, json};
 
 pub const DEFAULT_MODEL_PI: &str = "default-model-pi";
 pub const DEFAULT_MODEL_CLAUDE: &str = "default-model-claude";
+pub const DEFAULT_CLAUDE_EFFORT: &str = "default-claude-effort";
+
+/// The effort levels the pinned Claude Code takes (`claude --effort`):
+/// `image/claude-effort-levels.json`, which `image/claude-effort.test.mjs`
+/// checks against that version's `claude --help` and a unit test here
+/// checks against this list. `adm-claude` passes the workspace's level as
+/// `--effort`, never `CLAUDE_CODE_EFFORT_LEVEL`, which would override the
+/// `/effort` a person uses to change it for the session.
+pub const CLAUDE_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
 const CLAUDE_ALIASES: [&str; 3] = ["opus", "sonnet", "haiku"];
 
@@ -185,6 +198,48 @@ pub fn admit_create_model(store: &WorkspaceStore, request: &mut Value) -> Result
     Ok(())
 }
 
+/// Fills a Claude create's effort from `default-claude-effort` when it names
+/// none, and refuses an unknown level or an effort for any other harness.
+/// Runs after `apply_default_harness`, so the harness is final.
+pub fn admit_create_effort(store: &WorkspaceStore, request: &mut Value) -> Result<()> {
+    if request["kind"] != "create" {
+        return Ok(());
+    }
+    let spec = request["spec"]
+        .as_object_mut()
+        .context("invalid lifecycle operation request: spec is not an object")?;
+    let harness = match spec.get("harness").and_then(Value::as_str) {
+        None | Some("") => "pi",
+        Some(harness) => harness,
+    }
+    .to_owned();
+    let given = spec.get("effort").filter(|effort| !effort.is_null());
+    if harness != CLAUDE_HARNESS {
+        ensure!(
+            given.is_none(),
+            "harness {harness} takes no effort level; --effort is for harness claude"
+        );
+        return Ok(());
+    }
+    let effort = match given {
+        Some(effort) => effort
+            .as_str()
+            .context("effort must be a string")?
+            .to_owned(),
+        None => store
+            .installation_settings()?
+            .value(DEFAULT_CLAUDE_EFFORT)?
+            .context("default-claude-effort has no value")?,
+    };
+    ensure!(
+        CLAUDE_EFFORT_LEVELS.contains(&effort.as_str()),
+        "effort {effort} isn't a Claude Code effort level; claude takes {}",
+        CLAUDE_EFFORT_LEVELS.join(", ")
+    );
+    spec.insert("effort".into(), json!(effort));
+    Ok(())
+}
+
 /// A model in the one form `harness` (`pi` or `claude`) stores it, or why
 /// that harness can't run it.
 pub fn fit_to_harness(harness: &str, model: &Value) -> Result<Value> {
@@ -247,6 +302,13 @@ mod tests {
                 "{refused}: {error}"
             );
         }
+    }
+
+    #[test]
+    fn the_effort_levels_are_the_pinned_claude_codes() {
+        let pinned: Vec<String> =
+            serde_json::from_str(include_str!("../image/claude-effort-levels.json")).unwrap();
+        assert_eq!(pinned, CLAUDE_EFFORT_LEVELS);
     }
 
     #[test]

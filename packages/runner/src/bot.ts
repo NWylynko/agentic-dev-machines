@@ -429,6 +429,13 @@ export function botExtension(
                 "The initial task; required for a claude agent (named, or from default-harness), not taken for pi (use promptAgent).",
             }),
           ),
+          effort: opt(
+            str({
+              minLength: 1,
+              description:
+                "A claude agent's Claude Code effort level: low, medium, high, xhigh or max. Omit it for the installation's default-claude-effort (adm settings, medium unless set). Refused for a pi agent.",
+            }),
+          ),
           image: opt(
             str({
               minLength: 1,
@@ -524,6 +531,7 @@ export function botExtension(
             // default-harness setting (TASK-255).
             ...(args.harness === undefined ? {} : { harness: args.harness }),
             ...(args.prompt === undefined ? {} : { prompt: args.prompt }),
+            ...(args.effort === undefined ? {} : { effort: args.effort }),
             credential_env: [],
             herdr_space: null,
           };

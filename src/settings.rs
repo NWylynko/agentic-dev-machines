@@ -50,6 +50,12 @@ const SETTINGS: &[Setting] = &[
         choices: &[],
         default: None,
     },
+    Setting {
+        key: crate::models::DEFAULT_CLAUDE_EFFORT,
+        description: "Claude Code's effort level for every Claude agent created without --effort (a person changes it in the session with /effort)",
+        choices: crate::models::CLAUDE_EFFORT_LEVELS,
+        default: Some("medium"),
+    },
 ];
 
 fn setting(key: &str) -> Result<&'static Setting> {
