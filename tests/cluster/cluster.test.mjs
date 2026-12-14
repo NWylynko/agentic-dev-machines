@@ -5,6 +5,7 @@
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -106,6 +107,46 @@ test("a workspace created with --harness none is a shell with no agent", async (
   assert.doesNotMatch(processes, /playwright|remote-control|adm-claude run/, processes);
   await assert.rejects(adm("prompt", "ci-no-agent", "hi"), /has no agent \(harness none\)/);
   await destroyPassed("ci-no-agent");
+});
+
+// TASK-317: kubectl port-forward exits on the first refused connection, which
+// ended adm port whenever the dev server in the workspace restarted. A
+// refused connection now fails only itself and the same adm port serves the
+// next request once something listens.
+test("adm port survives a refused connection and then serves a request", async (t) => {
+  await adm("create", "ci-port", "--harness", "none", ...small);
+  const local = await new Promise((resolve) => {
+    const server = createServer().listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
+    });
+  });
+  let stderr = "";
+  const forward = spawn(admBin, ["port", "ci-port", "8123", "--local-port", String(local)]);
+  forward.stderr.on("data", (chunk) => (stderr += chunk));
+  let exited = null;
+  forward.on("exit", (code, signal) => (exited = { code, signal }));
+  t.after(() => forward.kill());
+  const url = `http://127.0.0.1:${local}/`;
+  // Nothing listens on 8123 in the Pod yet: the request fails...
+  await eventually("adm port listening", async () => {
+    assert.match(stderr, new RegExp(`http://127\\.0\\.0\\.1:${local}`), stderr);
+  });
+  await assert.rejects(fetch(url, { signal: AbortSignal.timeout(30_000) }));
+  await eventually("the refusal reported", async () => assert.match(stderr, /connection refused/, stderr));
+  assert.equal(exited, null, `adm port exited: ${stderr}`);
+  // ...and once a server is up, the same adm port serves the next one.
+  await inWorkspace(
+    "ci-port",
+    "mkdir -p /tmp/site && echo served > /tmp/site/index.html && setsid nohup python3 -m http.server 8123 --directory /tmp/site >/dev/null 2>&1 < /dev/null &",
+  );
+  await eventually("a request through the same adm port", async () => {
+    const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
+    assert.equal((await response.text()).trim(), "served");
+  });
+  assert.equal(exited, null, `adm port exited: ${stderr}`);
+  forward.kill();
+  await destroyPassed("ci-port");
 });
 
 test("a coding workspace runs Docker containers through its own rootless Docker", async () => {

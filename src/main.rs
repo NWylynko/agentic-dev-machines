@@ -16,6 +16,7 @@ mod longhorn_storage;
 mod manager_messages;
 mod models;
 mod node_cache;
+mod port_forward;
 mod provider_auth;
 mod registry_pull;
 mod repo_registry;
@@ -1879,28 +1880,24 @@ fn run(cli: &Cli) -> Result<()> {
             workspaces::verify_ownership(cli, &workspace)?;
             let local = local_port.unwrap_or(*port);
             let bind = if *lan { "0.0.0.0" } else { bind.as_str() };
+            // adm owns the listener for the whole session (TASK-317), so a
+            // reconnect never rebinds it and the printed URLs stay valid.
+            let listener = std::net::TcpListener::bind((bind, local))
+                .with_context(|| format!("listen on {bind}:{local}"))?;
             announce_port_forward(bind, local)?;
-            let status = cli
-                .kubectl_command()?
-                .args([
-                    "port-forward",
-                    "-n",
-                    &workspace.namespace,
-                    if *docker {
+            port_forward::serve(
+                cli,
+                &port_forward::Target {
+                    workspace: &workspace,
+                    resource: if *docker {
                         "deployment/docker"
                     } else {
                         "deployment/workspace"
                     },
-                    "--address",
-                    bind,
-                    &format!("{local}:{port}"),
-                ])
-                .status()?;
-            anyhow::ensure!(
-                status.success(),
-                "port connection interrupted; rerun adm port against the same workspace identity"
-            );
-            Ok(())
+                    remote_port: *port,
+                },
+                listener,
+            )
         }
         Action::Prompt {
             name,
