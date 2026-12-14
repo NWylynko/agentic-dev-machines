@@ -1,6 +1,7 @@
 // TASK-81: in a workspace with /repos, files git ignores live on node-local
 // disk and are deleted when the Pod is replaced. Coding agents are told, so
 // they reinstall dependencies and recreate .env rather than assume they persist.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";

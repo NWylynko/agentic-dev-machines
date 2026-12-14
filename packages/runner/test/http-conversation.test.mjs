@@ -1,3 +1,4 @@
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { spawn } from "node:child_process";

@@ -3,6 +3,7 @@
 // `.credentials.json` with an access token and no refresh token
 // (`image/adm-claude-credentials`), plus the account in `.claude.json`, so a
 // new workspace starts signed in. Separate from Pi's `adm login anthropic`.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";

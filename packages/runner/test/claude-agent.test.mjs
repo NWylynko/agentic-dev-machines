@@ -3,6 +3,7 @@
 // Code session in tmux. Runs the real runner, the real `adm-claude` and
 // `claude` in a private tmux server, against the fake Anthropic API of
 // image/claude-tui-fake-api.mjs and a fake lifecycle for Claude's login.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";

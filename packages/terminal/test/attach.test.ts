@@ -1,3 +1,4 @@
+import "../../runner/test/host-environment.ts";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";

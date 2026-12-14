@@ -2,6 +2,7 @@
 // own workspace: its work volume (~, agent history, /repos edits) or its
 // scratch disk (caches, node_modules) at 90% or more. Node disk, Longhorn and
 // image cleanup are the operator's (adm doctor) and never reach the agent.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";

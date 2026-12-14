@@ -1,3 +1,4 @@
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";

@@ -1,5 +1,6 @@
 // The installation's Infisical machine identity (TASK-138): the real `adm`
 // against the real provider-auth authority and a fake Infisical API.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";

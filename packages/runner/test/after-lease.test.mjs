@@ -3,6 +3,7 @@
 // (`check_runtime_owner`), so the runner runs them once it does. Live
 // 2026-12-03: run from the entrypoint before the runner, both were refused
 // after every Pod restart and Claude never came back.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { chmod, mkdtemp, readFile, watch, writeFile } from "node:fs/promises";

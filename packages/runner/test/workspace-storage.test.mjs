@@ -3,6 +3,7 @@
 // ~/clubhouse-promo before ~ was persisted, 2026-11-29). Pod coding agents are
 // told where to keep work that is not a /repos checkout, since /repos refuses
 // new top-level folders.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { once } from "node:events";

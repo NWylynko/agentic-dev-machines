@@ -1,3 +1,4 @@
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { access, mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";

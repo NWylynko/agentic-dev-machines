@@ -1,6 +1,7 @@
 // adm prompt --wait re-checks a turn on every Durable commit (TASK-244).
 // Commits can come much faster than one check, so checks are coalesced: at
 // most one runs and at most one is queued, never a backlog per commit.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { coalesced } from "../src/coalesce.ts";

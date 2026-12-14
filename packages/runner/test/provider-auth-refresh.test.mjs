@@ -2,6 +2,7 @@
 // stored OAuth credentials on its own before they expire, and tolerates
 // refresh failures. The authority is driven over HTTP against a fake OAuth
 // provider whose refresh calls a fake token endpoint, like Pi's xAI provider.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";

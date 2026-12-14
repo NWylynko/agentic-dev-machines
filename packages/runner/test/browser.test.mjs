@@ -4,6 +4,7 @@
 // on PATH, or a Playwright browser cache); the test skips with a message
 // without one. CI hosts without chromium skip; the adm-code image smoke
 // (npm run test:image) covers the bundled server and system chromium.
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, globSync, readFileSync, writeFileSync } from "node:fs";
