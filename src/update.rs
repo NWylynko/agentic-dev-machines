@@ -260,7 +260,9 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
         "automatic controller updates require lifecycle namespace adm-system; install a custom control plane manually"
     );
     let old = controller_images(cli)?;
-    let old_image = old.join(", ");
+    let mut old_images = old.clone();
+    old_images.dedup();
+    let old_image = old_images.join(", ");
     let storage_class = controller_storage_class(cli)?;
     eprintln!(
         "adm: update: controller image {old_image} -> {target_image} (release {target_version})"
@@ -279,14 +281,28 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
     // installing it, so this check is what guards the cluster on the update
     // that brings it.
     let blocking = workspaces_blocking_update(&connected)?;
-    ensure!(
-        blocking.is_empty(),
-        "{}\nThe cluster was not changed. If an older adm update just installed this client, other adm commands answer `run adm update` until the cluster matches it; to destroy these workspaces first, put back the client that matches the cluster: curl -fsSL https://raw.githubusercontent.com/NWylynko/agentic-dev-machines/main/install.sh | sh -s -- --version {} --no-setup",
-        blocked_update_message(&blocking),
-        old.iter()
-            .find_map(|image| crate::workspace_release(image))
-            .unwrap_or("<the cluster's release>")
-    );
+    if !blocking.is_empty() {
+        let cluster_release = old.iter().find_map(|image| crate::workspace_release(image));
+        let restored = match cluster_release {
+            Some(release) => restore_installed_release(release)?,
+            None => false,
+        };
+        let way_back = if restored {
+            format!(
+                "Put back ADM {}, the release the cluster runs, as this client, so `adm destroy` works again. Destroy these workspaces, then run `adm update` again.",
+                cluster_release.unwrap_or_default()
+            )
+        } else {
+            format!(
+                "Other adm commands answer `run adm update` until the cluster matches this client; to destroy these workspaces first, put back the client that matches the cluster: curl -fsSL https://raw.githubusercontent.com/NWylynko/agentic-dev-machines/main/install.sh | sh -s -- --version {} --no-setup",
+                cluster_release.unwrap_or("<the cluster's release>")
+            )
+        };
+        anyhow::bail!(
+            "{}\nThe cluster was not changed. {way_back}",
+            blocked_update_message(&blocking)
+        );
+    }
     let maintenance_id = open_update_maintenance_id(cli)?;
     let extension = connected.request_lifecycle(
         "POST",
@@ -456,6 +472,40 @@ fn retry_updated_lifecycle_api(
 /// kept until the window is completed or cancelled. A retry reuses the ID, so
 /// `extend` resumes that window instead of being refused because another one is
 /// active (TASK-92).
+/// An older client's `adm update` installs this release before
+/// `__update-services` can refuse, leaving a client every lifecycle request
+/// turns away (426), so `adm destroy` can't clear what blocks the update.
+/// Repoints `install.sh`'s `current` at the installed release `release`, if it
+/// is still there; false when it isn't.
+fn restore_installed_release(release: &str) -> Result<bool> {
+    let data_home = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .context("HOME must be set to find installed ADM releases")?;
+    let prefix = data_home.join("adm/install");
+    let Ok(entries) = std::fs::read_dir(prefix.join("releases")) else {
+        return Ok(false);
+    };
+    for entry in entries {
+        let entry = entry.context("list installed ADM releases")?;
+        let path = entry.path();
+        let installed = std::fs::read_to_string(path.join("VERSION")).unwrap_or_default();
+        if installed.trim() != release || !path.join(".adm-release-sha256").is_file() {
+            continue;
+        }
+        let temporary = prefix.join(format!(".current-restore-{}", std::process::id()));
+        std::os::unix::fs::symlink(
+            PathBuf::from("releases").join(entry.file_name()),
+            &temporary,
+        )
+        .context("link the installed release that matches the cluster")?;
+        std::fs::rename(&temporary, prefix.join("current"))
+            .context("put back the installed release that matches the cluster")?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn update_maintenance_state_path(cli: &Cli) -> PathBuf {
     cli.state_path().join("update-maintenance.json")
 }

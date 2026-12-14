@@ -5102,12 +5102,37 @@ fn adm_update_refuses_while_a_workspace_runs_two_harnesses_or_cannot_be_checked(
     assert!(!root.join("home/.local/bin/adm").exists(), "{stderr}");
 
     // An older client's `adm update` installs this client, then runs its
-    // `__update-services`: refused before the cluster changes, with the way
-    // back to a client that matches the cluster.
+    // `__update-services`: refused before the cluster changes. The release
+    // matching the cluster is still installed, so the refusal puts it back
+    // and `adm destroy` works again (live: every command answered 426).
+    fs::write(
+        root.join("controller-image"),
+        "ghcr.io/example/adm-control:v9.9.8",
+    )
+    .unwrap();
+    let install = root.join("data/adm/install");
+    let installed_release = |version: &str, checksum: char| {
+        let checksum = checksum.to_string().repeat(64);
+        let release = install.join("releases").join(&checksum);
+        fs::create_dir_all(&release).unwrap();
+        fs::write(release.join("VERSION"), format!("{version}\n")).unwrap();
+        fs::write(release.join(".adm-release-sha256"), format!("{checksum}\n")).unwrap();
+        format!("releases/{checksum}")
+    };
+    let cluster_release = installed_release("v9.9.8", 'a');
+    let this_release = installed_release("v9.9.9", 'b');
+    std::os::unix::fs::symlink(&this_release, install.join("current")).unwrap();
     let output = run_adm_update_services(&fixture, proxy);
     let stderr = assert_blocked(&output);
     assert!(stderr.contains("The cluster was not changed"), "{stderr}");
-    assert!(stderr.contains("--version"), "{stderr}");
+    assert!(stderr.contains("Put back ADM v9.9.8"), "{stderr}");
+    assert_eq!(
+        fs::read_link(install.join("current")).unwrap(),
+        Path::new(&cluster_release),
+        "{stderr}"
+    );
+    std::os::unix::fs::symlink(&this_release, install.join("current-next")).unwrap();
+    fs::rename(install.join("current-next"), install.join("current")).unwrap();
 
     // Recreated and back up: the update goes ahead.
     fs::remove_file(root.join(format!("runtime-status-{}.json", id(&both)))).unwrap();
