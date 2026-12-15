@@ -1,0 +1,114 @@
+#!/usr/bin/env node
+// The installation AGENTS.md (`adm agents-file`) for Claude Code (TASK-313),
+// as Pi gets it: coding workspaces only, the same block Pi puts first in its
+// system prompt (`sharedAgentsFileBlock` in packages/runner/src/resources.ts,
+// kept identical by packages/runner/test/claude-agents-file.test.mjs), read
+// from GET /v1/runtime/agents-file.
+//   start STATE  at every Claude start (adm-claude): write STATE/config/
+//                CLAUDE.md, Claude's user-level memory file, or remove it when
+//                the document is empty, and record its revision in
+//                STATE/agents-file.json.
+//   turn STATE   Claude's UserPromptSubmit hook, before every turn: when the
+//                revision differs from the recorded one, print the new block
+//                as the hook's additionalContext, so it reaches the model on
+//                this turn as Pi's per-request read does, and record it.
+// Why not rewrite CLAUDE.md on each turn: Claude collects changed files before
+// UserPromptSubmit hooks run, so the edit reached the model a turn late, and a
+// CLAUDE.md created after Claude started is never read until the next start.
+// The next start writes CLAUDE.md afresh.
+// A failed read is logged as JSON on stderr and changes nothing: Claude keeps
+// what it already has in its conversation. Exit 0 then, so neither a start nor
+// a turn stops on it; stdout carries nothing but the hook's JSON.
+(async () => {
+  const fs = process.getBuiltinModule("node:fs");
+  const path = process.getBuiltinModule("node:path");
+  const [action, state] = process.argv.slice(2);
+  const log = (level, event, fields = {}) =>
+    process.stderr.write(
+      `${JSON.stringify({ time: new Date().toISOString(), level, event, ...fields })}\n`,
+    );
+  if (!["start", "turn"].includes(action) || !state) {
+    process.stderr.write("usage: adm-claude-agents-file start|turn STATE\n");
+    process.exit(2);
+  }
+  const config = JSON.parse(
+    fs.readFileSync(
+      process.env.ADM_WORKSPACE_CONFIG || "/run/adm/workspace.json",
+      "utf8",
+    ),
+  );
+  // Pi bots never get the shared file (packages/runner/src/workspace.ts).
+  if ((config.role ?? "coding") !== "coding") return;
+  const replace = (file, text) => {
+    fs.writeFileSync(`${file}.adm-tmp`, text);
+    fs.renameSync(`${file}.adm-tmp`, file);
+  };
+  const recordFile = path.join(state, "agents-file.json");
+  try {
+    const base = process.env.ADM_LIFECYCLE_URL;
+    if (!base) throw new Error("ADM_LIFECYCLE_URL is not set");
+    const identity = fs
+      .readFileSync(
+        process.env.ADM_LIFECYCLE_TOKEN_FILE ||
+          "/var/run/secrets/kubernetes.io/serviceaccount/token",
+        "utf8",
+      )
+      .trim();
+    const response = await fetch(
+      `${base.replace(/\/$/, "")}/v1/runtime/agents-file`,
+      {
+        headers: { authorization: `Bearer ${identity}` },
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    const value = await response.json().catch(() => ({}));
+    if (!response.ok)
+      throw new Error(
+        value.error?.message ??
+          `shared agents file request failed (${response.status})`,
+      );
+    if (
+      !Number.isSafeInteger(value.revision) ||
+      typeof value.content !== "string"
+    )
+      throw new Error("shared agents file response is invalid");
+    const { revision } = value;
+    const content = value.content.replace(/\s+$/u, "");
+    const heading = `# Shared installation AGENTS.md (revision ${revision})`;
+    const block = content ? `${heading}\n\n${content}` : "";
+    if (action === "start") {
+      const directory = path.join(state, "config");
+      fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+      if (block) replace(path.join(directory, "CLAUDE.md"), block);
+      else fs.rmSync(path.join(directory, "CLAUDE.md"), { force: true });
+      replace(recordFile, JSON.stringify({ revision }));
+      return;
+    }
+    let recorded;
+    try {
+      recorded = JSON.parse(fs.readFileSync(recordFile, "utf8")).revision;
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    if (recorded === revision) return;
+    process.stdout.write(
+      JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: "UserPromptSubmit",
+          additionalContext:
+            block ||
+            `${heading}\n\nThe shared installation AGENTS.md is now empty: the shared instructions given earlier in this conversation no longer apply.`,
+        },
+      }),
+    );
+    replace(recordFile, JSON.stringify({ revision }));
+    log("info", "agents_file_delivered", { revision });
+  } catch (error) {
+    log("warn", "agents_file_unavailable", {
+      cause: (error instanceof Error ? error.message : String(error)).slice(
+        0,
+        500,
+      ),
+    });
+  }
+})();

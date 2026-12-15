@@ -427,3 +427,17 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Cause: `waitForTurn` re-checked only on writes to `sessions/`. Claude can mark its session record `idle` just before it writes the final reply to the transcript (already noted for `/history` in `image/claude-agent.test.mjs`), and then writes no record again. The last check saw "idle, no reply yet" and nothing woke it until `waitMs`.
 - Fix: also watch the transcript folder (`whenDirectoryShows` takes several folders). Rechecks are coalesced (one running, one queued), since a turn writes its transcript often.
 - After the fix: 20 of 20 under the same load (`--runs 20`). The test keeps the 75 s deadline, so a missed end shows as the runner's answer.
+
+## 2026-12-14 — Claude Code agents get the installation AGENTS.md (TASK-313)
+
+- Before, only Pi's generation hook added the shared document. Claude Code agents never saw it.
+- Scope as Pi: coding workspaces only (Pi's `WorkspaceAgentsFile` is created for `role === "coding"`). Bots get it in neither harness, and the lifecycle's `/v1/runtime/agents-file` refuses bot Pods anyway.
+- Mechanism, measured with Claude 2.1.337 against the fake API:
+  - At start, `$CLAUDE_CONFIG_DIR/CLAUDE.md` (user-level memory) reaches the first request as "Contents of …/CLAUDE.md (user's private global instructions…)". The block is byte-identical to Pi's `sharedAgentsFileBlock`.
+  - Claude re-reads an existing `CLAUDE.md` before each turn and sends an edit as "changed on disk" with line numbers. But it collects changed files before `UserPromptSubmit` hooks run, so a hook that rewrote the file delivered the edit one turn late.
+  - A `CLAUDE.md` that was missing (or empty) when Claude started is never read until the next start.
+  - So the hook doesn't rewrite the file. It returns the changed block as `additionalContext`, which Claude adds to the same turn. `CLAUDE.md` is rewritten only at the next start. A `--continue` restart also picks up the new `CLAUDE.md`.
+- An emptied document can't be taken back from a running Claude (its first message holds the text). The hook sends "is now empty: the shared instructions given earlier in this conversation no longer apply". Pi simply stops sending it.
+- A failed read changes nothing for Claude and is logged to `$state/agents-file.log`. Unlike Pi, it isn't shown in `adm status` (the runner doesn't run Claude's hook).
+- Test: `packages/runner/test/claude-agents-file.test.mjs`. It fails against the previous `adm-claude` (Claude doesn't have the block).
+- Still to verify live: an existing Claude agent gets `CLAUDE.md` after `adm update-workspace` (its next start), and an `adm agents-file` save reaches it on the next prompt.
