@@ -119,12 +119,161 @@ pub fn doctor(cli: &Cli, storage_class: &str, json_output: bool) -> Result<()> {
             (unavailable.clone(), unavailable)
         }
     };
-    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"lifecycle":lifecycle,"providers":providers,"infisical":infisical,"state":cli.state_path()});
+    let external_mcp = external_mcp_report(cli, &lifecycle);
+    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"lifecycle":lifecycle,"externalMcp":external_mcp,"providers":providers,"infisical":infisical,"state":cli.state_path()});
     if json_output {
         print_json(&report)
     } else {
         print_doctor_report(&report);
         Ok(())
+    }
+}
+
+/// ADM-182: the external MCP's replicas, each with the release it runs next
+/// to the lifecycle's. The lifecycle turns away every token check from
+/// another release, so such a replica is not ready and takes no traffic.
+fn external_mcp_report(cli: &Cli, lifecycle: &Value) -> Value {
+    let url = match crate::external_mcp::configured_url(cli) {
+        Ok(Some(url)) => url,
+        Ok(None) => return json!({"status":"not_served"}),
+        Err(error) => return json!({"status":"unavailable","error":format!("{error:#}")}),
+    };
+    let pods = match workspaces::kubectl(
+        cli,
+        &[
+            "-n",
+            &cli.lifecycle_namespace,
+            "get",
+            "pods",
+            "-l",
+            "app.kubernetes.io/name=adm-external-mcp",
+            "-o",
+            "json",
+        ],
+        None,
+    )
+    .and_then(|bytes| Ok(serde_json::from_slice::<Value>(&bytes)?))
+    {
+        Ok(pods) => pods,
+        Err(error) => {
+            return json!({"status":"unavailable","url":url,"error":format!("{error:#}")});
+        }
+    };
+    // Known only from a lifecycle that answers and reports it; null is an
+    // unreleased build.
+    let lifecycle_release = (lifecycle["status"] == "ok")
+        .then(|| lifecycle.get("release"))
+        .flatten();
+    let mut replicas = Vec::new();
+    let mut problems = Vec::new();
+    for pod in pods["items"].as_array().into_iter().flatten() {
+        if !pod["metadata"]["deletionTimestamp"].is_null() {
+            continue;
+        }
+        let name = pod["metadata"]["name"].as_str().unwrap_or("?");
+        let release = pod["spec"]["containers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .flat_map(|container| container["env"].as_array().into_iter().flatten())
+            .find(|variable| variable["name"] == "ADM_RELEASE")
+            .map_or(Value::Null, |variable| variable["value"].clone());
+        let conditions = pod["status"]["conditions"].as_array();
+        let condition = |kind: &str| {
+            conditions
+                .into_iter()
+                .flatten()
+                .find(|condition| condition["type"] == kind)
+        };
+        let ready = condition("Ready").is_some_and(|ready| ready["status"] == "True");
+        let reason = condition("PodScheduled")
+            .filter(|scheduled| scheduled["status"] == "False")
+            .and_then(|scheduled| scheduled["message"].as_str())
+            .map(|message| format!("not scheduled: {message}"));
+        let shown = |release: &Value| {
+            release
+                .as_str()
+                .unwrap_or("an unreleased or pre-ADM-182 build")
+                .to_owned()
+        };
+        if let Some(lifecycle_release) = lifecycle_release
+            && *lifecycle_release != release
+        {
+            problems.push(format!(
+                "{name} runs adm {}, but the lifecycle runs {}: the lifecycle turns away its token checks, so it is not ready and takes no traffic. Run adm update to roll both to one release",
+                shown(&release),
+                shown(lifecycle_release)
+            ));
+        } else if !ready {
+            problems.push(format!(
+                "{name} is not ready ({}){}",
+                pod["status"]["phase"].as_str().unwrap_or("unknown phase"),
+                reason
+                    .as_ref()
+                    .map(|reason| format!(": {reason}"))
+                    .unwrap_or_default()
+            ));
+        }
+        replicas.push(json!({
+            "name":name,
+            "node":pod["spec"]["nodeName"],
+            "phase":pod["status"]["phase"],
+            "ready":ready,
+            "release":release,
+            "reason":reason,
+        }));
+    }
+    if !replicas.iter().any(|replica| replica["ready"] == true) {
+        problems.push(
+            "no replica is ready, so Claude's connector gets no answer: see kubectl -n adm-system describe pods -l app.kubernetes.io/name=adm-external-mcp"
+                .to_owned(),
+        );
+    }
+    json!({
+        "status": if problems.is_empty() { "ok" } else { "warning" },
+        "url": url,
+        "lifecycleRelease": lifecycle_release,
+        "replicas": replicas,
+        "problems": problems,
+    })
+}
+
+fn print_external_mcp_report(report: &Value) {
+    println!("External MCP:");
+    match report["status"].as_str() {
+        Some("not_served") => {
+            println!("  not served: it has no public URL (adm external-mcp url https://HOST/mcp)");
+            return;
+        }
+        Some("unavailable") => {
+            println!(
+                "  unavailable: {}",
+                report["error"].as_str().unwrap_or("unknown error")
+            );
+            return;
+        }
+        _ => {}
+    }
+    println!("  serving {}", report["url"].as_str().unwrap_or("?"));
+    let release = |value: &Value| value.as_str().unwrap_or("unreleased").to_owned();
+    if let Some(lifecycle_release) = report["lifecycleRelease"].as_str() {
+        println!("  lifecycle release: {lifecycle_release}");
+    }
+    for replica in report["replicas"].as_array().into_iter().flatten() {
+        println!(
+            "  {} on {}: release {}, {}",
+            replica["name"].as_str().unwrap_or("?"),
+            replica["node"].as_str().unwrap_or("no node"),
+            release(&replica["release"]),
+            if replica["ready"] == true {
+                "ready"
+            } else {
+                "not ready"
+            }
+        );
+    }
+    for problem in report["problems"].as_array().into_iter().flatten() {
+        println!("  Warning: {}", problem.as_str().unwrap_or(""));
     }
 }
 
@@ -299,6 +448,7 @@ fn print_doctor_report(report: &Value) {
     if let Some(action) = report["lifecycle"]["action"].as_str() {
         println!("  Next: {action}");
     }
+    print_external_mcp_report(&report["externalMcp"]);
     println!("Providers:");
     if let Some(providers) = report["providers"].as_array() {
         let lines = provider_login_lines(providers);

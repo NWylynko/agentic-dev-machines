@@ -24,7 +24,7 @@ static CLIENT_RELEASE: OnceLock<ClientRelease> = OnceLock::new();
 
 /// `VERSION` of the release directory `project_dir`; `None` for an unreleased
 /// build run from a checkout.
-fn installed_release(project_dir: &Path) -> Result<Option<String>> {
+pub fn installed_release(project_dir: &Path) -> Result<Option<String>> {
     let path = project_dir.join("VERSION");
     match std::fs::read_to_string(&path) {
         Ok(version) => Ok(Some(version.trim().to_owned()).filter(|version| !version.is_empty())),

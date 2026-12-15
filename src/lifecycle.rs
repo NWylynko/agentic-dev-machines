@@ -805,6 +805,12 @@ fn handle_http(
         ))
     };
     let (status, body) = match response {
+        // The external MCP's readiness compares its own release with this
+        // (ADM-182); public like the rest of /health.
+        Ok((status, mut body)) if public_health => {
+            body["release"] = serde_json::json!(release);
+            (status, body)
+        }
         Ok((status, body)) => (status, body),
         Err(error) => {
             let message = format!("{error:#}");

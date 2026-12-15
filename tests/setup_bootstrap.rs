@@ -144,6 +144,8 @@ elif args[:2]==['get','events']:
 elif args[:5]==['-n','adm-system','rollout','status','deployment/adm-lifecycle']:
  if (root/'fail-rollout').exists(): print('ImagePullBackOff: fixture registry denied',file=sys.stderr);sys.exit(1)
  print('successfully rolled out')
+elif args[:5]==['-n','adm-system','rollout','status','deployment/adm-external-mcp']:
+ print('successfully rolled out')
 else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
 "#).unwrap();
     fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
@@ -332,7 +334,16 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"adm-external-mcp","namespace":"adm-system"},"data":{"url":"https://adm.example.com/mcp"}}).to_string(),
     )
     .unwrap();
-    let output = assert_ok(invoke(root.path(), &arguments, "\n\n\n\n\n"));
+    // From a release, whose VERSION the server's Pods carry (ADM-182).
+    let release_dir = root.path().join("release");
+    fs::create_dir(&release_dir).unwrap();
+    fs::write(release_dir.join("VERSION"), "v7.7.7\n").unwrap();
+    let released_arguments = [
+        &["--project-dir", release_dir.to_str().unwrap()][..],
+        &arguments[..],
+    ]
+    .concat();
+    let output = assert_ok(invoke(root.path(), &released_arguments, "\n\n\n\n\n"));
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains("serving the external MCP at https://adm.example.com/mcp")
@@ -367,6 +378,42 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         external["ConfigMap"]["metadata"]["name"],
         "adm-external-mcp-release"
     );
+    assert_eq!(external["ConfigMap"]["data"]["VERSION"], "v7.7.7");
+    // ADM-182: each ReplicaSet keeps the release it was installed from, which
+    // its readiness compares with the lifecycle's; the release files are
+    // applied before the Deployment, so a new Pod never mounts the old ones.
+    assert!(
+        external["Deployment"]["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"name":"ADM_RELEASE","value":"v7.7.7"})),
+        "{}",
+        external["Deployment"]
+    );
+    let position = |kind: &str| {
+        applied["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|item| {
+                item["kind"] == kind
+                    && item["metadata"]["name"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("adm-external-mcp")
+            })
+            .unwrap()
+    };
+    assert!(position("ConfigMap") < position("Deployment"));
+    // Setup returns only once the external MCP rolled out, after the lifecycle.
+    let log = fs::read_to_string(root.path().join("kubectl.log")).unwrap();
+    let lifecycle_rollout = log
+        .rfind(r#""rollout", "status", "deployment/adm-lifecycle""#)
+        .unwrap();
+    let external_rollout = log
+        .rfind(r#""rollout", "status", "deployment/adm-external-mcp""#)
+        .expect(&log);
+    assert!(lifecycle_rollout < external_rollout, "{log}");
     fs::remove_file(root.path().join("external-mcp-url.json")).unwrap();
     let log = fs::read_to_string(root.path().join("kubectl.log")).unwrap();
     assert_eq!(

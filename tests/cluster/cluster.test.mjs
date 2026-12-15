@@ -264,15 +264,19 @@ test("a newer adm update-workspace replaces a failed update, which never runs ag
 
 // TASK-238: a Claude connector the operator approved runs the real adm inside
 // the cluster: the server's in-cluster kubectl, its ServiceAccount and the
-// release image, with nothing from this client. One replica per node, so the
-// single CI node runs one of the two.
+// release image, with nothing from this client. Anti-affinity is only
+// preferred (ADM-182), so the single CI node runs both replicas, and
+// `adm external-mcp url` returns once they are rolled out and ready: ready
+// means the lifecycle answers with the same release.
 test("an approved Claude connector runs adm in the cluster through the external MCP", async (t) => {
   const { connect, execute } = await import("../../packages/external-mcp/test/fixture.mjs");
   await adm("external-mcp", "url", "https://adm-ci.example.test/mcp");
-  await eventually("an external MCP Pod is ready", async () => {
-    const pods = JSON.parse(await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-external-mcp", "-o", "json"));
-    assert.ok(pods.items.some((pod) => pod.status.conditions?.some((c) => c.type === "Ready" && c.status === "True")), "no ready Pod");
-  }, 300_000);
+  const pods = JSON.parse(await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-external-mcp", "-o", "json"));
+  const ready = pods.items.filter((pod) => !pod.metadata.deletionTimestamp && pod.status.conditions?.some((c) => c.type === "Ready" && c.status === "True"));
+  assert.equal(ready.length, 2, JSON.stringify(pods.items.map((pod) => [pod.metadata.name, pod.status.phase, pod.status.conditions])));
+  const release = readFileSync(join(dirname(dirname(realpathSync(admBin))), "VERSION"), "utf8").trim();
+  for (const pod of ready)
+    assert.ok(pod.spec.containers[0].env.some((v) => v.name === "ADM_RELEASE" && v.value === release), JSON.stringify(pod.spec.containers[0].env));
   const forward = spawn("kubectl", ["-n", "adm-system", "port-forward", "service/adm-external-mcp", ":8080"]);
   t.after(() => forward.kill());
   const port = await new Promise((resolve, reject) => {

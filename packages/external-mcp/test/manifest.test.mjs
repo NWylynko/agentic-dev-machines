@@ -10,7 +10,7 @@ const manifest = new URL(
   import.meta.url,
 );
 
-test("the control plane manifest serves the external MCP from two replicas on different nodes, as the operator's CLI", async () => {
+test("the control plane manifest serves the external MCP from two replicas spread over nodes, as the operator's CLI", async () => {
   const resources = parseAllDocuments(await readFile(manifest, "utf8"))
     .map((document) => document.toJS())
     .filter((resource) => resource?.metadata?.name === "adm-external-mcp");
@@ -36,20 +36,39 @@ test("the control plane manifest serves the external MCP from two replicas on di
 
   const deployment = byKind.Deployment;
   assert.equal(deployment.spec.replicas, 2);
+  // One Pod per node, replaced in place: a rollout never needs a third node
+  // (ADM-182).
+  assert.deepEqual(deployment.spec.strategy, {
+    type: "RollingUpdate",
+    rollingUpdate: { maxSurge: 0, maxUnavailable: 1 },
+  });
   const pod = deployment.spec.template.spec;
   assert.equal(pod.serviceAccountName, "adm-external-mcp");
-  assert.deepEqual(
+  // Preferred, not required: a replica that cannot get its own node still
+  // runs, so a rollout never stalls on a busy or single-node cluster.
+  assert.equal(
     pod.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution,
+    undefined,
+  );
+  assert.deepEqual(
+    pod.affinity.podAntiAffinity
+      .preferredDuringSchedulingIgnoredDuringExecution,
     [
       {
-        topologyKey: "kubernetes.io/hostname",
-        labelSelector: {
-          matchLabels: { "app.kubernetes.io/name": "adm-external-mcp" },
+        weight: 100,
+        podAffinityTerm: {
+          topologyKey: "kubernetes.io/hostname",
+          labelSelector: {
+            matchLabels: { "app.kubernetes.io/name": "adm-external-mcp" },
+          },
         },
       },
     ],
   );
   const [container] = pod.containers;
+  // Not ready on another release than the lifecycle; alive regardless.
+  assert.equal(container.readinessProbe.httpGet.path, "/ready");
+  assert.equal(container.livenessProbe.httpGet.path, "/health");
   assert.deepEqual(container.command, ["node", "/opt/adm/external-mcp.mjs"]);
   const env = Object.fromEntries(
     container.env.map((variable) => [

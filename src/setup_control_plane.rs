@@ -113,7 +113,8 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
         Some(&serde_json::to_vec(&namespace)?),
     )?;
     install_token(cli, explicit_token.as_deref())?;
-    match crate::external_mcp::configured_url(cli)? {
+    let serve_external_mcp = crate::external_mcp::configured_url(cli)?;
+    match &serve_external_mcp {
         Some(url) => {
             eprintln!("adm: setup: serving the external MCP at {url}");
             configure_external_mcp(cli, &mut external_mcp, image)?;
@@ -146,6 +147,11 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
         Some(reason) => error.context(reason),
         None => error,
     })?;
+    // Its replicas become ready only once the new lifecycle answers with
+    // their release, so this waits after the lifecycle's rollout.
+    if serve_external_mcp.is_some() {
+        wait_for_external_mcp_rollout(cli)?;
+    }
     Ok(())
 }
 
@@ -214,6 +220,7 @@ fn configure_external_mcp(cli: &Cli, resources: &mut Vec<Value>, image: &str) ->
             .context("adm-external-mcp Deployment has no containers")?
         {
             container["image"] = json!(image);
+            set_external_mcp_release(container, &cli.project_dir)?;
         }
     }
     let mut release = serde_json::Map::new();
@@ -226,11 +233,55 @@ fn configure_external_mcp(cli: &Cli, resources: &mut Vec<Value>, image: &str) ->
             Err(error) => return Err(error).with_context(|| format!("read release file {file}")),
         }
     }
-    resources.push(json!({
-        "apiVersion":"v1","kind":"ConfigMap",
-        "metadata":{"name":"adm-external-mcp-release","namespace":cli.lifecycle_namespace},
-        "data":release,
-    }));
+    // Before the Deployment, so a new Pod never mounts the previous release's
+    // files (ADM-182).
+    resources.insert(
+        0,
+        json!({
+            "apiVersion":"v1","kind":"ConfigMap",
+            "metadata":{"name":"adm-external-mcp-release","namespace":cli.lifecycle_namespace},
+            "data":release,
+        }),
+    );
+    Ok(())
+}
+
+/// The server's own release is `ADM_RELEASE` in its Pod template, not the
+/// shared release ConfigMap, which a running Pod of the previous ReplicaSet
+/// would see change under it (ADM-182). Its readiness compares it with the
+/// lifecycle's, and a new release always changes the template, so it always
+/// rolls out.
+fn set_external_mcp_release(container: &mut Value, project_dir: &std::path::Path) -> Result<()> {
+    if container["env"].is_null() {
+        container["env"] = json!([]);
+    }
+    let env = container["env"]
+        .as_array_mut()
+        .context("adm-external-mcp container env is not a list")?;
+    env.retain(|variable| variable["name"] != "ADM_RELEASE");
+    if let Some(release) = crate::client_release::installed_release(project_dir)? {
+        env.push(json!({"name":"ADM_RELEASE","value":release}));
+    }
+    Ok(())
+}
+
+/// Waits for the external MCP's rollout, so setup and update never finish
+/// with a replica left on the previous release (ADM-182).
+pub fn wait_for_external_mcp_rollout(cli: &Cli) -> Result<()> {
+    eprintln!("adm: waiting for the external MCP rollout");
+    workspaces::kubectl(
+        cli,
+        &[
+            "-n",
+            &cli.lifecycle_namespace,
+            "rollout",
+            "status",
+            "deployment/adm-external-mcp",
+            "--timeout=180s",
+        ],
+        None,
+    )
+    .context("the external MCP did not finish rolling out to this release; a replica left on another release than the lifecycle takes no traffic (it is not ready). See why with kubectl -n adm-system describe pods -l app.kubernetes.io/name=adm-external-mcp, and adm doctor")?;
     Ok(())
 }
 

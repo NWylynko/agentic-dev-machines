@@ -573,7 +573,8 @@ spec:
 # `adm external-mcp approve CODE` get a token. Setup and update apply these
 # resources only once `adm external-mcp url https://HOST/mcp` is set (ConfigMap
 # adm-external-mcp). Stateless: OAuth clients, approvals and grants live in
-# the lifecycle store, so two replicas on different nodes serve any request.
+# the lifecycle store, so two replicas (on different nodes when there is room)
+# serve any request.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -601,6 +602,15 @@ metadata:
   namespace: adm-system
 spec:
   replicas: 2
+  # Replace one Pod at a time, in the room it frees: a rollout never needs
+  # spare capacity. With required anti-affinity and the default surge, it
+  # needed a third node with room, stalled half-way without one and left a
+  # replica on the old release (ADM-182).
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: adm-external-mcp
@@ -615,13 +625,18 @@ spec:
       # Reads the 0440 lifecycle token Secret.
       securityContext:
         fsGroup: 1000
+      # Replicas on different nodes when there is room, never a Pod left
+      # Pending for want of a second node, which would stall every rollout
+      # (ADM-182).
       affinity:
         podAntiAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            - topologyKey: kubernetes.io/hostname
-              labelSelector:
-                matchLabels:
-                  app.kubernetes.io/name: adm-external-mcp
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: adm-external-mcp
       containers:
         - name: external-mcp
           image: ghcr.io/nwylynko/agentic-dev-machines:latest
@@ -663,10 +678,15 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+          # Ready only while the lifecycle answers and runs this Pod's release
+          # (ADM_RELEASE, set by setup/update): the lifecycle turns away every
+          # token check from another release (ADM-182). Liveness only asks
+          # whether the process serves, so a mismatch never restart-loops it.
           readinessProbe:
             httpGet:
-              path: /health
+              path: /ready
               port: http
+            timeoutSeconds: 5
           livenessProbe:
             httpGet:
               path: /health

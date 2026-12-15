@@ -1,7 +1,6 @@
 // The adm-external-mcp Deployment's entry (TASK-238). Configuration comes
 // from the environment the manifest sets (deploy/lifecycle/control-plane.yaml).
 import { mkdir, readFile } from "node:fs/promises";
-import { join } from "node:path";
 import { admEnvironment } from "./adm.ts";
 import {
   createExternalMcpServer,
@@ -23,14 +22,10 @@ const lifecycleUrl =
 const tokenFile =
   process.env.ADM_EXTERNAL_MCP_LIFECYCLE_TOKEN_FILE ??
   "/var/run/adm-secret/token";
-// The lifecycle turns away operator requests from another release (426).
-const release = await readFile(
-  join(process.env.ADM_PROJECT_DIR ?? "/opt/adm/release", "VERSION"),
-  "utf8",
-).then(
-  (version) => version.trim() || undefined,
-  () => undefined,
-);
+// The release this Pod was installed from, set in the Deployment's Pod
+// template by setup/update (ADM-182), so each ReplicaSet keeps its own: the
+// lifecycle turns away operator requests from any other release (426).
+const release = process.env.ADM_RELEASE || undefined;
 
 // The CLI's private state: the Pod's emptyDir, created fresh on each start.
 for (const name of [
@@ -78,6 +73,7 @@ const server = createExternalMcpServer({
   lifecycle,
   admBinary: process.env.ADM_EXTERNAL_MCP_ADM ?? "adm",
   admEnvironment: admEnvironment(process.env),
+  release,
 });
 const host = process.env.ADM_EXTERNAL_MCP_HOST ?? "0.0.0.0";
 server.listen(Number(process.env.ADM_EXTERNAL_MCP_PORT ?? 8080), host, () => {
