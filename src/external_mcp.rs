@@ -222,6 +222,7 @@ fn set_url(cli: &Cli, url: &str) -> Result<()> {
             &json!({"apiVersion":"v1","kind":"List","items":resources}),
         )?),
     )?;
+    crate::setup_control_plane::wait_for_external_mcp_rollout(cli)?;
     println!(
         "The external MCP serves {url}. Point your tunnel at http://adm-external-mcp.{}.svc.cluster.local:8080, add {url} in Claude as a custom connector, and approve the code its sign-in page shows with adm external-mcp approve CODE.",
         cli.lifecycle_namespace

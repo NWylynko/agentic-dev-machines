@@ -237,7 +237,7 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
   };
 
   /** One external MCP replica, as the Deployment runs it. */
-  const startServer = async ({ publicUrl, port = 0 } = {}) => {
+  const startServer = async ({ publicUrl, port = 0, release } = {}) => {
     const home = join(root, `replica-${processes.length}`);
     const child = spawn(process.execPath, [serverMain], {
       stdio: ["ignore", "ignore", "pipe"],
@@ -257,6 +257,8 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
         ADM_EXTERNAL_MCP_LIFECYCLE_URL: lifecycleUrl,
         ADM_EXTERNAL_MCP_LIFECYCLE_TOKEN_FILE: join(root, "lifecycle-token"),
         ...(publicUrl === undefined ? {} : { ADM_EXTERNAL_MCP_URL: publicUrl }),
+        // Set by setup/update in the Deployment's Pod template (ADM-182).
+        ...(release === undefined ? {} : { ADM_RELEASE: release }),
       },
     });
     processes.push(child);
@@ -308,6 +310,11 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
     client,
     startServer,
     startServers,
+    stopLifecycle: async () => {
+      lifecycle.kill("SIGKILL");
+      if (lifecycle.exitCode === null && lifecycle.signalCode === null)
+        await once(lifecycle, "exit");
+    },
     /** Every argv the servers ran adm with, one line each. */
     admRuns: () =>
       readFile(admRuns, "utf8").then(

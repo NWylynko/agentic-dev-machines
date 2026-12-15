@@ -399,7 +399,13 @@ else: sys.exit(2)
             );
         }
         let kubectl_calls = fs::read_to_string(root.path().join("kubectl.log")).unwrap();
-        assert!(kubectl_calls.lines().all(|call| call.starts_with("get ")));
+        // Read-only: every call is a get.
+        assert!(
+            kubectl_calls
+                .lines()
+                .all(|call| call.starts_with("get ") || call.starts_with("-n adm-system get ")),
+            "{kubectl_calls}"
+        );
         server.join().unwrap();
     }
 }
@@ -505,6 +511,127 @@ else: sys.exit(2)
     assert!(list.contains("xai: login expired"), "{list}");
     assert!(list.contains("adm login xai"), "{list}");
     drop(server);
+}
+
+/// ADM-182: an external MCP replica on another release than the lifecycle
+/// gets every token check turned away; doctor names it with both releases.
+#[test]
+fn doctor_shows_an_external_mcp_replica_on_another_release_than_the_lifecycle() {
+    let root = tempfile::tempdir().unwrap();
+    let kubectl = root.path().join("kubectl");
+    fs::write(
+        &kubectl,
+        r#"#!/usr/bin/python3
+import json,sys
+args=sys.argv[1:]
+def pod(name,node,release,ready):
+ env=[{'name':'ADM_RELEASE','value':release}] if release else []
+ return {'metadata':{'name':name},'spec':{'nodeName':node,'containers':[{'name':'external-mcp','env':env}]},'status':{'phase':'Running','conditions':[{'type':'PodScheduled','status':'True'},{'type':'Ready','status':'True' if ready else 'False'}]}}
+if args[:2]==['get','nodes']:
+ print(json.dumps({'items':[{'metadata':{'name':'node-a'},'status':{'conditions':[{'type':'Ready','status':'True'}]}}]}))
+elif args[:2]==['get','storageclass']:
+ print(json.dumps({'metadata':{'name':'adm-replicated'},'provisioner':'driver.longhorn.io'}))
+elif args[:4]==['-n','adm-system','get','configmap'] and args[4]=='adm-external-mcp':
+ print(json.dumps({'data':{'url':'https://adm.example.com/mcp'}}))
+elif args[:4]==['-n','adm-system','get','pods'] and 'app.kubernetes.io/name=adm-external-mcp' in args:
+ pending={'metadata':{'name':'adm-external-mcp-new-2'},'spec':{'containers':[{'name':'external-mcp','env':[{'name':'ADM_RELEASE','value':'sha-new'}]}]},'status':{'phase':'Pending','conditions':[{'type':'PodScheduled','status':'False','message':'0/3 nodes are available: 3 Insufficient memory.'}]}}
+ gone=dict(pod('adm-external-mcp-gone','node-c','sha-older',False)); gone['metadata']={'name':'adm-external-mcp-gone','deletionTimestamp':'2026-12-15T22:00:00Z'}
+ print(json.dumps({'items':[pod('adm-external-mcp-new-1','node-a','sha-new',True),pod('adm-external-mcp-old','node-b','sha-old',False),pending,gone]}))
+else: sys.exit(2)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut request = [0u8; 8192];
+            let received = stream.read(&mut request).unwrap();
+            let headers = String::from_utf8_lossy(&request[..received]).into_owned();
+            let body = if headers.starts_with("GET /health ") {
+                json!({"status":"ok","service":"adm-lifecycle","release":"sha-new"})
+            } else if headers.starts_with("GET /v1/infisical/status ") {
+                json!({"infisical":{"status":"not_configured"}})
+            } else {
+                json!([])
+            }
+            .to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let invoke = |arguments: &[&str]| {
+        adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("state"))
+            .args(["--kubectl"])
+            .arg(&kubectl)
+            .args(["--lifecycle-url", &url])
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let output = invoke(&["doctor"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "External MCP:",
+        "serving https://adm.example.com/mcp",
+        "lifecycle release: sha-new",
+        "adm-external-mcp-new-1 on node-a: release sha-new, ready",
+        "adm-external-mcp-old on node-b: release sha-old, not ready",
+        "Warning: adm-external-mcp-old runs adm sha-old, but the lifecycle runs sha-new",
+        "Warning: adm-external-mcp-new-2 is not ready (Pending): not scheduled: 0/3 nodes are available: 3 Insufficient memory.",
+    ] {
+        assert!(report.contains(expected), "{expected:?} missing:\n{report}");
+    }
+    assert!(!report.contains("adm-external-mcp-gone"), "{report}");
+    let json_output = invoke(&["doctor", "--json"]);
+    assert!(json_output.status.success());
+    let external: Value =
+        serde_json::from_slice::<Value>(&json_output.stdout).unwrap()["externalMcp"].clone();
+    assert_eq!(external["status"], "warning", "{external}");
+    assert_eq!(external["lifecycleRelease"], "sha-new");
+    assert_eq!(
+        external["replicas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|replica| (
+                replica["name"].clone(),
+                replica["release"].clone(),
+                replica["ready"].clone()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            (
+                json!("adm-external-mcp-new-1"),
+                json!("sha-new"),
+                json!(true)
+            ),
+            (
+                json!("adm-external-mcp-old"),
+                json!("sha-old"),
+                json!(false)
+            ),
+            (
+                json!("adm-external-mcp-new-2"),
+                json!("sha-new"),
+                json!(false)
+            ),
+        ]
+    );
 }
 
 /// TASK-87: the operator sees each node's real disk use, warnings before
