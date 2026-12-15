@@ -419,3 +419,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - tmux 3.3a race seen in testing: a pane whose process exits within milliseconds, while tmux is polled, can be marked dead with no status, and the zombie is never reaped (1 in ~50 with a `exit 1` stand-in, never with a real Claude). The runner then says `it exited; its last screen: …`, and `adm-claude start` replaces the dead pane.
 - Tests: `packages/runner/test/claude-agent.test.mjs` "a Claude stopped before it saved its task…" (the start-up-only transcript, then a second restart that continues) and "a Claude that exits at start reports…"; both failed before the fix (the second with the CI message).
 - Still to verify live: a real Claude agent whose Pod is deleted 1–3 s after `adm create --harness claude` comes back on its task.
+
+## 2026-12-14 — adm prompt --wait could miss the end of a Claude turn (TASK-270)
+
+- Symptom: `packages/runner/test/claude-agent.test.mjs` "a Claude agent's prompt can wait for its turn's final reply" failed `verify` 3 times on 2026-12-14 (`timed out: the waited reply`, about 67 s).
+- The ticket's guess was a 20 s test deadline on a 60 s `waitMs`. With the deadline raised past `waitMs` (75 s), the stress run under load (4 `yes` burners, `taskset -c 0,1`, `--runs 15 --parallel 2`) failed 4 of 15. Each time it was the runner's own answer, `turn: {status: "running"}` after 60 s, although the fake model answers at once. So this was a runner bug, not only test timing.
+- Cause: `waitForTurn` re-checked only on writes to `sessions/`. Claude can mark its session record `idle` just before it writes the final reply to the transcript (already noted for `/history` in `image/claude-agent.test.mjs`), and then writes no record again. The last check saw "idle, no reply yet" and nothing woke it until `waitMs`.
+- Fix: also watch the transcript folder (`whenDirectoryShows` takes several folders). Rechecks are coalesced (one running, one queued), since a turn writes its transcript often.
+- After the fix: 20 of 20 under the same load (`--runs 20`). The test keeps the 75 s deadline, so a missed end shows as the runner's answer.

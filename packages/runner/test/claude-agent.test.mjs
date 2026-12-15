@@ -869,11 +869,15 @@ test(
       c.activityUntil((a) => a.status === "idle"),
       "idle",
     );
-    const waited = await c.within(
+    // The deadline is past waitMs, so a wait that misses the end of the turn
+    // shows as the runner's own answer (turn running), not a test timeout
+    // (TASK-270).
+    const waited = await within(
       c.runner.request(`/v1/workspaces/${id}/input`, "POST", {
         message: "two",
         waitMs: 60000,
       }),
+      75000,
       "the waited reply",
     );
     assert.equal(waited.status, 200, JSON.stringify(waited.body));

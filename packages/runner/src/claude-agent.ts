@@ -729,10 +729,15 @@ export class ClaudeCodeSession {
       };
     const sessions = join(this.configDir, "sessions");
     await mkdir(sessions, { recursive: true });
+    // The transcript too (TASK-270): Claude can mark its session record idle
+    // just before it writes the final reply, and then writes no record again,
+    // so a wait on records alone saw "idle, no reply" and held to waitMs.
+    const transcripts = this.transcriptDirectory();
+    await mkdir(transcripts, { recursive: true });
     const stillRunning = new Error("still running");
     try {
       return await whenDirectoryShows(
-        sessions,
+        [sessions, transcripts],
         () => this.turnOutcome(before),
         async () => stillRunning,
         waitMs,
@@ -1026,12 +1031,12 @@ export function claudeTranscriptHistory(entries: TranscriptEntry[]) {
 
 /**
  * Resolves once `check` finds what it looks for, re-checking whenever
- * `directory` changes. The deadline is unavoidable: Claude may never write
- * what is waited for (it ignored the keys), and only a deadline can say so;
- * every success is an event.
+ * `directory` (or any of several) changes. The deadline is unavoidable:
+ * Claude may never write what is waited for (it ignored the keys), and only a
+ * deadline can say so; every success is an event.
  */
 function whenDirectoryShows<T>(
-  directory: string,
+  directory: string | string[],
   check: () => Promise<T | undefined>,
   failure: () => Promise<Error>,
   deadlineMs: number,
@@ -1039,12 +1044,14 @@ function whenDirectoryShows<T>(
   return new Promise((resolve, reject) => {
     let done = false;
     // Watch before the first check, so no change falls between them.
-    const watcher = watch(directory);
+    const watchers = (Array.isArray(directory) ? directory : [directory]).map(
+      (path) => watch(path),
+    );
     const finish = (settle: () => void) => {
       if (done) return;
       done = true;
       clearTimeout(deadline);
-      watcher.close();
+      for (const watcher of watchers) watcher.close();
       settle();
     };
     const deadline = setTimeout(() => {
@@ -1054,17 +1061,25 @@ function whenDirectoryShows<T>(
       );
     }, deadlineMs);
     let checking = Promise.resolve();
+    // At most one check running and one waiting: a burst of writes (a
+    // transcript during a turn) needs only one more look after the current.
+    let queued = false;
     const recheck = () => {
+      if (queued) return;
+      queued = true;
       checking = checking
         .then(async () => {
+          queued = false;
           if (done) return;
           const value = await check();
           if (value !== undefined) finish(() => resolve(value));
         })
         .catch((error) => finish(() => reject(error)));
     };
-    watcher.on("change", recheck);
-    watcher.on("error", (error) => finish(() => reject(error)));
+    for (const watcher of watchers) {
+      watcher.on("change", recheck);
+      watcher.on("error", (error) => finish(() => reject(error)));
+    }
     recheck();
   });
 }
