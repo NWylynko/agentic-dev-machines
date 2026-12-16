@@ -155,6 +155,10 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
     # AGENTS.md is handed to Claude as the hook's additionalContext
     # (TASK-313, image/adm-claude-agents-file turn), so it reaches the model
     # on that turn, as Pi reads it per request. Logs to $state/agents-file.log.
+    # The second hook gives the workspace notes Pi has as prompt sections
+    # (disk nearly full, Docker reset; TASK-314, image/adm-claude-notes) when
+    # their text changes; SessionStart (start, resume, /clear) makes a new
+    # conversation get them again. Logs to $state/notes.log.
     settings=$(node -e '
       const [home, state] = process.argv.slice(1);
       // Double quotes for the hook shell: ADM state paths have no $ or backquote.
@@ -163,7 +167,13 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
         permissions: { additionalDirectories: [home] },
         skipDangerousModePermissionPrompt: true,
         skillOverrides: Object.fromEntries(["built-in-browser", "plugin-authoring", "chrome-browser", "computer-use", "deep-research", "docs", "docx", "pdf", "pptx", "xlsx"].map((name) => [name, "off"])),
-        hooks: { UserPromptSubmit: [{ hooks: [{ type: "command", command: `adm-claude-agents-file turn ${quote(state)} 2>> ${quote(`${state}/agents-file.log`)}` }] }] },
+        hooks: {
+          UserPromptSubmit: [{ hooks: [
+            { type: "command", command: `adm-claude-agents-file turn ${quote(state)} 2>> ${quote(`${state}/agents-file.log`)}` },
+            { type: "command", command: `adm-claude-notes turn ${quote(state)} 2>> ${quote(`${state}/notes.log`)}` },
+          ] }],
+          SessionStart: [{ hooks: [{ type: "command", command: `adm-claude-notes reset ${quote(state)}` }] }],
+        },
       }));
     ' "$HOME" "$state")
     # skipDangerousModePermissionPrompt: --dangerously-skip-permissions starts

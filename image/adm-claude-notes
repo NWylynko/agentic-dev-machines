@@ -1,0 +1,101 @@
+#!/usr/bin/env node
+// The workspace notes Pi agents get as prompt sections (disk nearly full,
+// Docker reset), for Claude Code (TASK-314). The runner renders them from the
+// same code it gives Pi (packages/runner/src/disk-full.ts, docker-reset.ts)
+// and serves them at GET /v1/workspaces/ID/notes, so the text and conditions
+// cannot drift.
+//   turn STATE   Claude's UserPromptSubmit hook, before every prompt: print
+//                each note whose text changed since Claude last got one, and
+//                a short line when a note it got no longer applies, as the
+//                hook's additionalContext; remember them in STATE/notes.json.
+//                Pi re-reads its sections on every request; Claude keeps its
+//                context, so a note is given once per change, not per turn.
+//   reset STATE  Claude's SessionStart hook (start, resume, /clear): forget
+//                what was given, so a new conversation gets the notes again.
+// Prints nothing else on stdout (a UserPromptSubmit hook's stdout becomes
+// context). A runner that cannot answer is logged as JSON on stderr; the turn
+// goes on (exit 0).
+(async () => {
+  const fs = process.getBuiltinModule("node:fs");
+  const path = process.getBuiltinModule("node:path");
+  const [action, state] = process.argv.slice(2);
+  const log = (level, event, fields = {}) =>
+    process.stderr.write(
+      `${JSON.stringify({ time: new Date().toISOString(), level, event, ...fields })}\n`,
+    );
+  if (!["turn", "reset"].includes(action) || !state) {
+    process.stderr.write("usage: adm-claude-notes turn|reset STATE\n");
+    process.exit(2);
+  }
+  const recordFile = path.join(state, "notes.json");
+  if (action === "reset") {
+    fs.rmSync(recordFile, { force: true });
+    return;
+  }
+  // When a note it was given stops applying (the disk has room again).
+  const cleared = {
+    "disk-full": "This workspace's disks are no longer nearly full.",
+  };
+  try {
+    const config = JSON.parse(
+      fs.readFileSync(
+        process.env.ADM_WORKSPACE_CONFIG || "/run/adm/workspace.json",
+        "utf8",
+      ),
+    );
+    const identity = fs
+      .readFileSync(
+        process.env.ADM_LIFECYCLE_TOKEN_FILE ||
+          "/var/run/secrets/kubernetes.io/serviceaccount/token",
+        "utf8",
+      )
+      .trim();
+    const port = process.env.ADM_RUNTIME_PORT || "7432";
+    const response = await fetch(
+      `http://127.0.0.1:${port}/v1/workspaces/${encodeURIComponent(config.id)}/notes`,
+      {
+        headers: { authorization: `Bearer ${identity}` },
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    const value = await response.json().catch(() => ({}));
+    if (!response.ok)
+      throw new Error(
+        value.error?.message ?? `the runner answered ${response.status}`,
+      );
+    const notes = value.notes ?? {};
+    let given = {};
+    try {
+      given = JSON.parse(fs.readFileSync(recordFile, "utf8"));
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    const context = [];
+    for (const [key, text] of Object.entries(notes))
+      if (given[key] !== text) context.push(text);
+    for (const key of Object.keys(given))
+      if (!(key in notes))
+        context.push(
+          cleared[key] ?? `The earlier ${key} note no longer applies.`,
+        );
+    if (!context.length) return;
+    process.stdout.write(
+      JSON.stringify({
+        hookSpecificOutput: {
+          hookEventName: "UserPromptSubmit",
+          additionalContext: context.join("\n\n"),
+        },
+      }),
+    );
+    fs.writeFileSync(`${recordFile}.adm-tmp`, JSON.stringify(notes));
+    fs.renameSync(`${recordFile}.adm-tmp`, recordFile);
+    log("info", "notes_delivered", { keys: Object.keys(notes) });
+  } catch (error) {
+    log("warn", "notes_unavailable", {
+      cause: (error instanceof Error ? error.message : String(error)).slice(
+        0,
+        500,
+      ),
+    });
+  }
+})();

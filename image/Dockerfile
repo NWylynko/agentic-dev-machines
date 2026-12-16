@@ -147,7 +147,8 @@ COPY image/adm-claude /usr/local/bin/adm-claude
 COPY image/adm-claude-mcp /usr/local/bin/adm-claude-mcp
 COPY image/adm-claude-credentials /usr/local/bin/adm-claude-credentials
 COPY image/adm-claude-agents-file /usr/local/bin/adm-claude-agents-file
-RUN chmod 0755 /usr/local/bin/adm-claude /usr/local/bin/adm-claude-mcp /usr/local/bin/adm-claude-credentials /usr/local/bin/adm-claude-agents-file
+COPY image/adm-claude-notes /usr/local/bin/adm-claude-notes
+RUN chmod 0755 /usr/local/bin/adm-claude /usr/local/bin/adm-claude-mcp /usr/local/bin/adm-claude-credentials /usr/local/bin/adm-claude-agents-file /usr/local/bin/adm-claude-notes
 
 FROM adm-agent AS adm-code
 # Everyday build tools a coding agent expects; npm needs python3, make and g++ for native modules.

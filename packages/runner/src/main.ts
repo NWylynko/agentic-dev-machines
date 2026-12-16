@@ -1412,7 +1412,7 @@ const server = createServer(async (request, response) => {
         ),
       });
     const match =
-      /^\/v1\/workspaces\/([^/]+)(?:\/(input|agent-messages|abort|events|entries|history|goals|loops|wakeup|resume|retry|kubernetes-connection|model|models|branches|branch|tree|new|import|compact|reset|settings|queue\/clear|queue|tools|resources\/reload|resources|trust|extensions(?:\/.*)?|bash(?:\/[^/]+(?:\/events|\/abort)?)?))?$/.exec(
+      /^\/v1\/workspaces\/([^/]+)(?:\/(input|agent-messages|abort|events|entries|history|notes|goals|loops|wakeup|resume|retry|kubernetes-connection|model|models|branches|branch|tree|new|import|compact|reset|settings|queue\/clear|queue|tools|resources\/reload|resources|trust|extensions(?:\/.*)?|bash(?:\/[^/]+(?:\/events|\/abort)?)?))?$/.exec(
         url.pathname,
       );
     if (!match) throw new ApiError(404, "NOT_FOUND", "Unknown endpoint");
@@ -1468,6 +1468,12 @@ const server = createServer(async (request, response) => {
     // A Claude Code agent (TASK-141/142): Claude in tmux answers status;
     // routes that would run Pi refuse.
     const claudeCode = workspaces.get(id)?.claudeCode;
+    if (action === "notes" && !claudeCode)
+      throw new ApiError(
+        409,
+        "NOT_A_CLAUDE_AGENT",
+        "Workspace notes are for a Claude Code agent's hook; a Pi agent has them in its prompt",
+      );
     if (claudeCode) {
       // A Claude bot keeps its wakeups (TASK-225), armed by its Claude
       // through the bot MCP server (target claude, checked below).
@@ -1486,6 +1492,10 @@ const server = createServer(async (request, response) => {
             ? { wakeup: (await workspaces.get(id)?.wakeup()) ?? null }
             : {}),
         });
+      // The workspace notes Pi has as prompt sections, for Claude's
+      // UserPromptSubmit hook (TASK-314, image/adm-claude-notes).
+      if (request.method === "GET" && action === "notes")
+        return json(response, 200, { notes: await claudeCode.notes() });
       if (request.method === "GET" && action === "history")
         return json(
           response,

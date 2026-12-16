@@ -7,62 +7,20 @@
 // Anthropic API, and the real agents-file authority behind a fake lifecycle.
 import "./host-environment.ts";
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
-import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createServer, request as httpRequest } from "node:http";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
 import { startTuiFake } from "../../../image/claude-tui-fake-api.mjs";
-import {
-  claudeSessionRecords,
-  claudeUnderTest,
-} from "../../../image/claude-under-test.mjs";
+import { claudeUnderTest } from "../../../image/claude-under-test.mjs";
 import { createProviderAuthAuthority } from "../src/provider-auth-authority.ts";
 import { sharedAgentsFileBlock } from "../src/resources.ts";
-import { withoutHostAdmEnvironment } from "./host-environment.ts";
+import { claudePod } from "./claude-pod.mjs";
 import { startPodLifecycle, startPodRunner } from "./pod-fixture.ts";
 
-const run = promisify(execFile);
-const imageDir = new URL("../../../image/", import.meta.url).pathname;
 const { skip } = await claudeUnderTest({ tmux: true });
-
-const within = (promise, ms, what) =>
-  Promise.race([
-    promise,
-    new Promise((_, reject) =>
-      setTimeout(() => reject(new Error(`timed out: ${what}`)), ms).unref(),
-    ),
-  ]);
-const until = async (check, what, ms = 30000) =>
-  within(
-    (async () => {
-      for (;;) {
-        const value = await check();
-        if (value) return value;
-        await new Promise((resolve) => setTimeout(resolve, 100));
-      }
-    })(),
-    ms,
-    what,
-  );
-
-/** Every text Claude sent the model in one request: system and messages. */
-function requestText(raw) {
-  const body = JSON.parse(raw);
-  const texts = [];
-  const add = (content) => {
-    if (typeof content === "string") texts.push(content);
-    else
-      for (const block of content ?? []) if (block.text) texts.push(block.text);
-  };
-  add(body.system);
-  for (const message of body.messages) add(message.content);
-  return texts.join("\n");
-}
 
 test(
   "a Claude Code coding agent gets the installation AGENTS.md as a Pi coding agent does",
@@ -171,9 +129,7 @@ test(
     const startClaude = async (name, { role = "coding", task } = {}) => {
       const root = join(directory, name);
       const checkout = join(root, "checkout");
-      const state = join(root, "claude");
       await mkdir(checkout, { recursive: true });
-      await mkdir(join(root, "tmux"));
       const id = `${name}-id`;
       const token = `identity-${name}`;
       lifecycle.identities.set(token, { id, role });
@@ -190,128 +146,18 @@ test(
           model: { provider: "claude", id: "sonnet" },
         }),
       );
-      // Each Claude's requests, whole, through its own recording proxy.
-      const bodies = [];
-      const proxy = createServer(async (request, response) => {
-        let raw = "";
-        for await (const chunk of request) raw += chunk;
-        if (
-          request.url.startsWith("/v1/messages") &&
-          !request.url.includes("count_tokens")
-        )
-          bodies.push(raw);
-        const upstream = httpRequest(
-          {
-            host: "127.0.0.1",
-            port: api.server.address().port,
-            path: request.url,
-            method: request.method,
-            headers: request.headers,
-          },
-          (answer) => {
-            response.writeHead(answer.statusCode, answer.headers);
-            answer.pipe(response);
-          },
-        );
-        upstream.end(raw);
+      const claude = await claudePod({
+        root,
+        apiPort: api.server.address().port,
+        env: {
+          ADM_LIFECYCLE_URL: `http://127.0.0.1:${front.address().port}`,
+          ADM_LIFECYCLE_TOKEN_FILE: join(root, "token"),
+          ADM_CLAUDE_STATE: join(root, "claude"),
+          ADM_WORKSPACE_CONFIG: join(root, "workspace.json"),
+        },
       });
-      await new Promise((resolve) => proxy.listen(0, "127.0.0.1", resolve));
-      const env = {
-        ...withoutHostAdmEnvironment(),
-        PATH: `${imageDir}:${process.env.PATH}`,
-        HOME: root,
-        TMUX_TMPDIR: join(root, "tmux"),
-        ADM_LIFECYCLE_URL: `http://127.0.0.1:${front.address().port}`,
-        ADM_LIFECYCLE_TOKEN_FILE: join(root, "token"),
-        ADM_CLAUDE_STATE: state,
-        ADM_WORKSPACE_CONFIG: join(root, "workspace.json"),
-        ANTHROPIC_BASE_URL: `http://127.0.0.1:${proxy.address().port}`,
-        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-      };
-      const tmux = (...args) =>
-        run("tmux", args, { env }).then(({ stdout }) => stdout);
-      const admClaude = async (args, input = "") => {
-        const child = spawn(join(imageDir, "adm-claude"), args, {
-          cwd: "/",
-          env,
-          stdio: ["pipe", "pipe", "pipe"],
-        });
-        child.stdin.end(input);
-        let output = "";
-        child.stdout.on("data", (chunk) => (output += chunk));
-        child.stderr.on("data", (chunk) => (output += chunk));
-        const [code] = await once(child, "close");
-        assert.equal(code, 0, `adm-claude ${args.join(" ")}: ${output}`);
-      };
-      const idle = () =>
-        until(
-          async () =>
-            (
-              await claudeSessionRecords(join(state, "config", "sessions"))
-            ).some((record) => record.status === "idle"),
-          `${name} idle`,
-        ).catch(async (error) => {
-          console.log(
-            "DIAG screen",
-            await tmux("capture-pane", "-p", "-t", "=claude:").catch(
-              (e) => e.message,
-            ),
-          );
-          console.log(
-            "DIAG records",
-            JSON.stringify(
-              await claudeSessionRecords(join(state, "config", "sessions")),
-            ),
-          );
-          throw error;
-        });
-      // The newest turn request that carries `text`; Claude's title request
-      // quotes a prompt in <session> tags and is not a turn.
-      const requestWith = (text, what) =>
-        until(
-          () =>
-            bodies.findLast(
-              (raw) => raw.includes(text) && !raw.includes("<session>"),
-            ),
-          what,
-        ).then(requestText);
-      const stopClaude = async () => {
-        const pid = (
-          await tmux(
-            "display-message",
-            "-p",
-            "-t",
-            "=claude:",
-            "#{pane_pid}",
-          ).catch(() => "")
-        ).trim();
-        await tmux("kill-server").catch(() => {});
-        if (pid && pid !== "0")
-          await run("tail", ["--pid", pid, "-f", "/dev/null"]);
-      };
-      const claude = {
-        state,
-        bodies,
-        admClaude,
-        requestWith,
-        idle,
-        restart: async () => {
-          await stopClaude();
-          await admClaude(["boot"]);
-        },
-        // Typed as a person (or the runner's paste) would.
-        prompt: async (text) => {
-          await tmux("send-keys", "-t", "=claude:", "-l", text);
-          await tmux("send-keys", "-t", "=claude:", "Enter");
-        },
-        stop: async () => {
-          await stopClaude();
-          proxy.closeAllConnections();
-          await new Promise((resolve) => proxy.close(resolve));
-        },
-      };
       claudes.push(claude);
-      if (task !== undefined) await admClaude(["start", "--task"], task);
+      if (task !== undefined) await claude.admClaude(["start", "--task"], task);
       return claude;
     };
 

@@ -21,7 +21,11 @@ type EngineRecord = { id: string; resetAt?: string };
 export const dockerResetNotice = (resetAt: string) =>
   `Docker was reset at ${resetAt}: containers, images and volumes (and any database in them) from before then are gone, because this workspace started on a fresh machine. Re-pull images and re-seed databases you need.`;
 
-export function dockerResetExtension(dockerHost: string) {
+/**
+ * The notice once Docker was reset, else undefined: one source for Pi's
+ * prompt section and Claude Code's per-turn hook (TASK-314, `/notes`).
+ */
+export function dockerResetNote(dockerHost: string) {
   const socket = dockerHost.replace(/^unix:\/\//, "");
   const recordFile = join(dirname(socket), "engine.json");
   let checkedSocket: string | undefined;
@@ -35,7 +39,9 @@ export function dockerResetExtension(dockerHost: string) {
   };
   const render = async () => {
     const record = await readRecord();
-    const shown = record?.resetAt ? dockerResetNotice(record.resetAt) : undefined;
+    const shown = record?.resetAt
+      ? dockerResetNotice(record.resetAt)
+      : undefined;
     let socketIdentity: string;
     try {
       const { ino, mtimeMs } = await stat(socket);
@@ -61,11 +67,16 @@ export function dockerResetExtension(dockerHost: string) {
       ? { id, resetAt: new Date().toISOString() }
       : { id };
     await writeFile(recordFile, JSON.stringify(next));
-    if (record) console.error(`adm docker engine replaced: ${record.id} -> ${id}`);
+    if (record)
+      console.error(`adm docker engine replaced: ${record.id} -> ${id}`);
     return next.resetAt ? dockerResetNotice(next.resetAt) : undefined;
   };
+  return render;
+}
+
+export function dockerResetExtension(dockerHost: string) {
   return defineExtension({
     name: "docker-reset",
-    sections: [{ key: "docker-reset", render }],
+    sections: [{ key: "docker-reset", render: dockerResetNote(dockerHost) }],
   });
 }

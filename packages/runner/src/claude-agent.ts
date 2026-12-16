@@ -16,6 +16,8 @@ import { realpathSync, watch } from "node:fs";
 import { access, mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { diskFullNote } from "./disk-full.ts";
+import { dockerResetNote } from "./docker-reset.ts";
 import {
   ApiError,
   type TurnOutcome,
@@ -133,6 +135,9 @@ export class ClaudeCodeSession {
   readonly state: string;
   readonly configDir: string;
   private reportedStuckPid?: number;
+  // The workspace notes Pi gets as prompt sections, from the same renderers
+  // and under the same conditions (packages/runner/src/workspace.ts).
+  private readonly noteSources: [string, () => Promise<string | undefined>][];
 
   constructor(config: WorkspaceConfig) {
     this.config = config;
@@ -142,6 +147,30 @@ export class ClaudeCodeSession {
       );
     this.state = claudeStateDirectory(config);
     this.configDir = join(this.state, "config");
+    this.noteSources = [];
+    if (config.environment === "pod") {
+      this.noteSources.push(["disk-full", diskFullNote()]);
+      if (config.role === "coding" && process.env.DOCKER_HOST)
+        this.noteSources.push([
+          "docker-reset",
+          dockerResetNote(process.env.DOCKER_HOST),
+        ]);
+    }
+  }
+
+  /**
+   * The notes in effect for Claude's next turn (TASK-314): Claude's
+   * UserPromptSubmit hook (image/adm-claude-notes) reads them before every
+   * prompt and passes on the ones whose text changed. Keyed like Pi's
+   * sections; a note that no longer applies is left out.
+   */
+  async notes() {
+    const notes: Record<string, string> = {};
+    for (const [key, render] of this.noteSources) {
+      const text = await render();
+      if (text) notes[key] = text;
+    }
+    return notes;
   }
 
   /** tmux, on the Pod's (or TMUX_TMPDIR's) default server. */

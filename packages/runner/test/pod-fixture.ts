@@ -140,6 +140,8 @@ export async function startPodRunner(
     model = true,
     env = {},
     repositories = false,
+    harness,
+    cwd,
   }: {
     id: string;
     name: string;
@@ -147,6 +149,9 @@ export async function startPodRunner(
     model?: boolean;
     env?: Record<string, string>;
     repositories?: boolean;
+    /** "claude": the runner drives Claude Code in tmux instead of Pi. */
+    harness?: "claude";
+    cwd?: string;
   },
 ) {
   const directory = join(root, id);
@@ -166,6 +171,8 @@ export async function startPodRunner(
       localRoot: join(directory, role === "coding" ? "repos" : "home"),
       ...(model ? { model: { provider: "faux", id: "faux-1" } } : {}),
       ...(repositories ? { repositories: true } : {}),
+      ...(harness ? { harness } : {}),
+      ...(cwd ? { cwd } : {}),
     }),
     { mode: 0o600 },
   );
@@ -218,6 +225,7 @@ export async function startPodRunner(
     url,
     directory,
     tokenFile,
+    workspaceConfig,
     get errors() {
       return errors;
     },

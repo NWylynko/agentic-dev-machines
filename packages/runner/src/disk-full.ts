@@ -49,7 +49,11 @@ async function largest(folders: string[], count = 3) {
     .join(", ");
 }
 
-export function diskFullExtension(
+/**
+ * The note while a disk is nearly full, else undefined: one source for Pi's
+ * prompt section and Claude Code's per-turn hook (TASK-314, `/notes`).
+ */
+export function diskFullNote(
   workVolume = process.env.ADM_WORK_VOLUME ?? "/workspace",
   scratch = process.env.ADM_SCRATCH ?? "/var/lib/adm-scratch",
 ) {
@@ -61,7 +65,10 @@ export function diskFullExtension(
     path: string,
     describe: (percent: number, used: string, total: string) => Promise<string>,
   ) => {
-    const { total, used } = await usage(path).catch(() => ({ total: 0, used: 0 }));
+    const { total, used } = await usage(path).catch(() => ({
+      total: 0,
+      used: 0,
+    }));
     const percent = total ? Math.floor((used * 100) / total) : 0;
     if (percent < NEARLY_FULL_PERCENT) {
       shown.delete(key);
@@ -81,14 +88,21 @@ export function diskFullExtension(
         return `This workspace's volume is ${percent}% full (${used} of ${total}): it holds ~, agent history and your /repos edits.${biggest ? ` Largest in ~: ${biggest}.` : ""} Delete what you no longer need there; caches and node_modules are already on the scratch disk. If the work needs more room, ask the operator for a larger --storage-size.`;
       }),
       await check("scratch", scratch, async (percent, used, total) => {
-        const biggest = await largest([join(scratch, "cache"), join(scratch, "ignored")]);
+        const biggest = await largest([
+          join(scratch, "cache"),
+          join(scratch, "ignored"),
+        ]);
         return `This workspace's scratch disk is ${percent}% full (${used} of ${total}): caches and node_modules, which can all be rebuilt.${biggest ? ` Largest: ${biggest}.` : ""} Clear caches (npm cache clean --force, pnpm store prune, go clean -cache -modcache) or delete node_modules you no longer need.`;
       }),
     ].filter(Boolean);
     return notes.length ? notes.join("\n") : undefined;
   };
+  return render;
+}
+
+export function diskFullExtension(workVolume?: string, scratch?: string) {
   return defineExtension({
     name: "disk-full",
-    sections: [{ key: "disk-full", render }],
+    sections: [{ key: "disk-full", render: diskFullNote(workVolume, scratch) }],
   });
 }
