@@ -1200,9 +1200,31 @@ async function claudeCodeEnabled(workspace: Workspace) {
 }
 
 async function runtimeStatusReport(workspace: Workspace) {
+  const wakeup = await runtimeWakeupReport(workspace);
   return {
     ...(await runtimeActivityReport(workspace)),
     ...((await claudeCodeEnabled(workspace)) ? { claudeCode: true } : {}),
+    ...(wakeup ? { wakeup } : {}),
+  };
+}
+
+/**
+ * The armed or failed wakeup (ADM-192), for adm status: when, why and, once
+ * failed, the error. Not its prompt, which can be 100k characters, and the
+ * lifecycle reads at most 64 KiB of this report.
+ */
+async function runtimeWakeupReport(workspace: Workspace) {
+  const wakeup = await workspace.wakeup();
+  if (!wakeup) return undefined;
+  return {
+    status: wakeup.status,
+    at: wakeup.at,
+    target: wakeup.target,
+    // By code point: a cut surrogate pair is JSON the lifecycle refuses.
+    reason: [...wakeup.reason].slice(0, 1000).join(""),
+    ...(wakeup.error
+      ? { error: [...wakeup.error].slice(0, 2000).join("") }
+      : {}),
   };
 }
 

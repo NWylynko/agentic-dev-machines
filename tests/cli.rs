@@ -2974,6 +2974,67 @@ fn workspace_lifecycle_retains_tombstones_and_reused_names_get_new_identities() 
 }
 
 #[test]
+fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
+    // ADM-192: a Claude bot's wakeup stayed pending for hours and nothing
+    // showed it. The runner reports its wakeup in runtime-status; the
+    // lifecycle passes it on and adm status shows it.
+    let root = fixture();
+    let bot = assert_ok(adm(root.path(), &["create", "boss", "--role", "bot"]));
+    let report = root.path().join(format!(
+        "runtime-status-{}.json",
+        bot["id"].as_str().unwrap()
+    ));
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let status_with = |wakeup: Value| {
+        fs::write(
+            &report,
+            serde_json::json!({"activity":{"status":"idle"},"wakeup":wakeup}).to_string(),
+        )
+        .unwrap();
+        let json = assert_ok(adm(root.path(), &["status", "boss", "--json"]));
+        let text = adm(root.path(), &["status", "boss"]);
+        (json, String::from_utf8_lossy(&text.stdout).into_owned())
+    };
+
+    let (json, text) = status_with(serde_json::json!({
+        "status":"pending","at":now_ms + 600_000,"target":"claude","reason":"waiting on CI"
+    }));
+    assert_eq!(json["agent"]["wakeup"]["status"], "pending", "{json}");
+    assert_eq!(json["agent"]["wakeup"]["reason"], "waiting on CI");
+    assert!(text.contains("Wakeup: due "), "{text}");
+    assert!(text.contains("(claude): waiting on CI"), "{text}");
+
+    let (_, text) = status_with(serde_json::json!({
+        "status":"pending","at":now_ms - 15 * 3_600_000,"target":"claude","reason":"waiting on CI"
+    }));
+    assert!(
+        text.contains("is overdue by 900 min and not delivered: waiting on CI"),
+        "{text}"
+    );
+
+    let (json, text) = status_with(serde_json::json!({
+        "status":"failed","at":now_ms - 60_000,"target":"claude","reason":"waiting on CI",
+        "error":"Claude Code is not running"
+    }));
+    assert_eq!(
+        json["agent"]["wakeup"]["error"],
+        "Claude Code is not running"
+    );
+    assert!(
+        text.contains("failed: Claude Code is not running (it was for: waiting on CI)"),
+        "{text}"
+    );
+
+    // Delivered: the runner reports none, and so does adm status.
+    fs::write(&report, r#"{"activity":{"status":"idle"}}"#).unwrap();
+    let json = assert_ok(adm(root.path(), &["status", "boss", "--json"]));
+    assert!(json["agent"]["wakeup"].is_null(), "{json}");
+}
+
+#[test]
 fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_bot() {
     let root = fixture();
     let bot = assert_ok(adm(root.path(), &["create", "boss", "--role", "bot"]));

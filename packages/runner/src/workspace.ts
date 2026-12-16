@@ -1230,17 +1230,37 @@ export class Workspace {
     await this.withAdmission(() => this.queueOnboarding());
   }
 
+  /**
+   * Whether Durable work starts. Pi needs a model, but a Claude Code
+   * workspace has none (spec model null, or one only Claude runs), and its
+   * scheduler must still run the bot's wakeups (ADM-192).
+   */
+  private startsDurableWork() {
+    return (
+      !this.passive &&
+      !this.closed &&
+      (!!this.config.model || !!this.claudeCode)
+    );
+  }
+
+  /** Pi onboards a new bot; a Claude bot's Claude takes its own first turn. */
+  private onboardsPi() {
+    return (
+      this.config.role === "bot" &&
+      !!this.config.onboardingRequired &&
+      !this.claudeCode
+    );
+  }
+
   private async activateWhileAdmitted() {
-    if (this.passive || this.closed || !this.config.model) return;
-    if (this.config.role === "bot" && this.config.onboardingRequired)
-      await this.queueOnboarding();
+    if (!this.startsDurableWork()) return;
+    if (this.onboardsPi()) await this.queueOnboarding();
     this.harness.resume();
   }
 
   async activate() {
-    if (this.passive || this.closed || !this.config.model) return;
-    if (this.config.role === "bot" && this.config.onboardingRequired)
-      await this.admitOnboarding();
+    if (!this.startsDurableWork()) return;
+    if (this.onboardsPi()) await this.admitOnboarding();
     this.harness.resume();
   }
 
@@ -1326,7 +1346,13 @@ export class Workspace {
     const requestId = wakeup.pendingRequestId;
     try {
       if (wakeup.target === "claude") {
-        await this.botClaude().input(wakeup.prompt, requestId, "followUp");
+        const claude = this.botClaude();
+        await claude.input(
+          wakeup.prompt,
+          requestId,
+          "followUp",
+          await claude.wakeupConversation(),
+        );
         return;
       }
       await this.connectors?.reconcile();

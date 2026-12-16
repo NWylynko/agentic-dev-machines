@@ -113,7 +113,19 @@ async function startRunner(
 async function startPodRunner(
   root,
   lifecycle,
-  { id, name, role, host, podUid, port = 7432, manager, harness, env = {} },
+  {
+    id,
+    name,
+    role,
+    host,
+    podUid,
+    port = 7432,
+    manager,
+    harness,
+    env = {},
+    // null: no Pi model, as a Claude workspace created with no model has.
+    model = { provider: "faux", id: "faux-1" },
+  },
 ) {
   const workspace = {
     id,
@@ -142,7 +154,7 @@ async function startPodRunner(
       localRoot: join(root, id, role === "coding" ? "repos" : "home"),
       ...(manager ? { manager } : {}),
       ...(harness ? { harness } : {}),
-      model: { provider: "faux", id: "faux-1" },
+      model,
     }),
     { mode: 0o600 },
   );
@@ -156,6 +168,8 @@ async function startPodRunner(
       workspaceConfigFile,
       lifecycleUrl: lifecycle.url,
       podUid,
+      // The Pod entrypoint passes no --model: a null model stays null.
+      defaultModel: model !== null,
     },
   );
   return { runner, token, workspace };

@@ -1069,6 +1069,7 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
             "error": activity["error"],
             "pendingQuestions": activity.get("pendingQuestions"),
             "selectedModel": workspace.runtime_status.as_ref().and_then(|status| status.get("selectedModel")),
+            "wakeup": workspace.runtime_status.as_ref().and_then(|status| status.get("wakeup")).filter(|wakeup| !wakeup.is_null()),
         })
     } else {
         json!({"status":"disabled"})
@@ -1175,6 +1176,9 @@ fn print_status(status: &Value) {
     for line in pending_question_lines(&status["workspace"], &status["activity"]) {
         println!("{line}");
     }
+    if let Some(line) = wakeup_line(&status["agent"]["wakeup"], now_millis()) {
+        println!("{line}");
+    }
     if !status["disk"].is_null() {
         storage_report::print_workspace_disk(&status["disk"]);
     }
@@ -1197,6 +1201,32 @@ fn print_status(status: &Value) {
     if status.get("github").is_some() {
         println!("{}", repos::status_text(&status["github"]));
     }
+}
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
+/// The agent's own next check-in (scheduleWakeup, ADM-192): when it is due,
+/// how overdue a pending one is, and why a failed one failed.
+fn wakeup_line(wakeup: &Value, now_ms: u64) -> Option<String> {
+    let at = wakeup["at"].as_u64()?;
+    let due = external_mcp::utc(at / 1000);
+    let target = wakeup["target"].as_str().unwrap_or("pi");
+    let reason = wakeup["reason"].as_str().unwrap_or("");
+    Some(match wakeup["status"].as_str()? {
+        "failed" => format!(
+            "Warning: wakeup due {due} ({target}) failed: {} (it was for: {reason})",
+            wakeup["error"].as_str().unwrap_or("no error recorded")
+        ),
+        _ if now_ms > at + 60_000 => format!(
+            "Warning: wakeup due {due} ({target}) is overdue by {} min and not delivered: {reason}",
+            (now_ms - at) / 60_000
+        ),
+        _ => format!("Wakeup: due {due} ({target}): {reason}"),
+    })
 }
 
 /// What a waiting Claude Code agent asks (TASK-161): its AskUserQuestion,

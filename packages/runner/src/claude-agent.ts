@@ -527,6 +527,20 @@ export class ClaudeCodeSession {
   }
 
   /**
+   * How a Claude bot's own wakeup (ADM-192) meets its conversation: a warm
+   * or empty one continues; a cold one, or one whose cache can't be read,
+   * starts fresh with the wakeup prompt as its first message. Never reloads
+   * uncached history (Nick, 2026-12-16): the longest wakeup (3600 s) is the
+   * cache's 1 h, so it always lands just past expiry.
+   */
+  async wakeupConversation(): Promise<ClaudeConversationChoice> {
+    const cache = await this.promptCache();
+    return cache.state === "warm" || cache.state === "empty"
+      ? "continue"
+      : "clear";
+  }
+
+  /**
    * Refuses a prompt that would reload a big conversation whose prompt cache
    * expired: the bot must choose `conversation` "continue" (pay for it) or
    * "clear" (start fresh from a briefing). Never decided for it.

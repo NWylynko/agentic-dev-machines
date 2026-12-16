@@ -656,7 +656,7 @@ export const scheduleWakeupDescription = `Schedule when you next wake up and kee
 At the end of a turn, decide whether another check is worth it. If so, call this with:
 - delaySeconds (${minimumWakeupDelaySeconds}-${maximumWakeupDelaySeconds}): match how fast what you are waiting on actually changes. A CI run that takes ~8 minutes deserves one ~480 s check, not eight 60 s ones. With nothing specific to watch, wait 1200-1800 s. Quiet: wait longer. Lots in flight: wait shorter. Agents you manage already wake you the moment they report (messageManager), so when you wait on them, the wakeup is only a fallback: lean 1200-1800 s.
 - reason: one short sentence on why that delay. It is shown to the user.
-- prompt: what to do when you wake, written so it stands on its own; it arrives as a new message.
+- prompt: what to do when you wake, written so it stands on its own: it may open a new conversation with none of this one's history (when the prompt cache has expired by then), so name the tickets, PRs, agents and next step it needs.
 
 There is one pending wakeup: calling again replaces it. Re-arming is a per-turn choice, not a default: when the work is done, or further checks can't make progress, don't re-arm, or call with stop: true to cancel a pending one. The wakeup survives restarts.`;
 
