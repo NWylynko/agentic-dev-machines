@@ -84,7 +84,7 @@ async function startRunnerStub() {
     if (match && request.headers.authorization !== "Bearer fixture-pod-token")
       return reply(401, { error: { code: "UNAUTHORIZED" } });
     if (match && match[2] === "input" && request.method === "POST") {
-      const { message, waitMs } = JSON.parse(raw);
+      const { message, waitMs, conversation } = JSON.parse(raw);
       prompts.set(match[1], [...(prompts.get(match[1]) ?? []), message]);
       // adm prompt --wait (TASK-244): the reply says how long it may wait.
       if (waitMs !== undefined)
@@ -92,7 +92,8 @@ async function startRunnerStub() {
           status: "admitted",
           turn: { status: "completed", seq: 1, reply: `waited ${waitMs}` },
         });
-      return reply(200, { accepted: true, queued: false });
+      // adm prompt --conversation (ADM-188) is echoed back.
+      return reply(200, { accepted: true, queued: false, conversation });
     }
     if (match && match[2] === "history")
       return reply(200, {

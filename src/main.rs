@@ -217,6 +217,15 @@ pub enum Action {
         /// keeps running.
         #[arg(long, requires = "wait", value_name = "DURATION", value_parser = parse_wait_duration)]
         timeout: Option<std::time::Duration>,
+        /// Which conversation takes this prompt: `clear` starts the agent on a new, empty
+        /// conversation with it (only while idle; code, commits and files stay), `continue`
+        /// keeps the current one even when its prompt cache went cold and reloading it costs a
+        /// lot. Omitted: the current one, refused for a Claude Code agent whose cache is cold.
+        #[arg(long, value_enum, value_name = "CHOICE")]
+        conversation: Option<PromptConversation>,
+        /// Shorthand for `--conversation clear`.
+        #[arg(long, conflicts_with = "conversation")]
+        clear: bool,
     },
     /// Stop current work; optionally include background loops.
     Abort {
@@ -385,6 +394,24 @@ pub enum Action {
         #[arg(long)]
         verbose: bool,
     },
+}
+
+/// `adm prompt --conversation` (ADM-188): the runner input's `conversation`.
+#[derive(Clone, Copy, ValueEnum)]
+pub enum PromptConversation {
+    /// Keep the current conversation, reloading it even when its cache went cold.
+    Continue,
+    /// Start a new, empty conversation with this prompt as its first.
+    Clear,
+}
+
+impl PromptConversation {
+    fn as_input_field(self) -> &'static str {
+        match self {
+            PromptConversation::Continue => "continue",
+            PromptConversation::Clear => "clear",
+        }
+    }
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1942,6 +1969,8 @@ fn run(cli: &Cli) -> Result<()> {
             request_id,
             wait,
             timeout,
+            conversation,
+            clear,
         } => {
             let workspace = cli.active_workspace(name)?;
             require_agent(&workspace)?;
@@ -1949,6 +1978,14 @@ fn run(cli: &Cli) -> Result<()> {
                 Some(request_id) => json!({"message":message,"requestId":request_id}),
                 None => json!({"message":message}),
             };
+            let conversation = if *clear {
+                Some(PromptConversation::Clear)
+            } else {
+                *conversation
+            };
+            if let Some(conversation) = conversation {
+                body["conversation"] = json!(conversation.as_input_field());
+            }
             let path = format!("/v1/workspaces/{}/input", workspace.id);
             if !wait {
                 return print_json(&cli.request("POST", &path, Some(&body))?);

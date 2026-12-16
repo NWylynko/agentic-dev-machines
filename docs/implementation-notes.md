@@ -466,3 +466,10 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Main's cluster job (run 49718421506) failed in `tests/cluster/up.sh` with `error: no matching resources found`: `kubectl wait --for=condition=Ready node --all` fails at once when k3s has not registered its node yet, instead of waiting.
 - `tests/cluster/wait.sh` (sourced by up.sh): `wait_until SECONDS MESSAGE COMMAND...` polls once a second, bounded, and fails with MESSAGE; `wait_for_node_ready` waits up to 120 s for `kubectl get nodes` to list a node, then runs the Ready wait. The csidriver loop now uses it, and `ds/longhorn-csi-plugin` (created by Longhorn's driver deployer, not by the apply) is waited for to exist before its `rollout status`. Other `rollout status` calls in up.sh and the cluster tests follow an apply of the same object, so they need no guard.
 - Test: `tests/cluster/wait.test.mjs` (in `npm test`): a fake kubectl with no node for its first calls; the old line fails at once, the new wait passes, and a node that never registers fails with `no k3s node registered within N s`.
+
+## 2026-12-16 — adm prompt chooses the conversation (ADM-188)
+
+- `adm prompt toronto-events "/clear"` was refused by the Claude cold-cache guard (`CLAUDE_CODE_CACHE_COLD`) because the CLI never sent the runner input's `conversation`. `adm prompt --conversation clear|continue` (`--clear` = `clear`) now sends it; omitted sends nothing, so today's behaviour stays.
+- The cold and unknown-cache refusals now name both ways: a bot's promptAgent `conversation "clear"|"continue"` and `adm prompt NAME TEXT --clear` / `--conversation continue` (`chooseConversation` in `packages/runner/src/claude-agent.ts`).
+- A literal `/clear` message gets no special handling (out of scope); automatic clears are ADM-186.
+- Tests: `packages/runner/test/claude-agent.test.mjs` (real `adm` → fake kubectl port-forward → real runner → real claude against the fake API), `tests/cli.rs` `prompt_conversation_takes_only_clear_or_continue`, external-mcp `adm prompt --conversation clear through MCP…`. Still to verify live: a cold agent on the homelab cluster.
