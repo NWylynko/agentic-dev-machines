@@ -315,7 +315,11 @@ def main(adm, root, workspace):
     seen = int(second.expect(r"tick-(\d+)\r?\n").group(1))
     transport = int((root / "kubectl.pid").read_text())
     second.kill()
-    os.kill(transport, signal.SIGKILL)
+    # The fake kubectl sits on adm's PTY and may already have exited on its hangup.
+    try:
+        os.kill(transport, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
     eventually(lambda: " detached " in row(session), f"killed client still attached: {shells()}")
     third = shell(session)
     seen = counts_past(third, seen)
