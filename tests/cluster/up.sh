@@ -15,6 +15,7 @@ case "${1:-}" in
   *) echo "usage: tests/cluster/up.sh --version TAG | --base-url URL" >&2; exit 2 ;;
 esac
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/wait.sh"
 K3S_VERSION=v1.36.5+k3s1
 LONGHORN_VERSION=v1.13.0
 step() { printf '\n== %s\n' "$*"; }
@@ -44,18 +45,15 @@ curl -sfL https://get.k3s.io |
 mkdir -p "$HOME/.kube"
 cp /etc/rancher/k3s/k3s.yaml "$HOME/.kube/config"
 export KUBECONFIG="$HOME/.kube/config"
-kubectl wait --for=condition=Ready node --all --timeout=300s
+wait_for_node_ready 120
 
 step "Longhorn $LONGHORN_VERSION"
 kubectl apply -f "https://raw.githubusercontent.com/longhorn/longhorn/$LONGHORN_VERSION/deploy/longhorn.yaml"
 kubectl -n longhorn-system rollout status ds/longhorn-manager --timeout=900s
 kubectl -n longhorn-system rollout status deploy/longhorn-driver-deployer --timeout=900s
-# The deployer registers the CSI driver after it rolls out.
-i=0
-until kubectl get csidriver driver.longhorn.io >/dev/null 2>&1; do
-  i=$((i + 1)); [ "$i" -lt 180 ] || { echo "Longhorn CSI driver never registered" >&2; exit 1; }
-  sleep 5
-done
+# The deployer creates the CSI driver and its plugin DaemonSet after it rolls out.
+wait_until 900 "Longhorn CSI driver never registered" kubectl get csidriver driver.longhorn.io
+wait_until 300 "Longhorn never created ds/longhorn-csi-plugin" kubectl -n longhorn-system get ds/longhorn-csi-plugin
 kubectl -n longhorn-system rollout status ds/longhorn-csi-plugin --timeout=900s
 
 step "StorageClass adm-replicated (homelab's parameters, one replica on one node)"
