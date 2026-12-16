@@ -79,6 +79,9 @@ elif args[:4] == ['-n', 'adm-system', 'port-forward', 'service/adm-lifecycle']:
     port_forward(url_port('lifecycle-url'), '7433')
 elif args[:2] == ['port-forward', '-n']:
     port_forward(url_port('runner-url'), '7432')
+# No Kueue in this cluster (ADM-184): coding agents start straight away.
+elif args[:2] == ['get', 'clusterqueues.kueue.x-k8s.io']:
+    print('error: the server doesn\'t have a resource type "clusterqueues"',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['get', 'storageclass']:
     if '--ignore-not-found' not in args:
         print(json.dumps({'provisioner': 'driver.longhorn.io', 'metadata': {'name': args[2]}}))

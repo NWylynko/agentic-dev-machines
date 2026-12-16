@@ -56,6 +56,19 @@ rules:
   - apiGroups: [""]
     resources: ["persistentvolumes"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]
+  # Coding agents wait in line for a slot when the cluster has Kueue
+  # (ADM-184, src/agent_queue.rs): read the ClusterQueue and project weights,
+  # own each agent's LocalQueue and Workload, read its place in line. None of
+  # these exist without Kueue, and ADM then starts agents straight away.
+  - apiGroups: ["kueue.x-k8s.io"]
+    resources: ["clusterqueues", "workloadpriorityclasses"]
+    verbs: ["get", "list"]
+  - apiGroups: ["kueue.x-k8s.io"]
+    resources: ["localqueues", "workloads"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["visibility.kueue.x-k8s.io"]
+    resources: ["clusterqueues/pendingworkloads"]
+    verbs: ["get"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]

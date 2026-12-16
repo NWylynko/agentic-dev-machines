@@ -123,6 +123,10 @@ pub struct CreateIntent {
     /// --mcp`, TASK-230); none means every connector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connectors: Option<Vec<String>>,
+    /// The Tracker ticket a coding agent works on; its project and priority
+    /// place the agent in Kueue's line (ADM-184).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
     #[serde(flatten, skip_serializing)]
     pub unknown_fields: serde_json::Map<String, Value>,
 }
@@ -160,6 +164,7 @@ impl CreateIntent {
             prompt: workspace.prompt.clone(),
             effort: workspace.effort.clone(),
             connectors: workspace.connectors.clone(),
+            ticket: workspace.ticket.clone(),
             unknown_fields: serde_json::Map::new(),
         }
     }
@@ -181,6 +186,13 @@ impl CreateIntent {
             self.role != "bot" || !self.repositories,
             "repositories are only supported for coding workspaces"
         );
+        if let Some(ticket) = &self.ticket {
+            ensure!(
+                self.role == "coding",
+                "a ticket is only for coding agents; bots don't wait in the agent queue"
+            );
+            crate::agent_queue::validate_ticket(ticket)?;
+        }
         if let Some(repository) = &self.repository {
             ensure!(
                 self.role == "coding",
@@ -311,6 +323,8 @@ impl CreateIntent {
             prompt: self.prompt,
             effort: self.effort,
             connectors: self.connectors,
+            ticket: self.ticket,
+            queue: None,
             created_at: crate::workspaces::now(),
             last_error: None,
         })
@@ -518,18 +532,20 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     let listener = TcpListener::bind((bind, port)).context("bind lifecycle service")?;
     let (wake, work) = mpsc::channel::<String>();
     let work = Arc::new(Mutex::new(work));
-    let active_operations = Arc::new(Mutex::new(HashSet::new()));
+    let active_operations = Arc::new(Mutex::new(ActiveOperations::default()));
     let update_locks = UpdateLocks::default();
     for _ in 0..4 {
         let worker_cli = cli.clone_for_lifecycle();
         let worker_work = work.clone();
         let worker_active_operations = active_operations.clone();
+        let worker_wake = wake.clone();
         let worker_update_locks = update_locks.clone();
         thread::spawn(move || {
             lifecycle_worker(
                 worker_cli,
                 worker_work,
                 worker_active_operations,
+                worker_wake,
                 worker_update_locks,
             )
         });
@@ -558,6 +574,8 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
         );
         let _ = wake.send(operation.operation_id);
     }
+    // Starts queued coding agents once Kueue admits them (ADM-184).
+    crate::agent_queue::spawn_admission_watcher(cli.clone_for_lifecycle(), wake.clone());
     // After the first store open above, which creates the database.
     let bases_cli = cli.clone_for_lifecycle();
     thread::spawn(move || {
@@ -590,6 +608,13 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
         });
     }
     Ok(())
+}
+
+/// Operations a worker is running, and those woken again meanwhile.
+#[derive(Default)]
+struct ActiveOperations {
+    running: HashSet<String>,
+    again: HashSet<String>,
 }
 
 /// One lock per workspace that update workers hold while they run, so at
@@ -625,7 +650,8 @@ pub(crate) fn ensure_operation_current(cli: &crate::Cli) -> Result<()> {
 fn lifecycle_worker(
     cli: crate::Cli,
     work: Arc<Mutex<mpsc::Receiver<String>>>,
-    active_operations: Arc<Mutex<HashSet<String>>>,
+    active_operations: Arc<Mutex<ActiveOperations>>,
+    wake: mpsc::Sender<String>,
     update_locks: UpdateLocks,
 ) {
     loop {
@@ -639,7 +665,10 @@ fn lifecycle_worker(
         let Ok(mut active) = active_operations.lock() else {
             return;
         };
-        if !active.insert(operation_id.clone()) {
+        if !active.running.insert(operation_id.clone()) {
+            // Woken while it runs (Kueue admitted a queued agent just as its
+            // create recorded the wait): run it again once this run ends.
+            active.again.insert(operation_id);
             continue;
         }
         drop(active);
@@ -698,12 +727,15 @@ fn lifecycle_worker(
                 "lifecycle operation workspace identity changed"
             );
             cli.check_lifecycle_fence()?;
-            cli.store()?.update_lifecycle_operation(
-                &operation_id,
-                "completed",
-                &workspace.phase,
-                None,
-            )?;
+            // A create waiting for a Kueue slot stays open (ADM-184): the
+            // admission watcher sends it back here once Kueue admits it.
+            let (status, stage) = if workspace.phase == crate::agent_queue::QUEUED {
+                (crate::agent_queue::QUEUED, "waiting for a slot")
+            } else {
+                ("completed", workspace.phase.as_str())
+            };
+            cli.store()?
+                .update_lifecycle_operation(&operation_id, status, stage, None)?;
             Ok(())
         })();
         if let Err(error) = outcome {
@@ -728,7 +760,10 @@ fn lifecycle_worker(
         }
         drop(update_guard);
         if let Ok(mut active) = active_operations.lock() {
-            active.remove(&operation_id);
+            active.running.remove(&operation_id);
+            if active.again.remove(&operation_id) {
+                let _ = wake.send(operation_id);
+            }
         }
     }
 }
@@ -1742,6 +1777,8 @@ fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Resu
         (result, disk.join())
     });
     let disk = disk.unwrap_or_else(|_| Err(anyhow::anyhow!("Longhorn disk read panicked")));
+    // A queued agent has no Pod yet: its activity is its place in line.
+    crate::agent_queue::show_places_in_line(cli, workspaces);
     for workspace in workspaces
         .iter_mut()
         .filter(|workspace| workspace.phase != "deleted")

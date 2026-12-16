@@ -1,3 +1,4 @@
+mod agent_queue;
 mod agents_file;
 mod claude_agents;
 mod client_release;
@@ -718,7 +719,8 @@ impl Cli {
                 }
             }
             match receipt["status"].as_str() {
-                Some("completed") => {
+                // Waiting in Kueue's line (ADM-184): created, not started.
+                Some("completed" | agent_queue::QUEUED) => {
                     let value = self.request_lifecycle(
                         "GET",
                         &format!("/v1/workspaces/{workspace_id}"),
@@ -904,7 +906,9 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 11] {
         ("unavailable".to_owned(), "—".to_owned())
     } else {
         let pod_phase = runtime["podPhase"].as_str().unwrap_or("Unknown");
-        let readiness = if runtime["podPhase"] == "Missing" {
+        let readiness = if runtime["podPhase"] == "Queued" {
+            "queued".to_owned()
+        } else if runtime["podPhase"] == "Missing" {
             "missing".to_owned()
         } else if runtime["podPhase"] == "Failed" {
             "NotReady (Failed)".to_owned()
@@ -934,10 +938,11 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 11] {
             "disabled".to_owned()
         },
         runtime_readiness,
-        activity["status"]
-            .as_str()
-            .unwrap_or("unavailable")
-            .to_owned(),
+        match activity["status"].as_str() {
+            Some(agent_queue::QUEUED) => agent_queue::describe_place(activity),
+            Some(status) => status.to_owned(),
+            None => "unavailable".to_owned(),
+        },
         // Real bytes Longhorn stores for the workspace (work + scratch, per copy).
         match workspace["runtime_status"]["diskBytes"].as_u64() {
             _ if phase == "deleted" => "—".to_owned(),
@@ -1053,7 +1058,10 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
             .unwrap_or_else(|error| json!({"error":format!("{error:#}")}))
     };
     // TASK-176: a cache the image put on the replicated work volume.
-    let caches = if workspace.phase == "deleted" || workspace.role != "coding" {
+    let caches = if workspace.phase == "deleted"
+        || workspace.phase == agent_queue::QUEUED
+        || workspace.role != "coding"
+    {
         Value::Null
     } else {
         node_cache::cache_placement(cli, &workspace.namespace, &workspace.role)
@@ -1132,6 +1140,9 @@ fn print_status(status: &Value) {
     }
     if let Some(problem) = models::stored_model_problem(&status["workspace"]) {
         println!("Warning: {problem}");
+    }
+    for line in agent_queue::status_lines(&status["workspace"], &status["activity"]) {
+        println!("{line}");
     }
     print_summary_errors(status);
     for line in pending_question_lines(&status["workspace"], &status["activity"]) {
@@ -1428,6 +1439,12 @@ fn require_agent(workspace: &workspaces::Workspace) -> Result<()> {
         workspace.name,
         workspace.name
     );
+    anyhow::ensure!(
+        workspace.phase != agent_queue::QUEUED,
+        "{} is queued for a coding-agent slot and has not started; adm status {} shows its place in line",
+        workspace.name,
+        workspace.name
+    );
     Ok(())
 }
 
@@ -1510,6 +1527,12 @@ fn open_agent(
         "workspace {} ({}) is being deleted",
         workspace.name,
         workspace.id
+    );
+    anyhow::ensure!(
+        workspace.phase != agent_queue::QUEUED,
+        "{} is queued for a coding-agent slot and has not started; adm status {} shows its place in line",
+        workspace.name,
+        workspace.name
     );
     if has_no_agent(workspace) {
         for (given, option) in [
@@ -1599,6 +1622,14 @@ fn run(cli: &Cli) -> Result<()> {
         }
         Action::Create(options) => {
             let workspace = create_workspace(cli, options)?;
+            // Waiting for a slot (ADM-184): nothing to attach to yet.
+            if workspace.phase == agent_queue::QUEUED {
+                eprintln!(
+                    "adm: {} is queued for a coding-agent slot; it starts by itself when Kueue admits it. adm status {} shows its place in line.",
+                    workspace.name, workspace.name
+                );
+                return print_json(&workspace);
+            }
             // A Claude Code agent (named or from default-harness) was started
             // by the lifecycle; a terminal attaches to it, never to Pi.
             if is_claude(&workspace) {

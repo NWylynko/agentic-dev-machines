@@ -623,6 +623,9 @@ elif args[:2] == ['get','pod']:
     namespace=args[args.index('-n')+1]
     workspace_id=state[namespace]['metadata']['labels']['adm.dev/workspace-id']
     print(json.dumps({'metadata':{'name':args[2],'namespace':namespace,'uid':'8b7dcaa0-fb7b-4e43-a668-23a2ae131a0a','labels':{'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id}},'spec':{'serviceAccountName':'adm-runtime'},'status':{'phase':'Running','conditions':[{'type':'Ready','status':'True'}]}}))
+# No Kueue in this cluster (ADM-184): coding agents start straight away.
+elif args[:2] == ['get','clusterqueues.kueue.x-k8s.io']:
+    print('error: the server doesn\'t have a resource type "clusterqueues"',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['get', 'storageclass']:
     if (pathlib.Path(__file__).parent / 'missing-storage').exists():
         print('Error from server (NotFound): storageclass adm-replicated not found',file=sys.stderr);sys.exit(1)

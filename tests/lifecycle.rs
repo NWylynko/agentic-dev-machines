@@ -483,6 +483,9 @@ elif args[:3] == ['create','--raw','/apis/authentication.k8s.io/v1/tokenreviews'
         print(json.dumps({'status':{'authenticated':False,'audiences':['adm-lifecycle']}}))
 elif args[:2] == ['create','--raw'] and args[2].endswith('/serviceaccounts/adm-runtime/token'):
     sys.exit('runtime status collection must not mint a Pod token per workspace')
+# No Kueue in this cluster (ADM-184): coding agents start straight away.
+elif args[:2] == ['get','clusterqueues.kueue.x-k8s.io']:
+    print('error: the server doesn\'t have a resource type "clusterqueues"',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['get','storageclass'] and '--ignore-not-found' in args:
     pass  # ADM's own classes (TASK-87) do not exist yet; setup creates them
 elif args[:2] == ['get','storageclass']:

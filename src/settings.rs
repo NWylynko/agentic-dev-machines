@@ -56,6 +56,24 @@ const SETTINGS: &[Setting] = &[
         choices: crate::models::CLAUDE_EFFORT_LEVELS,
         default: Some("medium"),
     },
+    Setting {
+        key: crate::agent_queue::QUEUE_CLUSTER_QUEUE,
+        description: "the Kueue ClusterQueue coding agents wait in for a slot; when the cluster has no such ClusterQueue (or no Kueue), agents start straight away",
+        choices: &[],
+        default: Some("coding-agents"),
+    },
+    Setting {
+        key: crate::agent_queue::QUEUE_SLOT_RESOURCE,
+        description: "the Kueue resource each queued coding agent takes one of, beside its CPU and memory",
+        choices: &[],
+        default: Some("claude-slots"),
+    },
+    Setting {
+        key: crate::agent_queue::QUEUE_TRACKER_CONNECTOR,
+        description: "the MCP connector (adm mcp) ADM reads a queued agent's --ticket priority from; unreachable, the agent queues on its project's weight",
+        choices: &[],
+        default: Some("tracker"),
+    },
 ];
 
 fn setting(key: &str) -> Result<&'static Setting> {
@@ -78,6 +96,9 @@ fn setting(key: &str) -> Result<&'static Setting> {
 fn validate(key: &str, value: &str) -> Result<String> {
     let setting = setting(key)?;
     if setting.choices.is_empty() {
+        if crate::agent_queue::SETTINGS.contains(&key) {
+            return crate::agent_queue::setting_value(key, value);
+        }
         return crate::models::setting_value(key, value);
     }
     ensure!(
@@ -228,7 +249,7 @@ pub fn operator_route(
         let value = match &request["value"] {
             Value::Null => {
                 ensure!(
-                    setting(key)?.default.is_none(),
+                    resettable(key)?,
                     "{key} always has a value; set it to one of its choices instead"
                 );
                 None
@@ -266,6 +287,13 @@ pub fn operator_route(
             )),
         }
     })())
+}
+
+/// A setting with no default can be unset; a free-form one with a default
+/// (the agent queue's names) is reset to it. One with choices always has one.
+fn resettable(key: &str) -> Result<bool> {
+    let setting = setting(key)?;
+    Ok(setting.default.is_none() || setting.choices.is_empty())
 }
 
 fn unset(value: &Value) -> bool {
@@ -307,7 +335,7 @@ pub enum SettingsAction {
     Get { key: String },
     /// Change one setting; it applies to the next create at once.
     Set { key: String, value: String },
-    /// Clear a setting that may be unset (a default model).
+    /// Clear a setting that may be unset (a default model), or reset a queue name to its default.
     Unset { key: String },
 }
 
@@ -326,7 +354,7 @@ pub fn run(cli: &Cli, action: Option<&SettingsAction>) -> Result<()> {
         }
         Some(SettingsAction::Unset { key }) => {
             ensure!(
-                setting(key)?.default.is_none(),
+                resettable(key)?,
                 "{key} always has a value; set it to one of its choices instead"
             );
             let document = cli.request_lifecycle("GET", "/v1/settings", None)?;
@@ -386,6 +414,7 @@ fn print_settings(document: &Value) -> Result<()> {
             })
             .unwrap_or_default();
         let takes = match setting["default"].as_str() {
+            Some(default) if choices.is_empty() => format!("default {default}"),
             Some(default) => format!("one of {choices}; default {default}"),
             None => "unset by default; adm settings unset clears it".to_owned(),
         };
@@ -423,9 +452,22 @@ fn edit_interactively(cli: &Cli, document: &Value) -> Result<()> {
         bail!("no setting number {picked}; nothing changed");
     };
     let key = setting["key"].as_str().context("setting has no key")?;
-    if setting["default"].is_null() {
+    let free_form = setting["choices"]
+        .as_array()
+        .is_none_or(|choices| choices.is_empty());
+    if setting["default"].is_null() || free_form {
         let answer = ask(&format!(
-            "New {key}? (a model, - to unset it, Enter to keep it) "
+            "New {key}? ({}, - to {}, Enter to keep it) ",
+            if setting["default"].is_null() {
+                "a model"
+            } else {
+                "a name"
+            },
+            if setting["default"].is_null() {
+                "unset it"
+            } else {
+                "reset it to its default"
+            },
         ))?;
         return match answer.as_str() {
             "" => Ok(()),

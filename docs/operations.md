@@ -293,10 +293,29 @@ adm settings set default-claude-effort high    # Claude agents created without -
 | `default-model-pi` | `PROVIDER/MODEL_ID` from a logged-in provider | not set | The model of every Pi agent created without `--model`. Setting it checks the provider's login. |
 | `default-model-claude` | `opus`, `sonnet`, `haiku` or a `claude-*` id (`claude/ID` and `anthropic/claude-*` are accepted and stored as the id) | not set | The model of every Claude Code agent created without `--model`. |
 | `default-claude-effort` | `low`, `medium`, `high`, `xhigh`, `max` (the pinned Claude Code's levels) | `medium` | Claude Code's effort level for every Claude agent created without `--effort`. |
+| `queue-cluster-queue` | a Kueue ClusterQueue name | `coding-agents` | The ClusterQueue coding agents wait in for a slot (see Agent queue). No such ClusterQueue, or no Kueue: agents start straight away. |
+| `queue-slot-resource` | a Kubernetes resource name | `claude-slots` | The Kueue resource each queued agent takes one of, beside its CPU and memory. |
+| `queue-tracker-connector` | an MCP connector name | `tracker` | The connector a queued agent's `--ticket` priority is read from. `adm settings unset` puts a `queue-*` name back to its default. |
 
 An unknown setting or value fails and changes nothing. The settings are one revisioned document (`GET /v1/settings`, `PUT /v1/settings/KEY` with `baseRevision`): a change made from an older revision than the current one gets 409 `SETTINGS_CONFLICT`; run the command again. `adm settings unset KEY` clears a default model. The default timezone still comes from `adm setup` (TASK-261 moves it here). An installation whose lifecycle still had the `ADM_DEFAULT_MODEL` from an older `adm setup` gets it moved into `default-model-pi` by the next `adm update` (or `adm setup`), once, unless `default-model-pi` is already set; the env var is gone after that.
 
 `adm status NAME` and `adm doctor` (section Models) warn about a Claude Code agent created before models were checked that carries a model Claude can't run (a Pi model such as `xai/grok-4.7`, which Claude gets as `--model` and warns about), with the fix: destroy it and recreate it with a Claude model or none.
+
+## Agent queue (Kueue)
+
+When the cluster runs [Kueue](https://kueue.sigs.k8s.io/) with the ClusterQueue named by `queue-cluster-queue` (default `coding-agents`), coding agents wait in line for a slot instead of all starting at once (ADM-184). ADM never refuses: it asks Kueue and starts the agent when Kueue admits it. Bots and workspaces with no agent never wait. Without Kueue, or without that ClusterQueue, agents start straight away.
+
+```sh
+adm create fix-login --repo OWNER/REPO --ticket ADM-184   # may come back "queued"
+adm list                                                  # ACTIVITY: queued 2 of 5
+adm status fix-login                                      # Queued: … (place 2 of 5 waiting); Queue: ticket, priority and why
+```
+
+Each queued agent gets, in its own namespace, a LocalQueue named after its ticket's project (`agents` without a ticket) pointing at the ClusterQueue, and a Kueue Workload `agent` asking for one `claude-slots` (`queue-slot-resource`) plus its `--cpu` and `--memory`. Its Deployments stay at 0 replicas until Kueue admits the Workload, then it starts as usual. The slot is held until the agent is destroyed; a Pod restart or failover never puts a running agent back in line. Destroying a queued agent just removes it from the line.
+
+Priority is decided once, at create: an urgent ticket beats everything; otherwise the project's weight times the ticket's priority (none 1, low 2, medium 3, high 4). The weight is the value of the WorkloadPriorityClass `project-<key>` (for `ADM-184`, `project-adm`), 1 when there is none. The ticket's priority is read from Tracker's `get_item` through the MCP connector named by `queue-tracker-connector` (default `tracker`, see `adm mcp`); if Tracker can't be read, or there is no `--ticket`, the agent queues on the plain weight. ADM only reads Tracker.
+
+The cluster owns the queue itself (ClusterQueue quotas for CPU, memory and `claude-slots`, the project weights): ADM creates no ClusterQueue or priority class. Keep the ClusterQueue's preemption off (the default) and don't turn on Kueue's `waitForPodsReady`: ADM's Workloads have no Pods Kueue knows about.
 
 ## Built-in browser
 

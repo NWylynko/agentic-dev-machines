@@ -168,7 +168,7 @@ export function botExtension(
         description:
           "List live coding agents in this ADM installation, with immutable IDs, names, runtime phase, agent activity, the bot that manages each (manager, an ID; yours is " +
           config.id +
-          "), and, for a Claude Code agent waiting on its own question, pendingQuestions.",
+          "), for a Claude Code agent waiting on its own question, pendingQuestions, and for an agent queued for a slot (status queued), placeInLine (1 is next) of waiting.",
         parameters: obj({}),
         replay: "safe",
         execute: async (_args, _api, context) => {
@@ -190,6 +190,13 @@ export function botExtension(
                     manager: agent.manager ?? null,
                     ...(agent.runtime_status?.activity?.error
                       ? { error: agent.runtime_status.activity.error }
+                      : {}),
+                    // Waiting for a coding-agent slot (ADM-184): 1 is next.
+                    ...(agent.runtime_status?.activity?.place
+                      ? {
+                          placeInLine: agent.runtime_status.activity.place,
+                          waiting: agent.runtime_status.activity.waiting,
+                        }
                       : {}),
                     ...(agent.runtime_status?.activity?.pendingQuestions
                       ? {
@@ -500,6 +507,13 @@ export function botExtension(
                 "Git ref for a new branch, such as origin/release; requires repository and branch. Existing remote branches take precedence.",
             }),
           ),
+          ticket: opt(
+            str({
+              minLength: 1,
+              description:
+                "The Tracker ticket the agent works on, e.g. ADM-184. When the cluster limits how many coding agents run at once, its project and priority decide its place in line; the agent may then come back queued (phase queued) and starts by itself when a slot frees up, so check on it again later rather than treating that as a failure.",
+            }),
+          ),
         }),
         replay: "safe",
         execute: async (args, api, context: Context) => {
@@ -532,6 +546,7 @@ export function botExtension(
             ...(args.harness === undefined ? {} : { harness: args.harness }),
             ...(args.prompt === undefined ? {} : { prompt: args.prompt }),
             ...(args.effort === undefined ? {} : { effort: args.effort }),
+            ...(args.ticket === undefined ? {} : { ticket: args.ticket }),
             credential_env: [],
             herdr_space: null,
           };
