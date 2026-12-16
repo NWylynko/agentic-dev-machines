@@ -175,6 +175,12 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
   const waiting = await agent("ci-q-urgent");
   assert.deepEqual(await workspacePod(waiting.namespace), []);
   await assert.rejects(adm("prompt", "ci-q-urgent", "hi"), /queued|not ready|not started/i);
+  // ADM-172: a queued agent can't be resized (its Workload asks Kueue for
+  // the create-time size), and a size no node can hold is refused before
+  // anything is queued.
+  await assert.rejects(adm("resize", "ci-q-urgent", "--memory", "3Gi"), /ci-q-urgent is queued; only a ready workspace can be resized/);
+  await assert.rejects(adm("create", "ci-q-huge", "--ticket", "LOW-4", ...small, "--memory", "100000Gi"), /more than any node can hold/);
+  assert.equal(await agent("ci-q-huge"), undefined);
 
   // Destroying one running agent frees a slot: the urgent one starts. Kueue
   // moves the line only if the Workload's LocalQueue still exists when the
@@ -219,13 +225,21 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
   await destroy("ci-q-weight");
   await destroy("ci-q-run-b", "ci-q-urgent");
   await eventually("the high agent started", async () => assert.equal((await agent("ci-q-high")).phase, "ready"));
+  // ADM-172: resizing a started agent changes its Pod, not its Workload,
+  // which keeps asking Kueue for the create-time size.
+  await adm("resize", "ci-q-high", "--memory", "3Gi");
   // Updating a started agent re-applies its manifest, Workload included: it
-  // keeps its slot (an admitted Workload's pod sets can't change).
+  // keeps its slot (an admitted Workload's pod sets can't change), even after
+  // a resize, and the new Pod keeps the resized limit.
   await adm("update-workspace", "ci-q-high");
   const high = await agent("ci-q-high");
   assert.equal(high.phase, "ready");
+  assert.equal(high.memory, "3Gi");
   const highWorkload = JSON.parse(await kubectl("-n", high.namespace, "get", "workloads.kueue.x-k8s.io", "agent", "-o", "json"));
   assert.equal(highWorkload.status.conditions.find((c) => c.type === "Admitted").status, "True");
+  assert.equal(highWorkload.spec.podSets[0].template.spec.containers[0].resources.requests.memory, "2Gi");
+  const [highPod] = await workspacePod(high.namespace);
+  assert.equal(highPod.spec.containers.find((c) => c.name === "dev").resources.limits.memory, "3Gi");
   await destroy("ci-q-high");
   await eventually("every queued agent's workspace gone", async () =>
     assert.deepEqual((await listed()).filter((w) => w.name.startsWith("ci-q-")), []),

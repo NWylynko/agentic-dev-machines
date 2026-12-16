@@ -9855,7 +9855,6 @@ fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
     stop_http_stub(authority_port, authority);
 }
 
-
 // TASK-310: adm resize changes a running workspace's memory and CPU limits in
 // place, through the namespace's LimitRange (which every later Pod is admitted
 // with) and the Pod's resize subresource. Admission refuses a size no ready

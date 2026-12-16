@@ -465,6 +465,11 @@ pub fn resize(
         "workspace not found: {workspace_id}"
     );
     ensure!(
+        before.phase != crate::agent_queue::QUEUED,
+        "{} is queued; only a ready workspace can be resized. Its Kueue Workload asks for the size it was created with; resize it once it has started",
+        before.name
+    );
+    ensure!(
         before.phase == "ready",
         "workspace {} is {}; only a ready workspace can be resized",
         before.name,

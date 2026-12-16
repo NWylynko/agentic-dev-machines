@@ -1645,6 +1645,11 @@ impl WorkspaceStore {
             workspace.name,
             workspace.phase
         );
+        // A queued agent's Workload keeps its create-time size (ADM-172).
+        if let Some(queue) = &mut workspace.queue {
+            queue.cpu.get_or_insert_with(|| workspace.cpu.clone());
+            queue.memory.get_or_insert_with(|| workspace.memory.clone());
+        }
         workspace.cpu = cpu.to_owned();
         workspace.memory = memory.to_owned();
         let changed = transaction.execute(

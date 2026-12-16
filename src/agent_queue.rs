@@ -75,6 +75,16 @@ pub struct QueueTicket {
     pub priority: i32,
     /// How the priority was worked out, in words, for `adm status`.
     pub priority_from: String,
+    /// The CPU and memory the Workload asks Kueue for: the size at create
+    /// (ADM-172). `adm resize` changes the Pods, never these, because Kueue
+    /// refuses changes to an admitted Workload's pod sets, so the queue's
+    /// quota counts a resized agent at its create-time size. Absent on
+    /// tickets stored before ADM-172; `set_workspace_size` fills them from
+    /// the size before the first resize.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<String>,
 }
 
 /// A coding agent's Tracker ticket key, e.g. `ADM-184`.
@@ -253,6 +263,8 @@ pub fn plan(cli: &Cli, w: &Workspace) -> Result<Option<QueueTicket>> {
         slot_resource: setting(QUEUE_SLOT_RESOURCE)?,
         priority,
         priority_from,
+        cpu: Some(w.cpu.clone()),
+        memory: Some(w.memory.clone()),
     }))
 }
 
@@ -267,7 +279,7 @@ pub fn manifest_items(w: &Workspace, queue: &QueueTicket) -> Vec<Value> {
             "metadata":{"name":WORKLOAD_NAME,"namespace":w.namespace,"labels":labels},
             "spec":{"queueName":queue.local_queue,"priority":queue.priority,"podSets":[{"name":"main","count":1,"template":{"spec":{
                 "containers":[{"name":"workspace","image":WORKLOAD_IMAGE,"resources":{"requests":{
-                    "cpu":w.cpu,"memory":w.memory,(queue.slot_resource.as_str()):"1"}}}]}}}]}}),
+                    "cpu":queue.cpu.as_deref().unwrap_or(&w.cpu),"memory":queue.memory.as_deref().unwrap_or(&w.memory),(queue.slot_resource.as_str()):"1"}}}]}}}]}}),
     ]
 }
 
