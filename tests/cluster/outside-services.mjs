@@ -4,6 +4,7 @@
 // ADM's own is real; only GitHub and Anthropic are stand-ins:
 //   /github/...            GitHub's REST API (ADM_GITHUB_API_URL)
 //   /api/oauth/profile     Anthropic's OAuth profile (ANTHROPIC_BASE_URL)
+//   /tracker/mcp           Tracker's MCP server: get_item only (agent queue, ADM-184)
 //   everything else        Anthropic's Messages API: image/claude-tui-fake-api.mjs
 // GET /requests lists what the Anthropic fake saw, for tests to assert on.
 import { createServer } from "node:http";
@@ -20,7 +21,35 @@ const anthropic = startTuiFake();
 const send = (response, status, value) =>
   response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
 
+// Tracker's tickets for the agent queue test (tests/cluster/kueue.test.mjs):
+// the lifecycle reads a queued agent's priority through the installation's
+// `tracker` MCP connector. Any other key is an error, as for a missing ticket.
+const TRACKER_TOKEN = "tracker-ci-token";
+const TRACKER_TICKETS = { "LOW-3": "urgent", "HIGH-1": "high" };
+async function tracker(request, response) {
+  if (request.headers.authorization !== `Bearer ${TRACKER_TOKEN}`) return send(response, 401, { error: "invalid_token" });
+  let body = "";
+  for await (const chunk of request) body += chunk;
+  const message = JSON.parse(body);
+  console.log(JSON.stringify({ at: new Date().toISOString(), tracker: message.method, params: message.params }));
+  if (message.id === undefined) return response.writeHead(202).end();
+  const answer = (result) =>
+    response
+      .writeHead(200, { "content-type": "application/json", "mcp-session-id": "tracker-ci-session" })
+      .end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
+  if (message.method === "initialize")
+    return answer({ protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "tracker-fake", version: "1" } });
+  if (message.method === "tools/call" && message.params?.name === "get_item") {
+    const key = message.params.arguments?.key;
+    const priority = TRACKER_TICKETS[key];
+    if (!priority) return answer({ isError: true, content: [{ type: "text", text: `item ${key} not found` }] });
+    return answer({ content: [{ type: "text", text: JSON.stringify({ key, priority, title: `ticket ${key}` }) }] });
+  }
+  return send(response, 400, { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "not in the fake" } });
+}
+
 const server = createServer((request, response) => {
+  if (request.url === "/tracker/mcp" && request.method === "POST") return void tracker(request, response);
   const log = () => console.log(JSON.stringify({ at: new Date().toISOString(), method: request.method, url: request.url }));
   if (request.url.startsWith("/github/")) {
     log();
