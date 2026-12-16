@@ -85,6 +85,13 @@ export type ClaudePromptCache =
  */
 export const CLAUDE_COLD_PROMPT_TOKENS = 30_000;
 
+/**
+ * How to choose, for whoever sent the prompt (ADM-188): a bot's promptAgent,
+ * the `adm` CLI, or the external MCP running it.
+ */
+const chooseConversation = (name: string) =>
+  `A bot's promptAgent: conversation "clear" (a new conversation) or conversation "continue" (reload this one). The CLI: adm prompt ${name} TEXT --clear (same as --conversation clear) or --conversation continue.`;
+
 export type ClaudeConversationChoice = "continue" | "clear";
 
 export type ClaudeAgentStatus = {
@@ -530,7 +537,7 @@ export class ClaudeCodeSession {
       throw new ApiError(
         409,
         "CLAUDE_CODE_CACHE_UNKNOWN",
-        `Cannot tell whether Claude Code's prompt cache is warm (${cache.error}); send with conversation "continue" or "clear" to choose`,
+        `Cannot tell whether Claude Code's prompt cache is warm (${cache.error}); choose the conversation: ${chooseConversation(this.config.name)}`,
       );
     if (
       cache.state !== "cold" ||
@@ -541,7 +548,7 @@ export class ClaudeCodeSession {
     throw new ApiError(
       409,
       "CLAUDE_CODE_CACHE_COLD",
-      `${this.config.name}'s prompt cache is cold: its last request was ${formatDuration(idle)} ago and the cache lasts ${cache.ttl}. This prompt would reload its whole conversation, ${Math.round(cache.contextTokens / 1000)}k tokens, uncached, which uses a lot of the Claude plan. Prefer starting it fresh: read its last few messages (monitorAgent with last) and its ticket, then send a prompt that briefs it, with conversation "clear". The code and commits stay; only the conversation goes. Send with conversation "continue" only when it truly needs its whole history.`,
+      `${this.config.name}'s prompt cache is cold: its last request was ${formatDuration(idle)} ago and the cache lasts ${cache.ttl}. This prompt would reload its whole conversation, ${Math.round(cache.contextTokens / 1000)}k tokens, uncached, which uses a lot of the Claude plan. Prefer starting it fresh: read its last few messages (monitorAgent with last, or adm history) and its ticket, then send a prompt that briefs it in a new conversation. The code and commits stay; only the conversation goes. Keep the conversation only when it truly needs its whole history. ${chooseConversation(this.config.name)}`,
     );
   }
 

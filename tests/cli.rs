@@ -71,6 +71,35 @@ fn prompt_omits_absent_request_id_and_preserves_explicit_id_deduplication() {
     );
 }
 
+// ADM-188: --conversation takes only clear or continue, and --clear is its
+// shorthand; both fail in argument parsing, before any cluster call.
+#[test]
+fn prompt_conversation_takes_only_clear_or_continue() {
+    let root = tempfile::tempdir().unwrap();
+    for (arguments, expected) in [
+        (
+            &["prompt", "agent", "hi", "--conversation", "bogus"][..],
+            "invalid value 'bogus' for '--conversation <CHOICE>'",
+        ),
+        (
+            &[
+                "prompt",
+                "agent",
+                "hi",
+                "--clear",
+                "--conversation",
+                "continue",
+            ][..],
+            "cannot be used with",
+        ),
+    ] {
+        let output = adm(root.path(), arguments);
+        assert_eq!(output.status.code(), Some(2), "{arguments:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{arguments:?}: {stderr}");
+    }
+}
+
 fn adm(root: &Path, arguments: &[&str]) -> Output {
     adm_from(root, None, arguments)
 }

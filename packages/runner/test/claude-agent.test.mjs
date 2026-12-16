@@ -29,6 +29,14 @@ import {
 import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
 const run = promisify(execFile);
+const admBinary =
+  process.env.ADM_BIN ??
+  join(
+    process.env.CARGO_TARGET_DIR ??
+      new URL("../../../target", import.meta.url).pathname,
+    "debug",
+    "adm",
+  );
 const imageDir = new URL("../../../image/", import.meta.url).pathname;
 const { skip } = await claudeUnderTest({ tmux: true });
 const id = "c1a0dec0de0000000000000000000001";
@@ -64,6 +72,28 @@ function startFakeLifecycle() {
     if (request.url === "/v1/runtime/connectors/catalog") return send(200, []);
     send(404, { error: { message: `unexpected ${request.url}` } });
   });
+}
+
+/**
+ * Time passes for Claude's cache: every request in the conversation happened
+ * two hours ago.
+ */
+async function twoHoursPassFor(state) {
+  const projects = join(state, "config", "projects");
+  const [project] = await readdir(projects);
+  for (const name of await readdir(join(projects, project))) {
+    if (!name.endsWith(".jsonl")) continue;
+    const file = join(projects, project, name);
+    const text = await readFile(file, "utf8");
+    await writeFile(
+      file,
+      text.replace(
+        /"timestamp":"([^"]+)"/g,
+        (_, at) =>
+          `"timestamp":"${new Date(Date.parse(at) - 2 * 3600_000).toISOString()}"`,
+      ),
+    );
+  }
 }
 
 async function claudeWorkspace(t, { readyDeadlineMs } = {}) {
@@ -690,25 +720,7 @@ test(
         })(),
         what,
       );
-    // Time passes for Claude's cache: every request in the conversation
-    // happened two hours ago.
-    const twoHoursPass = async () => {
-      const projects = join(c.state, "config", "projects");
-      const [project] = await readdir(projects);
-      for (const name of await readdir(join(projects, project))) {
-        if (!name.endsWith(".jsonl")) continue;
-        const file = join(projects, project, name);
-        const text = await readFile(file, "utf8");
-        await writeFile(
-          file,
-          text.replace(
-            /"timestamp":"([^"]+)"/g,
-            (_, at) =>
-              `"timestamp":"${new Date(Date.parse(at) - 2 * 3600_000).toISOString()}"`,
-          ),
-        );
-      }
-    };
+    const twoHoursPass = () => twoHoursPassFor(c.state);
 
     await c.admClaude(["start", "--task"], "warm up BIGCONTEXT");
     await modelSaw("warm up BIGCONTEXT", "the task");
@@ -802,6 +814,235 @@ test(
     ]);
     assert.equal(events.length, 3, JSON.stringify(events));
     assert.match(events[2].text, /^ECHO: .*start fresh on the ticket$/s);
+  },
+);
+
+/**
+ * The real `adm` CLI reaching this runner as it reaches a Pod's: a fake
+ * lifecycle lists the workspace and a fake kubectl forwards to the runner.
+ */
+async function admReachingRunner(t, runnerUrl) {
+  const root = await mkdtemp(join(tmpdir(), "adm-cli-claude-"));
+  const lifecycle = createServer((request, response) => {
+    const authorized =
+      request.headers.authorization === "Bearer fixture-lifecycle-token";
+    response.writeHead(authorized ? 200 : 401, {
+      "content-type": "application/json",
+    });
+    response.end(
+      JSON.stringify(
+        authorized && request.url === "/v1/workspaces"
+          ? [
+              {
+                id,
+                name: "claude-131",
+                role: "coding",
+                namespace: "adm-claude-131",
+                phase: "ready",
+                image: "adm-code:test",
+                storage_class: "adm-replicated",
+                storage_size: "1Gi",
+                cpu: "1",
+                memory: "1Gi",
+                agent_enabled: true,
+                repositories: false,
+                catalog: {},
+                harness: "claude",
+                model: { provider: "claude", id: "sonnet" },
+                created_at: 1,
+                runtime_status: {
+                  podName: "workspace-claude",
+                  podPhase: "Running",
+                  ready: true,
+                  activity: { status: "idle" },
+                },
+              },
+            ]
+          : { error: { code: "NOT_FOUND", message: request.url } },
+      ),
+    );
+  });
+  t.after(async () => {
+    lifecycle.closeAllConnections();
+    await new Promise((resolve) => lifecycle.close(resolve));
+    await rm(root, { recursive: true });
+  });
+  await new Promise((resolve) => lifecycle.listen(0, "127.0.0.1", resolve));
+  const kubectl = join(root, "kubectl");
+  await writeFile(
+    kubectl,
+    `#!${process.execPath}
+import http from "node:http";
+const args = process.argv.slice(2);
+if (args[0] === "get" && args[1] === "pod") {
+  process.stdout.write(JSON.stringify({
+    metadata: { name: "workspace-claude", namespace: "adm-claude-131", uid: "00000000-0000-4000-8000-000000000131", labels: { "adm.dev/workspace-id": ${JSON.stringify(id)}, "app.kubernetes.io/managed-by": "adm" } },
+    spec: { serviceAccountName: "adm-runtime" },
+    status: { phase: "Running", conditions: [{ type: "Ready", status: "True" }] }
+  }));
+} else if (args[0] === "exec") {
+  process.stdout.write("pod-identity\\n");
+} else if (args[0] === "port-forward") {
+  const upstream = new URL(${JSON.stringify(runnerUrl)});
+  const server = http.createServer((request, response) => {
+    const proxy = http.request(new URL(request.url, upstream), { method: request.method, headers: request.headers }, (remote) => {
+      response.writeHead(remote.statusCode ?? 502, remote.headers);
+      remote.pipe(response);
+    });
+    proxy.on("error", (error) => { response.writeHead(502); response.end(String(error)); });
+    request.pipe(proxy);
+  });
+  server.listen(0, "127.0.0.1", () => {
+    process.stdout.write("Forwarding from 127.0.0.1:" + server.address().port + " -> 7432\\n");
+  });
+  process.on("SIGTERM", () => server.close(() => process.exit(0)));
+} else {
+  process.stderr.write("unexpected kubectl arguments: " + JSON.stringify(args));
+  process.exit(2);
+}
+`,
+    { mode: 0o755 },
+  );
+  await writeFile(join(root, "lifecycle-token"), "fixture-lifecycle-token\n", {
+    mode: 0o600,
+  });
+  return (args) =>
+    new Promise((resolve, reject) => {
+      execFile(
+        admBinary,
+        [
+          "--state-dir",
+          join(root, "state"),
+          "--kubectl",
+          kubectl,
+          "--lifecycle-url",
+          `http://127.0.0.1:${lifecycle.address().port}`,
+          "--lifecycle-token-file",
+          join(root, "lifecycle-token"),
+          ...args,
+        ],
+        { env: withoutHostAdmEnvironment(), timeout: 120000 },
+        (error, stdout, stderr) => {
+          if (error && typeof error.code !== "number") return reject(error);
+          resolve({ code: error ? error.code : 0, stdout, stderr });
+        },
+      );
+    });
+}
+
+// ADM-188: adm prompt chooses the conversation, so a person (or the external
+// MCP) can start a cold Claude agent fresh, as a bot's promptAgent can.
+test(
+  "adm prompt --clear starts a cold Claude agent on a new conversation and --conversation continue reloads it",
+  { skip, timeout: 180000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    const adm = await admReachingRunner(t, c.runner.url);
+    const sessionId = async () =>
+      (await c.runner.request(`/v1/workspaces/${id}`)).body.sessionId;
+    const coldCache = async () => {
+      await twoHoursPassFor(c.state);
+      const status = await c.runner.request(`/v1/workspaces/${id}`);
+      assert.equal(
+        status.body.promptCache?.state,
+        "cold",
+        JSON.stringify(status.body.promptCache),
+      );
+    };
+    await writeFile(join(c.checkout, "notes.md"), "work in progress\n");
+
+    await c.admClaude(["start", "--task"], "warm up BIGCONTEXT");
+    await c.within(
+      c.api.waitFor((line) => line.text === "warm up BIGCONTEXT"),
+      "the task",
+    );
+    // The session record can say idle just before Claude writes its reply.
+    await c.within(
+      (async () => {
+        for (;;) {
+          const cache = (await c.runner.request(`/v1/workspaces/${id}`)).body
+            .promptCache;
+          if (cache?.state === "warm") return;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      })(),
+      "the cache is warm after the task",
+    );
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "idle after the task",
+    );
+
+    // Cold: a plain prompt is refused and names both ways to choose.
+    await coldCache();
+    const refused = await adm(["prompt", "claude-131", "after lunch"]);
+    assert.equal(refused.code, 1, JSON.stringify(refused));
+    assert.match(refused.stderr, /CLAUDE_CODE_CACHE_COLD|prompt cache is cold/);
+    assert.match(refused.stderr, /adm prompt claude-131 TEXT --clear/);
+    assert.match(refused.stderr, /--conversation continue/);
+    assert.match(refused.stderr, /--conversation clear/);
+    assert.match(refused.stderr, /conversation "clear"/);
+
+    // continue: the same conversation, reloaded.
+    const kept = await sessionId();
+    const reloaded = await adm([
+      "prompt",
+      "claude-131",
+      "after lunch",
+      "--conversation",
+      "continue",
+      "--wait",
+    ]);
+    assert.equal(reloaded.code, 0, JSON.stringify(reloaded));
+    assert.match(reloaded.stdout, /^ECHO: .*after lunch\n$/s);
+    assert.equal(await sessionId(), kept);
+
+    // --clear: a new conversation, the prompt its first; files stay.
+    await coldCache();
+    const cleared = await adm([
+      "prompt",
+      "claude-131",
+      "start fresh on the ticket",
+      "--clear",
+      "--wait",
+    ]);
+    assert.equal(cleared.code, 0, JSON.stringify(cleared));
+    assert.match(cleared.stdout, /^ECHO: .*start fresh on the ticket\n$/s);
+    const fresh = await sessionId();
+    assert.notEqual(fresh, kept);
+    const history = await c.runner.request(
+      `/v1/workspaces/${id}/history?after=0&limit=100`,
+    );
+    assert.deepEqual(
+      history.body.events.slice(0, 2).map(({ kind, text }) => ({ kind, text })),
+      [
+        { kind: "user", text: "/clear" },
+        { kind: "user", text: "start fresh on the ticket" },
+      ],
+    );
+    assert.equal(
+      await readFile(join(c.checkout, "notes.md"), "utf8"),
+      "work in progress\n",
+    );
+
+    // --conversation clear is the same, without --wait.
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "idle after the fresh prompt",
+    );
+    const again = await adm([
+      "prompt",
+      "claude-131",
+      "and once more",
+      "--conversation",
+      "clear",
+    ]);
+    assert.equal(again.code, 0, JSON.stringify(again));
+    await c.within(
+      c.api.waitFor((line) => line.text?.endsWith("and once more")),
+      "the second fresh prompt",
+    );
+    assert.notEqual(await sessionId(), fresh);
   },
 );
 

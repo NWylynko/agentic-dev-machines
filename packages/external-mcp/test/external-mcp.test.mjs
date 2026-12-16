@@ -340,6 +340,25 @@ test("adm prompt --wait through MCP waits only as long as the call may run", asy
   assert.equal(chosen.stdout, "waited 5000\n");
 });
 
+// ADM-188: a script can start an agent on a new conversation.
+test("adm prompt --conversation clear through MCP reaches the agent", async (t) => {
+  const cluster = await startCluster(t);
+  const { replicas } = await cluster.startServers();
+  const session = await connect(cluster, new URL(replicas[0].url).origin);
+  const call = async (code) =>
+    (await execute(replicas[0].url, session.access_token, code)).value;
+  const created = await call('return await adm(["create","fresh"])');
+  assert.equal(created.exitCode, 0, created.stderr);
+  const cleared = await call(
+    'return await adm(["prompt","fresh","brief","--conversation","clear"])',
+  );
+  assert.equal(cleared.exitCode, 0, cleared.stderr);
+  assert.equal(JSON.parse(cleared.stdout).conversation, "clear");
+  const shorthand = await call('return await adm(["prompt","fresh","brief","--clear"])');
+  assert.equal(shorthand.exitCode, 0, shorthand.stderr);
+  assert.equal(JSON.parse(shorthand.stdout).conversation, "clear");
+});
+
 // TASK-245: screenshots and files come back as MCP content blocks, so Claude
 // sees the picture or the file instead of base64 text, capped, and nothing
 // is written on the server's disk.
