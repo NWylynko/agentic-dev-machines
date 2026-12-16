@@ -483,9 +483,24 @@ elif args[:3] == ['create','--raw','/apis/authentication.k8s.io/v1/tokenreviews'
         print(json.dumps({'status':{'authenticated':False,'audiences':['adm-lifecycle']}}))
 elif args[:2] == ['create','--raw'] and args[2].endswith('/serviceaccounts/adm-runtime/token'):
     sys.exit('runtime status collection must not mint a Pod token per workspace')
-# No Kueue in this cluster (ADM-184): coding agents start straight away.
+# No Kueue in this cluster (ADM-184): coding agents start straight away, unless a test
+# writes `kueue-installed`: then a ClusterQueue exists and admits every agent at once (ADM-189).
 elif args[:2] == ['get','clusterqueues.kueue.x-k8s.io']:
-    print('error: the server doesn\'t have a resource type "clusterqueues"',file=sys.stderr); sys.exit(1)
+    if not (root/'kueue-installed').exists():
+        print('error: the server doesn\'t have a resource type "clusterqueues"',file=sys.stderr); sys.exit(1)
+    print('clusterqueue.kueue.x-k8s.io/'+args[2])
+elif args[:2] == ['get','workloadpriorityclasses.kueue.x-k8s.io']:
+    print('Error from server (NotFound): workloadpriorityclasses.kueue.x-k8s.io "'+args[2]+'" not found',file=sys.stderr); sys.exit(1)
+elif args[:3] == ['get','workloads.kueue.x-k8s.io','agent']:
+    # `kueue-pending`: Kueue never answers, so the agent stays queued.
+    admitted='False' if (root/'kueue-pending').exists() else 'True'
+    print(json.dumps({'metadata':{'name':'agent'},'status':{'conditions':[{'type':'QuotaReserved','status':admitted},{'type':'Admitted','status':admitted}]}}))
+elif args[:2] == ['get','workloads.kueue.x-k8s.io'] and '--watch' in args:
+    # The admission watcher: no event comes while a test keeps an agent queued.
+    while (root/'kueue-pending').exists(): time.sleep(.05)
+elif args[:3] == ['delete','workloads.kueue.x-k8s.io','agent']:
+    if (root/'kueue-workload-delete-times-out').exists():
+        print('error: timed out waiting for the condition on workloads/agent',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['get','storageclass'] and '--ignore-not-found' in args:
     pass  # ADM's own classes (TASK-87) do not exist yet; setup creates them
 elif args[:2] == ['get','storageclass']:
@@ -9144,6 +9159,164 @@ fn a_newer_workspace_update_supersedes_an_older_failed_or_unfinished_one() {
 /// agent, just a shell. The runner never opens Pi there, admission refuses
 /// every option only an agent uses, `default-harness none` is allowed, and a
 /// bot's createAgent can never make one.
+/// ADM-189: Kueue moves its line only if a deleted Workload's LocalQueue still
+/// exists, and a namespace deletion removes both in no fixed order, so
+/// `adm destroy` must delete the agent's Workload, and wait for it, before
+/// the namespace.
+#[test]
+fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    fs::write(root.path().join("kueue-installed"), "yes").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    set_default_model_pi(&url, "faux/faux-default");
+    let adm = |arguments: &[&str]| {
+        let output = adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "adm {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    let calls = || -> Vec<Vec<String>> {
+        fs::read_to_string(root.path().join("kubectl-invocations"))
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    // Creates NAME, destroys it, and returns its kubectl calls in the order
+    // the lifecycle made them, once its namespace deletion ran.
+    let create_and_destroy = |arguments: &[&str]| -> (Value, Vec<Vec<String>>) {
+        let created: Value = serde_json::from_slice(&adm(arguments).stdout).unwrap();
+        let namespace = created["namespace"].as_str().unwrap().to_owned();
+        adm(&["destroy", created["name"].as_str().unwrap()]);
+        let mine = wait_for(|| {
+            let mine: Vec<Vec<String>> = calls()
+                .into_iter()
+                .filter(|call| call.contains(&namespace))
+                .collect();
+            mine.iter()
+                .any(|call| call.starts_with(&["delete".into(), "namespace".into()]))
+                .then_some(mine)
+        });
+        (created, mine)
+    };
+    let is_workload_delete = |call: &Vec<String>| {
+        call.starts_with(&[
+            "delete".into(),
+            "workloads.kueue.x-k8s.io".into(),
+            "agent".into(),
+        ])
+    };
+    let is_namespace_delete =
+        |call: &Vec<String>| call.starts_with(&["delete".into(), "namespace".into()]);
+    let service_log = || fs::read_to_string(root.path().join("service.log")).unwrap();
+
+    // An admitted agent: its Workload goes, waited and bounded, before its namespace.
+    let (created, mine) =
+        create_and_destroy(&["create", "slotted", "--no-repositories", "--no-attach"]);
+    assert_eq!(
+        created["queue"]["clusterQueue"], "coding-agents",
+        "{created}"
+    );
+    assert_eq!(created["phase"], "ready", "{created}");
+    let workload_deleted = mine.iter().position(is_workload_delete);
+    let namespace_deleted = mine.iter().position(is_namespace_delete);
+    assert!(
+        workload_deleted.is_some() && workload_deleted < namespace_deleted,
+        "the Workload must go before its namespace: {mine:?}"
+    );
+    let delete = &mine[workload_deleted.unwrap()];
+    assert!(
+        delete.contains(&"--wait=true".into())
+            && delete
+                .iter()
+                .any(|argument| argument.starts_with("--timeout=")),
+        "{delete:?}"
+    );
+
+    // A queued agent Kueue never admitted holds no quota: its Workload is
+    // deleted all the same (it frees nothing) and the destroy completes.
+    fs::write(root.path().join("kueue-pending"), "yes").unwrap();
+    let (created, mine) =
+        create_and_destroy(&["create", "waiting", "--no-repositories", "--no-attach"]);
+    assert_eq!(created["phase"], "queued", "{created}");
+    assert!(
+        mine.iter().position(is_workload_delete) < mine.iter().position(is_namespace_delete),
+        "{mine:?}"
+    );
+    fs::remove_file(root.path().join("kueue-pending")).unwrap();
+
+    // Freeing the slot times out: the destroy still deletes the namespace and says why.
+    fs::write(root.path().join("kueue-workload-delete-times-out"), "yes").unwrap();
+    let (_, mine) = create_and_destroy(&["create", "stuck", "--no-repositories", "--no-attach"]);
+    assert!(mine.iter().any(is_namespace_delete), "{mine:?}");
+    assert!(
+        service_log().contains("stuck: could not free its Kueue slot before deleting its namespace; deleting the namespace anyway"),
+        "{}",
+        service_log()
+    );
+    fs::remove_file(root.path().join("kueue-workload-delete-times-out")).unwrap();
+
+    // Nothing holding a slot gets the new step: a bot, a workspace with no
+    // agent, and an agent created while the cluster had no Kueue.
+    for arguments in [
+        &["create", "boss", "--role", "bot"][..],
+        &[
+            "create",
+            "plain-shell",
+            "--no-repositories",
+            "--harness",
+            "none",
+            "--no-attach",
+        ][..],
+    ] {
+        let (created, mine) = create_and_destroy(arguments);
+        assert!(created.get("queue").is_none(), "{created}");
+        assert!(!mine.iter().any(is_workload_delete), "{mine:?}");
+    }
+    fs::remove_file(root.path().join("kueue-installed")).unwrap();
+    let (created, mine) =
+        create_and_destroy(&["create", "unqueued", "--no-repositories", "--no-attach"]);
+    assert_eq!(created["phase"], "ready", "{created}");
+    assert!(created.get("queue").is_none(), "{created}");
+    assert!(!mine.iter().any(is_workload_delete), "{mine:?}");
+    assert!(
+        !service_log().contains("unqueued: could not free"),
+        "{}",
+        service_log()
+    );
+
+    stop_http_stub(runner_port, runner);
+}
+
 #[test]
 fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     use std::os::unix::fs::PermissionsExt;
