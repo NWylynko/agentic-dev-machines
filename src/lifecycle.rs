@@ -2001,6 +2001,8 @@ fn collect_runtime_status(
                         if let Some(agents_file) = report.get("agentsFile") {
                             status["agentsFile"] = agents_file.clone();
                         }
+                        // The armed or failed wakeup (ADM-192); none clears it.
+                        status["wakeup"] = report.get("wakeup").cloned().unwrap_or(Value::Null);
                         // Claude Code runs here (the in-Pod marker, TASK-240).
                         if report["claudeCode"] == true {
                             status["claudeCode"] = Value::Bool(true);
@@ -2043,6 +2045,26 @@ fn valid_agents_file_report(agents_file: &Value) -> bool {
     }
 }
 
+/// A runtime's armed or failed wakeup (ADM-192, `runtimeWakeupReport` in
+/// packages/runner/src/main.ts).
+fn valid_wakeup_report(wakeup: &Value) -> bool {
+    wakeup.as_object().is_some_and(|object| {
+        object
+            .keys()
+            .all(|key| ["status", "at", "target", "reason", "error"].contains(&key.as_str()))
+    }) && ["pending", "failed"].contains(&wakeup["status"].as_str().unwrap_or(""))
+        && wakeup["at"].as_u64().is_some()
+        && ["pi", "claude"].contains(&wakeup["target"].as_str().unwrap_or(""))
+        && wakeup["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.chars().count() <= 1000)
+        && wakeup.get("error").is_none_or(|error| {
+            error
+                .as_str()
+                .is_some_and(|error| error.chars().count() <= 2000)
+        })
+}
+
 fn valid_runtime_status_report(report: &Value) -> bool {
     let activity = &report["activity"];
     let status = activity["status"].as_str();
@@ -2082,6 +2104,11 @@ fn valid_runtime_status_report(report: &Value) -> bool {
     if report
         .get("claudeCode")
         .is_some_and(|claude| !claude.is_boolean())
+    {
+        return false;
+    }
+    if let Some(wakeup) = report.get("wakeup")
+        && !valid_wakeup_report(wakeup)
     {
         return false;
     }
