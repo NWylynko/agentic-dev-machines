@@ -3109,7 +3109,8 @@ pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {
     }
     if w.queue.is_some() {
         lifecycle_stage(cli, "destroy", &w.name, "freeing its agent slot", || {
-            crate::agent_queue::release_slot(cli, &w)
+            crate::agent_queue::release_slot(cli, &w);
+            Ok(())
         })?;
     }
     lifecycle_stage(

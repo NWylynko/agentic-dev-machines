@@ -567,7 +567,10 @@ fn mcp_tool_call(url: &str, token: &str, tool: &str, arguments: Value) -> Result
 /// still exists (`QueueAssociatedInadmissibleWorkloadsAfter` in Kueue
 /// v0.21.1), and a namespace deletion removes the LocalQueue and the Workload
 /// in no fixed order: when the LocalQueue went first, the line never moved.
-pub fn release_slot(cli: &Cli, w: &Workspace) -> Result<()> {
+/// Bounded and event-based (`kubectl delete --wait --timeout`); a failure is
+/// logged and the destroy goes on. A Workload still pending holds no quota,
+/// so deleting it frees nothing.
+pub fn release_slot(cli: &Cli, w: &Workspace) {
     match kubectl(
         cli,
         &[
@@ -582,10 +585,18 @@ pub fn release_slot(cli: &Cli, w: &Workspace) -> Result<()> {
         ],
         None,
     ) {
-        Ok(_) => Ok(()),
+        Ok(_) => {}
         // Kueue itself was removed: there is no line to move.
-        Err(error) if absent(&error) => Ok(()),
-        Err(error) => Err(error.context("free the agent's Kueue slot")),
+        Err(error) if absent(&error) => eprintln!(
+            "adm lifecycle: {} held a Kueue slot, but Kueue is gone from the cluster: nothing to free",
+            w.name
+        ),
+        // The destroy goes on: a half-destroyed workspace would be worse
+        // than a line that waits for Kueue's next change.
+        Err(error) => eprintln!(
+            "adm lifecycle: {}: could not free its Kueue slot before deleting its namespace; deleting the namespace anyway, and Kueue may not give the slot to the next agent until its queue changes again: {error:#}",
+            w.name
+        ),
     }
 }
 

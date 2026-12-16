@@ -492,9 +492,15 @@ elif args[:2] == ['get','clusterqueues.kueue.x-k8s.io']:
 elif args[:2] == ['get','workloadpriorityclasses.kueue.x-k8s.io']:
     print('Error from server (NotFound): workloadpriorityclasses.kueue.x-k8s.io "'+args[2]+'" not found',file=sys.stderr); sys.exit(1)
 elif args[:3] == ['get','workloads.kueue.x-k8s.io','agent']:
-    print(json.dumps({'metadata':{'name':'agent'},'status':{'conditions':[{'type':'QuotaReserved','status':'True'},{'type':'Admitted','status':'True'}]}}))
+    # `kueue-pending`: Kueue never answers, so the agent stays queued.
+    admitted='False' if (root/'kueue-pending').exists() else 'True'
+    print(json.dumps({'metadata':{'name':'agent'},'status':{'conditions':[{'type':'QuotaReserved','status':admitted},{'type':'Admitted','status':admitted}]}}))
+elif args[:2] == ['get','workloads.kueue.x-k8s.io'] and '--watch' in args:
+    # The admission watcher: no event comes while a test keeps an agent queued.
+    while (root/'kueue-pending').exists(): time.sleep(.05)
 elif args[:3] == ['delete','workloads.kueue.x-k8s.io','agent']:
-    pass
+    if (root/'kueue-workload-delete-times-out').exists():
+        print('error: timed out waiting for the condition on workloads/agent',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['get','storageclass'] and '--ignore-not-found' in args:
     pass  # ADM's own classes (TASK-87) do not exist yet; setup creates them
 elif args[:2] == ['get','storageclass']:
@@ -9198,48 +9204,114 @@ fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
         );
         output
     };
-    let created: Value = serde_json::from_slice(
-        &adm(&["create", "slotted", "--no-repositories", "--no-attach"]).stdout,
-    )
-    .unwrap();
-    assert_eq!(
-        created["queue"]["clusterQueue"], "coding-agents",
-        "{created}"
-    );
-    let namespace = created["namespace"].as_str().unwrap().to_owned();
-
-    adm(&["destroy", "slotted"]);
-    let calls: Vec<Vec<String>> = wait_for(|| {
-        let calls: Vec<Vec<String>> = fs::read_to_string(root.path().join("kubectl-invocations"))
+    let calls = || -> Vec<Vec<String>> {
+        fs::read_to_string(root.path().join("kubectl-invocations"))
             .unwrap()
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        calls
-            .iter()
-            .any(|call| call.starts_with(&["delete".into(), "namespace".into()]))
-            .then_some(calls)
-    });
-    let position = |wanted: &dyn Fn(&[String]) -> bool| {
-        calls
-            .iter()
-            .position(|call| wanted(call))
-            .unwrap_or_else(|| panic!("no such kubectl call in {calls:?}"))
+            .collect()
     };
-    let workload_deleted = position(&|call| {
+    // Creates NAME, destroys it, and returns its kubectl calls in the order
+    // the lifecycle made them, once its namespace deletion ran.
+    let create_and_destroy = |arguments: &[&str]| -> (Value, Vec<Vec<String>>) {
+        let created: Value = serde_json::from_slice(&adm(arguments).stdout).unwrap();
+        let namespace = created["namespace"].as_str().unwrap().to_owned();
+        adm(&["destroy", created["name"].as_str().unwrap()]);
+        let mine = wait_for(|| {
+            let mine: Vec<Vec<String>> = calls()
+                .into_iter()
+                .filter(|call| call.contains(&namespace))
+                .collect();
+            mine.iter()
+                .any(|call| call.starts_with(&["delete".into(), "namespace".into()]))
+                .then_some(mine)
+        });
+        (created, mine)
+    };
+    let is_workload_delete = |call: &Vec<String>| {
         call.starts_with(&[
             "delete".into(),
             "workloads.kueue.x-k8s.io".into(),
             "agent".into(),
-        ]) && call.contains(&namespace)
-            && call.contains(&"--wait=true".into())
-    });
-    let namespace_deleted = position(&|call| {
-        call.starts_with(&["delete".into(), "namespace".into(), namespace.clone()])
-    });
+        ])
+    };
+    let is_namespace_delete =
+        |call: &Vec<String>| call.starts_with(&["delete".into(), "namespace".into()]);
+    let service_log = || fs::read_to_string(root.path().join("service.log")).unwrap();
+
+    // An admitted agent: its Workload goes, waited and bounded, before its namespace.
+    let (created, mine) =
+        create_and_destroy(&["create", "slotted", "--no-repositories", "--no-attach"]);
+    assert_eq!(
+        created["queue"]["clusterQueue"], "coding-agents",
+        "{created}"
+    );
+    assert_eq!(created["phase"], "ready", "{created}");
+    let workload_deleted = mine.iter().position(is_workload_delete);
+    let namespace_deleted = mine.iter().position(is_namespace_delete);
     assert!(
-        workload_deleted < namespace_deleted,
-        "the Workload must go before its namespace: {calls:?}"
+        workload_deleted.is_some() && workload_deleted < namespace_deleted,
+        "the Workload must go before its namespace: {mine:?}"
+    );
+    let delete = &mine[workload_deleted.unwrap()];
+    assert!(
+        delete.contains(&"--wait=true".into())
+            && delete
+                .iter()
+                .any(|argument| argument.starts_with("--timeout=")),
+        "{delete:?}"
+    );
+
+    // A queued agent Kueue never admitted holds no quota: its Workload is
+    // deleted all the same (it frees nothing) and the destroy completes.
+    fs::write(root.path().join("kueue-pending"), "yes").unwrap();
+    let (created, mine) =
+        create_and_destroy(&["create", "waiting", "--no-repositories", "--no-attach"]);
+    assert_eq!(created["phase"], "queued", "{created}");
+    assert!(
+        mine.iter().position(is_workload_delete) < mine.iter().position(is_namespace_delete),
+        "{mine:?}"
+    );
+    fs::remove_file(root.path().join("kueue-pending")).unwrap();
+
+    // Freeing the slot times out: the destroy still deletes the namespace and says why.
+    fs::write(root.path().join("kueue-workload-delete-times-out"), "yes").unwrap();
+    let (_, mine) = create_and_destroy(&["create", "stuck", "--no-repositories", "--no-attach"]);
+    assert!(mine.iter().any(is_namespace_delete), "{mine:?}");
+    assert!(
+        service_log().contains("stuck: could not free its Kueue slot before deleting its namespace; deleting the namespace anyway"),
+        "{}",
+        service_log()
+    );
+    fs::remove_file(root.path().join("kueue-workload-delete-times-out")).unwrap();
+
+    // Nothing holding a slot gets the new step: a bot, a workspace with no
+    // agent, and an agent created while the cluster had no Kueue.
+    for arguments in [
+        &["create", "boss", "--role", "bot"][..],
+        &[
+            "create",
+            "plain-shell",
+            "--no-repositories",
+            "--harness",
+            "none",
+            "--no-attach",
+        ][..],
+    ] {
+        let (created, mine) = create_and_destroy(arguments);
+        assert!(created.get("queue").is_none(), "{created}");
+        assert!(!mine.iter().any(is_workload_delete), "{mine:?}");
+    }
+    fs::remove_file(root.path().join("kueue-installed")).unwrap();
+    let (created, mine) =
+        create_and_destroy(&["create", "unqueued", "--no-repositories", "--no-attach"]);
+    assert_eq!(created["phase"], "ready", "{created}");
+    assert!(created.get("queue").is_none(), "{created}");
+    assert!(!mine.iter().any(is_workload_delete), "{mine:?}");
+    assert!(
+        !service_log().contains("unqueued: could not free"),
+        "{}",
+        service_log()
     );
 
     stop_http_stub(runner_port, runner);
