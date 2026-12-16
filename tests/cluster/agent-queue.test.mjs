@@ -54,6 +54,8 @@ async function eventually(what, check, ms = 180_000) {
   }
 }
 const small = ["--no-attach", "--no-repositories", "--storage-size", "2Gi", "--cpu", "1", "--memory", "2Gi"];
+// small with another --memory (clap refuses a repeated option).
+const withMemory = (memory) => small.map((arg, i) => (small[i - 1] === "--memory" ? memory : arg));
 const listed = async () => JSON.parse(await adm("list", "--json"));
 const agent = async (name) => (await listed()).find((workspace) => workspace.name === name);
 const destroy = async (...names) => {
@@ -179,7 +181,7 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
   // the create-time size), and a size no node can hold is refused before
   // anything is queued.
   await assert.rejects(adm("resize", "ci-q-urgent", "--memory", "3Gi"), /ci-q-urgent is queued; only a ready workspace can be resized/);
-  await assert.rejects(adm("create", "ci-q-huge", "--ticket", "LOW-4", ...small, "--memory", "100000Gi"), /more than any node can hold/);
+  await assert.rejects(adm("create", "ci-q-huge", "--ticket", "LOW-4", ...withMemory("100000Gi")), /more than any node can hold/);
   assert.equal(await agent("ci-q-huge"), undefined);
 
   // Destroying one running agent frees a slot: the urgent one starts. Kueue
