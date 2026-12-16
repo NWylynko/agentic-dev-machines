@@ -8290,6 +8290,21 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
         json!({"provider":"claude","id":"claude-opus-5-5"}),
         "{made}"
     );
+    // The bot's create runs on its own: let it finish before the next create,
+    // whose applied manifest `create` reads back.
+    wait_for(|| {
+        operator(
+            "GET",
+            &format!(
+                "/v1/operations/{}",
+                receipt["operationId"].as_str().unwrap()
+            ),
+            None,
+        )
+        .json::<Value>()
+        .ok()
+        .filter(|receipt| receipt["status"] == "completed")
+    });
 
     // Unset, Claude goes back to no model.
     ok(&["settings", "unset", "default-model-claude"]);
