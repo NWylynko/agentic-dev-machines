@@ -112,7 +112,11 @@ value: 5
   );
 });
 
-test("a full queue holds new agents in priority order, a freed slot admits the highest, and nothing running is preempted", async () => {
+// KUEUE_QUEUE_RUNS repeats this test on the same Kueue (a manual CI run's
+// kueue-runs input), since freeing a slot once proves little about a race.
+const queueRuns = Number(process.env.KUEUE_QUEUE_RUNS || 1);
+for (let run = 1; run <= queueRuns; run++)
+test(`a full queue holds new agents in priority order, a freed slot admits the highest, and nothing running is preempted${queueRuns > 1 ? ` (run ${run} of ${queueRuns})` : ""}`, async () => {
   // The installation's tracker connector, signed in, pointing at the fake
   // Tracker on the runner host (what `adm mcp add` + login would store).
   const nodeIp = (await kubectl("get", "nodes", "-o", "jsonpath={.items[0].status.addresses[?(@.type==\"InternalIP\")].address}")).trim();
@@ -172,8 +176,30 @@ test("a full queue holds new agents in priority order, a freed slot admits the h
   assert.deepEqual(await workspacePod(waiting.namespace), []);
   await assert.rejects(adm("prompt", "ci-q-urgent", "hi"), /queued|not ready|not started/i);
 
-  // Destroying one running agent frees a slot: the urgent one starts.
-  await destroy("ci-q-run-a");
+  // Destroying one running agent frees a slot: the urgent one starts. Kueue
+  // moves the line only if the Workload's LocalQueue still exists when the
+  // Workload is deleted, so adm must delete the Workload before the
+  // namespace. A test finalizer holds the Workload's deletion open to check
+  // that order every run (a namespace deletion alone picks one at random).
+  const freed = await agent("ci-q-run-a");
+  const hold = "ci.adm.dev/hold";
+  const freedWorkload = ["-n", freed.namespace, "workloads.kueue.x-k8s.io", "agent"];
+  const finalizers = JSON.parse(await kubectl("get", ...freedWorkload, "-o", "json")).metadata.finalizers;
+  await kubectl("patch", ...freedWorkload, "--type=json", "-p",
+    JSON.stringify(finalizers ? [{ op: "add", path: "/metadata/finalizers/-", value: hold }] : [{ op: "add", path: "/metadata/finalizers", value: [hold] }]));
+  const destroying = destroy("ci-q-run-a");
+  destroying.catch(() => {}); // awaited below; a failed check first must not crash the run
+  await eventually("the freed agent's Workload is being deleted", async () =>
+    assert.ok(JSON.parse(await kubectl("get", ...freedWorkload, "-o", "json")).metadata.deletionTimestamp),
+  );
+  const namespace = JSON.parse(await kubectl("get", "namespace", freed.namespace, "-o", "json"));
+  assert.equal(namespace.metadata.deletionTimestamp, undefined, "the namespace, and its LocalQueue, must outlive the Workload");
+  await kubectl("-n", freed.namespace, "get", "localqueues.kueue.x-k8s.io", "low");
+  const held = JSON.parse(await kubectl("get", ...freedWorkload, "-o", "json")).metadata.finalizers;
+  const at = held.indexOf(hold);
+  await kubectl("patch", ...freedWorkload, "--type=json", "-p",
+    JSON.stringify([{ op: "test", path: `/metadata/finalizers/${at}`, value: hold }, { op: "remove", path: `/metadata/finalizers/${at}` }]));
+  await destroying;
   await eventually("the urgent agent started", async () => assert.equal((await agent("ci-q-urgent")).phase, "ready"));
   const after = await queue();
   assert.deepEqual(

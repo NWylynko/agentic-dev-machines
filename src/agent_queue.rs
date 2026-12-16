@@ -562,6 +562,33 @@ fn mcp_tool_call(url: &str, token: &str, tool: &str, arguments: Value) -> Result
 
 // --- Admission watcher -------------------------------------------------------
 
+/// Frees a destroyed agent's slot before its namespace goes. Kueue offers a
+/// freed slot to the agents waiting only if the deleted Workload's LocalQueue
+/// still exists (`QueueAssociatedInadmissibleWorkloadsAfter` in Kueue
+/// v0.21.1), and a namespace deletion removes the LocalQueue and the Workload
+/// in no fixed order: when the LocalQueue went first, the line never moved.
+pub fn release_slot(cli: &Cli, w: &Workspace) -> Result<()> {
+    match kubectl(
+        cli,
+        &[
+            "delete",
+            &format!("workloads.{KUEUE_API}"),
+            WORKLOAD_NAME,
+            "-n",
+            &w.namespace,
+            "--ignore-not-found=true",
+            "--wait=true",
+            "--timeout=120s",
+        ],
+        None,
+    ) {
+        Ok(_) => Ok(()),
+        // Kueue itself was removed: there is no line to move.
+        Err(error) if absent(&error) => Ok(()),
+        Err(error) => Err(error.context("free the agent's Kueue slot")),
+    }
+}
+
 static QUEUE_SIGNAL: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 
 /// A workspace was just queued: make sure the watcher is watching.

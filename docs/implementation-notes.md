@@ -454,3 +454,9 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Any kubectl error other than "not found"/"no such resource type" while checking for the queue fails the create: treating it as "no queue" would start agents past the limit on an API hiccup.
 - Tests: cluster test `tests/cluster/agent-queue.test.mjs` (CI step after the no-Kueue suite): no Kueue → straight away; Kueue v0.21.1 with a 2-slot queue and the fake Tracker in `outside-services.mjs` → three agents wait in priority order (urgent, high × weight, weight when Tracker has no such ticket), destroying a running one admits the urgent one, the other running agent keeps the same Pod and stays admitted; ClusterQueue removed → straight away again.
 - Still to verify live: homelab once LAB-1 installs Kueue (names, quotas, weights); a bot's createAgent loop with queued agents.
+
+## 2026-12-16 — a destroyed agent's slot always reaches the next in line (ADM-189)
+
+- Main's cluster run after the ADM-184 merge (49694949244) left the urgent agent queued for 180 s after a running agent was destroyed, with a slot free. Kueue v0.21.1 (`pkg/cache/queue/manager.go`, `QueueAssociatedInadmissibleWorkloadsAfter`) re-offers quota to inadmissible Workloads only when the deleted Workload's LocalQueue is still in its cache; it returns early otherwise, and nothing else retries them under `BestEffortFIFO`. `adm destroy` only deleted the namespace, whose LocalQueue and Workload go in no fixed order, so it worked 2 runs out of 3.
+- `adm destroy` of an agent with a `queue` now deletes its Workload first (`agent_queue::release_slot`, stage `freeing its agent slot`, `--wait`, 120 s; a missing Kueue API counts as done), then the namespace.
+- The cluster test holds the Workload's deletion open with a test finalizer and asserts the namespace is not yet deleting and the LocalQueue still exists, so the order is checked every run instead of by luck.
