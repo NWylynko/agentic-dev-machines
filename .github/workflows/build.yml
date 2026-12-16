@@ -347,6 +347,13 @@ jobs:
           ADM_RELEASE_BASE_URL: http://127.0.0.1:8765
         run: node --test --test-concurrency=1 tests/cluster/cluster.test.mjs
 
+      # After the no-Kueue suite above: installs Kueue and checks agents queue
+      # for a slot, then removes the queue again (ADM-184).
+      - name: Coding agents queue through Kueue
+        env:
+          ADM_RELEASE_BASE_URL: http://127.0.0.1:8765
+        run: node --test --test-concurrency=1 tests/cluster/agent-queue.test.mjs
+
       # A manual run can repeat one test on the same cluster: every run must pass.
       - name: Repeat ${{ inputs.cluster-test }}
         if: github.event_name == 'workflow_dispatch' && inputs.cluster-test != ''

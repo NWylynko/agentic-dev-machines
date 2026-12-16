@@ -145,6 +145,14 @@ pub struct Workspace {
     /// runtime connector routes. None means every connector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connectors: Option<Vec<String>>,
+    /// The Tracker ticket a coding agent works on (`--ticket ADM-184`): its
+    /// project and priority place the agent in Kueue's line (ADM-184).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket: Option<String>,
+    /// What the agent asked Kueue for, when the cluster queues coding agents
+    /// (`src/agent_queue.rs`); none when it started straight away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<crate::agent_queue::QueueTicket>,
     pub created_at: u64,
     pub last_error: Option<String>,
 }
@@ -297,6 +305,10 @@ pub struct CreateOptions {
     /// A Claude Code agent's first task (harness claude, named or from default-harness).
     #[arg(long, value_name = "TEXT")]
     pub prompt: Option<String>,
+    /// The Tracker ticket this coding agent works on (e.g. ADM-184). When the cluster
+    /// queues coding agents through Kueue, its project and priority place the agent in line.
+    #[arg(long, value_name = "KEY")]
+    pub ticket: Option<String>,
     /// Claude Code's effort level (low, medium, high, xhigh, max); harness claude only.
     /// Default: the installation's default-claude-effort (adm settings), medium unless set.
     /// Change it in the session with Claude's /effort.
@@ -522,6 +534,8 @@ impl CreateOptions {
             prompt: self.prompt.clone(),
             effort: self.effort.clone(),
             connectors: self.mcp.clone(),
+            ticket: self.ticket.clone(),
+            queue: None,
             created_at: now(),
             last_error: None,
         })
@@ -632,7 +646,7 @@ fn ensure_creation_not_running(
     operation_id: &str,
 ) -> Result<()> {
     let active: Option<String> = connection.query_row(
-        "SELECT operation_id FROM lifecycle_operations WHERE workspace_id=?1 AND kind='create' AND status IN ('accepted','running') AND operation_id!=?2 LIMIT 1",
+        "SELECT operation_id FROM lifecycle_operations WHERE workspace_id=?1 AND kind='create' AND status IN ('accepted','running','queued') AND operation_id!=?2 LIMIT 1",
         params![workspace_id, operation_id],
         |row| row.get(0),
     ).optional()?;
@@ -727,7 +741,10 @@ impl WorkspaceStore {
                     .transpose()?;
                 match existing {
                     Some(existing)
-                        if existing.phase == "failed" || existing.phase == "provisioning" =>
+                        if matches!(
+                            existing.phase.as_str(),
+                            "failed" | "provisioning" | crate::agent_queue::QUEUED
+                        ) =>
                     {
                         if existing.repository != requested.repository {
                             let requested_repository = match requested.repository.as_deref() {
@@ -793,6 +810,11 @@ impl WorkspaceStore {
                     "workspace {} is already deleted",
                     workspace.name
                 );
+                // A create still waiting for a slot never runs now (ADM-184).
+                transaction.execute(
+                    "UPDATE lifecycle_operations SET status='failed',stage='failed',last_error='workspace was destroyed while it waited for a slot',updated_at=?2,fencing_token=?3 WHERE workspace_id=?1 AND kind='create' AND status='queued' AND fencing_token<=?3",
+                    params![workspace.id, now, self.fencing_token as i64],
+                )?;
                 workspace.phase = "deleting".into();
                 workspace
                     .deletion_operation_id
@@ -1916,7 +1938,7 @@ fn docker_engine_items(w: &Workspace, lifecycle_namespace: &str) -> Vec<Value> {
             {"name":"ids","mountPath":"/etc/subuid","subPath":"subid","readOnly":true},
             {"name":"ids","mountPath":"/etc/subgid","subPath":"subid","readOnly":true},
             {"name":"home","mountPath":"/home/rootless"}]});
-    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"docker","namespace":w.namespace,"labels":labels},"spec":{"replicas":1,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{
+    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"docker","namespace":w.namespace,"labels":labels},"spec":{"replicas":replicas(w),"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{
         "hostUsers":false,"automountServiceAccountToken":false,"enableServiceLinks":false,"terminationGracePeriodSeconds":30,
         "affinity":{"podAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"labelSelector":{"matchLabels":workspace_selector},"topologyKey":"kubernetes.io/hostname"}]}},
         "initContainers":[prepare],"containers":[docker],
@@ -2162,7 +2184,7 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
             .unwrap()
             .push(crate::node_cache::bot_mount());
     }
-    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata(w,"workspace"),"spec":{"replicas":1,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"serviceAccountName":"adm-runtime","automountServiceAccountToken":false,"terminationGracePeriodSeconds":30,"initContainers":init_containers,"containers":containers,"volumes":volumes}}}});
+    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata(w,"workspace"),"spec":{"replicas":replicas(w),"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"serviceAccountName":"adm-runtime","automountServiceAccountToken":false,"terminationGracePeriodSeconds":30,"initContainers":init_containers,"containers":containers,"volumes":volumes}}}});
     let mut deployment = deployment;
     deployment["spec"]["template"]["spec"]["affinity"] = json!({"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[workspace_spread_term()]}});
     if w.role == "coding" {
@@ -2193,7 +2215,20 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
     if w.role == "coding" {
         items.extend(docker_engine_items(w, &lifecycle_namespace));
     }
+    if let Some(queue) = &w.queue {
+        items.extend(crate::agent_queue::manifest_items(w, queue));
+    }
     Ok(json!({"apiVersion":"v1","kind":"List","items":items}))
+}
+
+/// A queued agent's Pods wait for Kueue (ADM-184): its Deployments are
+/// applied at 0 replicas until its Workload is admitted.
+fn replicas(w: &Workspace) -> u8 {
+    if w.phase == crate::agent_queue::QUEUED {
+        0
+    } else {
+        1
+    }
 }
 
 const IGNORED_PATHS_MOUNT: &str = "/var/lib/adm-ignored";
@@ -2376,7 +2411,12 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
     );
     let resuming = existing.is_some();
     let mut w = match existing {
-        Some(existing) if existing.phase == "failed" || existing.phase == "provisioning" => {
+        Some(existing)
+            if matches!(
+                existing.phase.as_str(),
+                "failed" | "provisioning" | crate::agent_queue::QUEUED
+            ) =>
+        {
             if existing.repository != requested.repository {
                 let requested_repository = match requested.repository.as_deref() {
                     Some(repository) => format!("recreating with --repo {repository}"),
@@ -2467,7 +2507,37 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
     if !resuming {
         store.insert(&w)?;
     }
-    let provision = (|| -> Result<()> {
+    // Kueue decides when a coding agent starts, if the cluster has a queue
+    // for them (ADM-184). Asked once: a resumed create keeps its place.
+    if w.queue.is_none() && crate::agent_queue::takes_a_slot(&w) {
+        w.queue = lifecycle_stage(cli, "create", &w.name, "checking the agent queue", || {
+            crate::agent_queue::plan(cli, &w)
+        })?;
+        if w.queue.is_some() {
+            store.save(&w)?;
+        }
+    }
+    let provision = (|| -> Result<bool> {
+        if w.queue.is_some() && !crate::agent_queue::admitted(cli, &w)? {
+            // Applied at 0 replicas with its Workload; started below only if
+            // Kueue has a slot for it now.
+            w.phase = crate::agent_queue::QUEUED.into();
+            let mut manifest = manifest(&w)?;
+            crate::registry_pull::add_registry_pull_secret(&w, &mut manifest)?;
+            let admitted =
+                lifecycle_stage(cli, "create", &w.name, "asking Kueue for a slot", || {
+                    kubectl(
+                        cli,
+                        &["apply", "-f", "-"],
+                        Some(&serde_json::to_vec(&manifest)?),
+                    )?;
+                    crate::agent_queue::first_decision(cli, &w)
+                })?;
+            w.phase = "provisioning".into();
+            if !admitted {
+                return Ok(true);
+            }
+        }
         let mut manifest = manifest(&w)?;
         crate::registry_pull::add_registry_pull_secret(&w, &mut manifest)?;
         lifecycle_stage(
@@ -2528,8 +2598,19 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
         }
         w.phase = "ready".into();
         store.admit_if_provisioning(&w, || Ok(()))?;
-        Ok(())
+        Ok(false)
     })();
+    if let Ok(true) = provision {
+        w.phase = crate::agent_queue::QUEUED.into();
+        ensure!(
+            store.save_if_phase(&w, "provisioning")?,
+            "workspace {} changed or was deleted while it was queued",
+            w.name
+        );
+        crate::agent_queue::notify_queued();
+        lifecycle_complete("create", &w.name, "queued for a slot", started);
+        return Ok(w);
+    }
     if let Err(error) = provision {
         w.phase = "failed".into();
         w.last_error = Some(format!("{error:#}"));
@@ -2985,6 +3066,7 @@ fn same_creation_spec(existing: &Workspace, requested: &Workspace) -> bool {
         && existing.prompt == requested.prompt
         && existing.effort == requested.effort
         && existing.connectors == requested.connectors
+        && existing.ticket == requested.ticket
 }
 
 pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {

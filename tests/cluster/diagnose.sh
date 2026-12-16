@@ -19,3 +19,9 @@ section "events"; kubectl get events -A --sort-by=.lastTimestamp | tail -80
 section "adm system-log"; "$adm" system-log 2>&1 | tail -200
 section "adm list"; "$adm" list 2>&1
 section "outside services (fake GitHub and Anthropic)"; tail -100 /tmp/outside-services.log
+if kubectl get crd workloads.kueue.x-k8s.io >/dev/null 2>&1; then
+  section "Kueue (agent queue, ADM-184)"
+  kubectl get clusterqueues,localqueues,workloads -A -o wide
+  kubectl get workloads.kueue.x-k8s.io -A -o yaml | grep -E '^  name|namespace:|priority:|type:|status:|message:' | head -120
+  kubectl -n kueue-system logs deploy/kueue-controller-manager --tail=100
+fi

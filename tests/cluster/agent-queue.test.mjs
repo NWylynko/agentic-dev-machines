@@ -1,0 +1,215 @@
+// ADM-184: coding agents wait in line for a slot through Kueue. Runs after
+// cluster.test.mjs on the same throwaway cluster (tests/cluster/up.sh), which
+// has no Kueue: every agent there starts straight away. This file checks that
+// once more, then installs Kueue with a 2-slot ClusterQueue and two project
+// weights, and drives real agents through `adm` and kubectl only. Priority
+// comes from the fake Tracker in outside-services.mjs, reached through an
+// installation MCP connector named tracker. Last, it removes the ClusterQueue:
+// agents start straight away again with Kueue still installed.
+// Run: node --test tests/cluster/agent-queue.test.mjs
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { promisify } from "node:util";
+
+const KUEUE_VERSION = "v0.21.1";
+const run = promisify(execFile);
+const admBin = process.env.ADM_BIN ?? join(homedir(), ".local/bin/adm");
+const adm = async (...args) => {
+  try {
+    return (await run(admBin, args, { maxBuffer: 16 << 20, timeout: 600_000 })).stdout;
+  } catch (error) {
+    throw new Error(`adm ${args.join(" ")} failed:\n${error.stdout ?? ""}${error.stderr ?? error.message}`);
+  }
+};
+const kubectl = async (...args) => {
+  try {
+    return (await run("kubectl", args, { maxBuffer: 64 << 20, timeout: 600_000 })).stdout;
+  } catch (error) {
+    throw new Error(`kubectl ${args.join(" ")} failed:\n${error.stdout ?? ""}${error.stderr ?? error.message}`);
+  }
+};
+const kubectlApply = async (yaml) => {
+  const child = execFile("kubectl", ["apply", "-f", "-"]);
+  child.stdin.end(yaml);
+  let output = "";
+  child.stdout.on("data", (chunk) => (output += chunk));
+  child.stderr.on("data", (chunk) => (output += chunk));
+  const code = await new Promise((resolve) => child.on("exit", resolve));
+  if (code !== 0) throw new Error(`kubectl apply failed: ${output}`);
+};
+async function eventually(what, check, ms = 180_000) {
+  const deadline = Date.now() + ms;
+  let last;
+  for (;;) {
+    try {
+      return await check();
+    } catch (error) {
+      last = error;
+    }
+    if (Date.now() > deadline) throw new Error(`${what} within ${ms / 1000} s: ${last?.message}`);
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+  }
+}
+const small = ["--no-attach", "--no-repositories", "--storage-size", "2Gi", "--cpu", "1", "--memory", "2Gi"];
+const listed = async () => JSON.parse(await adm("list", "--json"));
+const agent = async (name) => (await listed()).find((workspace) => workspace.name === name);
+const destroy = async (...names) => {
+  for (const name of names) await adm("destroy", name);
+};
+const workspacePod = async (namespace) =>
+  JSON.parse(await kubectl("-n", namespace, "get", "pods", "-l", "app.kubernetes.io/managed-by=adm,adm.dev/role=coding", "-o", "json")).items;
+
+test("with no Kueue in the cluster a coding agent with a ticket starts straight away", async () => {
+  await assert.rejects(kubectl("get", "crd", "clusterqueues.kueue.x-k8s.io"), /NotFound/);
+  const created = JSON.parse(await adm("create", "ci-q-none", "--ticket", "LOW-1", ...small));
+  assert.equal(created.phase, "ready", JSON.stringify(created));
+  assert.equal(created.queue, undefined);
+  assert.equal(created.ticket, "LOW-1");
+  assert.doesNotMatch(await adm("status", "ci-q-none"), /Queued:|Queue:/);
+  await destroy("ci-q-none");
+});
+
+test("Kueue installs with a 2-slot ClusterQueue for coding agents", async () => {
+  await kubectl("apply", "--server-side", "-f", `https://github.com/kubernetes-sigs/kueue/releases/download/${KUEUE_VERSION}/manifests.yaml`);
+  await kubectl("-n", "kueue-system", "rollout", "status", "deploy/kueue-controller-manager", "--timeout=300s");
+  // Kueue's webhooks answer a little after the controller is up.
+  await eventually("the ClusterQueue accepted", () =>
+    kubectlApply(`
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ResourceFlavor
+metadata: {name: default}
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: ClusterQueue
+metadata: {name: coding-agents}
+spec:
+  namespaceSelector: {}
+  resourceGroups:
+  - coveredResources: [cpu, memory, claude-slots]
+    flavors:
+    - name: default
+      resources:
+      - {name: cpu, nominalQuota: "100"}
+      - {name: memory, nominalQuota: 1000Gi}
+      - {name: claude-slots, nominalQuota: 2}
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata: {name: project-low}
+value: 1
+---
+apiVersion: kueue.x-k8s.io/v1beta2
+kind: WorkloadPriorityClass
+metadata: {name: project-high}
+value: 5
+`),
+  );
+  await eventually("the visibility API serving", () =>
+    kubectl("get", "--raw", "/apis/visibility.kueue.x-k8s.io/v1beta2/clusterqueues/coding-agents/pendingworkloads"),
+  );
+});
+
+test("a full queue holds new agents in priority order, a freed slot admits the highest, and nothing running is preempted", async () => {
+  // The installation's tracker connector, signed in, pointing at the fake
+  // Tracker on the runner host (what `adm mcp add` + login would store).
+  const nodeIp = (await kubectl("get", "nodes", "-o", "jsonpath={.items[0].status.addresses[?(@.type==\"InternalIP\")].address}")).trim();
+  await kubectl(
+    "-n", "adm-system", "exec", "deploy/adm-lifecycle", "-c", "provider-auth", "--", "node", "--input-type=module", "-e",
+    `import { readFileSync, writeFileSync } from 'node:fs';
+     const file = '/var/lib/adm/provider-auth/connectors.json';
+     let state = { connectors: {} };
+     try { state = JSON.parse(readFileSync(file, 'utf8')); } catch {}
+     state.connectors.tracker = { url: 'http://${nodeIp}:8080/tracker/mcp', addedAt: Date.now(), revision: 1, signedInAt: Date.now(),
+       oauth: { tokens: { access_token: 'tracker-ci-token', token_type: 'Bearer' } } };
+     writeFileSync(file, JSON.stringify(state), { mode: 0o600 });`,
+  );
+  await kubectl("-n", "adm-system", "rollout", "restart", "deploy/adm-lifecycle");
+  await kubectl("-n", "adm-system", "rollout", "status", "deploy/adm-lifecycle", "--timeout=300s");
+
+  // Two agents take both slots and start as usual.
+  for (const name of ["ci-q-run-a", "ci-q-run-b"]) {
+    const created = JSON.parse(await adm("create", name, "--ticket", name === "ci-q-run-a" ? "LOW-1" : "LOW-2", ...small));
+    assert.equal(created.phase, "ready", JSON.stringify(created));
+    assert.equal(created.queue.clusterQueue, "coding-agents");
+  }
+  const running = await agent("ci-q-run-b");
+  const [runningPod] = await workspacePod(running.namespace);
+
+  // Three more wait, created lowest priority first:
+  //   HIGH-2: not in Tracker → project-high's plain weight 5
+  //   HIGH-1: Tracker says high → 5 × 4 = 20
+  //   LOW-3:  Tracker says urgent → beats everything
+  for (const [name, ticket] of [["ci-q-weight", "HIGH-2"], ["ci-q-high", "HIGH-1"], ["ci-q-urgent", "LOW-3"]]) {
+    const created = JSON.parse(await adm("create", name, "--ticket", ticket, ...small));
+    assert.equal(created.phase, "queued", JSON.stringify(created));
+  }
+  const queue = async () => {
+    const workspaces = await listed();
+    return Object.fromEntries(
+      workspaces.filter((w) => w.name.startsWith("ci-q-")).map((w) => [w.name, { phase: w.phase, ...w.activity, priority: w.queue?.priority }]),
+    );
+  };
+  await eventually("three agents in line by priority", async () => {
+    const line = await queue();
+    assert.deepEqual(
+      ["ci-q-urgent", "ci-q-high", "ci-q-weight"].map((name) => [name, line[name].phase, line[name].place, line[name].waiting]),
+      [["ci-q-urgent", "queued", 1, 3], ["ci-q-high", "queued", 2, 3], ["ci-q-weight", "queued", 3, 3]],
+      JSON.stringify(line),
+    );
+  });
+  const line = await queue();
+  assert.deepEqual([line["ci-q-urgent"].priority, line["ci-q-high"].priority, line["ci-q-weight"].priority], [1_000_000, 20, 5]);
+  const status = await adm("status", "ci-q-high");
+  assert.match(status, /Queued: waiting for a slot in Kueue ClusterQueue coding-agents \(place 2 of 3 waiting\)/, status);
+  assert.match(status, /Queue: ticket HIGH-1, LocalQueue high, priority 20 \(HIGH-1 priority high \(×4\) × project weight 5 \(project-high\)\)/, status);
+  assert.match(await adm("status", "ci-q-weight"), /priority 5 \(project weight 5 \(project-high\); Tracker unavailable: .*HIGH-2/);
+  assert.match(await adm("list"), /ci-q-urgent .*queued 1 of 3/);
+  // Nothing of a queued agent runs: no Pods, Deployments at 0.
+  const waiting = await agent("ci-q-urgent");
+  assert.deepEqual(await workspacePod(waiting.namespace), []);
+  await assert.rejects(adm("prompt", "ci-q-urgent", "hi"), /queued|not ready|not started/i);
+
+  // Destroying one running agent frees a slot: the urgent one starts.
+  await destroy("ci-q-run-a");
+  await eventually("the urgent agent started", async () => assert.equal((await agent("ci-q-urgent")).phase, "ready"));
+  const after = await queue();
+  assert.deepEqual(
+    ["ci-q-high", "ci-q-weight"].map((name) => [name, after[name].phase, after[name].place]),
+    [["ci-q-high", "queued", 1], ["ci-q-weight", "queued", 2]],
+    JSON.stringify(after),
+  );
+  // The agent that kept running was never touched: same Pod, still admitted.
+  const [samePod] = await workspacePod(running.namespace);
+  assert.equal(samePod.metadata.uid, runningPod.metadata.uid);
+  assert.equal(samePod.status.phase, "Running");
+  const workload = JSON.parse(await kubectl("-n", running.namespace, "get", "workloads.kueue.x-k8s.io", "agent", "-o", "json"));
+  assert.equal(workload.status.conditions.find((c) => c.type === "Admitted").status, "True");
+  assert.equal(workload.status.conditions.find((c) => c.type === "Evicted"), undefined);
+
+  // A queued agent can be destroyed while it waits.
+  await destroy("ci-q-weight");
+  await destroy("ci-q-run-b", "ci-q-urgent");
+  await eventually("the high agent started", async () => assert.equal((await agent("ci-q-high")).phase, "ready"));
+  // Updating a started agent re-applies its manifest, Workload included: it
+  // keeps its slot (an admitted Workload's pod sets can't change).
+  await adm("update-workspace", "ci-q-high");
+  const high = await agent("ci-q-high");
+  assert.equal(high.phase, "ready");
+  const highWorkload = JSON.parse(await kubectl("-n", high.namespace, "get", "workloads.kueue.x-k8s.io", "agent", "-o", "json"));
+  assert.equal(highWorkload.status.conditions.find((c) => c.type === "Admitted").status, "True");
+  await destroy("ci-q-high");
+  await eventually("every queued agent's workspace gone", async () =>
+    assert.deepEqual((await listed()).filter((w) => w.name.startsWith("ci-q-")), []),
+  );
+});
+
+test("with Kueue installed but no ClusterQueue for coding agents, agents start straight away again", async () => {
+  await kubectl("delete", "clusterqueues.kueue.x-k8s.io", "coding-agents", "--wait=true", "--timeout=120s");
+  const created = JSON.parse(await adm("create", "ci-q-after", "--ticket", "HIGH-1", ...small));
+  assert.equal(created.phase, "ready", JSON.stringify(created));
+  assert.equal(created.queue, undefined);
+  await destroy("ci-q-after");
+});

@@ -131,7 +131,10 @@ fn workspaces_blocking_update(cli: &Cli) -> Result<Vec<String>> {
         .into_iter()
         .filter(|workspace| {
             // Claude and none (TASK-268) run one harness or none by spec.
+            // A queued agent (ADM-184) has no runtime yet; it starts on
+            // whatever images it was created with.
             workspace.phase != "deleting"
+                && workspace.phase != crate::agent_queue::QUEUED
                 && !matches!(
                     workspace.harness.as_deref(),
                     Some(

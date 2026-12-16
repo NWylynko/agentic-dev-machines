@@ -483,6 +483,9 @@ elif args[:3] == ['create','--raw','/apis/authentication.k8s.io/v1/tokenreviews'
         print(json.dumps({'status':{'authenticated':False,'audiences':['adm-lifecycle']}}))
 elif args[:2] == ['create','--raw'] and args[2].endswith('/serviceaccounts/adm-runtime/token'):
     sys.exit('runtime status collection must not mint a Pod token per workspace')
+# No Kueue in this cluster (ADM-184): coding agents start straight away.
+elif args[:2] == ['get','clusterqueues.kueue.x-k8s.io']:
+    print('error: the server doesn\'t have a resource type "clusterqueues"',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['get','storageclass'] and '--ignore-not-found' in args:
     pass  # ADM's own classes (TASK-87) do not exist yet; setup creates them
 elif args[:2] == ['get','storageclass']:
@@ -8287,6 +8290,21 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
         json!({"provider":"claude","id":"claude-opus-5-5"}),
         "{made}"
     );
+    // The bot's create runs on its own: let it finish before the next create,
+    // whose applied manifest `create` reads back.
+    wait_for(|| {
+        operator(
+            "GET",
+            &format!(
+                "/v1/operations/{}",
+                receipt["operationId"].as_str().unwrap()
+            ),
+            None,
+        )
+        .json::<Value>()
+        .ok()
+        .filter(|receipt| receipt["status"] == "completed")
+    });
 
     // Unset, Claude goes back to no model.
     ok(&["settings", "unset", "default-model-claude"]);

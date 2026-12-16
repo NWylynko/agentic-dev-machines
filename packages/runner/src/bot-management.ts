@@ -18,6 +18,9 @@ type RuntimeWorkspace = {
       error?: string;
       /** A waiting Claude Code agent's AskUserQuestion (TASK-161). */
       pendingQuestions?: unknown[];
+      /** Queued for a coding-agent slot (ADM-184): place in line, 1 is next. */
+      place?: number;
+      waiting?: number;
     };
   };
 };
