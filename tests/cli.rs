@@ -596,6 +596,9 @@ if args[:2] == ['get','pods']:
 # The caller's PID tells the lifecycle fixture's own calls (Lease renewals
 # every 5 s) from those of the adm command under test.
 with open(pathlib.Path(__file__).parent / 'kubectl-all-calls', 'a') as calls: calls.write(json.dumps({'caller':os.getppid(),'args':args})+'\n')
+# Nodes with no allocatable: the lifecycle's size check (TASK-310) has nothing to judge by.
+if args[:2] == ['get','nodes']:
+    print(json.dumps({'kind':'NodeList','items':[]})); sys.exit(0)
 def wait_for_release(stage):
     if not (pathlib.Path(__file__).parent / ('delay-'+stage)).exists(): return
     entered=pathlib.Path(__file__).parent / ('entered-'+stage)
@@ -7302,9 +7305,19 @@ fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
         .iter()
         .find(|item| item["kind"] == "Deployment")
         .unwrap();
+    // The size is the namespace's LimitRange (TASK-310), not the template's.
+    assert!(
+        deployment["spec"]["template"]["spec"]["containers"][0]["resources"].is_null(),
+        "{deployment}"
+    );
+    let size = manifest["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "LimitRange")
+        .unwrap();
     assert_eq!(
-        deployment["spec"]["template"]["spec"]["containers"][0]["resources"]["limits"]["memory"],
-        "4Gi",
+        size["spec"]["limits"][0]["default"]["memory"], "4Gi",
         "coding workspaces default to 4Gi: Claude, the runner and a JS install OOMed at 2Gi"
     );
     let work = manifest["items"]
@@ -8009,12 +8022,15 @@ fn workspace_pods_reserve_real_resources_and_spread_across_nodes() {
     let items = manifest_for(&["spread-coding"]);
     let workspace = find(&items, "Deployment", "workspace");
     let pod = &workspace["spec"]["template"]["spec"];
-    let resources = &pod["containers"][0]["resources"];
+    // The agent's container is sized by the namespace's LimitRange (TASK-310).
+    let size =
+        |items: &[Value]| find(items, "LimitRange", "workspace-size")["spec"]["limits"][0].clone();
+    let resources = size(&items);
     assert_eq!(
-        resources["requests"],
+        resources["defaultRequest"],
         json!({"cpu": "500m", "memory": "1Gi"})
     );
-    assert_eq!(resources["limits"], json!({"cpu": "2", "memory": "4Gi"}));
+    assert_eq!(resources["default"], json!({"cpu": "2", "memory": "4Gi"}));
     assert_spreads(pod);
     // The engine-node preference stays and outweighs the spread, so a
     // rescheduled Pod still returns to where its RWO volume is attached.
@@ -8041,22 +8057,20 @@ fn workspace_pods_reserve_real_resources_and_spread_across_nodes() {
 
     // A smaller workspace requests exactly its limits.
     let items = manifest_for(&["spread-small", "--cpu", "250m", "--memory", "512Mi"]);
-    let resources = &find(&items, "Deployment", "workspace")["spec"]["template"]["spec"]["containers"]
-        [0]["resources"];
+    let resources = size(&items);
     assert_eq!(
-        resources["requests"],
+        resources["defaultRequest"],
         json!({"cpu": "250m", "memory": "512Mi"})
     );
     assert_eq!(
-        resources["limits"],
+        resources["default"],
         json!({"cpu": "250m", "memory": "512Mi"})
     );
     // Partly smaller: each request is capped on its own.
     let items = manifest_for(&["spread-mixed", "--cpu", "0.3", "--memory", "8Gi"]);
-    let resources = &find(&items, "Deployment", "workspace")["spec"]["template"]["spec"]["containers"]
-        [0]["resources"];
+    let resources = size(&items);
     assert_eq!(
-        resources["requests"],
+        resources["defaultRequest"],
         json!({"cpu": "0.3", "memory": "1Gi"})
     );
 
@@ -8065,7 +8079,7 @@ fn workspace_pods_reserve_real_resources_and_spread_across_nodes() {
     let bot = find(&items, "Deployment", "workspace");
     let bot_pod = &bot["spec"]["template"]["spec"];
     assert_eq!(
-        bot_pod["containers"][0]["resources"]["requests"],
+        size(&items)["defaultRequest"],
         json!({"cpu": "100m", "memory": "128Mi"})
     );
     assert_spreads(bot_pod);

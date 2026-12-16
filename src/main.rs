@@ -32,6 +32,7 @@ mod shell_sessions;
 mod storage_report;
 mod system_log;
 mod update;
+mod workspace_size;
 mod workspaces;
 
 use anyhow::{Context, Result, bail};
@@ -321,6 +322,18 @@ pub enum Action {
         /// Removed with `--workspace`; accepted only to refuse it the same way.
         #[arg(long, hide = true)]
         operation_id: Option<String>,
+    },
+    /// Change a running workspace's memory and CPU limits in place, without replacing its Pod.
+    #[command(group = clap::ArgGroup::new("size").required(true).multiple(true))]
+    Resize {
+        #[arg(value_name = "NAME|ID")]
+        workspace: String,
+        /// New CPU limit (for example 4 or 1500m), for the agent and, in a coding workspace, its Docker engine.
+        #[arg(long, group = "size")]
+        cpu: Option<String>,
+        /// New memory limit (for example 8Gi), for the agent and, in a coding workspace, its Docker engine.
+        #[arg(long, group = "size")]
+        memory: Option<String>,
     },
     /// Move workspaces to the installed ADM release's images, without updating ADM itself.
     #[command(name = "update-workspace")]
@@ -1166,6 +1179,19 @@ fn print_status(status: &Value) {
             "Effort: {effort} (Claude Code's effort level; change it in the session with /effort)"
         );
     }
+    if let (Some(cpu), Some(memory)) = (
+        status["workspace"]["cpu"].as_str(),
+        status["workspace"]["memory"].as_str(),
+    ) {
+        let docker = if status["workspace"]["role"] == "coding" {
+            "; its Docker engine gets the same"
+        } else {
+            ""
+        };
+        println!(
+            "Size: {cpu} CPU, {memory} memory (the agent's limits{docker}; change it with adm resize {name})"
+        );
+    }
     if let Some(problem) = models::stored_model_problem(&status["workspace"]) {
         println!("Warning: {problem}");
     }
@@ -1558,6 +1584,7 @@ fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Wo
             },
         )?),
     )?;
+    print_warnings(&receipt);
     let operation_id = receipt["operationId"]
         .as_str()
         .context("lifecycle receipt omitted operationId")?;
@@ -1565,6 +1592,60 @@ fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Wo
         .as_str()
         .context("lifecycle receipt omitted workspaceId")?;
     cli.wait_for_lifecycle_workspace(operation_id, workspace_id, "create", &workspace.name)
+}
+
+/// The lifecycle's size warnings (TASK-310), on stderr.
+fn print_warnings(answer: &Value) {
+    for warning in answer["warnings"].as_array().into_iter().flatten() {
+        if let Some(warning) = warning.as_str() {
+            eprintln!("Warning: {warning}");
+        }
+    }
+}
+
+/// `adm resize` (TASK-310): new limits for a running workspace, applied in
+/// place by the lifecycle.
+fn resize_workspace(cli: &Cli, name: &str, cpu: Option<&str>, memory: Option<&str>) -> Result<()> {
+    let workspace = cli.workspace(name, false)?;
+    let mut body = serde_json::Map::new();
+    if let Some(cpu) = cpu {
+        body.insert("cpu".into(), json!(cpu));
+    }
+    if let Some(memory) = memory {
+        body.insert("memory".into(), json!(memory));
+    }
+    let answer = cli.request_lifecycle_wait(
+        "POST",
+        &format!("/v1/workspaces/{}/resize", workspace.id),
+        Some(&Value::Object(body)),
+    )?;
+    print_warnings(&answer);
+    let resized = &answer["workspace"];
+    let pods: Vec<&str> = answer["pods"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let size = format!(
+        "{} CPU and {} memory",
+        resized["cpu"].as_str().unwrap_or("?"),
+        resized["memory"].as_str().unwrap_or("?")
+    );
+    if pods.is_empty() {
+        println!(
+            "resized {} ({}) to {size}; no Pod is running, so the next one starts at this size",
+            workspace.name, workspace.id
+        );
+    } else {
+        println!(
+            "resized {} ({}) to {size} in place; {} kept running",
+            workspace.name,
+            workspace.id,
+            pods.join(" and ")
+        );
+    }
+    Ok(())
 }
 
 /// Whether a create opens a terminal: not with --no-attach or without a TTY.
@@ -2102,6 +2183,11 @@ fn run(cli: &Cli) -> Result<()> {
             workspaces,
             operation_id,
         } => update::update_workspaces(cli, workspaces, operation_id.as_deref()),
+        Action::Resize {
+            workspace,
+            cpu,
+            memory,
+        } => resize_workspace(cli, workspace, cpu.as_deref(), memory.as_deref()),
         Action::Completions { shell } => {
             let mut command = Cli::command();
             match shell {

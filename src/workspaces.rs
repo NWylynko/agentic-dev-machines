@@ -1620,6 +1620,50 @@ impl WorkspaceStore {
         transaction.commit()?;
         Ok(workspace)
     }
+    /// TASK-310: a ready workspace's new size, once `adm resize` applied it.
+    pub fn set_workspace_size(
+        &mut self,
+        workspace_id: &str,
+        cpu: &str,
+        memory: &str,
+    ) -> Result<Workspace> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_store_fence(&transaction, self.fencing_token)?;
+        let raw: String = transaction
+            .query_row(
+                "SELECT spec FROM workspaces WHERE id=?1",
+                [workspace_id],
+                |row| row.get(0),
+            )
+            .with_context(|| format!("workspace not found: {workspace_id}"))?;
+        let mut workspace: Workspace = serde_json::from_str(&raw)?;
+        ensure!(
+            workspace.phase == "ready",
+            "workspace {} is {}, not ready",
+            workspace.name,
+            workspace.phase
+        );
+        // A queued agent's Workload keeps its create-time size (ADM-172).
+        if let Some(queue) = &mut workspace.queue {
+            queue.cpu.get_or_insert_with(|| workspace.cpu.clone());
+            queue.memory.get_or_insert_with(|| workspace.memory.clone());
+        }
+        workspace.cpu = cpu.to_owned();
+        workspace.memory = memory.to_owned();
+        let changed = transaction.execute(
+            "UPDATE workspaces SET spec=?2,fencing_token=?3 WHERE id=?1 AND fencing_token<=?3",
+            params![
+                workspace.id,
+                serde_json::to_string(&workspace)?,
+                self.fencing_token as i64
+            ],
+        )?;
+        ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+        transaction.commit()?;
+        Ok(workspace)
+    }
     /// TASK-161: bot `bot_id` becomes the manager of coding agent
     /// `agent_id`, whose manager bot must be deleting or deleted. Checked and
     /// written in one transaction, so two bots adopting at once cannot both
@@ -1924,12 +1968,14 @@ fn docker_engine_items(w: &Workspace, lifecycle_namespace: &str) -> Vec<Value> {
     let ids = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"docker-engine-ids","namespace":w.namespace,"labels":labels},"data":{"subid":DOCKER_ENGINE_SUBIDS,"daemon.json":docker_engine_config(lifecycle_namespace)}});
     let socket_check = json!({"exec":{"command":["docker",format!("--host={DOCKER_SOCKET}"),"version"]},"periodSeconds":5});
     // A fresh scratch filesystem is owned by root; rootless dockerd is 1000.
-    let prepare = json!({"name":"prepare","image":DOCKER_ENGINE_IMAGE,"imagePullPolicy":"IfNotPresent","command":["sh","-euc",format!("mkdir -p /workspace/.adm/docker {DOCKER_DATA_ROOT} && chown 1000:1000 /workspace/.adm/docker {DOCKER_DATA_ROOT}")],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"},{"name":"scratch","mountPath":SCRATCH_MOUNT}]});
+    let prepare = json!({"name":"prepare","image":DOCKER_ENGINE_IMAGE,"imagePullPolicy":"IfNotPresent","resources":init_resources(),"command":["sh","-euc",format!("mkdir -p /workspace/.adm/docker {DOCKER_DATA_ROOT} && chown 1000:1000 /workspace/.adm/docker {DOCKER_DATA_ROOT}")],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"},{"name":"scratch","mountPath":SCRATCH_MOUNT}]});
     let docker = json!({"name":"docker","image":DOCKER_ENGINE_IMAGE,"imagePullPolicy":"IfNotPresent",
         "args":["dockerd",format!("--host={DOCKER_SOCKET}"),format!("--data-root={DOCKER_DATA_ROOT}"),"--config-file=/etc/adm-docker/daemon.json"],
         "env":[{"name":"DOCKER_TLS_CERTDIR","value":""}],
         "securityContext":{"privileged":true,"procMount":"Unmasked","runAsUser":1000,"runAsGroup":1000},
-        "resources":{"requests":{"cpu":"50m","memory":"128Mi"},"limits":{"cpu":w.cpu,"memory":w.memory}},
+        // Limits from the namespace's LimitRange, the workspace's size (TASK-310).
+        "resources":{"requests":{"cpu":"50m","memory":"128Mi"}},
+        "resizePolicy":IN_PLACE_RESIZE.clone(),
         "readinessProbe":socket_check,
         "volumeMounts":[
             {"name":"work","mountPath":"/workspace"},
@@ -1953,11 +1999,44 @@ fn docker_engine_items(w: &Workspace, lifecycle_namespace: &str) -> Vec<Value> {
 pub(crate) fn labels(w: &Workspace) -> Value {
     json!({"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/workspace-id":w.id,"adm.dev/role":w.role})
 }
+/// A workspace's size (TASK-310): the LimitRange `workspace-size` in its
+/// namespace gives the agent's container and the Docker engine's, which name
+/// no limits, the workspace's `--cpu`/`--memory` limits and TASK-251's
+/// requests. Pods are admitted with whatever it says then, so `adm resize`
+/// changes it (no rollout) and resizes the running Pods in place, and every
+/// later Pod (failover, eviction, `adm update-workspace`) gets the new size.
+/// Every other container names its own requests and limits, so the
+/// LimitRange never sizes it.
+pub(crate) fn workspace_size_limit_range(w: &Workspace) -> Value {
+    json!({"apiVersion":"v1","kind":"LimitRange","metadata":metadata(w,WORKSPACE_SIZE),"spec":{"limits":[{
+        "type":"Container",
+        "default":{"cpu":w.cpu,"memory":w.memory},
+        "defaultRequest":workspace_requests(w)}]}})
+}
+
+pub(crate) const WORKSPACE_SIZE: &str = "workspace-size";
+
+/// The `/repos` sidecar's own limits, explicit so the LimitRange never sizes it.
+pub(crate) const REPOSITORIES_CPU_LIMIT: &str = "2";
+pub(crate) const REPOSITORIES_MEMORY_LIMIT: &str = "512Mi";
+
+/// The containers the LimitRange sizes resize in place, never restarting.
+static IN_PLACE_RESIZE: std::sync::LazyLock<Value> = std::sync::LazyLock::new(
+    || json!([{"resourceName":"cpu","restartPolicy":"NotRequired"},{"resourceName":"memory","restartPolicy":"NotRequired"}]),
+);
+
+/// Init containers' own small requests and limits (TASK-310): without them
+/// the LimitRange would give them the workspace's, and an init container's
+/// request counts toward where its Pod fits.
+fn init_resources() -> Value {
+    json!({"requests":{"cpu":"50m","memory":"64Mi"},"limits":{"cpu":"1","memory":"512Mi"}})
+}
+
 /// What a workspace's main container reserves (TASK-251). The scheduler
 /// places Pods by requests, so tiny ones let busy workspaces pile onto a few
 /// nodes. A coding workspace reserves 500m / 1Gi, never more than its own
 /// limit; bots are mostly idle and keep small requests.
-fn workspace_requests(w: &Workspace) -> Value {
+pub(crate) fn workspace_requests(w: &Workspace) -> Value {
     if w.role != "coding" {
         return json!({"cpu":"100m","memory":"128Mi"});
     }
@@ -1979,7 +2058,7 @@ fn capped_request(wanted: &str, limit: &str) -> String {
 
 /// A Kubernetes resource quantity in base units (cores, bytes):
 /// `250m`, `0.5`, `2`, `512Mi`, `1G`, `1e9`.
-fn kubernetes_quantity(text: &str) -> Option<f64> {
+pub(crate) fn kubernetes_quantity(text: &str) -> Option<f64> {
     let text = text.trim();
     let suffixes: [(&str, f64); 14] = [
         ("Ki", 1024f64),
@@ -2044,9 +2123,11 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
     );
     let labels = labels(w);
     let namespace = json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":w.namespace,"labels":labels}});
+    // Before the Deployments: every Pod is admitted with its limits.
     let mut items = vec![
         namespace,
         json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":metadata(w,"adm-runtime"),"automountServiceAccountToken":false}),
+        workspace_size_limit_range(w),
     ];
     let claim = json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":metadata(w,"work"),"spec":{"accessModes":["ReadWriteOnce"],"storageClassName":w.storage_class,"resources":{"requests":{"storage":w.storage_size}}}});
     let mut workspace_config = json!({
@@ -2093,7 +2174,7 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
         json!({"name":"runtime-token","projected":{"sources":[{"serviceAccountToken":{"audience":"adm-lifecycle","expirationSeconds":3600,"path":"token"}}]}}),
     ];
     // workingDir is never /repos: runc (root) cannot stat the sidecar's UID 1000 FUSE catalog there.
-    let mut dev = json!({"name":workspace_container_name(&w.role),"image":w.image,"imagePullPolicy":"IfNotPresent","workingDir":"/workspace","ports":[{"name":"http","containerPort":7432}],"securityContext":workspace_security_context(),"resources":{"requests":workspace_requests(w),"limits":{"cpu":w.cpu,"memory":w.memory}},"volumeMounts":mounts,"readinessProbe":{"httpGet":{"path":"/ready","port":7432},"initialDelaySeconds":1,"periodSeconds":2},"livenessProbe":{"httpGet":{"path":"/health","port":7432},"initialDelaySeconds":10,"periodSeconds":10,"failureThreshold":3}});
+    let mut dev = json!({"name":workspace_container_name(&w.role),"image":w.image,"imagePullPolicy":"IfNotPresent","workingDir":"/workspace","ports":[{"name":"http","containerPort":7432}],"securityContext":workspace_security_context(),"resizePolicy":IN_PLACE_RESIZE.clone(),"volumeMounts":mounts,"readinessProbe":{"httpGet":{"path":"/ready","port":7432},"initialDelaySeconds":1,"periodSeconds":2},"livenessProbe":{"httpGet":{"path":"/health","port":7432},"initialDelaySeconds":10,"periodSeconds":10,"failureThreshold":3}});
     let lifecycle_url =
         format!("http://adm-lifecycle.{lifecycle_namespace}.svc.cluster.local:7433");
     dev["env"] = json!([
@@ -2152,16 +2233,16 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
         // TASK-87). adm-init-workspace makes the folder UID 1000's.
         sidecar_mounts
             .push(json!({"name":"scratch","mountPath":IGNORED_PATHS_MOUNT,"subPath":"ignored"}));
-        containers.push(json!({"name":"repositories","image":w.repositories_image,"imagePullPolicy":"IfNotPresent","command":["/usr/local/bin/adm-repositories","serve","--state","/workspace/.adm/repositories","--git-root","/workspace/.adm/git","--views","/workspace/.adm/views","--mount","/workspace/.adm/catalog","--ignored",IGNORED_PATHS_MOUNT,"--uid","1000","--gid","1000","--artifact-fs","/usr/local/bin/artifact-fs"],"securityContext":{"privileged":true,"runAsUser":1000,"runAsGroup":1000,"runAsNonRoot":true},"env":[{"name":"ADM_LIFECYCLE_URL","value":lifecycle_url}],"resources":{"requests":{"cpu":"50m","memory":"128Mi"},"limits":{"memory":"512Mi"}},"volumeMounts":sidecar_mounts}));
+        containers.push(json!({"name":"repositories","image":w.repositories_image,"imagePullPolicy":"IfNotPresent","command":["/usr/local/bin/adm-repositories","serve","--state","/workspace/.adm/repositories","--git-root","/workspace/.adm/git","--views","/workspace/.adm/views","--mount","/workspace/.adm/catalog","--ignored",IGNORED_PATHS_MOUNT,"--uid","1000","--gid","1000","--artifact-fs","/usr/local/bin/artifact-fs"],"securityContext":{"privileged":true,"runAsUser":1000,"runAsGroup":1000,"runAsNonRoot":true},"env":[{"name":"ADM_LIFECYCLE_URL","value":lifecycle_url}],"resources":{"requests":{"cpu":"50m","memory":"128Mi"},"limits":{"cpu":REPOSITORIES_CPU_LIMIT,"memory":REPOSITORIES_MEMORY_LIMIT}},"volumeMounts":sidecar_mounts}));
     }
-    let init = json!({"name":"initialize","image":w.workspace_image,"imagePullPolicy":"IfNotPresent","command":["/usr/local/bin/adm-init-workspace",if w.repositories{"repositories"}else{"plain"}],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"},{"name":"scratch","mountPath":SCRATCH_MOUNT}]});
+    let init = json!({"name":"initialize","image":w.workspace_image,"imagePullPolicy":"IfNotPresent","resources":init_resources(),"command":["/usr/local/bin/adm-init-workspace",if w.repositories{"repositories"}else{"plain"}],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"},{"name":"scratch","mountPath":SCRATCH_MOUNT}]});
     // ~ lives on the volume, so an agent's work outside /repos (a bot's, all
     // of it) survives a container restart. The first start copies the image's
     // own home (dotfiles, the .zshrc link, a custom image's additions) there,
     // through a temporary name so an interrupted copy is redone.
     let init_containers = vec![
         init,
-        json!({"name":"home","image":w.image,"imagePullPolicy":"IfNotPresent","command":["sh","-euc",WORKSPACE_HOME_SEED],"securityContext":workspace_security_context(),"volumeMounts":[{"name":"work","mountPath":"/workspace"}]}),
+        json!({"name":"home","image":w.image,"imagePullPolicy":"IfNotPresent","resources":init_resources(),"command":["sh","-euc",WORKSPACE_HOME_SEED],"securityContext":workspace_security_context(),"volumeMounts":[{"name":"work","mountPath":"/workspace"}]}),
     ];
     containers[0]["volumeMounts"]
         .as_array_mut()
@@ -3270,5 +3351,68 @@ mod resource_request_tests {
         assert_eq!(capped_request("1Gi", "2G"), "1Gi");
         assert_eq!(capped_request("500m", "0.5"), "500m");
         assert_eq!(capped_request("500m", "lots"), "500m");
+    }
+
+    /// TASK-310: a namespace's LimitRange gives limits to every container
+    /// that has none, so exactly the containers resize governs (the agent's
+    /// and the Docker engine's) leave them out, and every other container,
+    /// init containers included, keeps explicit requests and limits. The
+    /// LimitRange is applied before the Deployments whose Pods it sizes.
+    #[test]
+    fn the_limit_range_sizes_only_the_agent_and_docker_containers() {
+        for (role, governed) in [
+            ("coding", vec![("workspace", "dev"), ("docker", "docker")]),
+            ("bot", vec![("workspace", "bot")]),
+        ] {
+            let workspace: Workspace = serde_json::from_value(json!({
+                "id":"e39f7d2667d64ca8a75c9c926611991d", "name":"sized",
+                "role":role, "namespace":"adm-e39f7d2667d64ca8",
+                "phase":"ready", "image":"adm-code:test", "storage_class":"adm-replicated",
+                "storage_size":"8Gi", "cpu":"3", "memory":"6Gi", "agent_enabled":true,
+                "repositories":role == "coding", "cwd":"/repos", "model":null,
+                "credential_env":[], "herdr_space":null, "created_at":1, "last_error":null
+            }))
+            .unwrap();
+            let items = manifest(&workspace).unwrap()["items"]
+                .as_array()
+                .unwrap()
+                .clone();
+            let position = |kind: &str| items.iter().position(|item| item["kind"] == kind);
+            let limit_range = position("LimitRange").expect("a LimitRange");
+            assert!(limit_range < position("Deployment").unwrap());
+            assert_eq!(
+                items[limit_range]["spec"]["limits"],
+                json!([{"type":"Container","default":{"cpu":"3","memory":"6Gi"},
+                    "defaultRequest":{"cpu":if role == "coding" {"500m"} else {"100m"},
+                        "memory":if role == "coding" {"1Gi"} else {"128Mi"}}}])
+            );
+            let mut sized_by_limit_range = Vec::new();
+            for deployment in items.iter().filter(|item| item["kind"] == "Deployment") {
+                let pod = &deployment["spec"]["template"]["spec"];
+                for container in pod["containers"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .chain(pod["initContainers"].as_array().into_iter().flatten())
+                {
+                    let resources = &container["resources"];
+                    let name = container["name"].as_str().unwrap();
+                    if resources["limits"].is_null() {
+                        sized_by_limit_range
+                            .push((deployment["metadata"]["name"].as_str().unwrap(), name));
+                        continue;
+                    }
+                    for kind in ["requests", "limits"] {
+                        for resource in ["cpu", "memory"] {
+                            assert!(
+                                resources[kind][resource].is_string(),
+                                "{role} {name} has no {kind}.{resource}: {resources}"
+                            );
+                        }
+                    }
+                }
+            }
+            assert_eq!(sized_by_limit_range, governed, "{role}");
+        }
     }
 }

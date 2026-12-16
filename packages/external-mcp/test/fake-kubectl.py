@@ -96,6 +96,9 @@ elif args[:3] == ['get', 'pv', 'pvc-bases']:
     print(json.dumps({'metadata': {'name': 'pvc-bases'}, 'spec': {'csi': {'driver': 'driver.longhorn.io', 'volumeHandle': 'pvc-bases'}}}))
 elif args[:2] == ['delete', 'pv']:
     print('deleted')
+elif args[:2] == ['get', 'nodes']:
+    # The size check at create (TASK-310): one node, roomy enough for every test.
+    print(json.dumps({'kind': 'NodeList', 'items': [{'metadata': {'name': 'node-a'}, 'spec': {}, 'status': {'conditions': [{'type': 'Ready', 'status': 'True'}], 'allocatable': {'cpu': '64', 'memory': '256Gi'}}}]}))
 elif args[:2] == ['get', 'pods']:
     with locked(): state = load_state()
     selected = args[args.index('-n') + 1] if '-n' in args else None

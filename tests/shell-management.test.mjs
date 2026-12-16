@@ -287,6 +287,7 @@ else if (args[0] === "exec") {
     const [code, signal] = await new Promise(resolve => child.once("exit", (code, signal) => resolve([code, signal])));
     if (signal) process.exitCode = signal === "SIGTERM" ? 143 : 130; else process.exitCode = code ?? 1;
   } else { process.stderr.write("unexpected exec payload\\n"); process.exitCode = 2; }
+} else if (args[0] === "get" && args[1] === "nodes") { process.stdout.write(JSON.stringify({ kind: "NodeList", items: [] })); // the size check (TASK-310) has no node to judge by
 } else { process.stderr.write("unexpected kubectl args: " + JSON.stringify(args) + "\\n"); process.exitCode = 2; }
 `,
     { mode: 0o755 },

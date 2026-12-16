@@ -533,7 +533,7 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     let (wake, work) = mpsc::channel::<String>();
     let work = Arc::new(Mutex::new(work));
     let active_operations = Arc::new(Mutex::new(ActiveOperations::default()));
-    let update_locks = UpdateLocks::default();
+    let update_locks = update_locks().clone();
     for _ in 0..4 {
         let worker_cli = cli.clone_for_lifecycle();
         let worker_work = work.clone();
@@ -622,6 +622,20 @@ struct ActiveOperations {
 /// waits for a superseded one to notice and stop.
 #[derive(Clone, Default)]
 struct UpdateLocks(Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>);
+
+/// The process's one set: update workers and `adm resize` share it.
+fn update_locks() -> &'static UpdateLocks {
+    static LOCKS: std::sync::OnceLock<UpdateLocks> = std::sync::OnceLock::new();
+    LOCKS.get_or_init(UpdateLocks::default)
+}
+
+/// A receipt with any size warnings from admission (TASK-310).
+fn with_warnings(mut receipt: Value, warnings: Vec<String>) -> Value {
+    if !warnings.is_empty() {
+        receipt["warnings"] = serde_json::json!(warnings);
+    }
+    receipt
+}
 
 impl UpdateLocks {
     fn of(&self, workspace_id: &str) -> Arc<Mutex<()>> {
@@ -1355,6 +1369,7 @@ fn route(
         crate::installation_defaults::apply_to_request(&mut value)?;
         crate::models::admit_create_model(&store, &mut value)?;
         crate::models::admit_create_effort(&store, &mut value)?;
+        let size_warnings = crate::workspace_size::admit_create(cli, &value)?;
         if value["kind"] == "create" {
             crate::client_release::apply_release_images_to_bot_create(&mut value["spec"])?;
             // The creating bot manages the agent (TASK-140), whatever the spec says.
@@ -1391,7 +1406,10 @@ fn route(
         if receipt.status != "completed" {
             let _ = wake.send(operation_id);
         }
-        return Ok((202, serde_json::to_value(receipt)?));
+        return Ok((
+            202,
+            with_warnings(serde_json::to_value(receipt)?, size_warnings),
+        ));
     }
     if let Some(operation_id) = path.strip_prefix("/v1/runtime/operations/")
         && method == "GET"
@@ -1419,6 +1437,7 @@ fn route(
         crate::installation_defaults::apply_to_request(&mut value)?;
         crate::models::admit_create_model(&store, &mut value)?;
         crate::models::admit_create_effort(&store, &mut value)?;
+        let size_warnings = crate::workspace_size::admit_create(cli, &value)?;
         crate::manager_messages::resolve_create_manager(&store, &mut value)?;
         let request = request_from_json(&value)?;
         if let OperationRequest::Create { spec, .. } = &request {
@@ -1433,7 +1452,10 @@ fn route(
         if receipt.status != "completed" {
             let _ = wake.send(operation_id);
         }
-        return Ok((202, serde_json::to_value(receipt)?));
+        return Ok((
+            202,
+            with_warnings(serde_json::to_value(receipt)?, size_warnings),
+        ));
     }
     if let Some(operation_id) = path.strip_prefix("/v1/operations/")
         && method == "GET"
@@ -1464,6 +1486,34 @@ fn route(
                 serde_json::json!({"error":{"code":"WORKSPACE_NOT_FOUND"}}),
             )),
         };
+    }
+    // TASK-310: change a ready workspace's limits in place. One at a time
+    // with the workspace's updates, which re-render its Pods.
+    if let Some(id) = path
+        .strip_prefix("/v1/workspaces/")
+        .and_then(|path| path.strip_suffix("/resize"))
+        && method == "POST"
+    {
+        cli.check_lifecycle_fence()?;
+        let value: Value = serde_json::from_slice(body)?;
+        if let Some(field) = value
+            .as_object()
+            .context("resize request must be an object")?
+            .keys()
+            .find(|key| !["cpu", "memory"].contains(&key.as_str()))
+        {
+            anyhow::bail!("resize request has unknown field `{field}`");
+        }
+        let lock = update_locks().of(id);
+        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let resized = crate::workspace_size::resize(
+            cli,
+            &mut store,
+            id,
+            value["cpu"].as_str(),
+            value["memory"].as_str(),
+        )?;
+        return Ok((200, resized));
     }
     if let Some(id) = path
         .strip_prefix("/v1/workspaces/")
