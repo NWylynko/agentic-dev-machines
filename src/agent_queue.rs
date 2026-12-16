@@ -47,6 +47,11 @@ pub const SETTINGS: [&str; 3] = [
 pub const QUEUED: &str = "queued";
 /// Name of the Kueue Workload in each queued workspace's namespace.
 pub const WORKLOAD_NAME: &str = "agent";
+/// The Workload's pod template image. Nothing runs it: it only describes the
+/// request, and Kueue refuses changes to an admitted Workload's pod sets, so
+/// it must not follow the workspace image (`adm update-workspace` re-applies
+/// the manifest).
+const WORKLOAD_IMAGE: &str = "registry.k8s.io/pause:3.10";
 /// An urgent ticket's priority: above any weight × ticket priority.
 pub const URGENT_PRIORITY: i32 = 1_000_000;
 /// A project's weight is this WorkloadPriorityClass's value.
@@ -261,7 +266,7 @@ pub fn manifest_items(w: &Workspace, queue: &QueueTicket) -> Vec<Value> {
         json!({"apiVersion":format!("{KUEUE_API}/v1beta2"),"kind":"Workload",
             "metadata":{"name":WORKLOAD_NAME,"namespace":w.namespace,"labels":labels},
             "spec":{"queueName":queue.local_queue,"priority":queue.priority,"podSets":[{"name":"main","count":1,"template":{"spec":{
-                "containers":[{"name":"workspace","image":w.image,"resources":{"requests":{
+                "containers":[{"name":"workspace","image":WORKLOAD_IMAGE,"resources":{"requests":{
                     "cpu":w.cpu,"memory":w.memory,(queue.slot_resource.as_str()):"1"}}}]}}}]}}),
     ]
 }

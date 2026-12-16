@@ -193,6 +193,13 @@ test("a full queue holds new agents in priority order, a freed slot admits the h
   await destroy("ci-q-weight");
   await destroy("ci-q-run-b", "ci-q-urgent");
   await eventually("the high agent started", async () => assert.equal((await agent("ci-q-high")).phase, "ready"));
+  // Updating a started agent re-applies its manifest, Workload included: it
+  // keeps its slot (an admitted Workload's pod sets can't change).
+  await adm("update-workspace", "ci-q-high");
+  const high = await agent("ci-q-high");
+  assert.equal(high.phase, "ready");
+  const highWorkload = JSON.parse(await kubectl("-n", high.namespace, "get", "workloads.kueue.x-k8s.io", "agent", "-o", "json"));
+  assert.equal(highWorkload.status.conditions.find((c) => c.type === "Admitted").status, "True");
   await destroy("ci-q-high");
   await eventually("every queued agent's workspace gone", async () =>
     assert.deepEqual((await listed()).filter((w) => w.name.startsWith("ci-q-")), []),
