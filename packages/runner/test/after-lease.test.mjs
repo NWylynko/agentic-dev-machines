@@ -13,7 +13,7 @@ import { test } from "node:test";
 import { startRunner, writeLifecycleWorkspace } from "./http-fixture.mjs";
 
 test(
-  "the runner runs its after-lease command once the lifecycle accepts the Pod, and logs its failure",
+  "the runner runs its after-lease command once the lifecycle accepts the Pod, and runs it again after a failure",
   { timeout: 20_000 },
   async (t) => {
     const directory = await mkdtemp(join(tmpdir(), "adm-runner-after-lease-"));
@@ -50,7 +50,7 @@ test(
     const command = join(directory, "after-lease");
     await writeFile(
       command,
-      `#!/bin/sh\ncurl -s -o /dev/null -w '%{http_code}' ${lifecycleUrl}/helper > ${result}.part && mv ${result}.part ${result}\nexit 3\n`,
+      `#!/bin/sh\necho "$ADM_AFTER_LEASE_ATTEMPT" > ${result}.attempt\ncurl -s -o /dev/null -w '%{http_code}' ${lifecycleUrl}/helper > ${result}.part && mv ${result}.part ${result}\nexit 3\n`,
     );
     await chmod(command, 0o755);
     let runner;
@@ -73,11 +73,22 @@ test(
     for await (const change of changes)
       if (change.filename === "helper-status") break;
     assert.equal(await readFile(result, "utf8"), "200");
-    // Its exit is logged loudly; the runner keeps serving.
+    // Its exit is logged loudly, and it runs again with backoff (ADM-195),
+    // told its attempt number; the runner keeps serving.
     for (;;) {
-      if (/after_lease_command_failed.*"code":3/.test(runner.errors)) break;
+      if (
+        /after_lease_command_failed[^\n]*"attempt":2,[^\n]*"code":3,"signal":null,"retryInMs":4000/.test(
+          runner.errors,
+        )
+      )
+        break;
       await new Promise((resolve) => runner.child.stderr.once("data", resolve));
     }
+    assert.match(
+      runner.errors,
+      /after_lease_command_failed[^\n]*"attempt":1,[^\n]*"retryInMs":2000/,
+    );
+    assert.equal(await readFile(`${result}.attempt`, "utf8"), "2\n");
     assert.equal((await fetch(`${runner.url}/health`)).status, 200);
   },
 );

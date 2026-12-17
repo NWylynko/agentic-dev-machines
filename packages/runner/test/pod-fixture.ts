@@ -142,6 +142,7 @@ export async function startPodRunner(
     repositories = false,
     harness,
     cwd,
+    afterLeaseCommand,
   }: {
     id: string;
     name: string;
@@ -152,6 +153,8 @@ export async function startPodRunner(
     /** "claude": the runner drives Claude Code in tmux instead of Pi. */
     harness?: "claude";
     cwd?: string;
+    /** Run once the lease is held, as the Pod runs image/adm-after-lease. */
+    afterLeaseCommand?: string;
   },
 ) {
   const directory = join(root, id);
@@ -195,6 +198,9 @@ export async function startPodRunner(
       "--provider",
       "faux",
       ...(model ? ["--model", "faux-1"] : []),
+      ...(afterLeaseCommand
+        ? ["--after-lease-command", afterLeaseCommand]
+        : []),
     ],
     {
       stdio: ["ignore", "pipe", "pipe"],

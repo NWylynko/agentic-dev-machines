@@ -2,20 +2,24 @@
 # Run by the runner once it holds its lifecycle lease (--after-lease-command):
 # these helpers call the lifecycle as this Pod, which refuses the Pod until
 # then. Run from the entrypoint before the runner, both were refused after
-# every Pod restart (2026-12-03).
+# every Pod restart (2026-12-03). A non-zero exit makes the runner run this
+# again with backoff (ADM-195), ADM_AFTER_LEASE_ATTEMPT counting from 1.
+attempt=${ADM_AFTER_LEASE_ATTEMPT:-1}
 # Default Git author from the workspace's GitHub account, in the background:
-# GitHub being slow must not hold up Claude.
-if command -v adm-git-identity >/dev/null 2>&1; then
+# GitHub being slow must not hold up Claude. First attempt only: a failure
+# keeps the previous identity file, and is never what makes this fail.
+if [ "$attempt" = 1 ] && command -v adm-git-identity >/dev/null 2>&1; then
   adm-git-identity &
 fi
-# Bring back the Claude Code session of a workspace that ran `adm claude`
-# (TASK-90). A failure is logged and left for the next `adm claude`, which
-# shows it; the Pi agent runs regardless.
+# Bring back the Claude Code session of a workspace whose Claude was started
+# here (TASK-90). Boot does nothing unless Claude is enabled and not running,
+# so a retry stops once it is up. A failure is logged in $state/claude.log and
+# shown by adm status; the runner retries it. The Pi agent runs regardless.
 status=0
 if command -v adm-claude >/dev/null 2>&1; then
   adm-claude boot || {
     status=$?
-    echo "adm-claude: Claude Code did not start; run adm claude NAME to see why" >&2
+    echo "adm-claude: Claude Code did not start (boot attempt $attempt); the runner retries it" >&2
   }
 fi
 wait

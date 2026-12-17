@@ -623,23 +623,47 @@ function runtimeStartingError() {
 // The Pod's helpers that call the lifecycle as this Pod (git identity,
 // Claude's boot) are refused until this runtime holds its lease, so the
 // entrypoint hands them here instead of running them first. Not awaited: a
-// slow helper must not hold up serving; a failure is logged, and the helper
-// itself says what to run.
-function runAfterLeaseCommand() {
+// slow helper must not hold up serving. A failure is re-run with backoff
+// (ADM-195): right after a lifecycle restart, provider-auth is often still
+// restarting and the lifecycle answers its routes 503, so a single boot left
+// every Claude Code agent dead until someone ran `adm-claude boot` by hand.
+// Non-zero means "run me again"; the command's attempt number is in
+// ADM_AFTER_LEASE_ATTEMPT. The one timer here is the wait between attempts.
+const AFTER_LEASE_RETRY_FIRST_MS = 2_000;
+const AFTER_LEASE_RETRY_MAX_MS = 60_000;
+let afterLeaseRetry: NodeJS.Timeout | undefined;
+function runAfterLeaseCommand(attempt = 1) {
   const command = values["after-lease-command"];
-  if (!command) return;
-  // stdout carries the runner's ready line; the helper's output goes to stderr.
-  const child = spawn(command, [], { stdio: ["ignore", 2, 2] });
-  child.once("error", (error) =>
+  if (!command || stopping) return;
+  const log = (level: string, event: string, fields: object) =>
     process.stderr.write(
-      `${JSON.stringify({ level: "error", event: "after_lease_command_failed", command, error: error.message })}\n`,
-    ),
-  );
-  child.once("exit", (code, signal) => {
-    if (code !== 0)
-      process.stderr.write(
-        `${JSON.stringify({ level: "error", event: "after_lease_command_failed", command, code, signal })}\n`,
-      );
+      `${JSON.stringify({ level, event, command, attempt, ...fields })}\n`,
+    );
+  // stdout carries the runner's ready line; the helper's output goes to stderr.
+  const child = spawn(command, [], {
+    stdio: ["ignore", 2, 2],
+    env: { ...process.env, ADM_AFTER_LEASE_ATTEMPT: String(attempt) },
+  });
+  let spawnError: Error | undefined;
+  child.once("error", (error) => (spawnError = error));
+  child.once("close", (code, signal) => {
+    if (code === 0) {
+      log("info", "after_lease_command_succeeded", {});
+      return;
+    }
+    if (stopping) return;
+    const retryInMs = Math.min(
+      AFTER_LEASE_RETRY_FIRST_MS * 2 ** (attempt - 1),
+      AFTER_LEASE_RETRY_MAX_MS,
+    );
+    log("error", "after_lease_command_failed", {
+      ...(spawnError ? { error: spawnError.message } : { code, signal }),
+      retryInMs,
+    });
+    afterLeaseRetry = setTimeout(
+      () => runAfterLeaseCommand(attempt + 1),
+      retryInMs,
+    );
   });
 }
 // A slow or unreachable lifecycle at startup is waited out, as renewal does,
@@ -2575,6 +2599,7 @@ let stopping = false;
 async function shutdown() {
   if (stopping) return;
   stopping = true;
+  clearTimeout(afterLeaseRetry);
   server.close();
   const closing = await Promise.allSettled(
     [...workspaces.values()].map((workspace) => workspace.close()),

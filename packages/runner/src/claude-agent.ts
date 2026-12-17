@@ -233,6 +233,31 @@ export class ClaudeCodeSession {
     return `it exited with status ${exit.status} at ${exit.at}; its last screen:\n${exit.screen}`;
   }
 
+  /**
+   * Why the last `adm-claude boot` failed (ADM-195), from
+   * `$state/boot-failed.json`, which boot writes on failure and a start that
+   * brings Claude up removes. The runner re-runs a failed boot (after-lease
+   * retry), so this says Claude is starting rather than gone.
+   */
+  async bootFailed(): Promise<string | undefined> {
+    let failed: {
+      attempt?: number;
+      at?: string;
+      reason?: string;
+      retrying?: boolean;
+    };
+    try {
+      failed = JSON.parse(
+        await readFile(join(this.state, "boot-failed.json"), "utf8"),
+      );
+    } catch {
+      return undefined; // none, or being written: the next read sees it
+    }
+    return failed.retrying
+      ? `Claude Code is starting: boot attempt ${failed.attempt} failed at ${failed.at} (${failed.reason}); the runner retries it. Every attempt is in ${join(this.state, "claude.log")}`
+      : `Claude Code is not running: its boot failed at ${failed.at} (${failed.reason}). Start it with adm ${this.config.name}`;
+  }
+
   async record(pid: number): Promise<ClaudeSessionRecord | undefined> {
     let text: string;
     try {
@@ -305,6 +330,9 @@ export class ClaudeCodeSession {
         () => false,
       );
       if (!started) return { status: "unavailable" };
+      const bootFailed = await this.bootFailed();
+      if (bootFailed)
+        return { status: "error", error: bootFailed.slice(0, 2000) };
       const exit = await this.lastExit();
       return {
         status: "error",

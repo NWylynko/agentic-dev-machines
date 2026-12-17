@@ -196,7 +196,49 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
     ;;
   *) echo "usage: adm-claude start|attach|boot|run|exited" >&2; exit 2 ;;
 esac
-if [ "$action" = boot ] && [ ! -f "$state/enabled" ]; then exit 0; fi
+if [ "$action" = boot ]; then
+  # Only a Claude that was started here, and is not running now. The runner
+  # re-runs a failed boot (ADM-195, image/adm-after-lease), so this is also
+  # what ends its retries: disabled, or up (a person's start included).
+  if [ ! -f "$state/enabled" ]; then exit 0; fi
+  if [ "$(tmux display-message -p -t =claude: '#{pane_dead}' 2>/dev/null)" = 0 ]; then exit 0; fi
+  # Every failed boot goes in claude.log and $state/boot-failed.json, which
+  # adm list/status show until a start brings Claude up (claude-agent.ts).
+  attempt=${ADM_AFTER_LEASE_ATTEMPT:-}
+  boot_finished() {
+    if [ "$1" = 0 ]; then
+      if [ -n "${started:-}" ] && [ "${attempt:-1}" -gt 1 ]; then
+        log "boot attempt $attempt started Claude Code after $((attempt - 1)) failed attempts"
+      fi
+      return
+    fi
+    reason=${reason:-exit status $1}
+    if [ -n "$attempt" ]; then
+      log "boot attempt $attempt failed: $reason; the runner retries it"
+    else
+      log "boot failed: $reason"
+    fi
+    node -e '
+      const fs = require("fs");
+      const [file, attempt, reason] = process.argv.slice(1);
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify({ ...(attempt ? { attempt: Number(attempt) } : {}), at: new Date().toISOString(), reason, retrying: !!attempt }));
+      fs.renameSync(`${file}.tmp`, file);
+    ' "$state/boot-failed.json" "$attempt" "$reason" || true
+  }
+  trap 'boot_finished $?' EXIT
+fi
+# The lifecycle calls a start makes (they go through provider-auth, which is
+# often still restarting right after the lifecycle restarted). Their stderr
+# is passed on; its last line is why a boot failed.
+lifecycle_call() {
+  output=$("$@" 2>&1 >/dev/null) || {
+    failed=$?
+    printf '%s\n' "$output" >&2
+    reason=$(printf '%s\n' "$output" | tail -n 1)
+    return "$failed"
+  }
+  if [ -n "$output" ]; then printf '%s\n' "$output" >&2; fi
+}
 mkdir -p "$state/config"
 : > "$state/enabled"
 if [ "$action" = start ] && [ "${2:-}" = --task ]; then
@@ -205,7 +247,7 @@ if [ "$action" = start ] && [ "${2:-}" = --task ]; then
 fi
 # Installation MCP connectors, refreshed on every start and attach. Tokens are
 # fetched per connection by its headersHelper; none are written here.
-adm-claude-mcp config "$state/mcp.json"
+lifecycle_call adm-claude-mcp config "$state/mcp.json"
 # The installation AGENTS.md as Claude's user-level CLAUDE.md (TASK-313),
 # coding workspaces only; an edit while Claude runs reaches it through the
 # UserPromptSubmit hook (adm-claude run). A failed read never stops Claude.
@@ -216,7 +258,7 @@ adm-claude-agents-file start "$state" 2>> "$state/agents-file.log" || true
 # "=NAME" matches the session exactly: plain "claude" would prefix-match
 # "claude-credentials".
 if ! tmux has-session -t =claude-credentials 2>/dev/null; then
-  adm-claude-credentials write "$state/config" > /dev/null
+  lifecycle_call adm-claude-credentials write "$state/config"
   tmux new-session -d -s claude-credentials \
     "exec adm-claude credentials-loop >> '$state/credentials.log' 2>&1"
 fi
@@ -227,7 +269,7 @@ fi
 if ! tmux has-session -t =claude 2>/dev/null; then
   name=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).name' "$config")
   cwd=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).cwd' "$config")
-  rm -f "$state/exit.json"
+  rm -f "$state/exit.json" "$state/boot-failed.json"
   # The pane starts on a placeholder so remain-on-exit and the pane-died hook
   # are set before Claude runs: a Claude that exits at once still leaves its
   # status and screen (adm-claude exited). respawn-pane then execs Claude in
@@ -237,6 +279,7 @@ if ! tmux has-session -t =claude 2>/dev/null; then
     set-option -w -t =claude: remain-on-exit on \; \
     set-hook -w -t =claude: pane-died "run-shell \"ADM_CLAUDE_STATE='$state' '$self' exited #{pane_dead_status}\"" \; \
     respawn-pane -k -t =claude: -c "$cwd" adm-claude run --remote-control "$name"
+  started=1
 fi
 if [ "$action" = attach ]; then
   # kubectl exec passes no TERM; tmux needs one to draw the client.
