@@ -310,7 +310,7 @@ esac
         role: "coding",
         namespace: "adm-55f9ea6355064b39",
         phase: "ready",
-        image: "ghcr.io/other/adm-code:stale-workspace-image",
+        image: "ghcr.io/example/adm-code:stale-workspace-image",
         storage_class: "adm-replicated",
         storage_size: "1Gi",
         cpu: "1",

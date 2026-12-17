@@ -161,9 +161,14 @@ adm create my-project --repo OWNER/REPO --role coding --image registry.example.c
 
 Moving a workspace to a new build of your image:
 
-- Don't run `adm update-workspace NAME` on it. That command always applies the release's stock `adm-code` image, which drops your toolchains. Agent history and the volume are kept, but the next restart has no Rust, Go, etc.
-- `adm list` shows the release of the stock init and repositories containers (the `RELEASE` column), not your image's base, so a custom-image workspace looks current after it was created on the current release even if your image was built on an older one.
-- No command moves an existing workspace to a different custom image. Push the work, `adm destroy NAME` (this deletes the workspace's volume), then `adm create` it again with the new `--image`.
+```sh
+adm update-workspace my-project --image registry.example.com/my-project-dev:sha-<new-commit>
+```
+
+- This replaces the workspace's Pod with one running the new build, and the init and repositories containers with the installed release's. The workspace keeps its ID and volume: `~`, `/workspace`, agent history and anything you logged into from `~` (a Tailscale login, say). As with every update, the Pod's scratch disk, Docker data and shell sessions are reset.
+- `--image` takes one workspace at a time, since images are per workspace.
+- `adm update-workspace NAME` without `--image` refuses a workspace on a custom image and updates nothing, so it never swaps your image for the release's stock `adm-code` (or `adm-bot`). A custom image is any role image outside the release's own `adm-code`/`adm-bot` repository, `adm-dev` included; ADM reads it from the workspace's record, so workspaces created before this check are covered too. Run `adm update` first if the cluster is on an older release than your build: the release check refuses a mismatched client.
+- `adm list` shows the release of the stock init and repositories containers (the `RELEASE` column), not your image's base, so a custom-image workspace looks current after an update on the current release even if your image was built on an older one.
 
 ## Limits
 
