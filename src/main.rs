@@ -344,6 +344,9 @@ pub enum Action {
         /// Resume the same durable workspace update operation (one workspace only).
         #[arg(long)]
         operation_id: Option<String>,
+        /// Role image to run instead of the release's adm-code/adm-bot, e.g. a new build of a custom image (one workspace only).
+        #[arg(long, value_name = "IMAGE")]
+        image: Option<String>,
     },
     #[command(name = "__update-services", hide = true)]
     UpdateServices {
@@ -2182,7 +2185,8 @@ fn run(cli: &Cli) -> Result<()> {
         Action::UpdateWorkspace {
             workspaces,
             operation_id,
-        } => update::update_workspaces(cli, workspaces, operation_id.as_deref()),
+            image,
+        } => update::update_workspaces(cli, workspaces, operation_id.as_deref(), image.as_deref()),
         Action::Resize {
             workspace,
             cpu,

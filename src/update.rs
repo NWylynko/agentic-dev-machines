@@ -205,15 +205,52 @@ fn refuse_workspace_selection(workspaces: &[String], operation_id: Option<&str>)
 /// to the installed release's images, in order. No installer, no maintenance
 /// window, no controller change. Every selector is resolved before the first
 /// update, so a typo updates nothing.
-pub fn update_workspaces(cli: &Cli, selected: &[String], operation_id: Option<&str>) -> Result<()> {
+///
+/// ADM-193: `--image IMAGE` (one workspace only) runs IMAGE as the role image
+/// instead of the release's `adm-code`/`adm-bot`. Without it, a workspace on a
+/// custom role image is refused, naming `--image`, so it is never swapped to
+/// stock by accident.
+pub fn update_workspaces(
+    cli: &Cli,
+    selected: &[String],
+    operation_id: Option<&str>,
+    image: Option<&str>,
+) -> Result<()> {
     validate_selection(selected, operation_id)?;
-    let selected_ids = select_ready_workspaces(cli, selected)?;
-    upgrade_selected(
-        cli,
-        &selected_ids,
-        &release_workspace_images(cli)?,
-        operation_id,
-    )
+    if let Some(image) = image {
+        ensure!(
+            selected.len() == 1,
+            "--image requires exactly one workspace: images are per workspace"
+        );
+        ensure!(
+            !image.is_empty() && !image.chars().any(char::is_whitespace),
+            "invalid --image {image:?}"
+        );
+    }
+    let images = release_workspace_images(cli)?;
+    let selected = select_ready_workspaces(cli, selected)?;
+    if image.is_none() {
+        let custom = selected
+            .iter()
+            .filter(|workspace| custom_role_image(workspace, &images))
+            .map(|workspace| {
+                format!(
+                    "{} ({}) runs custom image {}",
+                    workspace.name, workspace.id, workspace.image
+                )
+            })
+            .collect::<Vec<_>>();
+        ensure!(
+            custom.is_empty(),
+            "{}; updating would replace it with the release's stock image. Run `adm update-workspace NAME --image IMAGE` with a new build of its image (one workspace at a time). Nothing was updated.",
+            custom.join("; ")
+        );
+    }
+    let ids = selected
+        .into_iter()
+        .map(|workspace| workspace.id)
+        .collect::<Vec<_>>();
+    upgrade_selected(cli, &ids, &images, image, operation_id)
 }
 
 fn release_workspace_images(cli: &Cli) -> Result<WorkspaceImages> {
@@ -225,10 +262,23 @@ fn release_workspace_images(cli: &Cli) -> Result<WorkspaceImages> {
     })
 }
 
-/// Immutable IDs of `requested` (names or IDs), each of which must be ready.
-fn select_ready_workspaces(cli: &Cli, requested: &[String]) -> Result<Vec<String>> {
+/// A role image outside the release's own repository for that role (e.g.
+/// `ghcr.io/nwylynko/homelab-workspace`, or `adm-dev`) is the user's choice.
+/// Read from the lifecycle's record, which every workspace has, so workspaces
+/// created before ADM-193 are covered too.
+fn custom_role_image(workspace: &workspaces::Workspace, images: &WorkspaceImages) -> bool {
+    let stock = if workspace.role == "bot" {
+        &images.bot
+    } else {
+        &images.code
+    };
+    !release_owned(&workspace.image, stock)
+}
+
+/// Ready workspaces for `requested` (names or IDs), in order.
+fn select_ready_workspaces(cli: &Cli, requested: &[String]) -> Result<Vec<workspaces::Workspace>> {
     let workspaces = cli.workspaces(false)?;
-    let mut selected_ids = Vec::with_capacity(requested.len());
+    let mut selected = Vec::with_capacity(requested.len());
     for selector in requested {
         let workspace = workspaces
             .iter()
@@ -240,9 +290,9 @@ fn select_ready_workspaces(cli: &Cli, requested: &[String]) -> Result<Vec<String
             workspace.name,
             workspace.id
         );
-        selected_ids.push(workspace.id.clone());
+        selected.push(workspace.clone());
     }
-    Ok(selected_ids)
+    Ok(selected)
 }
 
 fn installed_version(managed_command: &std::path::Path) -> Result<String> {
@@ -353,13 +403,24 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
     advance_saved_release_images(cli)?;
     // Only an older released client's `adm update --workspace` selects
     // workspaces here; this release's `adm update` never does (TASK-226).
+    // ADM-193: such a selection skips custom-image workspaces, saying so,
+    // rather than reverting them to stock or failing after the controller
+    // was replaced.
     if !selected.is_empty() {
-        upgrade_selected(
-            &connected,
-            selected,
-            &release_workspace_images(cli)?,
-            operation_id,
-        )?;
+        let images = release_workspace_images(cli)?;
+        let mut stock = Vec::with_capacity(selected.len());
+        for selector in selected {
+            let workspace = connected.active_workspace(selector)?;
+            if custom_role_image(&workspace, &images) {
+                eprintln!(
+                    "adm: update: skipping workspace {} ({}): it runs custom image {}; move it to a new build with `adm update-workspace {} --image IMAGE`",
+                    workspace.name, workspace.id, workspace.image, workspace.id
+                );
+            } else {
+                stock.push(selector.clone());
+            }
+        }
+        upgrade_selected(&connected, &stock, &images, None, operation_id)?;
     }
     drop(connection);
     Ok(())
@@ -614,19 +675,25 @@ fn advance_saved_release_images(cli: &Cli) -> Result<()> {
             continue;
         };
         let target_image = packaged_value(cli, filename)?;
-        let saved_repository = image_repository(saved_image);
-        let target_repository = image_repository(&target_image);
-        let release_owned = saved_repository == target_repository
-            || target_repository
-                .strip_prefix(saved_repository)
-                .is_some_and(|role| role.starts_with("/adm-"));
-        if saved_image != target_image && release_owned {
+        if saved_image != target_image && release_owned(saved_image, &target_image) {
             eprintln!("adm: update: new workspaces now use {target_image} (was {saved_image})");
             *saved = Some(target_image);
         }
     }
     setup::save_config(&config).context("save the updated workspace image default")?;
     Ok(())
+}
+
+/// Whether `image` comes from the release's repository for `release_image`.
+/// Before TASK-110 every role ran one image whose repository is the parent of
+/// the per-role ones, so that counts too.
+fn release_owned(image: &str, release_image: &str) -> bool {
+    let repository = image_repository(image);
+    let release_repository = image_repository(release_image);
+    repository == release_repository
+        || release_repository
+            .strip_prefix(repository)
+            .is_some_and(|role| role.starts_with("/adm-"))
 }
 
 fn image_repository(image: &str) -> &str {
@@ -759,6 +826,7 @@ fn upgrade_selected(
     cli: &Cli,
     names: &[String],
     images: &WorkspaceImages,
+    role_image: Option<&str>,
     operation_id: Option<&str>,
 ) -> Result<()> {
     // The timezone chosen in this client's setup; without one the lifecycle
@@ -791,12 +859,13 @@ fn upgrade_selected(
                 lifecycle::OperationRequest::Update {
                     operation_id,
                     workspace_id: workspace.id.clone(),
-                    image: if workspace.role == "bot" {
-                        &images.bot
-                    } else {
-                        &images.code
-                    }
-                    .to_owned(),
+                    image: role_image
+                        .unwrap_or(if workspace.role == "bot" {
+                            &images.bot
+                        } else {
+                            &images.code
+                        })
+                        .to_owned(),
                     workspace_image: Some(images.workspace.clone()),
                     repositories_image: Some(images.repositories.clone()),
                     timezone: timezone.clone(),

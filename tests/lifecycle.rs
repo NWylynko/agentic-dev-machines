@@ -326,6 +326,15 @@ fn workspace_spec(name: &str) -> Value {
     })
 }
 
+/// A coding workspace on an earlier release's stock `adm-code`, which
+/// `adm update-workspace` moves to the installed release's (ADM-193: any other
+/// image is custom and needs `--image`).
+fn stock_workspace_spec(name: &str) -> Value {
+    let mut spec = workspace_spec(name);
+    spec["image"] = json!("ghcr.io/example/adm-code:v9.9.8");
+    spec
+}
+
 /// Sets the installation's Pi default model (TASK-255), as `adm settings set
 /// default-model-pi` does.
 fn set_default_model_pi(url: &str, model: &str) {
@@ -4944,12 +4953,12 @@ impl MaintenanceFixture {
 fn update_workspace_moves_named_workspaces_to_the_installed_release_without_updating_adm() {
     let fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
     let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
-    let coding = fixture.ready_workspace(workspace_spec("coding"));
+    let coding = fixture.ready_workspace(stock_workspace_spec("coding"));
     let mut bot_spec = workspace_spec("supervisor");
     bot_spec["role"] = json!("bot");
     bot_spec["image"] = json!("ghcr.io/example/adm-bot:v9.9.8");
     let bot = fixture.ready_workspace(bot_spec);
-    let untouched = fixture.ready_workspace(workspace_spec("untouched"));
+    let untouched = fixture.ready_workspace(stock_workspace_spec("untouched"));
     let before =
         [&coding, &bot, &untouched].map(|workspace| fixture.workspace_images(&workspace["id"]));
     let applies = |fixture: &MaintenanceFixture| {
@@ -5068,6 +5077,115 @@ fn update_workspace_moves_named_workspaces_to_the_installed_release_without_upda
     );
 }
 
+/// ADM-193: a workspace on a custom role image (anything but the release's own
+/// `adm-code`/`adm-bot` repository, such as Nick's `lab` on
+/// `ghcr.io/nwylynko/homelab-workspace`) is never swapped to stock by
+/// `adm update-workspace`: without `--image` it is refused, naming `--image`,
+/// and nothing is updated. `--image IMAGE` moves exactly one workspace to a new
+/// build of its image, with the release's workspace and repositories images,
+/// on the same workspace (ID and volume). A stock workspace updates as before.
+#[test]
+fn update_workspace_image_moves_a_custom_workspace_and_never_reverts_it_to_stock() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let old_build = "ghcr.io/nwylynko/homelab-workspace:sha-old";
+    let new_build = "ghcr.io/nwylynko/homelab-workspace:sha-new";
+    let mut lab_spec = workspace_spec("lab");
+    lab_spec["image"] = json!(old_build);
+    let lab = fixture.ready_workspace(lab_spec);
+    let stock = fixture.ready_workspace(stock_workspace_spec("stock"));
+    let lab_id = lab["id"].as_str().unwrap().to_owned();
+    let applies = |fixture: &MaintenanceFixture| {
+        fixture
+            .kubectl_invocations()
+            .lines()
+            .filter(|line| line.starts_with("[\"apply\""))
+            .count()
+    };
+    let applies_before = applies(&fixture);
+    let stock_before = fixture.workspace_images(&stock["id"]);
+    let refused = |args: &[&str], expected: &str| {
+        let output = run_released_adm(&fixture, "v9.9.9", proxy, args);
+        let report = update_report(&fixture, &output);
+        assert!(!output.status.success(), "{report}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(expected),
+            "{args:?} should say {expected:?}: {report}"
+        );
+    };
+
+    // Alone or with others, a custom workspace without --image updates nothing.
+    let custom_refusal = format!("lab ({lab_id}) runs custom image {old_build}");
+    refused(&["update-workspace", "lab"], &custom_refusal);
+    refused(&["update-workspace", "lab"], "--image");
+    refused(&["update-workspace", "stock", "lab"], &custom_refusal);
+    // One image for several workspaces is refused.
+    refused(
+        &["update-workspace", "stock", "lab", "--image", new_build],
+        "--image requires exactly one workspace",
+    );
+    refused(
+        &["update-workspace", "lab", "--image", "has space"],
+        "invalid --image",
+    );
+    assert_eq!(applies(&fixture), applies_before);
+    assert_eq!(fixture.workspace_images(&lab["id"]).0, old_build);
+    assert_eq!(fixture.workspace_images(&stock["id"]), stock_before);
+
+    // --image moves it to the new build on the same workspace.
+    let output = run_released_adm(
+        &fixture,
+        "v9.9.9",
+        proxy,
+        &["update-workspace", "lab", "--image", new_build],
+    );
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains(&format!("Updated workspace lab ({lab_id}) to {new_build}")),
+        "{report}"
+    );
+    assert_eq!(
+        fixture.workspace_images(&lab["id"]),
+        (
+            new_build.to_owned(),
+            "ghcr.io/example/adm-workspace:v9.9.9".to_owned(),
+            "ghcr.io/example/adm-repositories:v9.9.9".to_owned(),
+        ),
+        "{report}"
+    );
+    let (_, workspace) = fixture.admin("GET", &format!("/v1/workspaces/{lab_id}"), None);
+    assert_eq!(workspace["name"], "lab", "{workspace}");
+    assert_eq!(workspace["namespace"], lab["namespace"], "{workspace}");
+    let invocations = fixture.kubectl_invocations();
+    assert!(
+        !invocations.lines().any(|line| {
+            ["namespace", "pvc", "persistentvolumeclaim"]
+                .iter()
+                .any(|kind| line.starts_with(&format!("[\"delete\", \"{kind}")))
+        }),
+        "the workspace's namespace and volume are kept: {invocations}"
+    );
+
+    // Still custom afterwards: a plain update keeps refusing.
+    refused(
+        &["update-workspace", "lab"],
+        &format!("lab ({lab_id}) runs custom image {new_build}"),
+    );
+    assert_eq!(fixture.workspace_images(&lab["id"]).0, new_build);
+
+    // A stock workspace updates as before.
+    let output = run_released_adm(&fixture, "v9.9.9", proxy, &["update-workspace", "stock"]);
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    assert_eq!(
+        fixture.workspace_images(&stock["id"]).0,
+        "ghcr.io/example/adm-code:v9.9.9",
+        "{report}"
+    );
+}
+
 /// TASK-226: a client released before `adm update-workspace` still runs
 /// `adm update --workspace ID`, which installs this release and then runs its
 /// `__update-services --workspace ID`. That must keep updating the workspace.
@@ -5075,7 +5193,7 @@ fn update_workspace_moves_named_workspaces_to_the_installed_release_without_upda
 fn update_services_still_updates_a_workspace_selected_by_an_older_client() {
     let fixture = start_maintenance_fixture_on_release(Some("v9.9.8"));
     let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
-    let workspace = fixture.ready_workspace(workspace_spec("older-client"));
+    let workspace = fixture.ready_workspace(stock_workspace_spec("older-client"));
     let operation_id = uuid::Uuid::new_v4().to_string();
 
     let output = run_released_adm(
@@ -5109,6 +5227,50 @@ fn update_services_still_updates_a_workspace_selected_by_an_older_client() {
     let (_, receipt) = fixture.admin("GET", &format!("/v1/operations/{operation_id}"), None);
     assert_eq!(receipt["kind"], "update", "{receipt}");
     assert_eq!(receipt["status"], "completed", "{receipt}");
+}
+
+/// ADM-193: an older client's `adm update --workspace` selection reaches
+/// `__update-services` after the controller is replaced. It skips a
+/// custom-image workspace, saying so, instead of reverting it to stock or
+/// failing the stock ones.
+#[test]
+fn update_services_skips_a_custom_image_workspace_an_older_client_selected() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.8"));
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let mut custom_spec = workspace_spec("custom-older");
+    custom_spec["image"] = json!("ghcr.io/nwylynko/homelab-workspace:sha-old");
+    let custom = fixture.ready_workspace(custom_spec);
+    let stock = fixture.ready_workspace(stock_workspace_spec("stock-older"));
+    let output = run_released_adm(
+        &fixture,
+        "v9.9.9",
+        proxy,
+        &[
+            "__update-services",
+            "--workspace",
+            custom["id"].as_str().unwrap(),
+            "--workspace",
+            stock["id"].as_str().unwrap(),
+        ],
+    );
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains(&format!(
+            "skipping workspace custom-older ({}): it runs custom image ghcr.io/nwylynko/homelab-workspace:sha-old",
+            custom["id"].as_str().unwrap()
+        )),
+        "{report}"
+    );
+    assert_eq!(
+        fixture.workspace_images(&custom["id"]).0,
+        "ghcr.io/nwylynko/homelab-workspace:sha-old"
+    );
+    assert_eq!(
+        fixture.workspace_images(&stock["id"]).0,
+        "ghcr.io/example/adm-code:v9.9.9",
+        "{report}"
+    );
 }
 
 /// TASK-255: one harness per workspace. `adm update` refuses while a workspace
@@ -9072,7 +9234,7 @@ fn restarts_replay_only_failed_operations_that_can_still_succeed() {
 fn a_newer_workspace_update_supersedes_an_older_failed_or_unfinished_one() {
     let mut fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
     let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
-    let workspace = fixture.ready_workspace(workspace_spec("forward"));
+    let workspace = fixture.ready_workspace(stock_workspace_spec("forward"));
     let workspace_id = workspace["id"].as_str().unwrap().to_owned();
     let root = fixture.root.path().to_owned();
     let update = |fixture: &MaintenanceFixture, image: &str| -> String {
