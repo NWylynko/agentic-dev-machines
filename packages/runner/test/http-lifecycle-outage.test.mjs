@@ -220,9 +220,17 @@ test(
       const renewal = request.url?.endsWith("/runtime/lease/renew");
       if (mode === "unavailable") {
         if (renewal) renewalWhileUnavailable();
-        response
-          .writeHead(503, headers)
-          .end(JSON.stringify({ error: { code: "SERVICE_UNAVAILABLE" } }));
+        // What the lifecycle answers once a Kubernetes API outage stops it
+        // renewing its own Lease (ADM-199; it answered 400 before).
+        response.writeHead(503, headers).end(
+          JSON.stringify({
+            error: {
+              code: "LIFECYCLE_UNAVAILABLE",
+              message:
+                "lifecycle service has not renewed its Kubernetes Lease within 15s minus a 3s margin",
+            },
+          }),
+        );
         return;
       }
       if (mode === "forbidden" && renewal) {

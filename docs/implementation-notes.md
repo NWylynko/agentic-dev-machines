@@ -491,3 +491,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Custom = the workspace's stored `image` repository is not the release's role repository (`release_owned`, shared with `advance_saved_release_images`). Nothing new is recorded at create: the lifecycle record already has `image` for every workspace, so older workspaces are covered. `adm-dev` and ttl.sh dev builds count as custom.
 - Without `--image`, any custom selection refuses the whole command before the first update (named selection, like a typo). `update-workspace` has no no-NAME bulk mode; the only "bulk" path is an older client's `__update-services --workspace …`, which runs after the controller is replaced, so it skips custom ones with a line instead of failing.
 - Still to verify live: `adm update-workspace lab --image ghcr.io/nwylynko/homelab-workspace:sha-<new>` keeps `~` and the Tailscale login.
+
+## 2026-12-18 — lifecycle ownership loss answers 503 (ADM-199)
+
+- Before: `lease::verify` failing (Lease lost, or not renewed within 15 s − 3 s during an API outage) and a stale store fencing token were plain `anyhow` messages that fell through `runtime_http_error_status` to 400 `INVALID_REQUEST`. The runner reads any 4xx on renew as a lost fence and exits, so every runtime restarted on a short API blip (likely the 2026-12-16 update and 2026-12-17 08:34Z outage restarts).
+- Now they are `lease::LifecycleOwnershipLost` (lease loss, `ensure_store_fence`, and the row-level `workspace lifecycle` / `lifecycle operation fencing token is stale` checks, all meaning "a newer owner exists"), mapped first to 503 `LIFECYCLE_UNAVAILABLE`, on operator and runtime routes alike. Herdr bind, which turned any store error into 404, passes it through. `runtime lease fencing token is stale` (the runtime's own fence) stays 403.
+- Safe from split brain: the runtime's real fence is its 300 s lease in the store; a new owner honours or revokes it. A 503 only means "keep going until your own deadline".
+- Tests: `tests/lifecycle.rs` `a_lifecycle_without_its_lease_or_store_fence_answers_runtime_renewals_503`; the earlier 400 assertions for a fenced owner are now 503; `http-lifecycle-outage.test.mjs` serves the lifecycle's exact 503 body.
+- Still to verify live: a short API blip leaves workspace runtimes running.

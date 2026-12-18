@@ -1362,7 +1362,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         )
         .unwrap()
         .status(),
-        400,
+        503,
         "an expired same-holder lease cannot authorize another mutation"
     );
     assert_eq!(
@@ -1413,7 +1413,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
     .unwrap();
     assert_eq!(
         stale_response.status(),
-        400,
+        503,
         "stale owner must not admit more work"
     );
     assert_eq!(
@@ -4365,7 +4365,7 @@ fn lifecycle_fences_itself_within_the_lease_duration_when_renewal_hangs() {
         )
         .unwrap()
         .status(),
-        400,
+        503,
         "a fenced owner must not admit work"
     );
     fs::remove_file(root.path().join("hold-lease-get")).unwrap();
@@ -4589,6 +4589,51 @@ fn health_and_doctor_report_a_broken_database_instead_of_ok() {
         lifecycle_section.contains("database") && !lifecycle_section.trim().starts_with("ok"),
         "{report}"
     );
+}
+
+/// ADM-199: a lifecycle that lost its own Kubernetes Lease, or whose store
+/// fence went stale, is an unavailable lifecycle, not a refusal. Runners read
+/// any 4xx on renew as a lost fence and exit, so a brief API outage restarted
+/// every workspace runtime. They must get 503 and keep their own 300 s lease.
+#[test]
+fn a_lifecycle_without_its_lease_or_store_fence_answers_runtime_renewals_503() {
+    let fixture = start_maintenance_fixture();
+    let (workspace_id, pod_uid, lease) = fixture.leased_workspace("lease-loss");
+    let renew_path = format!("/v1/workspaces/{workspace_id}/runtime/lease/renew");
+    let lease_body = json!({"holder":pod_uid,"fencingToken":lease["fencingToken"]});
+
+    // The store fence goes stale (another owner took over the database).
+    fixture
+        .database()
+        .execute(
+            "UPDATE lifecycle_owner SET fencing_token=fencing_token+1 WHERE singleton=1",
+            [],
+        )
+        .unwrap();
+    let (status, answer) = fixture.runtime(&renew_path, &lease_body);
+    assert_eq!(status, 503, "stale store fence: {answer}");
+    assert_eq!(answer["error"]["code"], "LIFECYCLE_UNAVAILABLE", "{answer}");
+    fixture
+        .database()
+        .execute(
+            "UPDATE lifecycle_owner SET fencing_token=fencing_token-1 WHERE singleton=1",
+            [],
+        )
+        .unwrap();
+    let (status, answer) = fixture.runtime(&renew_path, &lease_body);
+    assert_eq!(status, 200, "fence restored: {answer}");
+
+    // The lifecycle's own Kubernetes Lease goes stale, as in an API outage.
+    let lease_path = fixture.root.path().join("lease.json");
+    let mut stale: Value = serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
+    stale["metadata"]["annotations"]["adm.dev/renew-unix"] = "0".into();
+    fs::write(&lease_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+    wait_for(|| {
+        (request(&fixture.url, "GET", "/health", None).ok()?.status() == 503).then_some(())
+    });
+    let (status, answer) = fixture.runtime(&renew_path, &lease_body);
+    assert_eq!(status, 503, "lost Kubernetes Lease: {answer}");
+    assert_eq!(answer["error"]["code"], "LIFECYCLE_UNAVAILABLE", "{answer}");
 }
 
 /// Each request opens and closes its own SQLite connection. SQLite 3.51.0-3.51.1

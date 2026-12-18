@@ -1,4 +1,5 @@
 use crate::Cli;
+use crate::lease::LifecycleOwnershipLost;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -635,7 +636,7 @@ pub(crate) fn ensure_store_fence(connection: &Connection, fencing_token: u64) ->
     )?;
     ensure!(
         fencing_token as i64 >= latest,
-        "lifecycle database fencing token is stale"
+        LifecycleOwnershipLost("lifecycle database fencing token is stale".into())
     );
     Ok(())
 }
@@ -824,7 +825,10 @@ impl WorkspaceStore {
                     "UPDATE workspaces SET phase='deleting',spec=?2,fencing_token=?3 WHERE id=?1 AND fencing_token<=?3",
                     params![workspace.id, serde_json::to_string(&workspace)?, self.fencing_token as i64],
                 )?;
-                ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+                ensure!(
+                    changed == 1,
+                    LifecycleOwnershipLost("workspace lifecycle fencing token is stale".into())
+                );
             }
             OperationRequest::Update {
                 workspace_id,
@@ -1518,7 +1522,7 @@ impl WorkspaceStore {
         if changed == 0 {
             ensure!(
                 self.lifecycle_operation(operation_id)?.status == "superseded",
-                "lifecycle operation fencing token is stale"
+                LifecycleOwnershipLost("lifecycle operation fencing token is stale".into())
             );
         }
         Ok(())
@@ -1549,7 +1553,10 @@ impl WorkspaceStore {
             "UPDATE lifecycle_operations SET status='failed',stage='failed',last_error=?2,updated_at=?3,timings=json_set(timings,'$.elapsedSeconds',?4),fencing_token=?5 WHERE operation_id=?1 AND fencing_token<=?5",
             params![operation_id, error, now() as i64, elapsed, fence],
         )?;
-        ensure!(changed == 1, "lifecycle operation fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("lifecycle operation fencing token is stale".into())
+        );
         transaction.commit()?;
         Ok(None)
     }
@@ -1566,7 +1573,10 @@ impl WorkspaceStore {
             "UPDATE lifecycle_operations SET stage=?2,timings=?3,updated_at=?4 WHERE operation_id=?1 AND fencing_token<=?5 AND ?5>=(SELECT fencing_token FROM lifecycle_owner WHERE singleton=1)",
             params![operation_id, format!("{stage} {outcome}"), serde_json::to_string(&timings)?, now() as i64, self.fencing_token as i64],
         )?;
-        ensure!(changed == 1, "lifecycle operation fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("lifecycle operation fencing token is stale".into())
+        );
         Ok(())
     }
     pub fn record_workspace_error(&self, workspace_id: &str, error: &str) -> Result<()> {
@@ -1582,7 +1592,10 @@ impl WorkspaceStore {
             "UPDATE workspaces SET phase=CASE WHEN phase='provisioning' THEN 'failed' ELSE phase END,spec=json_set(spec,'$.last_error',?2,'$.phase',CASE WHEN phase='provisioning' THEN 'failed' ELSE phase END),fencing_token=?3 WHERE id=?1 AND fencing_token<=?3 AND ?3>=(SELECT fencing_token FROM lifecycle_owner WHERE singleton=1)",
             params![workspace_id, error, self.fencing_token as i64],
         )?;
-        ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("workspace lifecycle fencing token is stale".into())
+        );
         Ok(())
     }
     pub fn bind_herdr_space(
@@ -1616,7 +1629,10 @@ impl WorkspaceStore {
                 self.fencing_token as i64
             ],
         )?;
-        ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("workspace lifecycle fencing token is stale".into())
+        );
         transaction.commit()?;
         Ok(workspace)
     }
@@ -1660,7 +1676,10 @@ impl WorkspaceStore {
                 self.fencing_token as i64
             ],
         )?;
-        ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("workspace lifecycle fencing token is stale".into())
+        );
         transaction.commit()?;
         Ok(workspace)
     }
@@ -1752,7 +1771,10 @@ impl WorkspaceStore {
                 self.fencing_token as i64
             ],
         )?;
-        ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("workspace lifecycle fencing token is stale".into())
+        );
         transaction.commit()?;
         Ok(AgentAdoption::Adopted(Box::new(agent)))
     }
@@ -1781,7 +1803,10 @@ impl WorkspaceStore {
             "UPDATE workspaces SET phase=?2,spec=?3,fencing_token=?4 WHERE id=?1 AND fencing_token<=?4",
             params![w.id, w.phase, serde_json::to_string(w)?, self.fencing_token as i64],
         )?;
-        ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("workspace lifecycle fencing token is stale".into())
+        );
         Ok(())
     }
     pub fn save_if_phase(&self, w: &Workspace, expected: &str) -> Result<bool> {
