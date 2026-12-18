@@ -894,7 +894,9 @@ fn handle_http(
 }
 
 fn runtime_http_error_status(error: &anyhow::Error, message: &str) -> (u16, &'static str) {
-    if error.is::<ProviderAuthUnavailable>() {
+    if error.is::<crate::lease::LifecycleOwnershipLost>() {
+        (503, "LIFECYCLE_UNAVAILABLE")
+    } else if error.is::<ProviderAuthUnavailable>() {
         (503, "PROVIDER_AUTH_UNAVAILABLE")
     } else if error.is::<KubernetesApiUnavailable>() {
         (503, "KUBERNETES_API_UNAVAILABLE")
@@ -1525,6 +1527,7 @@ fn route(
         let space = value["spaceId"].as_str();
         return match store.bind_herdr_space(id, space) {
             Ok(workspace) => Ok((200, serde_json::to_value(workspace)?)),
+            Err(error) if error.is::<crate::lease::LifecycleOwnershipLost>() => Err(error),
             Err(error) => Ok((
                 404,
                 serde_json::json!({"error":{"code":"WORKSPACE_NOT_FOUND","message":format!("{error:#}")}}),

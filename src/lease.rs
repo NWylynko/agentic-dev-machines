@@ -1,5 +1,5 @@
 use crate::Cli;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     process::Stdio,
@@ -215,12 +215,28 @@ pub fn acquire(cli: &Cli) -> Result<LeaseFence> {
     Ok(fence)
 }
 
+/// This lifecycle can no longer prove it is the owner: its Kubernetes Lease
+/// was lost or went unrenewed, or a newer owner's fencing token is in the
+/// store (ADM-199). That is the lifecycle being unavailable, not a refusal of
+/// the caller, so HTTP answers 503: runners read any 4xx on renew as a lost
+/// fence and would exit during a brief API outage.
+#[derive(Debug)]
+pub struct LifecycleOwnershipLost(pub String);
+
+impl std::fmt::Display for LifecycleOwnershipLost {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for LifecycleOwnershipLost {}
+
 /// Fails once the renewal loop saw the Lease change hands, or once the last
 /// successful renewal is too old to rule out another owner. Either is final.
 pub fn verify(fence: &LeaseFence) -> Result<()> {
     ensure!(
         fence.is_owned(),
-        "lifecycle service lost its Kubernetes Lease"
+        LifecycleOwnershipLost("lifecycle service lost its Kubernetes Lease".into())
     );
     let valid_until = *fence
         .valid_until
@@ -234,7 +250,7 @@ pub fn verify(fence: &LeaseFence) -> Result<()> {
         if fence.owned.swap(false, Ordering::AcqRel) {
             eprintln!("adm lifecycle lost Kubernetes Lease ownership: {error}");
         }
-        bail!(error);
+        return Err(LifecycleOwnershipLost(error).into());
     }
     Ok(())
 }
