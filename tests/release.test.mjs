@@ -80,8 +80,10 @@ test(
       XDG_DATA_HOME: join(directory, "data"),
       PATH: hostTools + delimiter + process.env.PATH,
     };
-    delete environment.ADM_PROJECT_DIR;
-    delete environment.ADM_STATE_DIR;
+    // Inside a workspace Pod the inherited ADM_LIFECYCLE_URL/ADM_POD_UID would send
+    // the installed adm to the cluster's real lifecycle (401).
+    for (const name of Object.keys(environment))
+      if (name.startsWith("ADM_")) delete environment[name];
     const assets = new Map(
       await Promise.all(
         [archive, "SHA256SUMS"].map(async (name) => [

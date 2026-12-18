@@ -6,6 +6,13 @@ fail() {
   exit 1
 }
 
+# 64 lowercase hex digits. No awk `{64}`: mawk, Debian's default awk, has no intervals (ADM-158).
+# Digits are spelled out because bracket ranges follow the locale's collation.
+is_sha256() {
+  [ "${#1}" -eq 64 ] || return 1
+  case $1 in *[!0123456789abcdef]*) return 1 ;; esac
+}
+
 usage() {
   cat <<'USAGE'
 Install or update ADM on Linux amd64/arm64 or macOS x86_64/arm64.
@@ -81,7 +88,7 @@ done
 if [ -e "$prefix/current" ] || [ -L "$prefix/current" ]; then
   [ -L "$prefix/current" ] || fail "refusing unmanaged current path: $prefix/current"
   current_target=$(readlink "$prefix/current")
-  printf '%s\n' "$current_target" | LC_ALL=C awk '/^releases\/[a-f0-9]{64}$/ {valid=1} END {exit !valid}' || fail 'current symlink is not an ADM release'
+  case "$current_target" in releases/*) is_sha256 "${current_target#releases/}" ;; *) false ;; esac || fail 'current symlink is not an ADM release'
   current_marker=$prefix/$current_target/.adm-release-sha256
   [ -f "$current_marker" ] && [ ! -L "$current_marker" ] && [ "$(cat "$current_marker")" = "${current_target#releases/}" ] || fail 'current release is not managed by the ADM installer'
 fi
@@ -113,7 +120,7 @@ printf 'Downloading ADM %s...\n' "$version"
 curl --fail --silent --show-error --location "$base_url/$archive_name" -o "$temporary/$archive_name" || fail "release download failed; check that a GitHub release exists for $version"
 curl --fail --silent --show-error --location "$base_url/SHA256SUMS" -o "$temporary/SHA256SUMS" || fail 'release checksum download failed'
 checksum=$(awk -v archive="$archive_name" '$2 == archive || $2 == "*" archive {print $1; count++} END {if(count != 1) exit 1}' "$temporary/SHA256SUMS") || fail 'expected exactly one archive checksum in SHA256SUMS'
-printf '%s\n' "$checksum" | LC_ALL=C awk '/^[a-f0-9]{64}$/ {valid=1} END {exit !valid}' || fail 'invalid archive checksum'
+is_sha256 "$checksum" || fail 'invalid archive checksum'
 if [ "$checksum_tool" = sha256sum ]; then
   printf '%s  %s\n' "$checksum" "$temporary/$archive_name" | sha256sum -c - >/dev/null || fail 'archive checksum mismatch; existing installation was not changed'
 else
