@@ -197,6 +197,28 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
   *) echo "usage: adm-claude start|attach|boot|run|exited" >&2; exit 2 ;;
 esac
 if [ "$action" = boot ] && [ ! -f "$state/enabled" ]; then exit 0; fi
+# A failed boot (ADM-195) keeps why in $state/boot-failed.json, which the
+# runner shows in status until the next boot or start; the runner runs boot
+# again once the lifecycle reconnects. The boot itself is this script run
+# again with its stderr kept, since the reason is the failing helper's line.
+if [ "$action" = boot ] && [ -z "${ADM_CLAUDE_BOOTING:-}" ]; then
+  mkdir -p "$state"
+  rm -f "$state/boot-failed.json"
+  status=0
+  ADM_CLAUDE_BOOTING=1 "$0" boot 2> "$state/boot.err" || status=$?
+  cat "$state/boot.err" >&2
+  if [ "$status" -ne 0 ]; then
+    log "boot failed with status $status"
+    node -e '
+      const fs = require("fs");
+      const [file, errors, status] = process.argv.slice(1);
+      const reason = fs.readFileSync(errors, "utf8").split("\n").filter((line) => line.trim()).slice(-5).join("\n").slice(-1000);
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify({ status: Number(status), at: new Date().toISOString(), reason }));
+      fs.renameSync(`${file}.tmp`, file);
+    ' "$state/boot-failed.json" "$state/boot.err" "$status"
+  fi
+  exit "$status"
+fi
 mkdir -p "$state/config"
 : > "$state/enabled"
 if [ "$action" = start ] && [ "${2:-}" = --task ]; then
@@ -227,7 +249,7 @@ fi
 if ! tmux has-session -t =claude 2>/dev/null; then
   name=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).name' "$config")
   cwd=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).cwd' "$config")
-  rm -f "$state/exit.json"
+  rm -f "$state/exit.json" "$state/boot-failed.json"
   # The pane starts on a placeholder so remain-on-exit and the pane-died hook
   # are set before Claude runs: a Claude that exits at once still leaves its
   # status and screen (adm-claude exited). respawn-pane then execs Claude in

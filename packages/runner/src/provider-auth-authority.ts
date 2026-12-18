@@ -1,6 +1,7 @@
 import {
   createServer,
   type IncomingMessage,
+  type Server,
   type ServerResponse,
 } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -271,37 +272,181 @@ function cleanPrompt(prompt: AuthPrompt): Omit<AuthPrompt, "signal"> {
   return safe;
 }
 
+function ownerEpochOrUndefined(epoch: unknown): number | undefined {
+  return Number.isSafeInteger(epoch) && (epoch as number) > 0
+    ? (epoch as number)
+    : undefined;
+}
+
+/**
+ * A guard that passes only while the lifecycle's owner epoch is `epoch` (or,
+ * without one, the first epoch it reads). No owner (the lifecycle down or
+ * without its Lease) fails the check and nothing more. A newer epoch fails it
+ * for good and is handed to `onNewOwner`, which re-arms provider-auth
+ * (ADM-195): this guard's authority never passes again, so a write admitted
+ * under the old owner is still refused.
+ */
 export function createOwnerEpochGuard(
   readOwnerEpoch: () => Promise<number | undefined>,
-  onOwnerEpochInvalidated: () => void = () => {},
+  {
+    epoch,
+    onNewOwner,
+  }: { epoch?: number; onNewOwner?: (epoch: number) => void } = {},
 ): () => Promise<boolean> {
-  let ownerEpoch: number | undefined;
-  let invalidated = false;
-  const invalidate = () => {
-    invalidated = true;
-    onOwnerEpochInvalidated();
-  };
+  let ownerEpoch = epoch;
+  let superseded = false;
   return async () => {
-    if (invalidated) return false;
+    if (superseded) return false;
     let currentEpoch: number | undefined;
     try {
-      currentEpoch = await readOwnerEpoch();
+      currentEpoch = ownerEpochOrUndefined(await readOwnerEpoch());
     } catch {
       currentEpoch = undefined;
     }
-    if (!Number.isSafeInteger(currentEpoch) || currentEpoch! <= 0) {
-      if (ownerEpoch !== undefined) invalidate();
-      return false;
-    }
+    if (currentEpoch === undefined) return false;
     if (ownerEpoch === undefined) {
       ownerEpoch = currentEpoch;
       return true;
     }
-    if (ownerEpoch !== currentEpoch) {
-      invalidate();
-      return false;
+    if (currentEpoch === ownerEpoch) return true;
+    if (currentEpoch > ownerEpoch) {
+      superseded = true;
+      onNewOwner?.(currentEpoch);
     }
-    return true;
+    return false;
+  };
+}
+
+type ProviderAuthGeneration = {
+  server: Server;
+  close(reason?: Error): Promise<void>;
+};
+
+/**
+ * provider-auth's one HTTP server, serving through an authority armed for the
+ * lifecycle's current owner epoch (ADM-195). When a request (or a fenced write
+ * of the old authority) sees a newer epoch, the old authority is closed, which
+ * waits for its writes in flight, and a new one is built from disk with its
+ * guard pinned to the new epoch; the request that noticed waits for that and
+ * is then served. Exiting instead put the container into kubelet's restart
+ * backoff after every lifecycle restart, and Pods booting then got 503s.
+ * With no owner it answers 503 and stays up.
+ */
+export async function createRearmingProviderAuth({
+  readOwnerEpoch,
+  createAuthority,
+  log: writeLog,
+}: {
+  readOwnerEpoch: () => Promise<number | undefined>;
+  createAuthority: (
+    ownerGuard: () => Promise<boolean>,
+  ) => Promise<ProviderAuthGeneration>;
+  log?: (line: string) => void;
+}) {
+  const log = createProviderAuthLog(writeLog);
+  const readEpoch = async () => {
+    try {
+      return ownerEpochOrUndefined(await readOwnerEpoch());
+    } catch {
+      return undefined;
+    }
+  };
+  let current: { epoch: number; authority: ProviderAuthGeneration } | undefined;
+  let arming: Promise<void> | undefined;
+  let closed = false;
+
+  // One re-arm at a time; callers wanting another epoch wait and look again.
+  function arm(epoch: number) {
+    arming ??= (async () => {
+      const previous = current;
+      current = undefined;
+      if (previous) {
+        log("info", "owner_changed", { from: previous.epoch, to: epoch });
+        await previous.authority.close(new ProviderAuthFenceError());
+      }
+      if (closed) return;
+      const startedAt = Date.now();
+      const authority = await createAuthority(
+        createOwnerEpochGuard(readEpoch, {
+          epoch,
+          onNewOwner: rearmInBackground,
+        }),
+      );
+      current = { epoch, authority };
+      log("info", "armed", {
+        ownerEpoch: epoch,
+        durationMs: Date.now() - startedAt,
+      });
+    })().finally(() => {
+      arming = undefined;
+    });
+    return arming;
+  }
+
+  async function authorityFor(epoch: number) {
+    for (;;) {
+      if (closed) return undefined;
+      if (current?.epoch === epoch) return current.authority;
+      // An older owner than the one armed: never serve it.
+      if (current && current.epoch > epoch) return undefined;
+      await arm(epoch);
+    }
+  }
+
+  // A scheduled refresh can be the first to see the new owner; re-arm then
+  // too, so the new authority schedules its own refreshes.
+  function rearmInBackground(epoch: number) {
+    void authorityFor(epoch).catch((error) =>
+      log("error", "rearm_failed", {
+        ownerEpoch: epoch,
+        cause: providerAuthCauseChain(error),
+      }),
+    );
+  }
+
+  const initialEpoch = await readEpoch();
+  if (initialEpoch !== undefined) await arm(initialEpoch);
+
+  const server = createServer(async (request, response) => {
+    const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+    const epoch = await readEpoch();
+    let authority: ProviderAuthGeneration | undefined;
+    try {
+      authority = epoch === undefined ? undefined : await authorityFor(epoch);
+    } catch (error) {
+      const cause = providerAuthCauseChain(error);
+      log("error", "rearm_failed", { ownerEpoch: epoch, cause });
+      return send(response, 503, {
+        status: "unavailable",
+        error: {
+          code: "PROVIDER_AUTH_UNAVAILABLE",
+          message: `provider-auth could not load for lifecycle owner ${epoch} (${cause.join(": ")})`,
+        },
+      });
+    }
+    if (!authority) {
+      log("warn", "fence_rejected", {
+        method: request.method,
+        path,
+        reason:
+          epoch === undefined ? "no lifecycle owner" : "older lifecycle owner",
+      });
+      return send(response, 503, { status: "unavailable" });
+    }
+    authority.server.emit("request", request, response);
+  });
+  return {
+    server,
+    close: async () => {
+      closed = true;
+      if (server.listening)
+        await new Promise<void>((resolve, reject) =>
+          server.close((error) => (error ? reject(error) : resolve())),
+        );
+      await arming?.catch(() => {});
+      await current?.authority.close();
+      current = undefined;
+    },
   };
 }
 
@@ -1144,12 +1289,14 @@ export async function createProviderAuthAuthority({
   await scheduleStoredProviderCredentialRefreshes();
   return {
     server,
-    close: async () => {
+    /** `reason` is what an aborted login reports; ADM-195 re-arm passes the fence. */
+    close: async (reason?: Error) => {
       refreshSchedulingClosed = true;
       for (const providerId of [...providerRefreshTimers.keys()])
         cancelProviderCredentialRefresh(providerId);
       await Promise.allSettled(providerRefreshesInFlight.values());
-      for (const operation of operations.values()) operation.controller.abort();
+      for (const operation of operations.values())
+        operation.controller.abort(reason);
       if (server.listening)
         await new Promise<void>((resolve, reject) =>
           server.close((error) => (error ? reject(error) : resolve())),

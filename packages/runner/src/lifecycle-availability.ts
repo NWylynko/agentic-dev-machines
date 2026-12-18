@@ -16,9 +16,31 @@ export function suspendLifecycleAvailability(cause: unknown) {
   unavailable = cause instanceof Error ? cause : new Error(String(cause));
 }
 
+const reconnectListeners = new Set<() => void>();
+let reconnects = 0;
+
+/** How many times the lifecycle came back after being unavailable. */
+export function lifecycleReconnects() {
+  return reconnects;
+}
+
+/**
+ * Calls `listener` each time the lifecycle is reachable again after a call
+ * found it unavailable: the runner's "lifecycle reconnected" event (ADM-195).
+ */
+export function onLifecycleReconnected(listener: () => void) {
+  reconnectListeners.add(listener);
+  return () => reconnectListeners.delete(listener);
+}
+
 export function restoreLifecycleAvailability() {
   if (terminalError) return;
+  const reconnected = unavailable !== undefined;
   unavailable = undefined;
+  if (reconnected) {
+    reconnects += 1;
+    for (const listener of reconnectListeners) listener();
+  }
   for (const waiter of waiters) {
     waiter.signal?.removeEventListener("abort", waiter.abort!);
     waiter.resolve();

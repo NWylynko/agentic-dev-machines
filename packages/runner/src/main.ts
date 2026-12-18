@@ -26,6 +26,8 @@ import { WorkspaceResources } from "./resources.ts";
 import {
   failLifecycleAvailability,
   lifecycleAvailabilityError,
+  lifecycleReconnects,
+  onLifecycleReconnected,
   restoreLifecycleAvailability,
   suspendLifecycleAvailability,
   waitForLifecycleAvailability,
@@ -625,9 +627,18 @@ function runtimeStartingError() {
 // entrypoint hands them here instead of running them first. Not awaited: a
 // slow helper must not hold up serving; a failure is logged, and the helper
 // itself says what to run.
+//
+// A failure runs the command again once, when the lifecycle is next reachable
+// after being unavailable (ADM-195): a boot that failed because the lifecycle
+// was restarting comes back with it. If the lifecycle already came back while
+// the command ran, it runs again at once. A success never runs again. No
+// timer: a failure with no outage behind it waits for the next reconnect, or
+// for a person (`adm NAME` starts Claude).
+let afterLeaseRerunOnReconnect = false;
 function runAfterLeaseCommand() {
   const command = values["after-lease-command"];
   if (!command) return;
+  const reconnectsAtStart = lifecycleReconnects();
   // stdout carries the runner's ready line; the helper's output goes to stderr.
   const child = spawn(command, [], { stdio: ["ignore", 2, 2] });
   child.once("error", (error) =>
@@ -636,12 +647,33 @@ function runAfterLeaseCommand() {
     ),
   );
   child.once("exit", (code, signal) => {
-    if (code !== 0)
-      process.stderr.write(
-        `${JSON.stringify({ level: "error", event: "after_lease_command_failed", command, code, signal })}\n`,
-      );
+    if (code === 0) return;
+    const reconnectedMeanwhile = lifecycleReconnects() !== reconnectsAtStart;
+    process.stderr.write(
+      `${JSON.stringify({
+        level: "error",
+        event: "after_lease_command_failed",
+        command,
+        code,
+        signal,
+        next: reconnectedMeanwhile
+          ? "the lifecycle reconnected while it ran: running it again now"
+          : "it runs again when the lifecycle reconnects",
+      })}\n`,
+    );
+    if (stopping || runtimeLeaseError) return;
+    if (reconnectedMeanwhile) runAfterLeaseCommand();
+    else afterLeaseRerunOnReconnect = true;
   });
 }
+onLifecycleReconnected(() => {
+  const rerun = afterLeaseRerunOnReconnect && !stopping && !runtimeLeaseError;
+  afterLeaseRerunOnReconnect = false;
+  process.stderr.write(
+    `${JSON.stringify({ level: "info", event: "lifecycle_reconnected", afterLeaseRerun: rerun })}\n`,
+  );
+  if (rerun) runAfterLeaseCommand();
+});
 // A slow or unreachable lifecycle at startup is waited out, as renewal does,
 // rather than exiting into Kubernetes restart backoff. Rejections still exit.
 async function acquireStartupRuntimeLease() {
