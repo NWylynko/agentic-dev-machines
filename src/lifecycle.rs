@@ -1119,6 +1119,12 @@ fn route(
     if let Some(response) = crate::external_mcp::route(cli, method, path, body)? {
         return Ok(response);
     }
+    if let Some(response) = crate::image_builds::operator_route(cli, method, path, body) {
+        return response;
+    }
+    if let Some(response) = crate::update_check::operator_route(cli, method, path, body) {
+        return response;
+    }
     let mut store = cli.store()?;
     if method == "POST" && path == "/v1/runtime/maintenance/extend" {
         cli.check_lifecycle_fence()?;

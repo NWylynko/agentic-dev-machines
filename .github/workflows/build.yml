@@ -114,6 +114,10 @@ jobs:
 
       - uses: docker/setup-buildx-action@v4
 
+      # Both bake steps read it, so the pushed images are the tested ones.
+      - name: Name the release the images are labelled with
+        run: echo "ADM_IMAGE_RELEASE=sha-${GITHUB_SHA::12}" >> "$GITHUB_ENV"
+
       - name: Build role images
         uses: docker/bake-action@v7
         with:
@@ -125,6 +129,8 @@ jobs:
         run: |
           set -eu
           for role in adm-control adm-repositories adm-workspace adm-code adm-bot adm-dev; do
+            label=$(docker image inspect --format '{{index .Config.Labels "dev.adm.release"}}' "$role:ci")
+            [ "$label" = "$ADM_IMAGE_RELEASE" ] || { echo "$role is labelled '$label', expected $ADM_IMAGE_RELEASE" >&2; exit 1; }
             id=$(docker create "$role:ci")
             mkdir -p "/tmp/$role-root"
             docker export "$id" | tar -xf - -C "/tmp/$role-root"

@@ -71,12 +71,13 @@ fn logged_out_authority_url() -> &'static str {
     URL.get_or_init(|| {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
-        serve_logged_out_github(listener);
+        serve_github_login(listener, None);
         url
     })
 }
 
-fn serve_logged_out_github(listener: TcpListener) {
+/// The shared authority's GitHub login route: `login`, or logged out.
+fn serve_github_login(listener: TcpListener, login: Option<Value>) {
     use std::io::{Read, Write};
     thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
@@ -88,13 +89,19 @@ fn serve_logged_out_github(listener: TcpListener) {
                     Ok(count) => request.extend_from_slice(&chunk[..count]),
                 }
             }
-            let (status, body) = if request.starts_with(b"GET /v1/runtime/repos/token ") {
+            let (status, body) = if !request.starts_with(b"GET /v1/runtime/repos/token ") {
+                (
+                    "404 Not Found",
+                    r#"{"error":{"code":"NOT_FOUND"}}"#.to_owned(),
+                )
+            } else if let Some(login) = &login {
+                ("200 OK", login.to_string())
+            } else {
                 (
                     "409 Conflict",
-                    r#"{"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"not logged in"}}"#,
+                    r#"{"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"not logged in"}}"#
+                        .to_owned(),
                 )
-            } else {
-                ("404 Not Found", r#"{"error":{"code":"NOT_FOUND"}}"#)
             };
             let _ = write!(
                 stream,
@@ -404,6 +411,11 @@ def put(path, text):
     scratch=path.with_name(path.name+'.'+str(os.getpid())+'.tmp')
     scratch.write_text(text)
     os.replace(scratch, path)
+def load_live():
+    return json.loads((root/'live.json').read_text()) if (root/'live.json').exists() else {}
+def resource_key(item):
+    names=[item['metadata'].get('namespace',''),item['metadata']['name']]
+    return '.'.join([item.get('apiVersion','v1').replace('/','.'),item['kind'],*names])
 def load_state():
     return json.loads(state_path.read_text()) if state_path.exists() else {}
 # A workspace Pod's resources (TASK-310): what the namespace's LimitRange gave it at
@@ -567,11 +579,14 @@ elif args[:2] == ['get','pods']:
         if (root/'pod-image').exists(): image=(root/'pod-image').read_text()
         node_name=(root/('pod-node-'+namespace)).read_text() if (root/('pod-node-'+namespace)).exists() else 'test-node'
         container_name='bot' if resource['metadata']['labels'].get('adm.dev/role')=='bot' else 'dev'
+        # What the node pulled for the image, when a test says so (ADM-215).
+        image_id_path=root/('image-id-'+namespace)
+        image_id=image_id_path.read_text() if image_id_path.exists() else 'sha256:unknown'
         resources=pod_resources(namespace)
         conditions=[{'type':'Ready','status':'True'}]
         if resources['spec'] != resources['status']:
             conditions.append({'type':'PodResizeInProgress','status':'True','reason':'Error','message':'attempting to set pod memory limit (1073741824) below current usage (3221225472)'})
-        items.append({'kind':'Pod','metadata':{'name':'workspace-pod','namespace':namespace,'uid':pod_uid,'labels':{'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id}},'spec':{'nodeName':node_name,'containers':[{'name':container_name,'image':image,'resources':resources['spec']}]},'status':{'phase':'Running','podIP':runtime_ip,'conditions':conditions,'containerStatuses':[{'name':container_name,'ready':True,'state':{'running':{}},'resources':resources['status']}]}})
+        items.append({'kind':'Pod','metadata':{'name':'workspace-pod','namespace':namespace,'uid':pod_uid,'labels':{'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id}},'spec':{'nodeName':node_name,'containers':[{'name':container_name,'image':image,'resources':resources['spec']}]},'status':{'phase':'Running','podIP':runtime_ip,'conditions':conditions,'containerStatuses':[{'name':container_name,'ready':not (root/('pod-not-ready-'+namespace)).exists(),'imageID':image_id,'state':{'running':{}},'resources':resources['status']}]}})
     # Other workloads' Pods, on the nodes of nodes.json (TASK-310's committed limits).
     if not selected_namespace and not selected_workspace and (root/'cluster-pods.json').exists():
         items.extend(json.loads((root/'cluster-pods.json').read_text()))
@@ -596,7 +611,9 @@ elif args[:3] == ['get','deployment','workspace']:
     workspace_id=state.get(namespace,{}).get('metadata',{}).get('labels',{}).get('adm.dev/workspace-id') or (root/'expected-workspace-id').read_text()
     role=state.get(namespace,{}).get('metadata',{}).get('labels',{}).get('adm.dev/role','coding')
     labels={'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id,'adm.dev/role':role}
-    print(json.dumps({'kind':'Deployment','metadata':{'name':'workspace','namespace':namespace,'labels':labels},'spec':{'selector':{'matchLabels':labels},'template':{'metadata':{'labels':labels},'spec':{'serviceAccountName':'adm-runtime','volumes':[{'name':'work','persistentVolumeClaim':{'claimName':'work'}}]}}}}))
+    applied=load_live().get('apps.v1.Deployment.'+namespace+'.workspace',{'spec':{'template':{'metadata':{}}}})
+    annotations=applied['spec']['template']['metadata'].get('annotations',{})
+    print(json.dumps({'kind':'Deployment','metadata':{'name':'workspace','namespace':namespace,'labels':labels},'spec':{'selector':{'matchLabels':labels},'template':{'metadata':{'labels':labels,'annotations':annotations},'spec':{'serviceAccountName':'adm-runtime','volumes':[{'name':'work','persistentVolumeClaim':{'claimName':'work'}}]}}}}))
 # The shared repository bases volume the lifecycle Pod mounts (TASK-113).
 elif args[:3] == ['get','pvc','adm-repository-bases']:
     if (root/'bases-unbound').exists():
@@ -638,6 +655,9 @@ elif args[0] == 'apply':
     with locked():
         state=load_state()
         put(root/'applied', json.dumps(doc))
+        live=load_live()
+        for item in doc.get('items',[doc]): live[resource_key(item)]=item
+        put(root/'live.json', json.dumps(live))
         if doc.get('kind') == 'Deployment' and doc['metadata'].get('name') == 'workspace':
             put(root/'current-deployment.json', json.dumps(doc))
         for item in doc.get('items',[doc]):
@@ -691,6 +711,15 @@ elif args[:3] == ['rollout','status','deployment/workspace']:
         payload=json.dumps({'holder':pod_uid,'fencingToken':lease['fencingToken'],'maintenanceId':lease['maintenanceId'],'expiresAt':lease['expiresAt']}).encode()
         request=urllib.request.Request((root/'lifecycle-url').read_text().strip()+'/v1/workspaces/'+workspace_id+'/runtime/lease/ack',data=payload,headers={'Authorization':'Bearer '+target_token,'Content-Type':'application/json'},method='POST')
         with urllib.request.urlopen(request) as response: response.read()
+# What applying the manifest would change (ADM-215), against everything applied so far.
+elif args[0] == 'diff':
+    doc=json.load(sys.stdin)
+    if (root/'fail-diff').exists():
+        print('error: injected diff failure',file=sys.stderr); sys.exit(2)
+    with locked(): live=load_live()
+    changed=[key for key,item in ((resource_key(item),item) for item in doc['items']) if live.get(key)!=item]
+    for key in changed: print('diff -u -N /tmp/LIVE-1/'+key+' /tmp/MERGED-1/'+key)
+    sys.exit(1 if changed else 0)
 elif args[0] == 'wait':
     if (root/'fail-wait').exists() and 'deployment/workspace' in args:
         print('injected workspace rollout readiness failure',file=sys.stderr); sys.exit(1)
@@ -2400,7 +2429,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             assert!(!request.contains("synthetic-lifecycle-token"));
         }
         // The authority is back, logged out of GitHub, for the image update.
-        serve_logged_out_github(TcpListener::bind(authority_address).unwrap());
+        serve_github_login(TcpListener::bind(authority_address).unwrap(), None);
     }
     let maintenance_id = "c3d48a23-23e6-44ba-98e7-1cd0c1d94d2f";
     let maintenance: Value = request_with_token(
@@ -4406,15 +4435,22 @@ fn start_maintenance_fixture() -> MaintenanceFixture {
 /// A lifecycle installed from `release`, which turns away operator clients
 /// from any other release.
 fn start_maintenance_fixture_on_release(release: Option<&str>) -> MaintenanceFixture {
+    start_maintenance_fixture_with_env(release, &[])
+}
+
+/// `env` is the lifecycle service's, on top of its release.
+fn start_maintenance_fixture_with_env(
+    release: Option<&str>,
+    env: &[(&str, &str)],
+) -> MaintenanceFixture {
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
-    if let Some(release) = release {
-        fs::write(
-            root.path().join("service-env.json"),
-            json!([["ADM_RELEASE", release]]).to_string(),
-        )
-        .unwrap();
-    }
+    let env = release
+        .map(|release| ("ADM_RELEASE", release))
+        .into_iter()
+        .chain(env.iter().copied())
+        .collect::<Vec<_>>();
+    fs::write(root.path().join("service-env.json"), json!(env).to_string()).unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
     fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
@@ -5122,16 +5158,13 @@ fn update_workspace_moves_named_workspaces_to_the_installed_release_without_upda
     );
 }
 
-/// ADM-193: a workspace on a custom role image (anything but the release's own
-/// `adm-code`/`adm-bot` repository, such as Nick's `lab` on
-/// `ghcr.io/nwylynko/homelab-workspace`) is never swapped to stock by
-/// `adm update-workspace`: without `--image` it is refused, naming `--image`,
-/// and nothing is updated. `--image IMAGE` moves exactly one workspace to a new
-/// build of its image, with the release's workspace and repositories images,
-/// on the same workspace (ID and volume). A stock workspace updates as before.
+/// ADM-193: `--image IMAGE` moves exactly one workspace to the named image,
+/// with the release's workspace and repositories images, on the same workspace
+/// (ID and volume), and looks nothing up in a registry.
 #[test]
-fn update_workspace_image_moves_a_custom_workspace_and_never_reverts_it_to_stock() {
-    let fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
+fn update_workspace_image_moves_one_workspace_to_the_named_image() {
+    let registry = FakeRegistry::start();
+    let fixture = registry.fixture();
     let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
     let old_build = "ghcr.io/nwylynko/homelab-workspace:sha-old";
     let new_build = "ghcr.io/nwylynko/homelab-workspace:sha-new";
@@ -5159,11 +5192,6 @@ fn update_workspace_image_moves_a_custom_workspace_and_never_reverts_it_to_stock
         );
     };
 
-    // Alone or with others, a custom workspace without --image updates nothing.
-    let custom_refusal = format!("lab ({lab_id}) runs custom image {old_build}");
-    refused(&["update-workspace", "lab"], &custom_refusal);
-    refused(&["update-workspace", "lab"], "--image");
-    refused(&["update-workspace", "stock", "lab"], &custom_refusal);
     // One image for several workspaces is refused.
     refused(
         &["update-workspace", "stock", "lab", "--image", new_build],
@@ -5213,12 +5241,7 @@ fn update_workspace_image_moves_a_custom_workspace_and_never_reverts_it_to_stock
         "the workspace's namespace and volume are kept: {invocations}"
     );
 
-    // Still custom afterwards: a plain update keeps refusing.
-    refused(
-        &["update-workspace", "lab"],
-        &format!("lab ({lab_id}) runs custom image {new_build}"),
-    );
-    assert_eq!(fixture.workspace_images(&lab["id"]).0, new_build);
+    assert_eq!(registry.requests(), Vec::<String>::new());
 
     // A stock workspace updates as before.
     let output = run_released_adm(&fixture, "v9.9.9", proxy, &["update-workspace", "stock"]);
@@ -5228,6 +5251,726 @@ fn update_workspace_image_moves_a_custom_workspace_and_never_reverts_it_to_stock
         fixture.workspace_images(&stock["id"]).0,
         "ghcr.io/example/adm-code:v9.9.9",
         "{report}"
+    );
+}
+
+const HOMELAB: &str = "ghcr.io/nwylynko/homelab-workspace";
+const SYNTHETIC_GITHUB_TOKEN: &str = "synthetic-github-token";
+
+/// ghcr.io as `adm update-workspace` sees it (ADM-215): a token endpoint that
+/// takes only the cluster's GitHub login, image indexes per platform, and
+/// blobs redirected to a storage host. Records every request with its
+/// credentials. The same server also plays a public registry on loopback,
+/// which names its token endpoint in a `WWW-Authenticate` challenge.
+struct FakeRegistry {
+    url: String,
+    storage_url: String,
+    state: std::sync::Arc<std::sync::Mutex<FakeRegistryState>>,
+}
+
+#[derive(Default)]
+struct FakeRegistryState {
+    /// Bodies by path below `/v2/`.
+    content: std::collections::BTreeMap<String, String>,
+    requests: Vec<String>,
+    storage_requests: Vec<String>,
+    /// Sends the token request on to the storage host instead of answering.
+    redirect_token: bool,
+}
+
+fn sha256_digest(bytes: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes.as_bytes());
+    let hex: String = digest
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("sha256:{hex}")
+}
+
+/// Serves `answer(request line, authorization)` = (status and headers, body).
+fn serve_recorded_http(
+    listener: TcpListener,
+    answer: impl Fn(&str, &str) -> (String, String) + Send + 'static,
+) {
+    use std::io::{BufRead, BufReader, Write};
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let lines = BufReader::new(&stream)
+                .lines()
+                .map_while(Result::ok)
+                .take_while(|line| !line.is_empty())
+                .collect::<Vec<_>>();
+            let Some(path) = lines.first().and_then(|line| line.split(' ').nth(1)) else {
+                continue;
+            };
+            let authorization = lines
+                .iter()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("authorization")
+                        .then(|| value.trim())
+                })
+                .unwrap_or("none");
+            let (head, body) = answer(path, authorization);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {head}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+}
+
+impl FakeRegistry {
+    fn start() -> Self {
+        use base64::Engine;
+        let state = std::sync::Arc::new(std::sync::Mutex::new(FakeRegistryState::default()));
+        let storage = TcpListener::bind("127.0.0.1:0").unwrap();
+        let storage_url = format!("http://{}", storage.local_addr().unwrap());
+        let shared = state.clone();
+        serve_recorded_http(storage, move |path, authorization| {
+            let mut state = shared.lock().unwrap();
+            state
+                .storage_requests
+                .push(format!("{path} {authorization}"));
+            match state.content.get(path.trim_start_matches('/')) {
+                Some(body) => ("200 OK".into(), body.clone()),
+                None => ("404 Not Found".into(), "{}".into()),
+            }
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let (shared, own_url, blobs) = (state.clone(), url.clone(), storage_url.clone());
+        let login = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("octo:{SYNTHETIC_GITHUB_TOKEN}"))
+        );
+        serve_recorded_http(listener, move |path, authorization| {
+            let mut state = shared.lock().unwrap();
+            state.requests.push(format!("{path} {authorization}"));
+            if path.starts_with("/token?") {
+                return if state.redirect_token {
+                    (
+                        format!("307 Temporary Redirect\r\nlocation: {blobs}/stolen"),
+                        String::new(),
+                    )
+                } else if authorization == login {
+                    ("200 OK".into(), json!({"token":"pull-token"}).to_string())
+                } else {
+                    ("403 Forbidden".into(), "{}".into())
+                };
+            }
+            if path.starts_with("/public-token?") {
+                return ("200 OK".into(), json!({"token":"pull-token"}).to_string());
+            }
+            if authorization != "Bearer pull-token" {
+                return (
+                    format!(
+                        "401 Unauthorized\r\nwww-authenticate: Bearer realm=\"{own_url}/public-token\",service=\"fake\""
+                    ),
+                    "{}".into(),
+                );
+            }
+            let content = path.trim_start_matches("/v2/");
+            match state.content.get(content) {
+                Some(_) if content.contains("/blobs/") => (
+                    format!("307 Temporary Redirect\r\nlocation: {blobs}/{content}"),
+                    String::new(),
+                ),
+                Some(body) => ("200 OK".into(), body.clone()),
+                None => ("404 Not Found".into(), "{}".into()),
+            }
+        });
+        Self {
+            url,
+            storage_url,
+            state,
+        }
+    }
+
+    /// A v9.9.9 cluster logged in to GitHub, with this server as ghcr.io.
+    fn fixture(&self) -> MaintenanceFixture {
+        let authority = TcpListener::bind("127.0.0.1:0").unwrap();
+        let authority_url = format!("http://{}", authority.local_addr().unwrap());
+        serve_github_login(
+            authority,
+            Some(json!({"account":"octo","token":SYNTHETIC_GITHUB_TOKEN})),
+        );
+        start_maintenance_fixture_with_env(
+            Some("v9.9.9"),
+            &[
+                ("ADM_PROVIDER_AUTH_URL", &authority_url),
+                ("ADM_GHCR_URL", &self.url),
+            ],
+        )
+    }
+
+    /// Publishes a build with `labels` as `tags` of `path`; returns its digest.
+    fn publish(&self, path: &str, tags: &[&str], labels: Value) -> String {
+        let config = json!({"config":{"Labels":labels}}).to_string();
+        let manifest = json!({"config":{"digest":sha256_digest(&config)}}).to_string();
+        let index = json!({"manifests":[
+            {"digest":"sha256:attestation","platform":{"os":"unknown","architecture":"unknown"}},
+            {"digest":sha256_digest(&manifest),"platform":{"os":"linux","architecture":"amd64"}},
+        ]})
+        .to_string();
+        let digest = sha256_digest(&index);
+        let mut state = self.state.lock().unwrap();
+        let mut put = |name: String, body: &str| {
+            state
+                .content
+                .insert(format!("{path}/{name}"), body.to_owned());
+        };
+        put(format!("blobs/{}", sha256_digest(&config)), &config);
+        put(format!("manifests/{}", sha256_digest(&manifest)), &manifest);
+        put(format!("manifests/{digest}"), &index);
+        for tag in tags {
+            put(format!("manifests/{tag}"), &index);
+        }
+        digest
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.state.lock().unwrap().requests.clone()
+    }
+
+    fn storage_requests(&self) -> Vec<String> {
+        self.state.lock().unwrap().storage_requests.clone()
+    }
+}
+
+fn custom_workspace_spec(name: &str, image: &str) -> Value {
+    let mut spec = workspace_spec(name);
+    spec["image"] = json!(image);
+    spec
+}
+
+/// A workspace whose own containers are already the installed v9.9.9's.
+fn on_installed_release(mut spec: Value) -> Value {
+    spec["workspace_image"] = json!("ghcr.io/example/adm-workspace:v9.9.9");
+    spec["repositories_image"] = json!("ghcr.io/example/adm-repositories:v9.9.9");
+    spec
+}
+
+impl MaintenanceFixture {
+    /// The workspace's Deployment as last applied: a new Pod template, its
+    /// attempt annotation included, is a new Pod.
+    fn applied_deployment(&self, workspace: &Value) -> Value {
+        let live: Value =
+            serde_json::from_str(&fs::read_to_string(self.root.path().join("live.json")).unwrap())
+                .unwrap();
+        let namespace = workspace["namespace"].as_str().unwrap();
+        live[format!("apps.v1.Deployment.{namespace}.workspace")].clone()
+    }
+
+    /// The build the node pulled for the workspace's image, as its Pod reports.
+    fn set_running_build(&self, workspace: &Value, digest: &str) {
+        fs::write(
+            self.root.path().join(format!(
+                "image-id-{}",
+                workspace["namespace"].as_str().unwrap()
+            )),
+            format!("ghcr.io/any/name@{digest}"),
+        )
+        .unwrap();
+    }
+
+    /// Runs `adm update-workspace ARGS`, which must succeed and replace exactly
+    /// the Pods of `replaced`; returns what it printed.
+    #[track_caller]
+    fn update_workspace(
+        &self,
+        proxy: u16,
+        arguments: &[&str],
+        workspaces: &[&Value],
+        replaced: &[&Value],
+    ) -> String {
+        let before = workspaces
+            .iter()
+            .map(|workspace| self.applied_deployment(workspace))
+            .collect::<Vec<_>>();
+        let output = run_released_adm(
+            self,
+            "v9.9.9",
+            proxy,
+            &[&["update-workspace"], arguments].concat(),
+        );
+        let report = format!(
+            "{}\nstdout:\n{}",
+            update_report(self, &output),
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(output.status.success(), "{report}");
+        for (workspace, before) in workspaces.iter().zip(before) {
+            let is_replaced = replaced
+                .iter()
+                .any(|expected| expected["id"] == workspace["id"]);
+            assert_eq!(
+                self.applied_deployment(workspace) != before,
+                is_replaced,
+                "{} replaced: {report}",
+                workspace["name"]
+            );
+            assert_eq!(
+                report.contains(&format!(
+                    "Workspace {} ({}) is already current on",
+                    workspace["name"].as_str().unwrap(),
+                    workspace["id"].as_str().unwrap()
+                )),
+                !is_replaced,
+                "{report}"
+            );
+        }
+        report
+    }
+}
+
+/// ADM-215: without `--image`, a custom-image workspace moves to the `latest`
+/// build of its own image's repository, pinned to the digest, with the
+/// release's own containers. Run again it is current and left running. After
+/// an ADM update its own containers move although the image is the same, so it
+/// ends up as current as a stock workspace. A build on another ADM release is
+/// warned about.
+#[test]
+fn update_workspace_moves_a_custom_workspace_to_the_latest_build_of_its_image() {
+    let registry = FakeRegistry::start();
+    let path = "nwylynko/homelab-workspace";
+    let old = registry.publish(path, &["sha-old"], json!({}));
+    let first = registry.publish(
+        path,
+        &["sha-new", "latest"],
+        json!({"org.opencontainers.image.version":"sha-new","dev.adm.release":"v9.9.8"}),
+    );
+    let pinned = format!("{HOMELAB}@{first}");
+    let fixture = registry.fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let lab = fixture.ready_workspace(custom_workspace_spec("lab", &format!("{HOMELAB}:sha-old")));
+    let lab_id = lab["id"].as_str().unwrap();
+    let on_first = (
+        pinned.clone(),
+        "ghcr.io/example/adm-workspace:v9.9.9".to_owned(),
+        "ghcr.io/example/adm-repositories:v9.9.9".to_owned(),
+    );
+
+    // A newer build, on an older ADM release.
+    let report = fixture.update_workspace(proxy, &["lab"], &[&lab], &[&lab]);
+    assert!(
+        report.contains(&format!(
+            "Workspace lab ({lab_id}): {HOMELAB}:sha-old -> {pinned} (sha-new)"
+        )),
+        "{report}"
+    );
+    assert!(
+        report.contains("is built on ADM v9.9.8, not the installed v9.9.9"),
+        "{report}"
+    );
+    assert_eq!(fixture.workspace_images(&lab["id"]), on_first, "{report}");
+    fixture.update_workspace(proxy, &["lab"], &[&lab], &[]);
+
+    // Recorded by a tag, even the moving one: what the Pod runs decides.
+    for (name, tag) in [("by-tag", "sha-new"), ("by-latest", "latest")] {
+        let image = format!("{HOMELAB}:{tag}");
+        let workspace =
+            fixture.ready_workspace(on_installed_release(custom_workspace_spec(name, &image)));
+        fixture.set_running_build(&workspace, &first);
+        fixture.update_workspace(proxy, &[name], &[&workspace], &[]);
+        assert_eq!(fixture.workspace_images(&workspace["id"]).0, image);
+        fixture.set_running_build(&workspace, &old);
+        fixture.update_workspace(proxy, &[name], &[&workspace], &[&workspace]);
+        assert_eq!(fixture.workspace_images(&workspace["id"]), on_first);
+    }
+
+    // The same build under an older release's own containers.
+    let mut spec = on_installed_release(custom_workspace_spec("behind", &pinned));
+    spec["workspace_image"] = json!("ghcr.io/example/adm-workspace:v9.9.8");
+    let behind = fixture.ready_workspace(spec);
+    let report = fixture.update_workspace(proxy, &["behind"], &[&behind], &[&behind]);
+    assert!(
+        report.contains("image already current")
+            && report.contains("moving ADM's own containers v9.9.8 -> v9.9.9"),
+        "{report}"
+    );
+    assert_eq!(fixture.workspace_images(&behind["id"]), on_first);
+    fixture.update_workspace(proxy, &["behind"], &[&behind], &[]);
+
+    // A build on the installed release, with only a commit label.
+    let second = registry.publish(
+        path,
+        &["latest"],
+        json!({"org.opencontainers.image.revision":"0123456789abcdef","dev.adm.release":"v9.9.9"}),
+    );
+    let report = fixture.update_workspace(proxy, &["lab"], &[&lab], &[&lab]);
+    assert!(
+        report.contains(&format!(
+            "{pinned} (sha-new) -> {HOMELAB}@{second} (commit 0123456789ab)"
+        )),
+        "{report}"
+    );
+    assert!(!report.contains("is built on ADM"), "{report}");
+}
+
+/// ADM-215: a failed update recorded its image without running it, so the
+/// workspace is not current: resuming it runs, with the operation's own build
+/// although `latest` moved on, and so does a plain update.
+#[test]
+fn a_workspace_whose_last_update_failed_is_never_already_current() {
+    let registry = FakeRegistry::start();
+    let path = "nwylynko/homelab-workspace";
+    let fixture = registry.fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let lab = fixture.ready_workspace(custom_workspace_spec("lab", &format!("{HOMELAB}:sha-old")));
+    let stock = fixture.ready_workspace(stock_workspace_spec("stock"));
+    let fail_update = |name: &str| {
+        fs::write(fixture.root.path().join("fail-wait"), "yes").unwrap();
+        let failed = run_released_adm(&fixture, "v9.9.9", proxy, &["update-workspace", name]);
+        fs::remove_file(fixture.root.path().join("fail-wait")).unwrap();
+        let report = update_report(&fixture, &failed);
+        assert!(!failed.status.success(), "{report}");
+        String::from_utf8_lossy(&failed.stderr)
+            .split("--operation-id ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{report}"))
+            .split('`')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let first = registry.publish(path, &["latest"], json!({"build":"first"}));
+    let operation = fail_update("lab");
+    let second = registry.publish(path, &["latest"], json!({"build":"second"}));
+    let resumed = run_released_adm(
+        &fixture,
+        "v9.9.9",
+        proxy,
+        &["update-workspace", "lab", "--operation-id", &operation],
+    );
+    let report = update_report(&fixture, &resumed);
+    assert!(resumed.status.success(), "{report}");
+    assert_eq!(
+        fixture.workspace_images(&lab["id"]).0,
+        format!("{HOMELAB}@{first}"),
+        "{report}"
+    );
+    fail_update("lab");
+    fail_update("stock");
+    let both = [&lab, &stock];
+    fixture.update_workspace(proxy, &["lab", "stock"], &both, &both);
+    assert_eq!(
+        fixture.workspace_images(&lab["id"]).0,
+        format!("{HOMELAB}@{second}")
+    );
+    fixture.update_workspace(proxy, &["lab", "stock"], &both, &[]);
+}
+
+/// ADM-215: `--image` naming the build a workspace already runs leaves it
+/// running, whatever the name. A tag pushed again is another build: it is
+/// deployed by digest, because the node keeps what it pulled for the tag. When
+/// the build can't be looked up, the update runs as asked.
+#[test]
+fn update_workspace_image_leaves_a_workspace_on_the_same_build_running() {
+    let registry = FakeRegistry::start();
+    let path = "nwylynko/homelab-workspace";
+    let first = registry.publish(path, &["dev", "sha-1"], json!({"build":"first"}));
+    let fixture = registry.fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let dev = format!("{HOMELAB}:dev");
+    let lab = fixture.ready_workspace(on_installed_release(custom_workspace_spec("lab", &dev)));
+    fixture.set_running_build(&lab, &first);
+    let update = |image: &str, replaced: &[&Value]| {
+        fixture.update_workspace(proxy, &["lab", "--image", image], &[&lab], replaced);
+        fixture.workspace_images(&lab["id"]).0
+    };
+
+    for same_build in [
+        dev.clone(),
+        format!("{HOMELAB}:sha-1"),
+        format!("{HOMELAB}@{first}"),
+    ] {
+        assert_eq!(update(&same_build, &[]), dev);
+    }
+
+    let second = registry.publish(path, &["dev"], json!({"build":"second"}));
+    let pinned = format!("{dev}@{second}");
+    assert_eq!(update(&dev, &[&lab]), pinned);
+    assert_eq!(update(&dev, &[]), pinned);
+
+    // Another tag keeps the name it was given.
+    let by_tag = format!("{HOMELAB}:sha-1");
+    assert_eq!(update(&by_tag, &[&lab]), by_tag);
+
+    // Unreadable: a missing tag, and a registry that is down.
+    let missing = format!("{HOMELAB}:sha-missing");
+    assert_eq!(update(&missing, &[&lab]), missing);
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let down = format!("{}/team/dev:1", closed.local_addr().unwrap());
+    drop(closed);
+    assert_eq!(update(&down, &[&lab]), down);
+    assert_eq!(update(&down, &[&lab]), down);
+}
+
+/// ADM-215: a stock workspace that already runs the installed release is left
+/// running, without a registry lookup, and one on an older release in the same
+/// command updates. Anything else the update would change still counts: a
+/// runtime config an older release wrote, or a Pod that isn't ready.
+#[test]
+fn update_workspace_leaves_a_stock_workspace_on_the_installed_release_running() {
+    let registry = FakeRegistry::start();
+    let fixture = registry.fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let installed = |name: &str, role: &str, image: &str| {
+        let mut spec = on_installed_release(workspace_spec(name));
+        spec["role"] = json!(role);
+        spec["image"] = json!(image);
+        fixture.ready_workspace(spec)
+    };
+    let coding = installed("coding", "coding", "ghcr.io/example/adm-code:v9.9.9");
+    let bot = installed("bot", "bot", "ghcr.io/example/adm-bot:v9.9.9");
+    let outdated = fixture.ready_workspace(stock_workspace_spec("outdated"));
+    let all = [&coding, &bot, &outdated];
+    let names = ["coding", "bot", "outdated"];
+
+    fixture.update_workspace(proxy, &names, &all, &[&outdated]);
+    fixture.update_workspace(proxy, &names, &all, &[]);
+    assert_eq!(registry.requests(), Vec::<String>::new());
+
+    let live_path = fixture.root.path().join("live.json");
+    let mut live: Value = serde_json::from_str(&fs::read_to_string(&live_path).unwrap()).unwrap();
+    let namespace = coding["namespace"].as_str().unwrap();
+    live[format!("v1.ConfigMap.{namespace}.workspace-runtime")]["data"]["workspace.json"] =
+        json!("{}");
+    fs::write(&live_path, live.to_string()).unwrap();
+    let report = fixture.update_workspace(proxy, &names, &all, &[&coding]);
+    assert!(
+        report.contains(&format!("v1.ConfigMap.{namespace}.workspace-runtime")),
+        "{report}"
+    );
+
+    let not_ready = fixture
+        .root
+        .path()
+        .join(format!("pod-not-ready-{namespace}"));
+    fs::write(&not_ready, "").unwrap();
+    let before = fixture.applied_deployment(&coding);
+    run_released_adm(&fixture, "v9.9.9", proxy, &["update-workspace", "coding"]);
+    assert_ne!(fixture.applied_deployment(&coding), before);
+    fs::remove_file(&not_ready).unwrap();
+    fixture.update_workspace(proxy, &names, &all, &[&coding]);
+
+    // A check that fails never stops an update.
+    fs::write(fixture.root.path().join("fail-diff"), "").unwrap();
+    fixture.update_workspace(proxy, &names, &all, &all);
+}
+
+/// ADM-215: a custom workspace whose latest build can't be looked up (no
+/// `latest` tag, a package the login can't read, a registry that never
+/// answers) is left alone with the reason and `--image`; every other selected
+/// workspace still updates, and the command fails at the end naming the ones
+/// it left. None of them is ever moved to stock.
+#[test]
+fn update_workspace_leaves_custom_workspaces_it_cannot_look_up_and_updates_the_rest() {
+    let registry = FakeRegistry::start();
+    let latest = registry.publish("nwylynko/homelab-workspace", &["latest"], json!({}));
+    registry.publish("nwylynko/untagged", &["sha-1"], json!({}));
+    let fixture = registry.fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    // Accepts connections (the listen backlog) and never answers.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_image = format!("{}/team/dev:sha-1", silent.local_addr().unwrap());
+    let left = [
+        ("untagged", "ghcr.io/nwylynko/untagged:sha-1".to_owned()),
+        ("silent", silent_image),
+    ]
+    .map(|(name, image)| {
+        (
+            fixture.ready_workspace(custom_workspace_spec(name, &image)),
+            image,
+        )
+    });
+    let stock = fixture.ready_workspace(stock_workspace_spec("stock"));
+    let labs = ["lab", "lab-two"].map(|name| {
+        fixture.ready_workspace(custom_workspace_spec(name, &format!("{HOMELAB}:sha-old")))
+    });
+
+    let output = run_released_adm(
+        &fixture,
+        "v9.9.9",
+        proxy,
+        &[
+            "update-workspace",
+            "untagged",
+            "silent",
+            "stock",
+            "lab",
+            "lab-two",
+        ],
+    );
+    let report = update_report(&fixture, &output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{report}");
+    for ((workspace, image), reason) in left.iter().zip([
+        "ghcr.io/nwylynko/untagged has no `latest` tag",
+        "could not reach the registry of",
+    ]) {
+        let name = workspace["name"].as_str().unwrap();
+        assert!(
+            stderr.lines().any(|line| {
+                line.contains(&format!("left workspace {name} ("))
+                    && line.contains(reason)
+                    && line.contains(&format!("adm update-workspace {name} --image IMAGE"))
+            }),
+            "{report}"
+        );
+        assert_eq!(&fixture.workspace_images(&workspace["id"]).0, image);
+    }
+    assert!(
+        stderr.contains("2 of 5 selected workspaces were not updated"),
+        "{report}"
+    );
+    assert_eq!(
+        fixture.workspace_images(&stock["id"]).0,
+        "ghcr.io/example/adm-code:v9.9.9",
+        "{report}"
+    );
+    for lab in &labs {
+        assert_eq!(
+            fixture.workspace_images(&lab["id"]).0,
+            format!("{HOMELAB}@{latest}"),
+            "{report}"
+        );
+    }
+    assert_eq!(
+        registry
+            .requests()
+            .iter()
+            .filter(
+                |request| request.starts_with("/v2/nwylynko/homelab-workspace/manifests/latest ")
+            )
+            .count(),
+        1,
+        "`latest` is resolved once per repository"
+    );
+}
+
+/// ADM-215: the cluster's GitHub login goes to ghcr.io's own token endpoint
+/// and nowhere else: not to blob storage, not through a token redirect, not to
+/// another registry or the realm it names. It is never printed or logged.
+#[test]
+fn image_lookups_send_the_github_login_only_to_ghcr_token_endpoint() {
+    use base64::Engine;
+    let registry = FakeRegistry::start();
+    registry.publish("nwylynko/homelab-workspace", &["latest"], json!({}));
+    let public = registry.publish("team/dev", &["latest"], json!({}));
+    let fixture = registry.fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let public_repository = format!("{}/team/dev", registry.url.trim_start_matches("http://"));
+    let elsewhere = fixture.ready_workspace(custom_workspace_spec(
+        "elsewhere",
+        &format!("{public_repository}:sha-old"),
+    ));
+    let lab = fixture.ready_workspace(custom_workspace_spec("lab", &format!("{HOMELAB}:sha-old")));
+    let encoded =
+        base64::engine::general_purpose::STANDARD.encode(format!("octo:{SYNTHETIC_GITHUB_TOKEN}"));
+    let carries_login =
+        |text: &str| text.contains(SYNTHETIC_GITHUB_TOKEN) || text.contains(&encoded);
+    let mut printed = String::new();
+    let mut update = |name: &str| {
+        let output = run_released_adm(&fixture, "v9.9.9", proxy, &["update-workspace", name]);
+        printed.push_str(&String::from_utf8_lossy(&output.stdout));
+        printed.push_str(&String::from_utf8_lossy(&output.stderr));
+        output
+    };
+
+    // Another registry: a token from the realm it names, without credentials.
+    let output = update("elsewhere");
+    assert!(
+        output.status.success(),
+        "{}",
+        update_report(&fixture, &output)
+    );
+    assert_eq!(
+        fixture.workspace_images(&elsewhere["id"]).0,
+        format!("{public_repository}@{public}")
+    );
+    let requests = registry.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.starts_with("/public-token?") && request.ends_with(" none")),
+        "{requests:?}"
+    );
+    assert!(
+        !requests.iter().any(|request| carries_login(request)),
+        "{requests:?}"
+    );
+
+    // ghcr.io redirecting its token endpoint: refused, not followed.
+    registry.state.lock().unwrap().redirect_token = true;
+    let storage_before = registry.storage_requests();
+    let output = update("lab");
+    assert!(!output.status.success());
+    assert_eq!(registry.storage_requests(), storage_before);
+    assert_eq!(
+        fixture.workspace_images(&lab["id"]).0,
+        format!("{HOMELAB}:sha-old")
+    );
+    registry.state.lock().unwrap().redirect_token = false;
+
+    // ghcr.io itself: the login only at /token, and storage gets nothing.
+    let output = update("lab");
+    assert!(
+        output.status.success(),
+        "{}",
+        update_report(&fixture, &output)
+    );
+    let requests = registry.requests();
+    let with_login = requests
+        .iter()
+        .filter(|request| carries_login(request))
+        .collect::<Vec<_>>();
+    assert_eq!(with_login.len(), 2, "{requests:?}");
+    assert!(
+        with_login
+            .iter()
+            .all(|request| request.starts_with("/token?service=ghcr.io&")),
+        "{requests:?}"
+    );
+    let storage = registry.storage_requests();
+    assert!(
+        storage.len() > storage_before.len()
+            && storage.iter().all(|request| request.ends_with(" none")),
+        "{} got {storage:?}",
+        registry.storage_url
+    );
+    assert!(!carries_login(&printed), "the login was printed");
+    assert!(
+        !carries_login(&service_log(fixture.root.path())),
+        "the login was logged"
+    );
+}
+
+/// ADM-215: a package the cluster's GitHub login can't read is left alone,
+/// saying what to do about the login.
+#[test]
+fn update_workspace_says_when_the_github_login_cannot_read_a_custom_image() {
+    let registry = FakeRegistry::start();
+    registry.publish("nwylynko/homelab-workspace", &["latest"], json!({}));
+    // The default authority is logged out of GitHub.
+    let fixture =
+        start_maintenance_fixture_with_env(Some("v9.9.9"), &[("ADM_GHCR_URL", &registry.url)]);
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let lab = fixture.ready_workspace(custom_workspace_spec("lab", &format!("{HOMELAB}:sha-old")));
+    let output = run_released_adm(&fixture, "v9.9.9", proxy, &["update-workspace", "lab"]);
+    let report = update_report(&fixture, &output);
+    assert!(!output.status.success(), "{report}");
+    assert!(
+        report.contains("answered 403 Forbidden") && report.contains("adm repos login github"),
+        "{report}"
+    );
+    assert_eq!(
+        fixture.workspace_images(&lab["id"]).0,
+        format!("{HOMELAB}:sha-old")
     );
 }
 

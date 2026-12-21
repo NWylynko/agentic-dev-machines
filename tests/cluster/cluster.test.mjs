@@ -43,6 +43,11 @@ async function eventually(what, check, ms = 120_000) {
   }
 }
 
+// A label an update puts back, so the next adm update-workspace has something
+// to change (ADM-215: it leaves a workspace that is already current running).
+const makeStale = (namespace) =>
+  kubectl("-n", namespace, "label", "configmap", "workspace-runtime", "adm.dev/role=stale", "--overwrite");
+
 async function restartPod(name) {
   const namespace = await namespaceOf(name);
   const before = (await kubectl("-n", namespace, "get", "pods", "-l", "app.kubernetes.io/managed-by=adm", "-o", "name"))
@@ -171,12 +176,28 @@ test("adm resize changes a workspace's memory in place, keeps it on a new Pod, a
   await adm("resize", "ci-resize", "--memory", "1536Mi");
   assert.equal(applied(await podOf("workspace"), "dev").limits.memory, "1536Mi");
 
-  // A new Pod gets the resized limits and exactly TASK-251's requests, and so
-  // does adm update-workspace's.
+  // A new Pod gets the resized limits and exactly TASK-251's requests.
   await restartPod("ci-resize");
-  assert.deepEqual(container(await podOf("workspace"), "dev").resources, resources("1", "1536Mi"));
+  const restarted = await podOf("workspace");
+  assert.deepEqual(container(restarted, "dev").resources, resources("1", "1536Mi"));
+  // ADM-215: already on the installed release, so update-workspace leaves it
+  // running, by name and by --image with the tag its Pod was started from.
+  const { image } = container(restarted, "dev");
+  for (const args of [[], ["--image", image]]) {
+    assert.match(await adm("update-workspace", "ci-resize", ...args), /ci-resize \(\S+\) is already current on \S+; left running/);
+    assert.equal((await podOf("workspace")).metadata.uid, restarted.metadata.uid);
+  }
+  // The same build by digest is compared with what the node pulled.
+  const [repository] = image.split(/[:@](?=[^/]*$)/);
+  const digest = restarted.status.containerStatuses.find((c) => c.name === "dev").imageID.split("@")[1];
+  assert.match(await adm("update-workspace", "ci-resize", "--image", `${repository}@${digest}`), /already current/);
+  assert.equal((await podOf("workspace")).metadata.uid, restarted.metadata.uid);
+  // With something to change, its new Pod gets the resized limits too.
+  await makeStale(namespace);
   await adm("update-workspace", "ci-resize");
-  assert.deepEqual(container(await podOf("workspace"), "dev").resources, resources("1", "1536Mi"));
+  const updated = await podOf("workspace");
+  assert.notEqual(updated.metadata.uid, restarted.metadata.uid);
+  assert.deepEqual(container(updated, "dev").resources, resources("1", "1536Mi"));
   assert.match(await adm("inspect", "ci-resize"), /^ {2}Memory: 1536Mi$/m);
   await destroyPassed("ci-resize");
 });

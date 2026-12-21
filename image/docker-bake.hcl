@@ -13,6 +13,13 @@ variable "CACHE" {
   default = ""
 }
 
+# The ADM release (`sha-<commit>`) these images belong to. Images built FROM one
+# inherit the label, so `adm update-workspace` can tell which release a custom
+# image is built on (ADM-215, src/image_builds.rs). Unset for local builds.
+variable "ADM_IMAGE_RELEASE" {
+  default = ""
+}
+
 group "default" {
   targets = ["roles"]
 }
@@ -24,6 +31,7 @@ target "roles" {
   dockerfile = "image/Dockerfile"
   target     = role
   platforms  = ["linux/amd64"]
+  labels     = ADM_IMAGE_RELEASE == "" ? {} : { "dev.adm.release" = ADM_IMAGE_RELEASE }
   cache-from = CACHE == "gha" ? [for r in ["adm-control", "adm-repositories", "adm-workspace", "adm-code", "adm-bot", "adm-dev"] : "type=gha,scope=${r}"] : []
   cache-to   = CACHE == "gha" ? ["type=gha,mode=max,scope=${role}"] : []
   tags       = PUSH_REPO == "" ? ["${role}:ci"] : []
