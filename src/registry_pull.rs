@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 pub const REGISTRY_PULL_SECRET: &str = "adm-registry";
 
 /// The cluster GitHub login as (account, token), or None when logged out.
-fn cluster_github_login() -> Result<Option<(String, String)>> {
+pub fn cluster_github_login() -> Result<Option<(String, String)>> {
     let (status, login) =
         crate::lifecycle::proxy_provider_auth("GET", "/v1/runtime/repos/token", b"")?;
     match status {

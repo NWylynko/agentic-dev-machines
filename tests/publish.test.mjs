@@ -251,6 +251,10 @@ test("main and version builds publish only after verify, the image, the binaries
     imageSteps.indexOf("Inspect and smoke test role images") < imageSteps.indexOf("Push tested role images by digest"),
     "the image job pushes only images that passed the smoke tests",
   );
+  assert.ok(
+    imageSteps.indexOf("Name the release the images are labelled with") < imageSteps.indexOf("Build role images"),
+    "the tested images carry the same release label as the pushed ones",
+  );
   const platforms = workflow.jobs.binaries.strategy.matrix.include.map((entry) => entry.platform).sort();
   assert.deepEqual(platforms, ["darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64"]);
   assert.ok(release.steps.some((entry) => entry.name === "Assemble all platform assets and checksums"));
