@@ -549,8 +549,9 @@ export class ClaudeCodeSession {
     // 2026-11-17: 2.1.316 half the runs, 2.1.326 every run). The window opens
     // no later than the question reaches the screen, so wait for it there,
     // then sit out Claude's own timer: there is no event for its end.
+    // The hint is "Esc to cancel" up to 2.1.337, "esc to cancel" on 2.1.354.
     if (before.status === "waiting") {
-      await this.whenScreenShows(/Esc to cancel/, "its question");
+      await this.whenScreenShows(/esc to cancel/i, "its question");
       await new Promise((resolve) =>
         setTimeout(resolve, CLAUDE_QUESTION_ANSWER_GRACE_MS),
       );
