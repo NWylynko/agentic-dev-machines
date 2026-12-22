@@ -490,6 +490,10 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Visibility: the runner's `runtime-status` carries `wakeup` (`status`, `at`, `target`, `reason` cut to 1000 code points, `error` to 2000; never the prompt, which can be 100k and the lifecycle reads at most 64 KiB), checked by `valid_wakeup_report` and kept as `runtime_status.wakeup` by the lifecycle. `adm status` shows `agent.wakeup` in `--json` and a line: `Wakeup: due …`, a warning when a pending one is over a minute late, or the failure.
 - Tests: `packages/runner/test/bot-wakeup.test.mjs` (real runner with no model, real claude in a private tmux server, bot MCP server, fake API): delivery, after a /clear, on a cold 150k-token cache (a new conversation whose first request is the wakeup alone), failure in runtime-status; `tests/cli.rs` `status_shows_a_bots_pending_overdue_and_failed_wakeup`. Still to verify live: adm-dev, tracker-dev and homelab after `adm update-workspace` (a runner change: the bot Pods need the new image).
 
+## 2026-12-22 — the pipe-drain test doesn't depend on machine speed (ADM-152)
+
+- The fake kubectl of `forward_drains_startup_pipes_after_reporting_readiness` writes 20,000 lines per stream in bulk instead of one `printf` at a time, and then blocks on a FIFO until the test kills it instead of sleeping 5 s. Stopping either drain in `forward()` still fails it.
+
 ## 2026-12-16 — adm update-workspace --image keeps a custom image (ADM-193)
 
 - Before: `adm update-workspace` always sent the release's `CODE_IMAGE`/`BOT_IMAGE`, silently swapping a custom image (Nick's `lab` on `ghcr.io/nwylynko/homelab-workspace`) for stock, and the documented way to a new build was destroy + recreate, which loses the volume. The lifecycle `Update` already accepted any image; the limit was CLI-only.
