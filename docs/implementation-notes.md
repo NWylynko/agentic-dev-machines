@@ -531,3 +531,9 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - `install.sh` checked the archive checksum and the `current` symlink with awk `/[a-f0-9]{64}/`. mawk 1.3.4 (Debian/Ubuntu's default awk, and adm-dev's) has no interval expressions, so every install and `adm update` failed with "invalid archive checksum" (Nick's `adm update`, 2026-12-18). Both checks now use the shell function `is_sha256` (length 64 and `case *[!0123456789abcdef]*`, digits spelled out because bracket ranges follow the locale's collation), with no awk. Stricter than before only in that awk matched per line, so a value with an embedded newline could pass.
 - Test: `tests/install.test.mjs` `the installer works and stays strict with mawk|gawk as awk` puts a PATH dir with `awk` → that awk first, installs, and refuses malformed checksums (short, long, uppercase, non-hex) and bad `current` targets. It skips an awk that isn't installed, except mawk under `CI`; CI `verify` installs mawk. It failed on mawk before the fix.
 - Already-installed clients keep the old embedded installer (`include_str!` in `src/update.rs`), so they need one fresh `install.sh` from main, or gawk as awk, before `adm update` works.
+
+## 2026-12-22 — cargo audit in CI (ADM-163)
+
+- Updated the flagged crates in `Cargo.lock`: rustls-webpki 0.103.17, webpki-roots 1.0.12, serde_json 1.0.157, url 2.5.9, rustix 1.1.7, serde, serde_core and serde_derive 1.0.230, pin-project-lite 0.2.19 (libc and form_urlencoded came with them). `cargo audit` went from 6 vulnerabilities and 5 warnings to none.
+- Gotcha: `cargo update -p serde` alone downgrades serde to 1.0.102, because the locked, yanked serde_core and serde_derive 1.0.229 have to move with it. Name all three.
+- `adm-control`'s builder stage moved from Rust 1.89 to 1.100, the stable CI uses.
