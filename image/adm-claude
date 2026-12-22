@@ -288,6 +288,10 @@ if ! tmux has-session -t =claude 2>/dev/null; then
     respawn-pane -k -t =claude: -c "$cwd" adm-claude run --remote-control "$name"
 fi
 if [ "$action" = attach ]; then
+  # Drawing the session wipes the hint adm printed, and Ctrl-C twice quits
+  # Claude: the status line keeps the way out in view (ADM-2).
+  tmux set-option -t =claude: status-right-length 60 \; \
+    set-option -t =claude: status-right '#{s/^C-/Ctrl-/:prefix} d detaches, Ctrl-C goes to Claude'
   # kubectl exec passes no TERM; tmux needs one to draw the client.
   TERM=xterm-256color exec tmux attach-session -t =claude
 fi

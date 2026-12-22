@@ -237,6 +237,38 @@ test(
     const waiting = await within(statusBecomes("waiting"), 30000, "Claude asks");
     assert.equal(waiting.waitingFor, "input needed");
     assert.equal((await claudeCode.abort()).status, "idle");
+
+    // A person attaches (ADM-2). Drawing Claude's screen wipes whatever adm
+    // printed before it, so the way out is on the session's status line. That
+    // key leaves Claude running, and it takes prompts afterwards.
+    const person = (...args) => tmuxIn("-L", "person", ...args);
+    const pidBefore = (await tmuxIn("display-message", "-p", "-t", "=claude:", "#{pane_pid}")).trim();
+    await person(
+      ...["new-session", "-d", "-s", "terminal", "-x", "100", "-y", "40"],
+      "env -u TMUX adm-claude attach; tmux wait-for -S detached; exec sleep 86400",
+    );
+    t.after(() => person("kill-server").catch(() => {}));
+    const shown = await within(
+      (async () => {
+        for (;;) {
+          const seen = await person("capture-pane", "-p", "-t", "=terminal:");
+          if (/detaches/.test(seen)) return seen;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      })(),
+      30000,
+      "the status line says how to detach",
+    );
+    assert.match(shown, /Ctrl-b d detaches, Ctrl-C goes to Claude/, shown);
+    assert.match(shown, /hold on HOLD/, "Claude's own screen is above it");
+    const detached = person("wait-for", "detached");
+    await person("send-keys", "-t", "=terminal:", "C-b", "d");
+    await within(detached, 30000, "Ctrl-b d detaches");
+    assert.equal(
+      (await tmuxIn("display-message", "-p", "-t", "=claude:", "#{pane_pid} #{session_attached}")).trim(),
+      `${pidBefore} 0`,
+      "the same Claude runs on with nobody attached",
+    );
     await claudeCode.input("last one", "r3", "reject");
     await within(api.waitFor((line) => line.text?.includes("last one")), 30000, "the last prompt");
     await within(statusBecomes("idle"), 30000, "idle at the end");

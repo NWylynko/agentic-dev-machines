@@ -126,7 +126,7 @@ pub enum Action {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// `adm NAME`: open agent NAME in its own harness, like `adm attach NAME`.
+    /// Open agent NAME in its own harness, like `adm attach NAME`.
     #[command(external_subcommand)]
     Open(Vec<String>),
     /// List cluster-owned workspaces.
@@ -163,9 +163,12 @@ pub enum Action {
     },
     /// Rebind a Kubernetes coding workspace to the selected client kubeconfig without replacing it.
     Reconnect { name: String },
-    /// Open the reconnectable Pi-style terminal client.
+    /// Open an agent in its own harness (Pi or Claude Code), like adm NAME.
+    ///
+    /// Leaving: in Claude Code, Ctrl-b d detaches and leaves it running. Ctrl-C goes to Claude Code, and twice quits it. In Pi, Ctrl-C detaches and the agent keeps running.
     Attach {
         name: String,
+        /// Show runtime diagnostics (Pi only).
         #[arg(long)]
         diagnostics: bool,
         /// Open straight into a new conversation; the current one stays reachable with /resume.
@@ -539,7 +542,8 @@ impl Cli {
             .join("\n");
         let workspace = format!(
             "  {:<16} {}\n{workspace}",
-            "NAME", "Open agent NAME in its own harness (Pi or Claude Code), like adm attach NAME"
+            "NAME",
+            "Open agent NAME in its own harness (Pi or Claude Code), like adm attach NAME; leave Claude Code with Ctrl-b d (Ctrl-C goes to it)"
         );
         let management = command
             .get_subcommands()
@@ -1753,7 +1757,7 @@ fn attach_claude(cli: &Cli, workspace: &workspaces::Workspace) -> Result<()> {
         "attach",
     ]);
     eprintln!(
-        "adm: attaching to Claude Code in {}; detach with Ctrl-b d, it keeps running",
+        "adm: attaching to Claude Code in {}. Ctrl-b d detaches and leaves it running; Ctrl-C goes to Claude Code.",
         workspace.name
     );
     let status = child
