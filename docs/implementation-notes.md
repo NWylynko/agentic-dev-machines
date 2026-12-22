@@ -191,6 +191,7 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - `a root-owned loop delivers…`: the loop came due during `/new` once setup took over 1.5 s, answering `WORKSPACE_BUSY`. It now retries on that code and polls for delivery instead of sleeping 3.5 s.
 - `attach selects a model…` retyped `/model` after 1.5 s, into the selector if its auto-open was merely late. Removed.
 - `attach shows a provider catalog error…` asserted "within 2 s" against a fixture that answers at once, which only measured load. It now asserts the error reaches the screen.
+- 2026-12-22 (ADM-151): `provider failure survives restart…` sent `/resume` twice and expected the second to find the resumed turn still running, but the faux model could answer in between (409 `NO_RESUMABLE_FAILURE`; 6 of 60 runs without load). `/faux-fail-once-then-wait FIFO TEXT` fails once, then holds the resumed model call open until the test writes the FIFO. It reads through `cat` with the call's abort signal: a blocked `readFile` kept the runner from exiting, so a failed assertion became a hang.
 
 - 2026-12-22 (ADM-224): the fake kubectl in `tests/cli.rs` rewrote `cluster.json` in place, and every call reads that file, the lifecycle's Lease renewal too. A renewal that read a half-written file failed, so the lifecycle gave up its Lease and the CLI waited out its 210 s. Files are now replaced whole, as in `tests/lifecycle.rs`, and `pty-dialogue.py` reads until the command ends, not for 30 s.
 
