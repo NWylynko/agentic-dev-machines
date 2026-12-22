@@ -579,3 +579,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - `kubectl delete` without `--timeout` waits up to 168 h, and each stuck destroy held one of the lifecycle's four operation workers. Destroy now passes `--wait=false`; a refused or failed delete still fails it.
 - Records already stuck need nothing: a `running` or `failed` delete replays when `adm update` replaces the lifecycle Pod.
 - Tests: `tests/lifecycle.rs` `destroy_finishes_while_a_finalizer_holds_its_repository_bases_volume` (also the replay and a refused delete); cluster test `adm destroy finishes while other workspaces on the node keep its repository bases attached`, which stops the lifecycle so a workspace attaches the bases first. Still to verify live: the stuck workspaces leave `adm list` after `adm update`.
+
+## 2026-12-22 — the agent queue reads Tracker's structured answer (ADM-220)
+
+- Before: `mcp_tool_call` parsed the first text block of `get_item`'s answer as JSON. Tracker has always answered with Markdown text and the data in `structuredContent`, so every ticket's priority was lost ("Tracker unavailable: decode get_item's answer") and agents queued on their project weight. The cluster test's fake Tracker answered with JSON text only, which hid it; it now answers like Tracker.
+- Now `tool_data` takes `structuredContent` when there is any, else JSON text. An answer with neither, or with no priority, still queues the agent, and `adm status` names the tool and quotes the first 200 characters.
+- A queued agent keeps the priority it was created with, so agents already in line keep the wrong one.
+- Test: `tests/lifecycle.rs` `a_tickets_priority_is_read_from_structured_or_json_text_answers`.
+- Still to verify live: `adm status` on an agent with a ticket shows the ticket's priority and no Tracker error.
