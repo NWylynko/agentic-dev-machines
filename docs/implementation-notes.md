@@ -537,3 +537,10 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Updated the flagged crates in `Cargo.lock`: rustls-webpki 0.103.17, webpki-roots 1.0.12, serde_json 1.0.157, url 2.5.9, rustix 1.1.7, serde, serde_core and serde_derive 1.0.230, pin-project-lite 0.2.19 (libc and form_urlencoded came with them). `cargo audit` went from 6 vulnerabilities and 5 warnings to none.
 - Gotcha: `cargo update -p serde` alone downgrades serde to 1.0.102, because the locked, yanked serde_core and serde_derive 1.0.229 have to move with it. Name all three.
 - `adm-control`'s builder stage moved from Rust 1.89 to 1.100, the stable CI uses.
+
+## 2026-12-22 — destroy no longer waits for the repository bases PV (ADM-196)
+
+- Live 2026-12-17 a destroy stopped at "removing the repository bases volume" and the workspace stayed `deleting`. Cause (from Kubernetes v1.36 `pkg/volume/csi/csi_attacher.go` and external-attacher `csi_handler.go`): a VolumeAttachment's name is a hash of volume handle, driver and node, and it names only the PV that attached first; external-attacher keeps its finalizer on that PV while the attachment exists. All bases PVs share one handle, so the first workspace's PV stays Terminating while any other Pod on the node uses the bases. On the lifecycle's own node the attachment usually names the lifecycle's PV, so the hang came and went.
+- `kubectl delete` without `--timeout` waits up to 168 h, and each stuck destroy held one of the lifecycle's four operation workers. Destroy now passes `--wait=false`; a refused or failed delete still fails it.
+- Records already stuck need nothing: a `running` or `failed` delete replays when `adm update` replaces the lifecycle Pod.
+- Tests: `tests/lifecycle.rs` `destroy_finishes_while_a_finalizer_holds_its_repository_bases_volume` (also the replay and a refused delete); cluster test `adm destroy finishes while other workspaces on the node keep its repository bases attached`, which stops the lifecycle so a workspace attaches the bases first. Still to verify live: the stuck workspaces leave `adm list` after `adm update`.
