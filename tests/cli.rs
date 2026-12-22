@@ -6237,6 +6237,17 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
     }
     age(&module, days_ago(9));
+    // Listing a folder moves its atime, and the sweep, `du` and backups all do
+    // that; it is not a use of the module or crate inside (ADM-194).
+    fn list(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                list(&path);
+            }
+        }
+    }
+    list(&cache);
 
     let sweep = |cap: &str| {
         Command::new(env!("CARGO_BIN_EXE_adm"))
