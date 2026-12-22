@@ -30,7 +30,7 @@ RUN npx esbuild packages/runner/src/main.ts --bundle --platform=node --format=es
  && npx esbuild packages/external-mcp/src/main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/external-mcp.mjs \
  && npm prune --omit=dev --ignore-scripts
 
-FROM rust:1.89-bookworm AS adm-build
+FROM rust:1.100-bookworm AS adm-build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src

@@ -532,6 +532,12 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Test: `tests/install.test.mjs` `the installer works and stays strict with mawk|gawk as awk` puts a PATH dir with `awk` → that awk first, installs, and refuses malformed checksums (short, long, uppercase, non-hex) and bad `current` targets. It skips an awk that isn't installed, except mawk under `CI`; CI `verify` installs mawk. It failed on mawk before the fix.
 - Already-installed clients keep the old embedded installer (`include_str!` in `src/update.rs`), so they need one fresh `install.sh` from main, or gawk as awk, before `adm update` works.
 
+## 2026-12-22 — cargo audit in CI (ADM-163)
+
+- Updated the flagged crates in `Cargo.lock`: rustls-webpki 0.103.17, webpki-roots 1.0.12, serde_json 1.0.157, url 2.5.9, rustix 1.1.7, serde, serde_core and serde_derive 1.0.230, pin-project-lite 0.2.19 (libc and form_urlencoded came with them). `cargo audit` went from 6 vulnerabilities and 5 warnings to none.
+- Gotcha: `cargo update -p serde` alone downgrades serde to 1.0.102, because the locked, yanked serde_core and serde_derive 1.0.229 have to move with it. Name all three.
+- `adm-control`'s builder stage moved from Rust 1.89 to 1.100, the stable CI uses.
+
 ## 2026-12-22 — destroy no longer waits for the repository bases PV (ADM-196)
 
 - Live 2026-12-17 a destroy stopped at "removing the repository bases volume" and the workspace stayed `deleting`. Cause (from Kubernetes v1.36 `pkg/volume/csi/csi_attacher.go` and external-attacher `csi_handler.go`): a VolumeAttachment's name is a hash of volume handle, driver and node, and it names only the PV that attached first; external-attacher keeps its finalizer on that PV while the attachment exists. All bases PVs share one handle, so the first workspace's PV stays Terminating while any other Pod on the node uses the bases. On the lifecycle's own node the attachment usually names the lifecycle's PV, so the hang came and went.
