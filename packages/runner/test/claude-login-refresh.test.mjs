@@ -369,6 +369,34 @@ test(
   },
 );
 
+/**
+ * Refreshes while `agent` is mid-turn so that its next requests fail although
+ * the newer login is there. Claude takes any new token it finds until it gives
+ * up, so the window is milliseconds wide. Staged: the token is refused, then
+ * written "again" (the file is touched) after Claude 2.1.354's last try. The
+ * runner gets no further login event; only the failure being recorded.
+ */
+async function loginLandsAfterTheLastTry(world, agent) {
+  await world.refresh();
+  const credentials = join(agent.pod.state, "config", ".credentials.json");
+  await until(
+    async () => (await readFile(credentials, "utf8")).includes(world.valid),
+    "the login is in place mid-turn, and the runner has seen it",
+  );
+  const { valid } = world;
+  world.valid = "not yet";
+  let tries = 0;
+  world.onRefused = async () => {
+    tries += 1;
+    if (tries !== 2) return;
+    // Later than the request by the transcript's milliseconds.
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const now = new Date();
+    await utimes(credentials, now, now);
+    world.valid = valid;
+  };
+}
+
 test(
   "a login that lands after Claude's last try, before the failure is recorded, resumes the turn",
   { skip, timeout: 60000 },
@@ -376,24 +404,7 @@ test(
     const world = await installation(t, { builder: "coding" });
     const { builder } = world.agents;
     await builder.startTool("job");
-    await world.refresh();
-    const credentials = join(builder.pod.state, "config", ".credentials.json");
-    await until(
-      async () => (await readFile(credentials, "utf8")).includes(world.valid),
-      "the login is in place mid-turn, and the runner has seen it",
-    );
-    // Claude takes any new token it finds until it gives up, so the window is
-    // milliseconds wide. Staged: the token is refused, then written "again"
-    // (the file is touched) after Claude 2.1.354's last try. The runner gets
-    // no further login event; only the failure being recorded.
-    const { valid } = world;
-    world.valid = "not yet";
-    world.onRefused = async (_, count) => {
-      if (count !== 2) return;
-      const now = new Date();
-      await utimes(credentials, now, now);
-      world.valid = valid;
-    };
+    await loginLandsAfterTheLastTry(world, builder);
     await builder.finishTool("job");
     await builder.resumed();
     assert.match(
@@ -403,6 +414,56 @@ test(
     );
     assert.equal(resumePrompts(world), 1);
     assert.equal(await builder.toolRuns("job"), 1);
+  },
+);
+
+test(
+  "a resume that cannot be admitted ends a waiting prompt and shows in status, and the next runner resumes",
+  { skip, timeout: 90000 },
+  async (t) => {
+    const world = await installation(t, { builder: "coding" });
+    const { builder } = world.agents;
+    /** A waited-for prompt whose turn fails with the newer login in place. */
+    const failWhileWaiting = async (job, refuseAdmission) => {
+      const file = join(builder.pod.state, job);
+      await writeFile(file, "");
+      const waiting = builder.runner.request("/input", "POST", {
+        message: `TOOL:echo ran >> ${file}; until grep -q go ${file}; do sleep 0.05; done`,
+        waitMs: 50_000,
+      });
+      await until(
+        async () => (await readFile(file, "utf8")).includes("ran"),
+        "the tool call",
+      );
+      await loginLandsAfterTheLastTry(world, builder);
+      await refuseAdmission();
+      await appendFile(file, "go\n");
+      const { status, body } = await waiting;
+      assert.equal(status, 200, JSON.stringify(body));
+      assert.equal(body.turn.status, "failed", JSON.stringify(body));
+      return body.turn.error;
+    };
+
+    // The lease is lost: kubelet restarts the runner, and that one resumes.
+    const lost = await failWhileWaiting("lease", () => {
+      world.lifecycle.rejectLeaseChecks = true;
+    });
+    assert.match(lost, /was not resumed: the lease moved to another/);
+    assert.equal(resumePrompts(world), 0);
+    world.lifecycle.rejectLeaseChecks = false;
+    await builder.restartRunner();
+    await builder.resumed();
+    assert.equal(resumePrompts(world), 1);
+
+    // Refused by a runner that lives on: status keeps saying so.
+    const tombstones = join(builder.runner.directory, "state", "tombstones");
+    const refused = await failWhileWaiting("refused", async () => {
+      await mkdir(tombstones, { recursive: true });
+      await writeFile(join(tombstones, "builder.json"), "{}");
+    });
+    assert.match(refused, /was not resumed: This workspace was deliberately/);
+    assert.equal((await builder.failed()).error, refused);
+    assert.equal(resumePrompts(world), 1);
   },
 );
 

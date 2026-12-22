@@ -27,6 +27,8 @@ export async function startPodLifecycle({
   let failAgentsFile = false;
   /** Pods' Claude login requests wait for it: a login that arrives late. */
   let holdClaudeLogin: Promise<void> | undefined;
+  /** Refuses the lease checks runners make before each admission. */
+  let rejectLeaseChecks = false;
   const server = createServer(async (request, response) => {
     const headers = { "content-type": "application/json" };
     const source = identities.get(
@@ -101,6 +103,14 @@ export async function startPodLifecycle({
         return response
           .writeHead(403, headers)
           .end(JSON.stringify({ error: { message: "not authorized" } }));
+      if (runtime[2] === "check" && rejectLeaseChecks)
+        return response
+          .writeHead(403, headers)
+          .end(
+            JSON.stringify({
+              error: { message: "the lease moved to another" },
+            }),
+          );
       return response.writeHead(200, headers).end(
         JSON.stringify({
           workspaceId: sourceId,
@@ -131,6 +141,9 @@ export async function startPodLifecycle({
     },
     set holdClaudeLogin(value: Promise<void> | undefined) {
       holdClaudeLogin = value;
+    },
+    set rejectLeaseChecks(value: boolean) {
+      rejectLeaseChecks = value;
     },
     async close() {
       server.closeAllConnections();

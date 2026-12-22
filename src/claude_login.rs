@@ -35,6 +35,9 @@ pub(crate) fn push_claude_login(cli: &crate::Cli) -> Result<(u16, Value)> {
             "app.kubernetes.io/managed-by=adm",
             "-o",
             "json",
+            // Nobody waits for the push, and one slow answer would lose it for
+            // every workspace: not kubectl_bounded's 1 s.
+            "--request-timeout=10s",
         ],
         None,
     )?)

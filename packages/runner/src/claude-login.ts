@@ -102,8 +102,8 @@ export function claudeLoginFailureText(
     ? "It was aborted since, so it is not resumed; prompt it to go on"
     : !failure.newerLogin
       ? "The login it used is still the newest one. A newer login resumes the turn by itself; if none comes, log in again with adm login claude"
-      : loginResumeError?.at === failure.at
-        ? `A newer login is in place, but the turn was not resumed: ${loginResumeError.error}`
+      : loginResumeError !== undefined
+        ? `A newer login is in place, but the turn was not resumed: ${loginResumeError}`
         : "A newer login is in place and the turn is about to resume";
   return `${config.name}'s last turn failed on the Claude login at ${failure.at}: ${failure.message}. ${next}`;
 }
@@ -158,25 +158,21 @@ export async function watchClaudeLogin(
         const token = await claudeAccessToken(session);
         if (!token || token === seen) return;
         seen = token;
+        session.loginResumeError = undefined;
         await claudeTurnEnds(session);
         await admit(() => resumeTurnStoppedByLogin(session));
       })
-      .catch((error) =>
-        log(session, "error", "claude_login_watch_failed", {
-          error: String(error),
-        }),
-      );
+      // This login is not looked at again, so status and --wait must not go
+      // on promising a resume. A lost lease ends here too: the runner that
+      // starts next checks again.
+      .catch((error) => claudeTurnNotResumed(session, error));
   };
   await mkdir(session.configDir, { recursive: true });
   const watcher = watch(session.configDir, (_, name) => {
     if (name === CREDENTIALS_FILE) check();
   });
   watcher.unref();
-  watcher.on("error", (error) =>
-    log(session, "error", "claude_login_watch_failed", {
-      error: String(error),
-    }),
-  );
+  watcher.on("error", (error) => claudeTurnNotResumed(session, error));
   check();
 }
 
@@ -215,19 +211,16 @@ async function resumeTurnStoppedByLogin(session: ClaudeCodeSession) {
   // Prompted, aborted or running again since: theirs, not ours.
   if (!failure?.newerLogin || failure.aborted) return;
   if (!(await session.takesPrompts())) return;
-  try {
-    await session.input(CLAUDE_LOGIN_RESUME_PROMPT, undefined, "reject");
-    log(session, "info", "claude_turn_resumed_after_login", {
-      failedAt: failure.at,
-    });
-  } catch (error) {
-    session.loginResumeError = {
-      at: failure.at,
-      error: (error as Error).message.slice(0, 1000),
-    };
-    log(session, "error", "claude_turn_not_resumed", {
-      failedAt: failure.at,
-      error: (error as Error).message,
-    });
-  }
+  await session.input(CLAUDE_LOGIN_RESUME_PROMPT, undefined, "reject");
+  log(session, "info", "claude_turn_resumed_after_login", {
+    failedAt: failure.at,
+  });
+}
+
+/** Says so in the log, in status and to a waiting `adm prompt --wait`. */
+function claudeTurnNotResumed(session: ClaudeCodeSession, error: unknown) {
+  const message = error instanceof Error ? error.message : String(error);
+  session.loginResumeError = message.slice(0, 1000);
+  log(session, "error", "claude_turn_not_resumed", { error: message });
+  session.loginResumeEvents.emit("change");
 }

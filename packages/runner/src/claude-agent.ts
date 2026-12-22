@@ -11,7 +11,7 @@
 // does not.
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { realpathSync, watch } from "node:fs";
 import { access, mkdir, open, readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -140,8 +140,10 @@ export class ClaudeCodeSession {
   readonly state: string;
   readonly configDir: string;
   private reportedStuckPid?: number;
-  /** Why the turn that failed on the login at `at` was not resumed (ADM-217). */
-  loginResumeError?: { at: string; error: string };
+  /** Why the newest login resumes no failed turn (ADM-217). */
+  loginResumeError?: string;
+  /** "change": loginResumeError was set, which no file Claude writes shows. */
+  readonly loginResumeEvents = new EventEmitter().setMaxListeners(0);
   // The workspace notes Pi gets as prompt sections, from the same renderers
   // and under the same conditions (packages/runner/src/workspace.ts).
   private readonly noteSources: [string, () => Promise<string | undefined>][];
@@ -818,7 +820,7 @@ export class ClaudeCodeSession {
       if (
         loginFailure.newerLogin &&
         !loginFailure.aborted &&
-        this.loginResumeError?.at !== loginFailure.at
+        this.loginResumeError === undefined
       )
         return undefined;
       return {
@@ -863,6 +865,7 @@ export class ClaudeCodeSession {
         () => this.turnOutcome(before),
         async () => stillRunning,
         waitMs,
+        this.loginResumeEvents,
       );
     } catch (error) {
       if (error === stillRunning) return { status: "running" };
@@ -1173,12 +1176,14 @@ export function claudeTranscriptHistory(entries: TranscriptEntry[]) {
  * Claude may never write what is waited for (it ignored the keys), and only a
  * deadline can say so; every success is an event. Without `failure` nobody
  * waits for the answer, so there is no deadline and the process may exit.
+ * A "change" from `events` is one more reason to check.
  */
 export function whenDirectoryShows<T>(
   directory: string | string[],
   check: () => Promise<T | undefined>,
   failure?: () => Promise<Error>,
   deadlineMs?: number,
+  events?: EventEmitter,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     let done = false;
@@ -1191,6 +1196,7 @@ export function whenDirectoryShows<T>(
       done = true;
       clearTimeout(deadline);
       for (const watcher of watchers) watcher.close();
+      events?.off("change", recheck);
       settle();
     };
     const deadline = failure
@@ -1222,6 +1228,7 @@ export function whenDirectoryShows<T>(
       watcher.on("change", recheck);
       watcher.on("error", (error) => finish(() => reject(error)));
     }
+    events?.on("change", recheck);
     recheck();
   });
 }
