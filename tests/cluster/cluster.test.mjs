@@ -576,7 +576,7 @@ test("the node cache evicts its least recently used entries past a small cap", a
 
 // ADM-183: this cluster has one node, so there is never a free one for the new
 // failover Pod. The second replica can't be placed here and stays Pending.
-test("adm-failover leaves its old release behind when no other node is free", async () => {
+test("adm-failover moves to its new release when no other node is free", async () => {
   const pods = async () =>
     JSON.parse(await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-failover", "-o", "json")).items;
   const ready = (pod) =>
