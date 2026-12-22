@@ -19,6 +19,7 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   prompt: "exposed",
   abort: "exposed",
   history: "exposed",
+  loops: "exposed",
   browser: "exposed",
   manifest:
     "blocked: local machine: it prints manifests from the client's defaults",
@@ -30,6 +31,7 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   stop: "blocked: local machine: it only explains the host runtime",
   doctor: "exposed",
   storage: "exposed",
+  nodes: "exposed",
   images: "exposed",
   "system-log": "exposed",
   setup:
