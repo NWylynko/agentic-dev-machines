@@ -20,6 +20,10 @@ const MAINTENANCE_SECONDS: u64 = 300;
 /// How long `adm update` waits for the replaced lifecycle's API after rollout.
 const UPDATED_LIFECYCLE_WAIT: Duration = Duration::from_secs(60);
 const UPDATED_LIFECYCLE_RETRY: Duration = Duration::from_secs(1);
+/// What the controller rollout may still need of the maintenance window once
+/// every runtime acknowledged it (`rollout status --timeout=180s`): completing
+/// a window that expired meanwhile is refused.
+const ROLLOUT_SECONDS: u64 = 180;
 
 struct WorkspaceImages {
     code: String,
@@ -493,15 +497,23 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
     );
     // From here on every failure releases the window before returning, so the
     // runtimes that acknowledged it are not left to restart when it expires.
-    let updated = update_controller_during_maintenance(
+    let updated = await_runtime_maintenance(
         cli,
         connected,
         maintenance_connection,
         &maintenance_id,
-        &target_image,
-        &storage_class,
-        &target_version,
-    );
+        maintenance_expires_at,
+    )
+    .context("cannot interrupt the controller until every active workspace runtime acknowledges the planned lease extension")
+    .and_then(|()| {
+        update_controller_during_maintenance(
+            cli,
+            &maintenance_id,
+            &target_image,
+            &storage_class,
+            &target_version,
+        )
+    });
     let (connected, connection) = match updated {
         Ok(updated) => updated,
         Err(error) => {
@@ -536,26 +548,16 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
     Ok(())
 }
 
-/// Waits for every runtime to acknowledge window `maintenance_id`, replaces the
-/// controller, waits for its authenticated API and completes the window.
+/// Replaces the controller once every runtime acknowledged window
+/// `maintenance_id`, waits for its authenticated API and completes the window.
 /// Returns a client connected to the updated controller.
 fn update_controller_during_maintenance(
     cli: &Cli,
-    connected: Cli,
-    maintenance_connection: Option<setup_connection::Connection>,
     maintenance_id: &str,
     target_image: &str,
     storage_class: &str,
     target_version: &str,
 ) -> Result<(Cli, Option<setup_connection::Connection>)> {
-    connected.request_lifecycle(
-        "POST",
-        "/v1/runtime/maintenance/await",
-        Some(&json!({"maintenanceId":maintenance_id})),
-    )
-    .context("cannot interrupt the controller until every active workspace runtime acknowledges the planned lease extension")?;
-    drop(maintenance_connection);
-
     setup_control_plane::install(cli, target_image, storage_class)
         .context("apply the selected release controller and shared provider-auth service")?;
     let observed = controller_images(cli)?;
@@ -582,6 +584,58 @@ fn update_controller_during_maintenance(
     forget_update_maintenance_id(cli);
     eprintln!("adm: update: completed controller maintenance window {maintenance_id}");
     Ok((connected, connection))
+}
+
+/// Waits for every runtime to acknowledge window `maintenance_id`. The window
+/// and its acknowledgements outlive a lifecycle restart, so an unreachable
+/// lifecycle or a runtime that hasn't answered yet is asked again, on a new
+/// connection, for as long as the window leaves time for the rollout (ADM-200).
+fn await_runtime_maintenance(
+    cli: &Cli,
+    mut connected: Cli,
+    mut connection: Option<setup_connection::Connection>,
+    maintenance_id: &str,
+    expires_at: u64,
+) -> Result<()> {
+    let give_up_at = Instant::now()
+        + Duration::from_secs(expires_at.saturating_sub(workspaces::now() + ROLLOUT_SECONDS));
+    loop {
+        let Err(error) = connected.request_lifecycle(
+            "POST",
+            "/v1/runtime/maintenance/await",
+            Some(&json!({"maintenanceId":maintenance_id})),
+        ) else {
+            return Ok(());
+        };
+        if !may_still_acknowledge(&error) || Instant::now() >= give_up_at {
+            return Err(error);
+        }
+        eprintln!("adm: update: still waiting for workspace runtimes: {error:#}");
+        std::thread::sleep(UPDATED_LIFECYCLE_RETRY);
+        if cli.lifecycle_forward {
+            drop(connection.take());
+            match setup_connection::connect(cli) {
+                Ok(reconnected) => {
+                    connected.lifecycle_url = reconnected.url.clone();
+                    connection = Some(reconnected);
+                }
+                // The next request fails on the closed forward and comes back here.
+                Err(error) => eprintln!("adm: update: could not reconnect yet: {error:#}"),
+            }
+        }
+    }
+}
+
+/// Whether waiting for the acknowledgements failed only for now: no answer, a
+/// lifecycle without its Lease (503), or runtimes that haven't renewed yet.
+/// The lifecycle being asked is the old release, so its words are all there is.
+fn may_still_acknowledge(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}");
+    error
+        .chain()
+        .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some())
+        || message.starts_with("lifecycle service 503 ")
+        || message.contains("did not acknowledge controller update maintenance")
 }
 
 /// A rollout replaces the lifecycle Pod, which always breaks existing
@@ -1051,4 +1105,35 @@ fn announce_update(
         );
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::may_still_acknowledge;
+
+    /// What `request_lifecycle` says of each answer to `maintenance/await`.
+    #[test]
+    fn only_temporary_await_failures_are_asked_again() {
+        for (message, temporary) in [
+            (
+                "lifecycle service 503 Service Unavailable: lifecycle service lost its Kubernetes Lease",
+                true,
+            ),
+            (
+                "lifecycle service 400 Bad Request: workspace runtimes did not acknowledge controller update maintenance: a, b",
+                true,
+            ),
+            (
+                "lifecycle service 400 Bad Request: controller maintenance window is missing, expired, or belongs to another update",
+                false,
+            ),
+            ("lifecycle service 401 Unauthorized: no", false),
+        ] {
+            assert_eq!(
+                may_still_acknowledge(&anyhow::anyhow!(message)),
+                temporary,
+                "{message}"
+            );
+        }
+    }
 }

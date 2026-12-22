@@ -51,5 +51,12 @@
     "tsx": "4.23.15",
     "typescript": "5.9.3",
     "yaml": "2.9.0"
+  },
+  "//overrides": "Patch releases of what Pi 1.5.0 pins exactly (ADM-162). Remove these when Pi is upgraded.",
+  "overrides": {
+    "cross-spawn": "7.1.1",
+    "minimatch": "11.0.10",
+    "semver": "7.8.6",
+    "ws": "8.23.1"
   }
 }
