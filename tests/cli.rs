@@ -2,7 +2,7 @@ mod support;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     os::unix::fs::{PermissionsExt, symlink},
     os::unix::net::UnixListener,
@@ -856,15 +856,7 @@ else: print('unexpected kubectl arguments: '+repr(args),file=sys.stderr);sys.exi
         "fixture-lifecycle-token\n",
     )
     .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    fs::write(
-        root.path().join("lifecycle-url"),
-        format!("http://127.0.0.1:{port}"),
-    )
-    .unwrap();
-    let lifecycle = adm_command()
+    let mut lifecycle = adm_command()
         .args(["--state-dir"])
         .arg(root.path().join("lifecycle-state"))
         .args(["--kubectl"])
@@ -899,21 +891,33 @@ else: print('unexpected kubectl arguments: '+repr(args),file=sys.stderr);sys.exi
         .env("GIT_CONFIG_VALUE_0", "https://github.com/")
         // Workspace Pods are at 127.0.0.1; their runtime status is the stub's.
         .env("ADM_RUNTIME_STATUS_PORT", runner_port.to_string())
-        .args(["lifecycle-serve", "--host", "127.0.0.1", "--port"])
-        .arg(port.to_string())
+        // The lifecycle binds its own port and says which. A port picked here
+        // and handed over could be taken by a parallel test first (ADM-187).
+        .args(["lifecycle-serve", "--host", "127.0.0.1", "--port", "0"])
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("start lifecycle service fixture");
-    let url = format!("http://127.0.0.1:{port}/health");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while reqwest::blocking::get(&url).is_err() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "lifecycle fixture failed to start"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let mut log = BufReader::new(lifecycle.stderr.take().unwrap()).lines();
+    let address = log
+        .by_ref()
+        .map(|line| line.unwrap())
+        .inspect(|line| eprintln!("{line}"))
+        .find_map(|line| {
+            line.strip_prefix("adm lifecycle ready on ")
+                .map(str::to_owned)
+        })
+        .expect("the lifecycle fixture exited before it was ready");
+    std::thread::spawn(move || {
+        for line in log.map_while(Result::ok) {
+            eprintln!("{line}");
+        }
+    });
+    fs::write(
+        root.path().join("lifecycle-url"),
+        format!("http://{address}"),
+    )
+    .unwrap();
     TestFixture {
         root,
         lifecycle,
