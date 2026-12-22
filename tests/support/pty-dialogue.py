@@ -24,7 +24,7 @@ output = b""
 
 def read_some(deadline):
     global output
-    remaining = max(0.0, deadline - time.time())
+    remaining = None if deadline is None else max(0.0, deadline - time.time())
     ready, _, _ = select.select([fd], [], [], remaining)
     if not ready:
         return False
@@ -53,8 +53,9 @@ for expected, answer in dialogue:
             sys.exit(99)
     os.write(fd, answer.encode())
 
-deadline = time.time() + 30
-while read_some(deadline):
+# Until the command closes the terminal, however long it takes: its last lines
+# say why it failed.
+while read_some(None):
     pass
 _, status = os.waitpid(pid, 0)
 sys.stdout.write(output.decode(errors="replace"))
