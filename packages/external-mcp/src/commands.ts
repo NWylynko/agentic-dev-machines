@@ -21,6 +21,7 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   prompt: "exposed",
   abort: "exposed",
   history: "exposed",
+  loops: "exposed",
   browser: "exposed",
   manifest:
     "blocked: local machine: it prints manifests from the client's defaults",

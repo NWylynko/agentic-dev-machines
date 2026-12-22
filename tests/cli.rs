@@ -405,6 +405,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
         "prompt",
         "abort",
         "history",
+        "loops",
         "browser",
         "manifest",
         "setup",
@@ -7355,8 +7356,20 @@ fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
         let exec = exec_command(root.path());
         assert!(exec.contains(&"-it".to_owned()), "{exec:?}");
         assert_eq!(exec[exec.len() - 2..], ["adm-claude", "attach"]);
+        // ADM-2: how to leave without quitting Claude.
+        assert!(
+            stderr.contains("Ctrl-b d detaches and leaves it running; Ctrl-C goes to Claude Code"),
+            "{command:?}: {stderr}"
+        );
         let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
         assert_eq!(attached.lines().count(), 1, "{command:?}: {attached}");
+    }
+    for help in [&["--help"][..], &["attach", "--help"]] {
+        let text = String::from_utf8(adm(root.path(), help).stdout).unwrap();
+        assert!(
+            text.contains("Ctrl-b d") && text.contains("Ctrl-C goes to"),
+            "{help:?}: {text}"
+        );
     }
     // Pi's chat options mean nothing to Claude.
     let (status, stderr) = interactive_cli(root.path(), &project, &["attach", "clauded", "--new"]);

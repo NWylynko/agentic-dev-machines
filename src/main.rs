@@ -16,6 +16,7 @@ mod installation_defaults;
 mod lease;
 mod lifecycle;
 mod longhorn_storage;
+mod loops;
 mod manager_messages;
 mod models;
 mod node_cache;
@@ -126,7 +127,7 @@ pub enum Action {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// `adm NAME`: open agent NAME in its own harness, like `adm attach NAME`.
+    /// Open agent NAME in its own harness, like `adm attach NAME`.
     #[command(external_subcommand)]
     Open(Vec<String>),
     /// List cluster-owned workspaces.
@@ -163,9 +164,12 @@ pub enum Action {
     },
     /// Rebind a Kubernetes coding workspace to the selected client kubeconfig without replacing it.
     Reconnect { name: String },
-    /// Open the reconnectable Pi-style terminal client.
+    /// Open an agent in its own harness (Pi or Claude Code), like adm NAME.
+    ///
+    /// Leaving: in Claude Code, Ctrl-b d detaches and leaves it running. Ctrl-C goes to Claude Code, and twice quits it. In Pi, Ctrl-C detaches and the agent keeps running.
     Attach {
         name: String,
+        /// Show runtime diagnostics (Pi only).
         #[arg(long)]
         diagnostics: bool,
         /// Open straight into a new conversation; the current one stays reachable with /resume.
@@ -393,6 +397,11 @@ pub enum Action {
         #[command(subcommand)]
         command: connectors::McpAction,
     },
+    /// List and stop what an agent has scheduled for itself: goals, loops and its pending wakeup.
+    Loops {
+        #[command(subcommand)]
+        command: loops::LoopsAction,
+    },
     /// Connect the cluster to GitHub for every coding workspace and repository.
     Repos {
         #[command(subcommand)]
@@ -529,6 +538,7 @@ impl Cli {
             "prompt",
             "abort",
             "history",
+            "loops",
             "browser",
         ];
         let mut command = Self::command();
@@ -555,7 +565,8 @@ impl Cli {
             .join("\n");
         let workspace = format!(
             "  {:<16} {}\n{workspace}",
-            "NAME", "Open agent NAME in its own harness (Pi or Claude Code), like adm attach NAME"
+            "NAME",
+            "Open agent NAME in its own harness (Pi or Claude Code), like adm attach NAME; leave Claude Code with Ctrl-b d (Ctrl-C goes to it)"
         );
         let management = command
             .get_subcommands()
@@ -1570,7 +1581,7 @@ fn has_no_agent(workspace: &workspaces::Workspace) -> bool {
     workspace.harness.as_deref() == Some(claude_agents::NO_AGENT_HARNESS)
 }
 
-/// `adm prompt`, `abort` and `history` need an agent (TASK-268).
+/// `adm prompt`, `abort`, `history` and `loops` need an agent (TASK-268).
 fn require_agent(workspace: &workspaces::Workspace) -> Result<()> {
     anyhow::ensure!(
         !has_no_agent(workspace),
@@ -1783,7 +1794,7 @@ fn attach_claude(cli: &Cli, workspace: &workspaces::Workspace) -> Result<()> {
         "attach",
     ]);
     eprintln!(
-        "adm: attaching to Claude Code in {}; detach with Ctrl-b d, it keeps running",
+        "adm: attaching to Claude Code in {}. Ctrl-b d detaches and leaves it running; Ctrl-C goes to Claude Code.",
         workspace.name
     );
     let status = child
@@ -2267,6 +2278,7 @@ fn run(cli: &Cli) -> Result<()> {
         Action::Login { provider } => provider_auth::login(cli, provider.as_deref()),
         Action::Logout { provider } => provider_auth::logout(cli, provider),
         Action::Mcp { command } => connectors::run(cli, command),
+        Action::Loops { command } => loops::run(cli, command),
         Action::Repos { command } => repos::run(cli, command),
         Action::Infisical { command } => infisical::run(cli, command),
         Action::ExternalMcp { command } => external_mcp::run(cli, command),
