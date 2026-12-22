@@ -628,8 +628,9 @@ test("adm destroy finishes while other workspaces on the node keep its repositor
 // ADM-68: a stop leaves the volume and nothing running; whatever needs the Pod
 // brings the workspace back, with the same files and Claude conversation.
 test("adm stop frees a Claude agent's Pods and a prompt brings it back with its conversation and files", async () => {
-  await adm("create", "ci-stop", "--harness", "claude", "--prompt", "Say hello.", ...small);
-  const history = async () => JSON.parse(await adm("history", "ci-stop")).events.map((event) => [event.kind, event.data.text]);
+  // With /repos, so it has a repository bases volume that the stop must keep.
+  await adm("create", "ci-stop", "--harness", "claude", "--prompt", "Say hello.", ...small.filter((arg) => arg !== "--no-repositories"));
+  const history = async () => JSON.parse(await adm("history", "ci-stop")).events.map((event) => [event.kind, event.text]);
   const record = async () => JSON.parse(await adm("list", "--json")).find((w) => w.name === "ci-stop");
   await eventually("the first turn over", async () => {
     assert.equal((await record()).activity.status, "idle");
@@ -640,6 +641,7 @@ test("adm stop frees a Claude agent's Pods and a prompt brings it back with its 
   const { id, namespace } = await record();
   const pods = async () => JSON.parse(await kubectl("-n", namespace, "get", "pods", "-o", "json")).items;
   const bases = (await kubectl("get", "pv", "-o", "name")).split("\n").find((pv) => pv.endsWith(`${namespace}-repository-bases`));
+  assert.ok(bases, "the workspace has a repository bases volume");
 
   await adm("stop", "ci-stop");
   assert.deepEqual(await pods(), [], "neither the agent nor its Docker engine runs");

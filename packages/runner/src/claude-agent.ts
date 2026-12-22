@@ -532,7 +532,6 @@ export class ClaudeCodeSession {
     return result;
   }
 
-  /** Escape to Claude, as a person would: ends the turn or Claude's question. */
   /** Calls `changed` whenever Claude writes a session record. */
   async whenSessionChanges(changed: () => void) {
     const sessions = join(this.configDir, "sessions");
@@ -606,6 +605,7 @@ export class ClaudeCodeSession {
     );
   }
 
+  /** Escape to Claude, as a person would: ends the turn or Claude's question. */
   async abort() {
     const before = await this.status();
     // Escape when idle does nothing useful, and two in a row open Claude's
