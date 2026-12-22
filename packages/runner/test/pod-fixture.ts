@@ -25,6 +25,10 @@ export async function startPodLifecycle({
   const connectorRequests: { sourceId: string; path: string }[] = [];
   const agentsFileRequests: { sourceId: string; path: string }[] = [];
   let failAgentsFile = false;
+  /** Pods' Claude login requests wait for it: a login that arrives late. */
+  let holdClaudeLogin: Promise<void> | undefined;
+  /** Refuses the lease checks runners make before each admission. */
+  let rejectLeaseChecks = false;
   const server = createServer(async (request, response) => {
     const headers = { "content-type": "application/json" };
     const source = identities.get(
@@ -61,6 +65,18 @@ export async function startPodLifecycle({
     }
     if (
       request.method === "POST" &&
+      requestUrl === "/v1/runtime/claude/credentials"
+    ) {
+      await holdClaudeLogin;
+      const upstream = await fetch(authorityUrl + requestUrl, {
+        method: "POST",
+      });
+      return response
+        .writeHead(upstream.status, headers)
+        .end(await upstream.text());
+    }
+    if (
+      request.method === "POST" &&
       requestUrl.startsWith("/v1/runtime/connectors/")
     ) {
       connectorRequests.push({ sourceId, path: requestUrl });
@@ -87,6 +103,14 @@ export async function startPodLifecycle({
         return response
           .writeHead(403, headers)
           .end(JSON.stringify({ error: { message: "not authorized" } }));
+      if (runtime[2] === "check" && rejectLeaseChecks)
+        return response
+          .writeHead(403, headers)
+          .end(
+            JSON.stringify({
+              error: { message: "the lease moved to another" },
+            }),
+          );
       return response.writeHead(200, headers).end(
         JSON.stringify({
           workspaceId: sourceId,
@@ -114,6 +138,12 @@ export async function startPodLifecycle({
     },
     set failAgentsFile(value: boolean) {
       failAgentsFile = value;
+    },
+    set holdClaudeLogin(value: Promise<void> | undefined) {
+      holdClaudeLogin = value;
+    },
+    set rejectLeaseChecks(value: boolean) {
+      rejectLeaseChecks = value;
     },
     async close() {
       server.closeAllConnections();
