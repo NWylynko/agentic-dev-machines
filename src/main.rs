@@ -15,6 +15,7 @@ mod installation_defaults;
 mod lease;
 mod lifecycle;
 mod longhorn_storage;
+mod loops;
 mod manager_messages;
 mod models;
 mod node_cache;
@@ -370,6 +371,11 @@ pub enum Action {
         #[command(subcommand)]
         command: connectors::McpAction,
     },
+    /// List and stop what an agent has scheduled for itself: goals, loops and its pending wakeup.
+    Loops {
+        #[command(subcommand)]
+        command: loops::LoopsAction,
+    },
     /// Connect the cluster to GitHub for every coding workspace and repository.
     Repos {
         #[command(subcommand)]
@@ -504,6 +510,7 @@ impl Cli {
             "prompt",
             "abort",
             "history",
+            "loops",
             "browser",
         ];
         let mut command = Self::command();
@@ -1520,7 +1527,7 @@ fn has_no_agent(workspace: &workspaces::Workspace) -> bool {
     workspace.harness.as_deref() == Some(claude_agents::NO_AGENT_HARNESS)
 }
 
-/// `adm prompt`, `abort` and `history` need an agent (TASK-268).
+/// `adm prompt`, `abort`, `history` and `loops` need an agent (TASK-268).
 fn require_agent(workspace: &workspaces::Workspace) -> Result<()> {
     anyhow::ensure!(
         !has_no_agent(workspace),
@@ -2211,6 +2218,7 @@ fn run(cli: &Cli) -> Result<()> {
         Action::Login { provider } => provider_auth::login(cli, provider.as_deref()),
         Action::Logout { provider } => provider_auth::logout(cli, provider),
         Action::Mcp { command } => connectors::run(cli, command),
+        Action::Loops { command } => loops::run(cli, command),
         Action::Repos { command } => repos::run(cli, command),
         Action::Infisical { command } => infisical::run(cli, command),
         Action::ExternalMcp { command } => external_mcp::run(cli, command),

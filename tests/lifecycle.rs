@@ -10483,11 +10483,12 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
         .unwrap();
     assert_eq!(listed["harness"], "none", "{listed}");
 
-    // adm prompt, abort and history say there is no agent.
+    // adm prompt, abort, history and loops say there is no agent.
     for arguments in [
         &["prompt", "shell-only", "hi"][..],
         &["abort", "shell-only"],
         &["history", "shell-only"],
+        &["loops", "list", "shell-only"],
     ] {
         let refused = adm(arguments);
         let stderr = String::from_utf8_lossy(&refused.stderr);
