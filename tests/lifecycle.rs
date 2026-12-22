@@ -624,6 +624,10 @@ elif args[:3] == ['get','pv','pvc-bases']:
 elif args[:2] == ['delete','pv']:
     with locked():
         with (root/'deleted-pvs').open('a') as deleted: deleted.write(args[2]+'\n')
+    if (root/'fail-pv-delete').exists():
+        print('Error from server (Forbidden): persistentvolumes is forbidden',file=sys.stderr); sys.exit(1)
+    # A finalizer keeps the PV Terminating, and kubectl waits for it unless told not to (ADM-196).
+    while (root/'pv-finalizer').exists() and '--wait=false' not in args: time.sleep(.01)
 elif args[:2] == ['get','pvc'] and args[2] == 'work':
     namespace=args[args.index('-n')+1]
     with locked(): state=load_state()
@@ -10011,6 +10015,75 @@ fn restarts_replay_only_failed_operations_that_can_still_succeed() {
             Value::Null
         );
     }
+}
+
+/// ADM-196: Kubernetes keeps a destroyed workspace's repository bases PV
+/// Terminating while another workspace on its node uses the same volume.
+/// Destroy asks for the PV's deletion and finishes without waiting for that;
+/// a refused deletion still fails it. A lifecycle restart finishes a destroy
+/// that an older release left waiting.
+#[test]
+fn destroy_finishes_while_a_finalizer_holds_its_repository_bases_volume() {
+    let mut fixture = start_maintenance_fixture();
+    let root = fixture.root.path().to_owned();
+    let mut spec = workspace_spec("held-bases");
+    spec["repositories"] = json!(true);
+    let workspace = fixture.ready_workspace(spec);
+    let workspace_id = workspace["id"].as_str().unwrap().to_owned();
+    let destroy = json!({"operationId":uuid::Uuid::new_v4().to_string(),"kind":"delete","workspaceId":workspace_id});
+    let operation = format!(
+        "/v1/operations/{}",
+        destroy["operationId"].as_str().unwrap()
+    );
+    let finished = |fixture: &MaintenanceFixture| {
+        wait_for(|| {
+            Some(fixture.admin("GET", &operation, None).1)
+                .filter(|receipt| receipt["status"] == "completed" || receipt["status"] == "failed")
+        })
+    };
+    let phase = |fixture: &MaintenanceFixture| {
+        fixture
+            .admin("GET", &format!("/v1/workspaces/{workspace_id}"), None)
+            .1["phase"]
+            .clone()
+    };
+
+    fs::write(root.join("fail-pv-delete"), "").unwrap();
+    let (status, receipt) = fixture.admin("POST", "/v1/operations", Some(&destroy));
+    assert_eq!(status, 202, "{receipt}");
+    let failed = finished(&fixture);
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert!(
+        failed["lastError"]
+            .as_str()
+            .unwrap()
+            .contains("persistentvolumes is forbidden"),
+        "{failed}"
+    );
+    assert_eq!(phase(&fixture), "deleting", "a failed destroy stays listed");
+
+    // The record a hung destroy leaves: still running when its lifecycle is replaced.
+    fs::remove_file(root.join("fail-pv-delete")).unwrap();
+    fs::write(root.join("pv-finalizer"), "").unwrap();
+    fixture
+        .database()
+        .execute(
+            "UPDATE lifecycle_operations SET status='running',last_error=NULL WHERE operation_id=?1",
+            [destroy["operationId"].as_str().unwrap()],
+        )
+        .unwrap();
+    fixture.restart();
+    let completed = finished(&fixture);
+    assert_eq!(completed["status"], "completed", "{completed}");
+    assert_eq!(phase(&fixture), "deleted", "adm list leaves it out");
+    let volume = format!(
+        "{}-repository-bases\n",
+        workspace["namespace"].as_str().unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("deleted-pvs")).unwrap(),
+        volume.repeat(2)
+    );
 }
 
 /// TASK-163 (Nick 2026-12-11: update forward): a newer update supersedes an
