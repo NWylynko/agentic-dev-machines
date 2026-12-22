@@ -4803,6 +4803,8 @@ fn a_maintenance_ack_after_the_window_ended_is_answered_without_fencing_a_valid_
 ///   fake kubectl writes 1 on every controller rollout.
 /// - `proxy-drop-after-extend`: once a maintenance extend is seen, close every
 ///   later connection (`proxy-dropping`) until the test removes both files.
+/// - `proxy-refuse-await`: answer a maintenance await with a final refusal and
+///   close every later connection, likewise.
 /// - `proxy-reject-workspace-list`: once a maintenance extend is seen, answer
 ///   `GET /v1/workspaces` with 401 (the list `adm update` reads before the
 ///   window, to check every workspace runs one harness, goes through).
@@ -4857,6 +4859,15 @@ fn proxy_lifecycle_connection(root: &Path, mut client: std::net::TcpStream, upst
     if request_line.contains("/v1/runtime/maintenance/extend ") {
         fs::write(root.join("proxy-saw-extend"), "").unwrap();
     }
+    if request_line.contains("/v1/runtime/maintenance/await ") {
+        fs::write(root.join("proxy-saw-await"), "").unwrap();
+        if root.join("proxy-refuse-await").exists() {
+            fs::write(root.join("proxy-dropping"), "").unwrap();
+            let body = r#"{"error":{"message":"injected maintenance refusal"}}"#;
+            write!(client, "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+            return log("refused 400");
+        }
+    }
     if request_line.starts_with("GET /v1/workspaces ")
         && root.join("proxy-reject-workspace-list").exists()
         && root.join("proxy-saw-extend").exists()
@@ -4871,7 +4882,9 @@ fn proxy_lifecycle_connection(root: &Path, mut client: std::net::TcpStream, upst
     {
         fs::write(root.join("proxy-dropping"), "").unwrap();
     }
-    let mut server = std::net::TcpStream::connect(("127.0.0.1", upstream)).unwrap();
+    let Ok(mut server) = std::net::TcpStream::connect(("127.0.0.1", upstream)) else {
+        return log("dropped (lifecycle down)");
+    };
     server.write_all(&head).unwrap();
     let mut client_reader = client.try_clone().unwrap();
     let mut server_writer = server.try_clone().unwrap();
@@ -4920,10 +4933,16 @@ fn run_released_adm(
     proxy: u16,
     arguments: &[&str],
 ) -> std::process::Output {
-    let root = fixture.root.path();
+    released_adm_command(fixture.root.path(), version, proxy, arguments)
+        .output()
+        .unwrap()
+}
+
+fn released_adm_command(root: &Path, version: &str, proxy: u16, arguments: &[&str]) -> Command {
     let release = write_release_dir(root, version);
     fs::write(root.join("kubeconfig"), "").unwrap();
-    adm_command()
+    let mut command = adm_command();
+    command
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
         .env("HOME", root.join("home"))
@@ -4940,9 +4959,8 @@ fn run_released_adm(
         .arg(root.join("token"))
         .args(["--project-dir"])
         .arg(&release)
-        .args(arguments)
-        .output()
-        .unwrap()
+        .args(arguments);
+    command
 }
 
 fn open_maintenance_windows(fixture: &MaintenanceFixture) -> Vec<String> {
@@ -6535,7 +6553,7 @@ fn adm_update_releases_its_maintenance_window_when_controller_verification_fails
     );
 }
 
-/// TASK-92: `await` fails and the lifecycle is unreachable, so not even the
+/// TASK-92: `await` is refused and the lifecycle is unreachable, so not even the
 /// release gets through. The window stays open, and its ID is kept so that an
 /// immediate retry resumes it instead of being refused with `another
 /// controller maintenance window is active`.
@@ -6544,7 +6562,7 @@ fn adm_update_retry_resumes_the_maintenance_window_a_failed_update_left_open() {
     let fixture = start_maintenance_fixture();
     let root = fixture.root.path();
     let proxy = start_lifecycle_proxy(root, fixture.port);
-    fs::write(root.join("proxy-drop-after-extend"), "").unwrap();
+    fs::write(root.join("proxy-refuse-await"), "").unwrap();
 
     let failed = run_adm_update_services(&fixture, proxy);
     let failed_report = update_report(&fixture, &failed);
@@ -6552,7 +6570,7 @@ fn adm_update_retry_resumes_the_maintenance_window_a_failed_update_left_open() {
     let windows = open_maintenance_windows(&fixture);
     assert_eq!(windows.len(), 1, "{failed_report}");
 
-    fs::remove_file(root.join("proxy-drop-after-extend")).unwrap();
+    fs::remove_file(root.join("proxy-refuse-await")).unwrap();
     fs::remove_file(root.join("proxy-dropping")).unwrap();
     let retried = run_adm_update_services(&fixture, proxy);
     let report = update_report(&fixture, &retried);
@@ -6582,6 +6600,135 @@ fn adm_update_retry_resumes_the_maintenance_window_a_failed_update_left_open() {
         "{report}"
     );
     assert!(!root.join("client-state/update-maintenance.json").exists());
+}
+
+/// Starts `adm update`'s services step and returns once it asked for the
+/// runtimes' acknowledgements, or ended early, which the caller's asserts show.
+fn start_update_and_wait_for_its_await(
+    root: &Path,
+    proxy: u16,
+) -> thread::JoinHandle<std::process::Output> {
+    let mut update = released_adm_command(root, "v9.9.9", proxy, &["__update-services"]);
+    let update = thread::spawn(move || update.output().unwrap());
+    while !root.join("proxy-saw-await").exists() && !update.is_finished() {
+        thread::sleep(Duration::from_millis(10));
+    }
+    update
+}
+
+/// ADM-200: the lifecycle restarts while `adm update` waits for the runtimes.
+/// The window and its acknowledgements are in the store, so the update asks the
+/// new lifecycle again and goes on once the runtime acknowledges.
+#[test]
+fn adm_update_keeps_waiting_for_acknowledgements_through_a_lifecycle_restart() {
+    let mut fixture = start_maintenance_fixture();
+    let root = fixture.root.path().to_owned();
+    let proxy = start_lifecycle_proxy(&root, fixture.port);
+    let (workspace_id, pod_uid, lease) = fixture.leased_workspace("restart-mid-await");
+    let update = start_update_and_wait_for_its_await(&root, proxy);
+
+    fixture.restart();
+    let holder = json!({"holder":pod_uid,"fencingToken":lease["fencingToken"]});
+    let (status, renewed) = fixture.runtime(
+        &format!("/v1/workspaces/{workspace_id}/runtime/lease/renew"),
+        &holder,
+    );
+    assert_eq!(status, 200, "{renewed}");
+    let (status, acknowledged) = fixture.runtime(
+        &format!("/v1/workspaces/{workspace_id}/runtime/lease/ack"),
+        &json!({"holder":pod_uid,"fencingToken":lease["fencingToken"],"maintenanceId":renewed["maintenanceId"],"expiresAt":renewed["expiresAt"]}),
+    );
+    assert_eq!(status, 200, "{acknowledged}");
+
+    let output = update.join().unwrap();
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("still waiting for workspace runtimes"),
+        "{report}"
+    );
+    assert!(
+        stderr.contains("completed controller maintenance window"),
+        "{report}"
+    );
+    assert!(open_maintenance_windows(&fixture).is_empty(), "{report}");
+}
+
+/// ADM-200: a window that ends while `adm update` waits is a real refusal, so
+/// the update asks once, changes nothing and releases it.
+#[test]
+fn adm_update_cancels_when_its_maintenance_window_expires_before_the_acknowledgements() {
+    let fixture = start_maintenance_fixture();
+    let root = fixture.root.path().to_owned();
+    let proxy = start_lifecycle_proxy(&root, fixture.port);
+    let (workspace_id, pod_uid, lease) = fixture.leased_workspace("never-acknowledges");
+    let update = start_update_and_wait_for_its_await(&root, proxy);
+    fixture
+        .database()
+        .execute("UPDATE runtime_maintenance SET expires_at=1", [])
+        .unwrap();
+    // A renewal makes the waiting lifecycle look at the window again.
+    let (status, renewed) = fixture.runtime(
+        &format!("/v1/workspaces/{workspace_id}/runtime/lease/renew"),
+        &json!({"holder":pod_uid,"fencingToken":lease["fencingToken"]}),
+    );
+    assert_eq!(status, 200, "{renewed}");
+
+    let output = update.join().unwrap();
+    let report = update_report(&fixture, &output);
+    assert!(!output.status.success(), "{report}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("missing, expired"), "{report}");
+    assert!(!stderr.contains("still waiting"), "{report}");
+    assert!(
+        stderr.contains("released controller maintenance window"),
+        "{report}"
+    );
+    assert!(!root.join("controller-manifest.json").exists(), "{report}");
+    assert!(open_maintenance_windows(&fixture).is_empty(), "{report}");
+}
+
+/// ADM-200: the wait ends while the window still covers a rollout. This one has
+/// a few seconds more than that left, and the lifecycle never comes back.
+#[test]
+fn adm_update_stops_waiting_when_the_window_only_leaves_time_for_the_rollout() {
+    let fixture = start_maintenance_fixture();
+    let root = fixture.root.path();
+    let proxy = start_lifecycle_proxy(root, fixture.port);
+    let window = "0c1f4d0e-52a5-4f0b-9d5e-7a0f3f1c2b6d";
+    let (status, opened) = fixture.admin(
+        "POST",
+        "/v1/runtime/maintenance/extend",
+        Some(&json!({"maintenanceId":window,"durationSeconds":300})),
+    );
+    assert_eq!(status, 200, "{opened}");
+    let expires_at = opened["expiresAt"].as_u64().unwrap() - 300 + 184;
+    fixture
+        .database()
+        .execute(
+            "UPDATE runtime_maintenance SET expires_at=?1",
+            [expires_at as i64],
+        )
+        .unwrap();
+    fs::create_dir_all(root.join("client-state")).unwrap();
+    fs::write(
+        root.join("client-state/update-maintenance.json"),
+        json!({"maintenanceId":window}).to_string(),
+    )
+    .unwrap();
+    fs::write(root.join("proxy-drop-after-extend"), "").unwrap();
+
+    let output = run_adm_update_services(&fixture, proxy);
+    let report = update_report(&fixture, &output);
+    assert!(!output.status.success(), "{report}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("still waiting"), "{report}");
+    assert!(
+        stderr.contains("cannot interrupt the controller"),
+        "{report}"
+    );
+    assert!(!root.join("controller-manifest.json").exists(), "{report}");
 }
 
 /// The provider-auth authority as the shared-base test needs it: every
