@@ -3,8 +3,12 @@
 
 # ADM's own Node: the build, the control plane, and the workspaces' runner and helpers.
 ARG NODE_VERSION=24.18.0
+# The same versions as CI: rust-toolchain.toml, packages/repositories/go.mod and
+# NODE_VERSION in .github/workflows/build.yml. tests/ci.test.mjs fails if they differ.
+ARG GO_VERSION=1.26.12
+ARG RUST_VERSION=1.100.1
 
-FROM golang:1.26.5-bookworm AS go-build
+FROM golang:${GO_VERSION}-bookworm AS go-build
 WORKDIR /src/repositories
 COPY packages/repositories/go.mod packages/repositories/go.sum ./
 RUN go mod download
@@ -30,7 +34,7 @@ RUN npx esbuild packages/runner/src/main.ts --bundle --platform=node --format=es
  && npx esbuild packages/external-mcp/src/main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/external-mcp.mjs \
  && npm prune --omit=dev --ignore-scripts
 
-FROM rust:1.89-bookworm AS adm-build
+FROM rust:${RUST_VERSION}-bookworm AS adm-build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
@@ -39,7 +43,8 @@ RUN cargo build --release --bin adm
 
 FROM debian:bookworm-slim AS kubectl-build
 ARG TARGETARCH
-ARG KUBECTL_VERSION=v1.34.1
+# Within one minor version of the cluster (k3s v1.36 in tests/cluster/up.sh).
+ARG KUBECTL_VERSION=v1.36.8
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
 RUN set -eux; arch="${TARGETARCH:-amd64}"; \
     curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl"; \
@@ -197,12 +202,18 @@ FROM go-build AS go-toolchain
 RUN find /usr/local/go/src \( -name testdata -type d -o -name '*_test.go' \) -prune -exec rm -r {} + \
  && rm /usr/local/go/src/crypto/x509/platform_root_key.pem
 
+FROM rust:${RUST_VERSION}-bookworm AS rust-toolchain
+RUN rustup component add clippy rustfmt
+
 # A coding workspace for working on ADM itself: `adm create --role coding --image .../adm-dev:<tag>`.
-# Rust tracks stable like CI. Go's caches are in the shared node cache from adm-workspace's ENV;
+# It has everything `npm run ci` needs. Go's caches are in the shared node cache from adm-workspace's ENV;
 # CARGO_HOME is on the per-Pod scratch disk with its registry and git linked there (TASK-176).
 FROM adm-code AS adm-dev
-COPY --from=rust:1-bookworm /usr/local/rustup /usr/local/rustup
-COPY --from=rust:1-bookworm /usr/local/cargo/bin /usr/local/cargo/bin
+# The installer's tests run it on both awks; mawk stays the default, as on Debian and Ubuntu.
+RUN apt-get update && apt-get install -y --no-install-recommends gawk && update-alternatives --set awk /usr/bin/mawk \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
+COPY --from=rust-toolchain /usr/local/cargo/bin /usr/local/cargo/bin
 COPY --from=go-toolchain /usr/local/go /usr/local/go
 COPY --from=kubectl-build /usr/local/bin/kubectl /usr/local/bin/kubectl
 # `cargo install`/`go install` binaries on the work volume.
@@ -211,7 +222,7 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_INSTALL_ROOT=/workspace/.adm/cargo \
     GOPATH=/workspace/.adm/go \
     PATH=/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:$PATH
-RUN rustup component add clippy rustfmt && cargo --version && cargo clippy --version && go version && kubectl version --client
+RUN cargo --version && cargo fmt --version && cargo clippy --version && go version && kubectl version --client
 
 FROM debian:bookworm-slim AS adm-repositories
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates fuse3 git util-linux && rm -rf /var/lib/apt/lists/*

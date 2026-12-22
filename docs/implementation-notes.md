@@ -170,6 +170,12 @@ Dated log of what each ticket changed, the gotchas found, and what was still to 
 - Test: `lifecycle_turns_away_operator_clients_from_another_release_with_adm_update`, and the update test runs against a lifecycle on an older release and checks `ADM_RELEASE` on the new Deployment.
 - Not yet verified live: the first rollout of this release turns away every installed client, which all predate the header.
 
+## 2026-12-22 — Linux adm built against an older glibc (ADM-222)
+
+- Before: linked on ubuntu-24.04 (glibc 2.39), `adm` asked weakly for GLIBC_2.39 (`pidfd_spawnp`, `pidfd_getpid`, which Rust's standard library uses where they exist). It ran on older systems, but the loader printed `weak version ... not found` on every command.
+- Now the `binaries` job builds the two Linux targets in `rust:<version>-bookworm` (glibc 2.36, which has neither symbol). Chosen over cargo-zigbuild: it adds no tool, and the `adm-control` image already builds on it. The Rust cache has its own key, because cached C objects (ring, SQLite) carry the glibc headers they were built with.
+- `RUSTUP_TOOLCHAIN` is set in the container, or rustup would try to add the clippy and rustfmt that `rust-toolchain.toml` lists.
+
 ## 2026-11-06 — bot-created coding agents
 
 - Live: a bot's `createAgent` for `clubhouse-local` (`3f1ada9e…`, `--repo nwylynko/clubhouse`) failed while Nick's own `adm create` worked. The private-checkout clone ran as soon as the Pod was `Running`, before the runner held its lease; `adm-github-token` was refused (`check_runtime_owner`: no `runtime_leases` row), git failed, the workspace went `failed`, and a failed workspace's `/v1/provider-auth/catalog` answers 400, so the agent sat in `needs_model` with `Shared provider catalogue failed (400)`. Any `adm create --repo` of a private repo hit the same race; Nick's workspaces used the lazy `/repos` catalog instead.
@@ -218,6 +224,17 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Checked inside the image on a copy of this repo: `npm ci`, `npm run check`, `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, the adm-repositories Go build and `cargo test` all pass. Not run there: `npm test` (~14 min) and `npm run test:repositories` (workspace Pods have no `/dev/fuse`, so it skips).
 - Not yet verified live: needs a release, then `adm create --image .../adm-dev:sha-<commit>`.
 - CI's credential scan failed on the first adm-dev build: Go's own test fixtures (`crypto/tls/testdata/example-key.pem`, `crypto/tls/example_test.go`, `crypto/x509/platform_root_key.pem`) are private keys. The `go-toolchain` stage strips `testdata/`, `*_test.go` and that fixture from GOROOT instead of allowlisting a path in `image/scan-secrets.mjs`; −48 MB. `go test std` no longer works in the image.
+
+## 2026-12-22 — one set of tool versions, and npm run ci (ADM-213, ADM-164)
+
+- Before: the images and CI each chose their own Rust (floating), Go (1.26.5 and 1.26.0) and Node, and nothing ran verify's steps as a whole. Now each version is named once and checked by `tests/ci.test.mjs`, and `npm run ci` is verify's list of steps.
+- The workflow uses `rustup toolchain install`, which reads `rust-toolchain.toml`, in place of the rust-toolchain action, whose `toolchain` input would have been another copy of the version.
+- Go 1.26.12, golang.org/x/net 0.64.0 (x/sys 0.50.0 came with it) and kubectl 1.36.8, which is inside the skew of the k3s v1.36 cluster. 1.34.1 was not.
+- `adm-dev` gained gawk, for the installer test that runs on both awks. mawk stays the default awk.
+- The image smoke (`smokeCiTools`) checks the tools and versions with no network, so a toolchain that rustup or Go would download shows up as a failure.
+- Dependabot doesn't follow versions behind a Dockerfile `ARG`, so Rust, Go and Node bumps are by hand, in the two places the test names.
+- Still different until CI runs in the image (ADM-214): the OS, tmux (3.3a and 3.4) and the browser (Debian Chromium and Google Chrome).
+- Still to verify live: `npm run ci` in a fresh workspace on the new `adm-dev` image.
 
 ## 2026-11-09 — pi 1.5.0 (TASK-124)
 
@@ -412,6 +429,12 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
   - clubhouse's image (sets `GOCACHE=/workspace/.adm/go-build-cache`): `adm status` and `adm doctor` show the warning, then rebuilding without that ENV clears it;
   - the nodes' filesystem under `/var/lib/adm` is not mounted `noatime` (the sweep logs `mounted noatime` and evicts nothing if it is);
   - the cluster tests ran only on CI's single-node cluster: no multi-node run, and no run at the real 30Gi cap.
+
+## 2026-12-22 — cargo audit in CI (ADM-163)
+
+- Updated the flagged crates in `Cargo.lock`: rustls-webpki 0.103.17, webpki-roots 1.0.12, serde_json 1.0.157, url 2.5.9, rustix 1.1.7, serde, serde_core and serde_derive 1.0.230, pin-project-lite 0.2.19 (libc and form_urlencoded came with them). `cargo audit` went from 6 vulnerabilities and 5 warnings to none.
+- Gotcha: `cargo update -p serde` alone downgrades serde to 1.0.102, because the locked, yanked serde_core and serde_derive 1.0.229 have to move with it. Name all three.
+- `adm-control`'s builder stage moved from Rust 1.89 to 1.100, the stable CI uses.
 
 ## 2026-12-22 — one way to run git in the /repos sidecar (ADM-160)
 
