@@ -420,13 +420,17 @@ def load_state():
     return json.loads(state_path.read_text()) if state_path.exists() else {}
 # A workspace Pod's resources (TASK-310): what the namespace's LimitRange gave it at
 # admission, then what resize patches asked for (spec) and what the kubelet applied
-# (status). With hold-resize the kubelet applies nothing and reports why.
+# (status). While hold-resize exists the kubelet applies nothing and reports its text
+# as the reason; once it is gone, the kubelet applies what it held.
 def limit_range(namespace):
     path=root/('limitrange-'+namespace+'.json')
     return json.loads(path.read_text()) if path.exists() else None
 def pod_resources(namespace):
     path=root/('pod-resources-'+namespace+'.json')
-    if path.exists(): return json.loads(path.read_text())
+    if path.exists():
+        resources=json.loads(path.read_text())
+        if not (root/'hold-resize').exists(): resources['status']=resources['spec']
+        return resources
     lr=limit_range(namespace)
     if not lr: return {'spec':{},'status':{}}
     limits=lr['spec']['limits'][0]
@@ -585,7 +589,8 @@ elif args[:2] == ['get','pods']:
         resources=pod_resources(namespace)
         conditions=[{'type':'Ready','status':'True'}]
         if resources['spec'] != resources['status']:
-            conditions.append({'type':'PodResizeInProgress','status':'True','reason':'Error','message':'attempting to set pod memory limit (1073741824) below current usage (3221225472)'})
+            conditions.append({'type':'PodResizeInProgress','status':'True','reason':'Error','message':(root/'hold-resize').read_text()})
+            (root/'resize-held').touch()
         items.append({'kind':'Pod','metadata':{'name':'workspace-pod','namespace':namespace,'uid':pod_uid,'labels':{'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id}},'spec':{'nodeName':node_name,'containers':[{'name':container_name,'image':image,'resources':resources['spec']}]},'status':{'phase':'Running','podIP':runtime_ip,'conditions':conditions,'containerStatuses':[{'name':container_name,'ready':not (root/('pod-not-ready-'+namespace)).exists(),'imageID':image_id,'state':{'running':{}},'resources':resources['status']}]}})
     # Other workloads' Pods, on the nodes of nodes.json (TASK-310's committed limits).
     if not selected_namespace and not selected_workspace and (root/'cluster-pods.json').exists():
@@ -10926,6 +10931,11 @@ fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
     .unwrap();
     let (url, port) = lifecycle_url();
     fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_RESIZE_DEADLINE_SECONDS", "5"]]).to_string(),
+    )
+    .unwrap();
     let _service = start_service(root.path(), port);
     wait_for(|| request(&url, "GET", "/health", None).ok());
     let adm = |arguments: &[&str]| {
@@ -11094,12 +11104,14 @@ fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
 
     // The kubelet holds a decrease below what the container uses: the resize
     // is put back and fails with the kubelet's reason; nothing changed.
-    fs::write(root.path().join("hold-resize"), "").unwrap();
+    let hold = |reason: &str| fs::write(root.path().join("hold-resize"), reason).unwrap();
+    let release = || fs::remove_file(root.path().join("hold-resize")).unwrap();
+    hold("attempting to set pod memory limit (1073741824) below current usage (3221225472)");
     refused(
         &["resize", "sized", "--memory", "1Gi"],
         "below current usage",
     );
-    fs::remove_file(root.path().join("hold-resize")).unwrap();
+    release();
     assert_eq!(
         resizes().last().unwrap()["patch"]["spec"]["containers"][0]["resources"]["limits"],
         json!({"cpu":"1","memory":"7Gi"}),
@@ -11109,6 +11121,38 @@ fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
     assert_eq!(
         limit_range(&namespace)["spec"]["limits"][0]["default"]["memory"],
         "7Gi"
+    );
+
+    // The kubelet has no memory reading for the container (ADM-210). That can
+    // pass, so the resize waits, and goes through once there is one.
+    let no_reading = "cannot decrease memory limits: missing container \"dev\" memory usage";
+    fs::remove_file(root.path().join("resize-held")).unwrap();
+    hold(no_reading);
+    std::thread::scope(|scope| {
+        let resize = scope.spawn(|| adm(&["resize", "sized", "--memory", "6Gi"]));
+        wait_for(|| root.path().join("resize-held").exists().then_some(()));
+        release();
+        let output = resize.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    });
+    assert_eq!(spec_of("sized")["memory"], "6Gi");
+    ok(&["resize", "sized", "--memory", "7Gi"]);
+    // One that lasts is put back, and says so.
+    hold(no_reading);
+    refused(
+        &["resize", "sized", "--memory", "6Gi"],
+        "could not read how much memory Pod workspace-pod uses for 5 s, so it did not lower the limit. sized keeps 1 CPU and 7Gi memory",
+    );
+    release();
+    assert_eq!(spec_of("sized")["memory"], "7Gi");
+    assert_eq!(
+        resizes().last().unwrap()["patch"]["spec"]["containers"][0]["resources"]["limits"]["memory"],
+        "7Gi",
+        "the Pod is patched back"
     );
 
     // A workspace from before in-place resize (no LimitRange) is refused up

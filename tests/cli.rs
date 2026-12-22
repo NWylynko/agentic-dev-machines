@@ -8055,6 +8055,21 @@ fn workspace_pods_reserve_real_resources_and_spread_across_nodes() {
     );
     assert!(engine_pod["affinity"].get("podAntiAffinity").is_none());
 
+    // A bot's limits default to 500m / 1Gi (ADM-210); given ones win.
+    let resources = size(&manifest_for(&["small-bot", "--role", "bot"]));
+    assert_eq!(
+        resources["default"],
+        json!({"cpu": "500m", "memory": "1Gi"})
+    );
+    assert_eq!(
+        resources["defaultRequest"],
+        json!({"cpu": "100m", "memory": "128Mi"})
+    );
+    let resources = size(&manifest_for(&[
+        "big-bot", "--role", "bot", "--cpu", "3", "--memory", "2Gi",
+    ]));
+    assert_eq!(resources["default"], json!({"cpu": "3", "memory": "2Gi"}));
+
     // A smaller workspace requests exactly its limits.
     let items = manifest_for(&["spread-small", "--cpu", "250m", "--memory", "512Mi"]);
     let resources = size(&items);
