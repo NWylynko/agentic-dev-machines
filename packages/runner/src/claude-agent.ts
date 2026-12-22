@@ -255,21 +255,38 @@ export class ClaudeCodeSession {
   }
 
   async record(pid: number): Promise<ClaudeSessionRecord | undefined> {
-    let text: string;
-    try {
-      text = await readFile(
-        join(this.configDir, "sessions", `${pid}.json`),
-        "utf8",
-      );
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      throw error;
-    }
-    try {
-      return JSON.parse(text) as ClaudeSessionRecord;
-    } catch {
-      return undefined; // mid-write; the next read sees the whole record
-    }
+    const sessions = join(this.configDir, "sessions");
+    // null: no record. undefined: Claude rewrites it in place and this read
+    // caught half of it, which must not pass for a Claude that hasn't
+    // started (ADM-225).
+    const read = async () => {
+      let text: string;
+      try {
+        text = await readFile(join(sessions, `${pid}.json`), "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
+      try {
+        return JSON.parse(text) as ClaudeSessionRecord;
+      } catch {
+        return undefined;
+      }
+    };
+    const record = await read();
+    if (record !== undefined) return record ?? undefined;
+    const whole = await whenDirectoryShows(
+      sessions,
+      read,
+      async () =>
+        new ApiError(
+          504,
+          "CLAUDE_CODE_RECORD_CUT_OFF",
+          `Claude Code left its session record half written for ${CLAUDE_INPUT_DEADLINE_MS / 1000} s`,
+        ),
+      CLAUDE_INPUT_DEADLINE_MS,
+    );
+    return whole ?? undefined;
   }
 
   async screen() {
@@ -862,11 +879,22 @@ export class ClaudeCodeSession {
   }
 
   /**
-   * The current conversation: the newest transcript for the cwd, which is
-   * also the one `claude --continue` resumes after a Pod restart.
+   * The current conversation: the one the running Claude names in its session
+   * record. Not the newest file: Claude still writes to the old conversation
+   * after /clear (ADM-225). With no Claude running, the newest is the one
+   * `claude --continue` resumes. Undefined until Claude writes the file.
    */
   async transcriptFile() {
     const directory = this.transcriptDirectory();
+    const pane = await this.pane();
+    const current = pane && (await this.record(pane.pid))?.sessionId;
+    if (current) {
+      const file = join(directory, `${current}.jsonl`);
+      return access(file).then(
+        () => file,
+        () => undefined,
+      );
+    }
     let names: string[];
     try {
       names = (await readdir(directory)).filter((name) =>
