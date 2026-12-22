@@ -586,8 +586,19 @@ fn fixture_with_runner(runner_override: Option<&str>) -> TestFixture {
     let kubectl = root.path().join("kubectl");
     fs::write(root.path().join("offline-token"), "fixture-token\n").unwrap();
     fs::write(&kubectl, r##"#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
+import fcntl, json, os, pathlib, subprocess, sys
 path = pathlib.Path(__file__).parent / 'cluster.json'
+# The lifecycle renews its Lease while other calls run, and every call reads
+# cluster.json, so files are replaced whole: a half-written one would fail the
+# renewal, and the lifecycle would give up its Lease (ADM-224).
+def put(path, text):
+    scratch=path.with_name(path.name+'.'+str(os.getpid())+'.tmp')
+    scratch.write_text(text); os.replace(scratch, path)
+def update_state(change):
+    with open(pathlib.Path(__file__).parent / 'cluster.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = json.loads(path.read_text()) if path.exists() else {}
+        change(state); put(path, json.dumps(state))
 state = json.loads(path.read_text()) if path.exists() else {}
 args = sys.argv[1:]
 args = [arg for arg in args if not arg.startswith('--request-timeout=')]
@@ -613,14 +624,14 @@ if args[:2] == ['get','lease']:
     print(lease.read_text())
 elif args[:2] == ['create','-f']:
     lease=json.load(sys.stdin); lease['metadata']['resourceVersion']='1'
-    (pathlib.Path(__file__).parent / 'lease.json').write_text(json.dumps(lease));print(json.dumps(lease))
+    put(pathlib.Path(__file__).parent / 'lease.json', json.dumps(lease));print(json.dumps(lease))
 elif args[:2] == ['replace','-f']:
     lease=json.load(sys.stdin); leasepath=pathlib.Path(__file__).parent / 'lease.json'
     current=json.loads(leasepath.read_text())
     if lease['metadata'].get('resourceVersion') != current['metadata']['resourceVersion']:
         print('Error from server (Conflict): resourceVersion conflict',file=sys.stderr);sys.exit(1)
     lease['metadata']['resourceVersion']=str(int(current['metadata']['resourceVersion'])+1)
-    leasepath.write_text(json.dumps(lease));print(json.dumps(lease))
+    put(leasepath, json.dumps(lease));print(json.dumps(lease))
 elif args[:2] == ['get','pods'] and '-n' in args:
     ready = (pathlib.Path(__file__).parent / 'ready-pod').exists()
     init_waiting = (pathlib.Path(__file__).parent / 'init-waiting').exists()
@@ -687,9 +698,8 @@ elif args[:2] == ['delete','pv']:
 elif args[0] == 'apply':
     doc=json.load(sys.stdin)
     (pathlib.Path(__file__).parent / 'last-manifest.json').write_text(json.dumps(doc))
-    for item in doc['items']:
-        if item['kind']=='Namespace': state[item['metadata']['name']]=item
-    path.write_text(json.dumps(state)); print('applied')
+    update_state(lambda state: state.update({item['metadata']['name']: item for item in doc['items'] if item['kind']=='Namespace'}))
+    print('applied')
 elif args[:2] == ['get','namespace']:
     if (pathlib.Path(__file__).parent / 'fail-status').exists():
         print('Error from server: connection refused',file=sys.stderr);sys.exit(1)
@@ -697,7 +707,7 @@ elif args[:2] == ['get','namespace']:
     else: print('Error from server (NotFound): namespaces not found',file=sys.stderr);sys.exit(1)
 elif args[:2] == ['delete','namespace']:
     wait_for_release('delete')
-    state.pop(args[2],None);path.write_text(json.dumps(state)); print('deleted')
+    update_state(lambda state: state.pop(args[2],None)); print('deleted')
 elif args[0] == 'wait':
     if '--for=jsonpath=' in ' '.join(args) and pathlib.Path(__file__).parent.joinpath('real-kubectl-parser').exists():
         parser = pathlib.Path(__file__).parent.joinpath('real-kubectl-parser').read_text().strip()
@@ -3714,7 +3724,7 @@ fn retrying_creation_refuses_to_overwrite_a_namespace_with_changed_ownership() {
     let cluster_path = root.path().join("cluster.json");
     let mut cluster: Value = serde_json::from_slice(&fs::read(&cluster_path).unwrap()).unwrap();
     cluster[namespace]["metadata"]["labels"]["adm.dev/workspace-id"] = "someone-else".into();
-    fs::write(&cluster_path, serde_json::to_vec(&cluster).unwrap()).unwrap();
+    replace_file(&cluster_path, &serde_json::to_vec(&cluster).unwrap());
 
     let retry = adm(
         root.path(),
@@ -3746,7 +3756,7 @@ fn destruction_refuses_a_namespace_whose_immutable_ownership_changed() {
     let mut cluster: Value = serde_json::from_slice(&fs::read(&cluster_path).unwrap()).unwrap();
     cluster[workspace["namespace"].as_str().unwrap()]["metadata"]["labels"]["adm.dev/workspace-id"] =
         "someone-else".into();
-    fs::write(cluster_path, serde_json::to_vec(&cluster).unwrap()).unwrap();
+    replace_file(&cluster_path, &serde_json::to_vec(&cluster).unwrap());
     let output = adm(root.path(), &["destroy", "safe", "--wait"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("ownership"));
@@ -4092,7 +4102,7 @@ fn browser_refuses_to_enter_a_namespace_whose_immutable_ownership_changed() {
     let mut cluster: Value = serde_json::from_slice(&fs::read(&cluster_path).unwrap()).unwrap();
     cluster[workspace["namespace"].as_str().unwrap()]["metadata"]["labels"]["adm.dev/workspace-id"] =
         "someone-else".into();
-    fs::write(cluster_path, serde_json::to_vec(&cluster).unwrap()).unwrap();
+    replace_file(&cluster_path, &serde_json::to_vec(&cluster).unwrap());
 
     let output = adm(
         root.path(),
@@ -7408,6 +7418,13 @@ fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
         );
     }
     assert!(!root.path().join("last-manifest.json").exists());
+}
+
+/// Replaces a file whole, so the fake kubectl never reads half of it.
+fn replace_file(path: &Path, content: &[u8]) {
+    let scratch = path.with_extension("tmp");
+    fs::write(&scratch, content).unwrap();
+    fs::rename(&scratch, path).unwrap();
 }
 
 /// Runs `adm ARGUMENTS` in a PTY like `interactive_cli`, answering its
