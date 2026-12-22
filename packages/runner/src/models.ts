@@ -3,6 +3,7 @@ import {
   lazyStream,
   type AssistantMessage,
   type AssistantMessageEventStream,
+  type Message,
 } from "@earendil-works/pi-ai";
 import type { JsonValue } from "@earendil-works/chord";
 import {
@@ -11,8 +12,10 @@ import {
   fauxToolCall,
   type FauxResponseFactory,
 } from "@earendil-works/pi-ai/providers/faux";
+import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
+import { promisify } from "node:util";
 import { workspaceCredentialRuntime } from "./credentials.ts";
 import type { SharedProviderCatalog } from "./provider-auth-authority.ts";
 
@@ -56,6 +59,17 @@ export async function workspaceProviderMetadata(
 }
 
 const fauxProviderLabel = "faux-provider:";
+const fauxFailOnceThenWait = "/faux-fail-once-then-wait ";
+
+function fauxUserText(message: Message | undefined): string {
+  if (message?.role !== "user") return "";
+  return typeof message.content === "string"
+    ? message.content
+    : message.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("");
+}
 
 function relabelFauxAnswer(message: AssistantMessage): AssistantMessage {
   return message.responseId?.startsWith(fauxProviderLabel)
@@ -95,21 +109,12 @@ export async function workspaceModels(
     cost: { input: 100, output: 0, cacheRead: 0, cacheWrite: 0 },
     promptCache: { short: 12, long: 120 },
   });
-  const answer: FauxResponseFactory = (transcript) => {
+  const answer: FauxResponseFactory = (transcript, options) => {
     faux.appendResponses([answer]);
     const index = transcript.messages.findLastIndex(
       (message) => message.role === "user",
     );
-    const input = transcript.messages[index];
-    const text =
-      input?.role === "user"
-        ? typeof input.content === "string"
-          ? input.content
-          : input.content
-              .filter((part) => part.type === "text")
-              .map((part) => part.text)
-              .join("")
-        : "";
+    const text = fauxUserText(transcript.messages[index]);
     const turns = transcript.messages
       .slice(index + 1)
       .filter(
@@ -118,12 +123,31 @@ export async function workspaceModels(
       ).length;
     const failAfterTools = text.startsWith("/faux-fail-after-tools ");
     const planPrefix = failAfterTools ? "/faux-fail-after-tools " : "/faux ";
-    if (text.startsWith("/faux-fail-once ")) {
+    if (
+      text.startsWith("/faux-fail-once ") ||
+      text.startsWith(fauxFailOnceThenWait)
+    ) {
       return fauxAssistantMessage([], {
         stopReason: "error",
         errorMessage:
           "Authentication credentials are invalid (faux injected failure)",
       });
+    }
+    if (text.startsWith("Continue the unanswered request from ")) {
+      // A resume of /faux-fail-once-then-wait FIFO TEXT: the model call stays
+      // open until a test writes the FIFO. Read by cat, because a blocked
+      // readFile can't be cancelled and would keep the runner from exiting.
+      const failed = fauxUserText(
+        transcript.messages
+          .slice(0, index)
+          .findLast((message) => message.role === "user"),
+      );
+      if (failed.startsWith(fauxFailOnceThenWait)) {
+        const fifo = failed.slice(fauxFailOnceThenWait.length).split(" ")[0]!;
+        return promisify(execFile)("cat", [fifo], {
+          signal: options?.signal,
+        }).then(() => fauxAssistantMessage(`Echo: ${text}`));
+      }
     }
     if (text.startsWith("ADM bot onboarding:")) {
       if (turns === 0)
