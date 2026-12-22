@@ -161,20 +161,31 @@ test(
     const bot = await startBot(t, "wakeup-restart");
     const text = "Woke after the restart.";
     const armed = await bot.runner.request(bot.path + "/wakeup", "POST", {
-      delaySeconds: 60,
-      at: Date.now() + 2000,
+      delaySeconds: 3600,
       reason: "test",
       prompt: fauxTurn("done", [{ tool: "sendMessage", args: { text } }]),
     });
     assert.equal(armed.status, 200, JSON.stringify(armed.body));
     await bot.runner.stop("SIGKILL");
-    const runner = await startRunner(bot.directory);
-    t.after(() => runner.stop());
-    const restarted = { ...bot, runner };
+    // An hour away, the wakeup can't fire before this runner reports it.
+    const waiting = await startRunner(bot.directory);
+    t.after(() => waiting.stop());
     assert.equal(
-      (await runner.request(bot.path)).body.wakeup?.status,
+      (await waiting.request(bot.path)).body.wakeup?.status,
       "pending",
     );
+    await waiting.stop("SIGKILL");
+    // This runner's clock is an hour ahead, so the wakeup is due.
+    const clock = join(bot.directory, "clock-an-hour-ahead.mjs");
+    await writeFile(
+      clock,
+      "const now = Date.now; Date.now = () => now() + 3_600_000;\n",
+    );
+    const runner = await startRunner(bot.directory, {
+      NODE_OPTIONS: `--import=${clock}`,
+    });
+    t.after(() => runner.stop());
+    const restarted = { ...bot, runner };
     await nextEvent(
       runner,
       bot.id,

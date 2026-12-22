@@ -258,10 +258,12 @@ pub struct CreateOptions {
     /// nothing; Docker, caches and node_modules live on the scratch disk (TASK-87).
     #[arg(long, default_value = "8Gi")]
     pub storage_size: String,
-    #[arg(long, default_value = "2")]
-    pub cpu: String,
-    #[arg(long, default_value = "4Gi")]
-    pub memory: String,
+    /// CPU limit [default: 2 for a coding workspace, 500m for a bot]
+    #[arg(long)]
+    pub cpu: Option<String>,
+    /// Memory limit [default: 4Gi for a coding workspace, 1Gi for a bot]
+    #[arg(long)]
+    pub memory: Option<String>,
     /// Leave /repos an ordinary directory instead of showing the registered repositories.
     #[arg(long)]
     pub no_repositories: bool,
@@ -436,6 +438,16 @@ fn parse_credential_env_ref(reference: &str) -> Result<CredentialEnvRef> {
     })
 }
 
+/// The CPU and memory limits `adm create` gives a role without `--cpu` and
+/// `--memory`. Bots are mostly idle and use about half of theirs (ADM-210).
+fn default_size(role: &str) -> (&'static str, &'static str) {
+    if role == "bot" {
+        ("500m", "1Gi")
+    } else {
+        ("2", "4Gi")
+    }
+}
+
 impl CreateOptions {
     /// The repository this workspace opens: --repo, or the one --new-repo creates.
     pub fn selected_repo(&self) -> Option<&String> {
@@ -496,6 +508,7 @@ impl CreateOptions {
             || "/repos".to_owned(),
             |repository| format!("/repos/{repository}"),
         );
+        let (default_cpu, default_memory) = default_size(&self.role);
         Ok(Workspace {
             id: id.clone(),
             name: self.name.clone(),
@@ -510,8 +523,8 @@ impl CreateOptions {
             repositories_image: self.repositories_image.clone(),
             storage_class: self.storage_class.clone(),
             storage_size: self.storage_size.clone(),
-            cpu: self.cpu.clone(),
-            memory: self.memory.clone(),
+            cpu: self.cpu.as_deref().unwrap_or(default_cpu).to_owned(),
+            memory: self.memory.as_deref().unwrap_or(default_memory).to_owned(),
             agent_enabled: true,
             allow_node_local_storage: self.allow_node_local_storage,
             repositories: !self.no_repositories
@@ -3271,6 +3284,9 @@ pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {
         },
     )?;
     if w.repository_bases.is_some() {
+        // Not waited for (ADM-196): a node has one VolumeAttachment for every
+        // workspace's bases PV, so Kubernetes can keep this one Terminating
+        // until the other workspaces on its node are gone. It holds no data.
         let volume = repository_bases_volume_name(&w);
         lifecycle_stage(
             cli,
@@ -3280,7 +3296,13 @@ pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {
             || {
                 kubectl(
                     cli,
-                    &["delete", "pv", &volume, "--ignore-not-found=true"],
+                    &[
+                        "delete",
+                        "pv",
+                        &volume,
+                        "--ignore-not-found=true",
+                        "--wait=false",
+                    ],
                     None,
                 )?;
                 Ok(())

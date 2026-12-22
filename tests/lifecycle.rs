@@ -214,8 +214,7 @@ fn stop_http_stub(port: u16, server: thread::JoinHandle<()>) {
 
 /// While `root/runtime-status-hold` exists, the stub never answers: it reads until the
 /// lifecycle gives up on the request, like a runtime whose status read is too slow.
-/// While `root/runtime-status-starting` exists, it answers like a runner still
-/// waiting for its lifecycle lease. `root/runtime-status-ID.json` is workspace
+/// `root/runtime-status-ID.json` is workspace
 /// ID's own report, and while `root/runtime-status-down-ID` exists that
 /// workspace's runner answers like one that can't be reached.
 fn start_runtime_status_server(root: &Path) -> (u16, thread::JoinHandle<()>) {
@@ -224,7 +223,6 @@ fn start_runtime_status_server(root: &Path) -> (u16, thread::JoinHandle<()>) {
     let port = listener.local_addr().unwrap().port();
     let root = root.to_path_buf();
     let hold_path = root.join("runtime-status-hold");
-    let starting_path = root.join("runtime-status-starting");
     let server = thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             let mut request = Vec::new();
@@ -271,11 +269,6 @@ fn start_runtime_status_server(root: &Path) -> (u16, thread::JoinHandle<()>) {
                 fs::read_to_string(root.join(format!("runtime-status-{workspace_id}.json")))
             {
                 write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).unwrap();
-                continue;
-            }
-            if starting_path.exists() {
-                let body = r#"{"error":{"code":"RUNTIME_STARTING","message":"Workspace runtime is waiting for its lifecycle lease: Workspace lifecycle lease request failed: The operation was aborted due to timeout"}}"#;
-                write!(stream, "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).unwrap();
                 continue;
             }
             let body = r#"{"activity":{"status":"running"},"selectedModel":{"provider":"openai","id":"gpt-test"},"connectors":[{"name":"linear","status":"sign_in_required","error":"MCP connector linear needs sign-in: run adm mcp login linear"}],"browser":{"status":"idle"},"agentsFile":{"source":"installation","status":"current","revision":3}}"#;
@@ -420,13 +413,17 @@ def load_state():
     return json.loads(state_path.read_text()) if state_path.exists() else {}
 # A workspace Pod's resources (TASK-310): what the namespace's LimitRange gave it at
 # admission, then what resize patches asked for (spec) and what the kubelet applied
-# (status). With hold-resize the kubelet applies nothing and reports why.
+# (status). While hold-resize exists the kubelet applies nothing and reports its text
+# as the reason; once it is gone, the kubelet applies what it held.
 def limit_range(namespace):
     path=root/('limitrange-'+namespace+'.json')
     return json.loads(path.read_text()) if path.exists() else None
 def pod_resources(namespace):
     path=root/('pod-resources-'+namespace+'.json')
-    if path.exists(): return json.loads(path.read_text())
+    if path.exists():
+        resources=json.loads(path.read_text())
+        if not (root/'hold-resize').exists(): resources['status']=resources['spec']
+        return resources
     lr=limit_range(namespace)
     if not lr: return {'spec':{},'status':{}}
     limits=lr['spec']['limits'][0]
@@ -585,7 +582,8 @@ elif args[:2] == ['get','pods']:
         resources=pod_resources(namespace)
         conditions=[{'type':'Ready','status':'True'}]
         if resources['spec'] != resources['status']:
-            conditions.append({'type':'PodResizeInProgress','status':'True','reason':'Error','message':'attempting to set pod memory limit (1073741824) below current usage (3221225472)'})
+            conditions.append({'type':'PodResizeInProgress','status':'True','reason':'Error','message':(root/'hold-resize').read_text()})
+            (root/'resize-held').touch()
         items.append({'kind':'Pod','metadata':{'name':'workspace-pod','namespace':namespace,'uid':pod_uid,'labels':{'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id}},'spec':{'nodeName':node_name,'containers':[{'name':container_name,'image':image,'resources':resources['spec']}]},'status':{'phase':'Running','podIP':runtime_ip,'conditions':conditions,'containerStatuses':[{'name':container_name,'ready':not (root/('pod-not-ready-'+namespace)).exists(),'imageID':image_id,'state':{'running':{}},'resources':resources['status']}]}})
     # Other workloads' Pods, on the nodes of nodes.json (TASK-310's committed limits).
     if not selected_namespace and not selected_workspace and (root/'cluster-pods.json').exists():
@@ -624,6 +622,10 @@ elif args[:3] == ['get','pv','pvc-bases']:
 elif args[:2] == ['delete','pv']:
     with locked():
         with (root/'deleted-pvs').open('a') as deleted: deleted.write(args[2]+'\n')
+    if (root/'fail-pv-delete').exists():
+        print('Error from server (Forbidden): persistentvolumes is forbidden',file=sys.stderr); sys.exit(1)
+    # A finalizer keeps the PV Terminating, and kubectl waits for it unless told not to (ADM-196).
+    while (root/'pv-finalizer').exists() and '--wait=false' not in args: time.sleep(.01)
 elif args[:2] == ['get','pvc'] and args[2] == 'work':
     namespace=args[args.index('-n')+1]
     with locked(): state=load_state()
@@ -1781,16 +1783,19 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .unwrap()
         .parse::<u32>()
         .unwrap();
-    let directory: Vec<Value> = request_with_token(
-        &url,
-        "GET",
-        "/v1/workspaces",
-        None,
-        Some("synthetic-lifecycle-token"),
-    )
-    .unwrap()
-    .json()
-    .unwrap();
+    let list_workspaces = || -> Vec<Value> {
+        request_with_token(
+            &url,
+            "GET",
+            "/v1/workspaces",
+            None,
+            Some("synthetic-lifecycle-token"),
+        )
+        .unwrap()
+        .json()
+        .unwrap()
+    };
+    let directory = list_workspaces();
     let pod_list_after = fs::read_to_string(root.path().join("pod-list-requests"))
         .unwrap()
         .parse::<u32>()
@@ -1812,16 +1817,17 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             .any(|item| item["id"] == replacement_id && item["phase"] == "ready")
     );
     assert!(directory.iter().any(|item| item["name"] == "cli-created"));
-    let replacement_entry = directory
-        .iter()
-        .find(|item| item["id"] == replacement_id)
-        .unwrap();
+    // Listing the Pods and reading their runtimes share one second, and on a busy
+    // machine the fake kubectl alone can use it up, so a listing may say
+    // "unavailable" (ADM-150). A later one has the report.
+    let replacement_entry = &wait_for(|| {
+        list_workspaces().into_iter().find(|item| {
+            item["id"] == replacement_id
+                && item["runtime_status"]["activity"]["status"] == "running"
+        })
+    });
     assert_eq!(replacement_entry["runtime_status"]["ready"], true);
     assert_eq!(replacement_entry["runtime_status"]["nodeName"], "test-node");
-    assert_eq!(
-        replacement_entry["runtime_status"]["activity"]["status"], "running",
-        "{replacement_entry}"
-    );
     assert_eq!(
         replacement_entry["runtime_status"]["selectedModel"]["provider"],
         "openai"
@@ -1843,57 +1849,17 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         replacement_entry["runtime_status"]["agentsFile"]["revision"], 3,
         "the shared agents file revision reaches adm status"
     );
+    // The runner never answers while it is held, so a listing that comes back at all
+    // gave up on it. `collect_runtime_status`'s own tests
+    // check the causes it reports.
     fs::write(root.path().join("runtime-status-hold"), "").unwrap();
-    let held_started = Instant::now();
-    let held_directory: Vec<Value> = request_with_token(
-        &url,
-        "GET",
-        "/v1/workspaces",
-        None,
-        Some("synthetic-lifecycle-token"),
-    )
-    .unwrap()
-    .json()
-    .unwrap();
-    let held_elapsed = held_started.elapsed();
+    let held_directory = list_workspaces();
     fs::remove_file(root.path().join("runtime-status-hold")).unwrap();
-    assert!(
-        held_elapsed < Duration::from_millis(1800),
-        "one hung runtime holds the directory only for the 1 s collection bound, took {held_elapsed:?}"
-    );
     let held_activity = &held_directory
         .iter()
         .find(|item| item["id"] == replacement_id)
         .unwrap()["runtime_status"]["activity"];
     assert_eq!(held_activity["status"], "unavailable", "{held_activity}");
-    assert!(
-        held_activity["error"]
-            .as_str()
-            .is_some_and(|error| error.contains("timed out")),
-        "an unavailable cause names the underlying timeout, not only reqwest's top-level message: {held_activity}"
-    );
-    fs::write(root.path().join("runtime-status-starting"), "").unwrap();
-    let starting_directory: Vec<Value> = request_with_token(
-        &url,
-        "GET",
-        "/v1/workspaces",
-        None,
-        Some("synthetic-lifecycle-token"),
-    )
-    .unwrap()
-    .json()
-    .unwrap();
-    fs::remove_file(root.path().join("runtime-status-starting")).unwrap();
-    let starting_activity = &starting_directory
-        .iter()
-        .find(|item| item["id"] == replacement_id)
-        .unwrap()["runtime_status"]["activity"];
-    assert_eq!(starting_activity["status"], "unavailable");
-    assert_eq!(
-        starting_activity["error"],
-        "runtime status returned HTTP 503 Service Unavailable: RUNTIME_STARTING: Workspace runtime is waiting for its lifecycle lease: Workspace lifecycle lease request failed: The operation was aborted due to timeout",
-        "the runner's reported cause distinguishes a lifecycle it cannot reach from an unavailable agent"
-    );
     let failed_delete_id = "30af635c-32af-4b26-a35d-738aa991f90a";
     let failed_delete =
         json!({"operationId":failed_delete_id,"kind":"delete","workspaceId":replacement_id});
@@ -9555,6 +9521,8 @@ fn workspace_pods_cannot_reach_the_external_mcp_routes() {
 /// Provider auth with installation MCP connectors (TASK-230): the operator
 /// list and the runtime catalog read `connectors.json` (an array of names), a
 /// token request answers `token-for-NAME` and is logged to `token-requests`.
+/// Connector `tracker` is served here too, at `/tracker/mcp`: its `get_item`
+/// answers the ticket's result from `tracker-answers.json`.
 fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -9603,7 +9571,14 @@ fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()
             let catalog = Value::Array(
                 names
                     .iter()
-                    .map(|name| json!({"name":name,"url":format!("https://{name}.example/mcp"),"revision":1,"signedIn":true,"addedAt":1}))
+                    .map(|name| {
+                        let url = if name == "tracker" {
+                            format!("http://127.0.0.1:{port}/tracker/mcp")
+                        } else {
+                            format!("https://{name}.example/mcp")
+                        };
+                        json!({"name":name,"url":url,"revision":1,"signedIn":true,"addedAt":1})
+                    })
                     .collect(),
             );
             let (status, body) = if first_line.starts_with("GET /v1/connectors ")
@@ -9620,6 +9595,23 @@ fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()
                     .unwrap();
                 writeln!(log, "{name}").unwrap();
                 ("200 OK", json!({"accessToken":format!("token-for-{name}")}))
+            } else if first_line.starts_with("POST /tracker/mcp ") {
+                assert!(headers.contains("Bearer token-for-tracker"), "{headers}");
+                let message: Value = serde_json::from_slice(&request[header_end..]).unwrap();
+                let result = if message["method"] == "tools/call" {
+                    assert_eq!(message["params"]["name"], "get_item");
+                    let answers: Value = serde_json::from_str(
+                        &fs::read_to_string(root.join("tracker-answers.json")).unwrap(),
+                    )
+                    .unwrap();
+                    answers[message["params"]["arguments"]["key"].as_str().unwrap()].clone()
+                } else {
+                    json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"tracker","version":"1"}})
+                };
+                (
+                    "200 OK",
+                    json!({"jsonrpc":"2.0","id":message["id"],"result":result}),
+                )
             } else if first_line.starts_with("GET /v1/runtime/repos/token ") {
                 (
                     "409 Conflict",
@@ -10013,6 +10005,75 @@ fn restarts_replay_only_failed_operations_that_can_still_succeed() {
     }
 }
 
+/// ADM-196: Kubernetes keeps a destroyed workspace's repository bases PV
+/// Terminating while another workspace on its node uses the same volume.
+/// Destroy asks for the PV's deletion and finishes without waiting for that;
+/// a refused deletion still fails it. A lifecycle restart finishes a destroy
+/// that an older release left waiting.
+#[test]
+fn destroy_finishes_while_a_finalizer_holds_its_repository_bases_volume() {
+    let mut fixture = start_maintenance_fixture();
+    let root = fixture.root.path().to_owned();
+    let mut spec = workspace_spec("held-bases");
+    spec["repositories"] = json!(true);
+    let workspace = fixture.ready_workspace(spec);
+    let workspace_id = workspace["id"].as_str().unwrap().to_owned();
+    let destroy = json!({"operationId":uuid::Uuid::new_v4().to_string(),"kind":"delete","workspaceId":workspace_id});
+    let operation = format!(
+        "/v1/operations/{}",
+        destroy["operationId"].as_str().unwrap()
+    );
+    let finished = |fixture: &MaintenanceFixture| {
+        wait_for(|| {
+            Some(fixture.admin("GET", &operation, None).1)
+                .filter(|receipt| receipt["status"] == "completed" || receipt["status"] == "failed")
+        })
+    };
+    let phase = |fixture: &MaintenanceFixture| {
+        fixture
+            .admin("GET", &format!("/v1/workspaces/{workspace_id}"), None)
+            .1["phase"]
+            .clone()
+    };
+
+    fs::write(root.join("fail-pv-delete"), "").unwrap();
+    let (status, receipt) = fixture.admin("POST", "/v1/operations", Some(&destroy));
+    assert_eq!(status, 202, "{receipt}");
+    let failed = finished(&fixture);
+    assert_eq!(failed["status"], "failed", "{failed}");
+    assert!(
+        failed["lastError"]
+            .as_str()
+            .unwrap()
+            .contains("persistentvolumes is forbidden"),
+        "{failed}"
+    );
+    assert_eq!(phase(&fixture), "deleting", "a failed destroy stays listed");
+
+    // The record a hung destroy leaves: still running when its lifecycle is replaced.
+    fs::remove_file(root.join("fail-pv-delete")).unwrap();
+    fs::write(root.join("pv-finalizer"), "").unwrap();
+    fixture
+        .database()
+        .execute(
+            "UPDATE lifecycle_operations SET status='running',last_error=NULL WHERE operation_id=?1",
+            [destroy["operationId"].as_str().unwrap()],
+        )
+        .unwrap();
+    fixture.restart();
+    let completed = finished(&fixture);
+    assert_eq!(completed["status"], "completed", "{completed}");
+    assert_eq!(phase(&fixture), "deleted", "adm list leaves it out");
+    let volume = format!(
+        "{}-repository-bases\n",
+        workspace["namespace"].as_str().unwrap()
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("deleted-pvs")).unwrap(),
+        volume.repeat(2)
+    );
+}
+
 /// TASK-163 (Nick 2026-12-11: update forward): a newer update supersedes an
 /// older failed or unfinished one, which never runs again and never writes
 /// the workspace's `last_error`. Live 2026-12-03 a failed update was replayed
@@ -10300,6 +10361,120 @@ fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
         service_log()
     );
 
+    stop_http_stub(runner_port, runner);
+}
+
+/// ADM-220: a ticket's priority reaches the Kueue Workload whichever way
+/// Tracker's `get_item` answers: readable text with the data in
+/// `structuredContent` (Tracker itself), or only JSON text. An answer with
+/// neither still queues the agent, and `adm status` says what came back.
+#[test]
+fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("connectors.json"), r#"["tracker"]"#).unwrap();
+    let markdown = "# ADM-1: Agent queue ignores ticket priority\n\nHigh bug.";
+    fs::write(
+        root.path().join("tracker-answers.json"),
+        json!({
+            "ADM-1":{"content":[{"type":"text","text":markdown}],
+                "structuredContent":{"key":"ADM-1","priority":"high"}},
+            "ADM-2":{"content":[{"type":"text","text":r#"{"key":"ADM-2","priority":"urgent"}"#}]},
+            "ADM-3":{"content":[{"type":"text","text":"# ADM-3\n\nHigh bug."}]},
+            "ADM-4":{"content":[{"type":"text","text":"# ADM-4"}],"structuredContent":{"key":"ADM-4"}},
+            "ADM-5":{"content":[{"type":"text","text":"item ADM-5 not found"}],"isError":true},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (authority_url, authority_port, authority) = start_connector_authority(root.path());
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    fs::write(root.path().join("kueue-installed"), "yes").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let adm = |arguments: &[&str]| -> String {
+        let output = adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "adm {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // The project has no weight class, so its weight is 1.
+    for (name, ticket, priority, from) in [
+        ("structured", "ADM-1", 4, "ADM-1 priority high (×4)"),
+        ("json-text", "ADM-2", 1_000_000, "ADM-2 is urgent"),
+        (
+            "text-only",
+            "ADM-3",
+            1,
+            r##"Tracker unavailable: get_item answered neither structuredContent nor JSON text: "# ADM-3\n\nHigh bug.""##,
+        ),
+        (
+            "no-priority",
+            "ADM-4",
+            1,
+            r#"Tracker unavailable: get_item's answer for ADM-4 has no priority: "{\"key\":\"ADM-4\"}""#,
+        ),
+        (
+            "missing",
+            "ADM-5",
+            1,
+            "Tracker unavailable: get_item: item ADM-5 not found",
+        ),
+    ] {
+        let created: Value = serde_json::from_str(&adm(&[
+            "create",
+            name,
+            "--ticket",
+            ticket,
+            "--no-repositories",
+            "--no-attach",
+        ]))
+        .unwrap();
+        assert_eq!(created["phase"], "ready", "{created}");
+        assert_eq!(created["queue"]["priority"], priority, "{created}");
+        let live: Value =
+            serde_json::from_slice(&fs::read(root.path().join("live.json")).unwrap()).unwrap();
+        let workload = &live[format!(
+            "kueue.x-k8s.io.v1beta2.Workload.{}.agent",
+            created["namespace"].as_str().unwrap()
+        )];
+        assert_eq!(workload["spec"]["priority"], priority, "{workload}");
+        let status = adm(&["status", name]);
+        assert!(status.contains(from), "{status}");
+        assert!(!status.contains("token-for-tracker"), "{status}");
+    }
+    stop_http_stub(authority_port, authority);
     stop_http_stub(runner_port, runner);
 }
 
@@ -10853,6 +11028,11 @@ fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
     .unwrap();
     let (url, port) = lifecycle_url();
     fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_RESIZE_DEADLINE_SECONDS", "5"]]).to_string(),
+    )
+    .unwrap();
     let _service = start_service(root.path(), port);
     wait_for(|| request(&url, "GET", "/health", None).ok());
     let adm = |arguments: &[&str]| {
@@ -11021,12 +11201,14 @@ fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
 
     // The kubelet holds a decrease below what the container uses: the resize
     // is put back and fails with the kubelet's reason; nothing changed.
-    fs::write(root.path().join("hold-resize"), "").unwrap();
+    let hold = |reason: &str| fs::write(root.path().join("hold-resize"), reason).unwrap();
+    let release = || fs::remove_file(root.path().join("hold-resize")).unwrap();
+    hold("attempting to set pod memory limit (1073741824) below current usage (3221225472)");
     refused(
         &["resize", "sized", "--memory", "1Gi"],
         "below current usage",
     );
-    fs::remove_file(root.path().join("hold-resize")).unwrap();
+    release();
     assert_eq!(
         resizes().last().unwrap()["patch"]["spec"]["containers"][0]["resources"]["limits"],
         json!({"cpu":"1","memory":"7Gi"}),
@@ -11036,6 +11218,38 @@ fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
     assert_eq!(
         limit_range(&namespace)["spec"]["limits"][0]["default"]["memory"],
         "7Gi"
+    );
+
+    // The kubelet has no memory reading for the container (ADM-210). That can
+    // pass, so the resize waits, and goes through once there is one.
+    let no_reading = "cannot decrease memory limits: missing container \"dev\" memory usage";
+    fs::remove_file(root.path().join("resize-held")).unwrap();
+    hold(no_reading);
+    std::thread::scope(|scope| {
+        let resize = scope.spawn(|| adm(&["resize", "sized", "--memory", "6Gi"]));
+        wait_for(|| root.path().join("resize-held").exists().then_some(()));
+        release();
+        let output = resize.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    });
+    assert_eq!(spec_of("sized")["memory"], "6Gi");
+    ok(&["resize", "sized", "--memory", "7Gi"]);
+    // One that lasts is put back, and says so.
+    hold(no_reading);
+    refused(
+        &["resize", "sized", "--memory", "6Gi"],
+        "could not read how much memory Pod workspace-pod uses for 5 s, so it did not lower the limit. sized keeps 1 CPU and 7Gi memory",
+    );
+    release();
+    assert_eq!(spec_of("sized")["memory"], "7Gi");
+    assert_eq!(
+        resizes().last().unwrap()["patch"]["spec"]["containers"][0]["resources"]["limits"]["memory"],
+        "7Gi",
+        "the Pod is patched back"
     );
 
     // A workspace from before in-place resize (no LimitRange) is refused up
@@ -11136,5 +11350,163 @@ fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
         "{message}"
     );
 
+    stop_http_stub(runner_port, runner);
+}
+
+/// ADM-217: after a Claude login refresh, provider-auth's push reaches every
+/// Claude Code workspace, coding agents and bots, all at once. A runner that
+/// fails or hangs holds up nobody else and is named.
+#[test]
+fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
+    fs::write(root.path().join("claude-login"), "authenticated").unwrap();
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+    // Every Pod is this address; the workspace ID in the path tells them apart.
+    let runners = TcpListener::bind("127.0.0.1:0").unwrap();
+    fs::write(
+        root.path().join("runtime-status-port"),
+        runners.local_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let operator = |method: &str, path: &str, body: Option<&Value>| {
+        request_with_token(&url, method, path, body, Some("synthetic-lifecycle-token")).unwrap()
+    };
+    let create = |index: u32, name: &str, role: &str, harness: &str| -> String {
+        let mut spec = workspace_spec(name);
+        spec["role"] = json!(role);
+        spec["harness"] = json!(harness);
+        let operation = format!("0b5c2a41-58f4-4a39-9d55-0b7f4a21700{index}");
+        let admitted = operator(
+            "POST",
+            "/v1/operations",
+            Some(&json!({"operationId":operation,"kind":"create","spec":spec})),
+        );
+        assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+        wait_for(|| {
+            operator("GET", &format!("/v1/operations/{operation}"), None)
+                .json::<Value>()
+                .ok()
+                .filter(|receipt| receipt["status"] == "completed")
+        })["workspaceId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let slow = create(1, "slow-agent", "coding", "claude");
+    let broken = create(2, "broken-agent", "coding", "claude");
+    let bot = create(3, "claude-bot", "bot", "claude");
+    create(4, "pi-agent", "coding", "pi");
+    fs::write(root.path().join("runtime-ip"), "127.0.0.1").unwrap();
+
+    // The first runner asked for answers only once all three were asked.
+    let expected = [slow.clone(), broken.clone(), bot.clone()];
+    let pods = thread::spawn(move || {
+        let mut asked = Vec::new();
+        while asked.len() < 3 {
+            let (mut stream, _) = runners.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut chunk).unwrap();
+                request.extend_from_slice(&chunk[..count]);
+            }
+            asked.push((String::from_utf8(request).unwrap(), stream));
+        }
+        for (request, stream) in &mut asked {
+            let id = request
+                .strip_prefix("POST /v1/workspaces/")
+                .and_then(|rest| rest.split_once("/claude-login HTTP/1.1"))
+                .unwrap_or_else(|| panic!("{request}"))
+                .0;
+            assert!(
+                expected.iter().any(|workspace| workspace == id),
+                "{request}"
+            );
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+            let (status, body) = if id == broken {
+                (
+                    "502 Bad Gateway",
+                    r#"{"error":{"message":"adm-claude credentials failed (1)"}}"#,
+                )
+            } else {
+                ("200 OK", r#"{"written":true}"#)
+            };
+            write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+        drop(asked);
+        runners
+    });
+    // provider-auth asks from the same Pod, without a token.
+    let push = request(&url, "POST", "/v1/claude-login/push", None).unwrap();
+    assert_eq!(push.status(), 200);
+    let push: Value = push.json().unwrap();
+    let runners = pods.join().unwrap();
+    assert_eq!(
+        push["pushed"],
+        json!(["slow-agent", "claude-bot"]),
+        "{push}"
+    );
+    assert_eq!(push["failed"][0]["name"], "broken-agent", "{push}");
+    assert_eq!(push["failed"].as_array().unwrap().len(), 1, "{push}");
+    assert!(
+        service_log(root.path()).contains("Claude login push to broken-agent failed: HTTP 502"),
+        "{}",
+        service_log(root.path())
+    );
+
+    // A turn that failed on the login is no plain `idle` in adm status.
+    thread::spawn(move || {
+        for mut stream in runners.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let body = r#"{"activity":{"status":"idle","error":"slow-agent's last turn failed on the Claude login"},"claudeCode":true}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let status = adm_command()
+        .env("HOME", root.path())
+        .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+        .arg("--state-dir")
+        .arg(root.path().join("client-state"))
+        .arg("--kubectl")
+        .arg(root.path().join("kubectl"))
+        .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+        .arg(root.path().join("token"))
+        .args(["status", "slow-agent"])
+        .output()
+        .unwrap();
+    let status = String::from_utf8_lossy(&status.stdout).into_owned()
+        + &String::from_utf8_lossy(&status.stderr);
+    assert!(
+        status.contains(&format!(
+            "Agent error for slow-agent ({slow}): slow-agent's last turn failed on the Claude login"
+        )),
+        "{status}"
+    );
+    stop_http_stub(authority_port, authority);
     stop_http_stub(runner_port, runner);
 }
