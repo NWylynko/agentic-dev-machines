@@ -4,7 +4,7 @@
 # ADM's own Node: the build, the control plane, and the workspaces' runner and helpers.
 ARG NODE_VERSION=24.18.0
 
-FROM golang:1.26.5-bookworm AS go-build
+FROM golang:1.27.5-bookworm AS go-build
 WORKDIR /src/repositories
 COPY packages/repositories/go.mod packages/repositories/go.sum ./
 RUN go mod download
@@ -30,7 +30,7 @@ RUN npx esbuild packages/runner/src/main.ts --bundle --platform=node --format=es
  && npx esbuild packages/external-mcp/src/main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/external-mcp.mjs \
  && npm prune --omit=dev --ignore-scripts
 
-FROM rust:1.89-bookworm AS adm-build
+FROM rust:1.99-bookworm AS adm-build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
