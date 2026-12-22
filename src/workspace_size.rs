@@ -48,43 +48,68 @@ fn is_missing_memory_usage(message: &str) -> bool {
     message.contains("missing container") && message.contains("memory usage")
 }
 
-/// A ready, schedulable node: what it can hold and what ADM Pods on it
-/// already commit.
-#[derive(Clone, Debug)]
+/// A node: what it can hold, and what the ADM Pods on it reserve (requests)
+/// and commit (limits).
+#[derive(Clone, Debug, Default)]
 pub struct Node {
     pub name: String,
+    /// Why it takes no new workspace; None for a ready, schedulable node.
+    pub unusable: Option<&'static str>,
+    pub capacity_cpu: f64,
+    pub capacity_memory: f64,
+    /// Allocatable.
     pub cpu: f64,
     pub memory: f64,
+    pub requested_cpu: f64,
+    pub requested_memory: f64,
     pub committed_cpu: f64,
     pub committed_memory: f64,
+    pub workspaces: usize,
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Resource {
+pub enum Resource {
     Cpu,
     Memory,
 }
 
 impl Resource {
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Resource::Cpu => "cpu",
             Resource::Memory => "memory",
         }
     }
-    fn allocatable(self, node: &Node) -> f64 {
+    pub fn capacity(self, node: &Node) -> f64 {
+        match self {
+            Resource::Cpu => node.capacity_cpu,
+            Resource::Memory => node.capacity_memory,
+        }
+    }
+    pub fn allocatable(self, node: &Node) -> f64 {
         match self {
             Resource::Cpu => node.cpu,
             Resource::Memory => node.memory,
         }
     }
-    fn committed(self, node: &Node) -> f64 {
+    pub fn requested(self, node: &Node) -> f64 {
+        match self {
+            Resource::Cpu => node.requested_cpu,
+            Resource::Memory => node.requested_memory,
+        }
+    }
+    pub fn committed(self, node: &Node) -> f64 {
         match self {
             Resource::Cpu => node.committed_cpu,
             Resource::Memory => node.committed_memory,
         }
     }
-    fn show(self, value: f64) -> String {
+    /// Whether `committed` limits are more than the node can hold: the one
+    /// definition for `adm nodes` and the create and resize warnings.
+    pub fn overcommits(self, node: &Node, committed: f64) -> bool {
+        committed > self.allocatable(node)
+    }
+    pub fn show(self, value: f64) -> String {
         match self {
             Resource::Cpu => format_cpu(value),
             Resource::Memory => format_memory(value),
@@ -117,7 +142,7 @@ pub fn format_cpu(cores: f64) -> String {
     }
 }
 
-fn quantity(value: &Value) -> f64 {
+pub fn quantity(value: &Value) -> f64 {
     value
         .as_str()
         .and_then(kubernetes_quantity)
@@ -142,45 +167,53 @@ fn parse(resource: Resource, text: &str) -> Result<f64> {
     Ok(value)
 }
 
-/// Ready, schedulable nodes with what each can hold and what ADM Pods on it
-/// commit. A node that reports no allocatable is left out: nothing can be
-/// judged against it.
-pub fn read_nodes(cli: &Cli) -> Result<Vec<Node>> {
+/// The nodes that take new workspaces. One that reports no allocatable is left
+/// out: nothing can be judged against it.
+fn read_nodes(cli: &Cli) -> Result<Vec<Node>> {
+    let mut nodes = read_all_nodes(cli)?;
+    nodes.retain(|node| node.unusable.is_none());
+    Ok(nodes)
+}
+
+/// Every node, ready or not, with what the ADM Pods on it add up to.
+pub fn read_all_nodes(cli: &Cli) -> Result<Vec<Node>> {
     let nodes: Value = serde_json::from_slice(
-        &kubectl(cli, &["get", "nodes", "-o", "json"], None)
-            .context("read the cluster's nodes to check the workspace size fits")?,
+        &kubectl(cli, &["get", "nodes", "-o", "json"], None).context("read the cluster's nodes")?,
     )?;
-    let mut ready = Vec::new();
+    let mut all = Vec::new();
     for node in nodes["items"].as_array().into_iter().flatten() {
         let is_ready = node["status"]["conditions"]
             .as_array()
             .into_iter()
             .flatten()
             .any(|condition| condition["type"] == "Ready" && condition["status"] == "True");
-        if !is_ready || node["spec"]["unschedulable"] == true {
-            continue;
-        }
         let allocatable = &node["status"]["allocatable"];
-        let (Some(cpu), Some(memory)) = (
-            allocatable["cpu"].as_str().and_then(kubernetes_quantity),
-            allocatable["memory"].as_str().and_then(kubernetes_quantity),
-        ) else {
-            continue;
+        let capacity = &node["status"]["capacity"];
+        let unusable = if !is_ready {
+            Some("not ready")
+        } else if node["spec"]["unschedulable"] == true {
+            Some("cordoned")
+        } else if quantity(&allocatable["cpu"]) == 0.0 || quantity(&allocatable["memory"]) == 0.0 {
+            Some("reports no allocatable")
+        } else {
+            None
         };
-        ready.push(Node {
+        all.push(Node {
             name: node["metadata"]["name"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned(),
-            cpu,
-            memory,
-            committed_cpu: 0.0,
-            committed_memory: 0.0,
+            unusable,
+            capacity_cpu: quantity(&capacity["cpu"]),
+            capacity_memory: quantity(&capacity["memory"]),
+            cpu: quantity(&allocatable["cpu"]),
+            memory: quantity(&allocatable["memory"]),
+            ..Node::default()
         });
     }
-    // No node to judge by: nothing ADM Pods commit matters.
-    if ready.is_empty() {
-        return Ok(ready);
+    // No node: nothing ADM Pods commit matters.
+    if all.is_empty() {
+        return Ok(all);
     }
     let pods: Value = serde_json::from_slice(
         &kubectl(
@@ -196,7 +229,7 @@ pub fn read_nodes(cli: &Cli) -> Result<Vec<Node>> {
             ],
             None,
         )
-        .context("read ADM's Pods to check the workspace size fits")?,
+        .context("read ADM's Pods")?,
     )?;
     for pod in pods["items"].as_array().into_iter().flatten() {
         if matches!(
@@ -205,19 +238,29 @@ pub fn read_nodes(cli: &Cli) -> Result<Vec<Node>> {
         ) {
             continue;
         }
-        let Some(node) = ready
+        let Some(node) = all
             .iter_mut()
             .find(|node| pod["spec"]["nodeName"].as_str() == Some(node.name.as_str()))
         else {
             continue;
         };
+        // Its Docker engine runs in a Pod of its own.
+        let labels = &pod["metadata"]["labels"];
+        if labels["adm.dev/workspace-id"].is_string()
+            && !labels["adm.dev/docker-engine-of"].is_string()
+        {
+            node.workspaces += 1;
+        }
         for container in pod["spec"]["containers"].as_array().into_iter().flatten() {
+            let requests = &container["resources"]["requests"];
+            node.requested_cpu += quantity(&requests["cpu"]);
+            node.requested_memory += quantity(&requests["memory"]);
             let limits = &container["resources"]["limits"];
             node.committed_cpu += quantity(&limits["cpu"]);
             node.committed_memory += quantity(&limits["memory"]);
         }
     }
-    Ok(ready)
+    Ok(all)
 }
 
 /// Refuses a `--cpu` or `--memory` larger than every ready node's
@@ -286,7 +329,7 @@ pub fn admit_create(cli: &Cli, request: &Value) -> Result<Vec<String>> {
     let mut warnings = Vec::new();
     for (resource, text) in [(Resource::Cpu, cpu), (Resource::Memory, memory)] {
         let adds = footprint(role, repositories, resource, parse(resource, text)?);
-        let over = |node: &&Node| resource.committed(node) + adds > resource.allocatable(node);
+        let over = |node: &&Node| resource.overcommits(node, resource.committed(node) + adds);
         if nodes.is_empty() || !nodes.iter().all(|node| over(&node)) {
             continue;
         }
@@ -553,7 +596,7 @@ pub fn resize(
                 })
                 .sum();
             let after_value = before_value + change;
-            if after_value > resource.allocatable(&node) && change > 0.0 {
+            if resource.overcommits(&node, after_value) && change > 0.0 {
                 warnings.push(format!(
                     "{name} has {allocatable} of {key} allocatable, and its committed {key} limits go from {before} to {after}{note}",
                     name = node.name,
