@@ -594,6 +594,17 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Records already stuck need nothing: a `running` or `failed` delete replays when `adm update` replaces the lifecycle Pod.
 - Tests: `tests/lifecycle.rs` `destroy_finishes_while_a_finalizer_holds_its_repository_bases_volume` (also the replay and a refused delete); cluster test `adm destroy finishes while other workspaces on the node keep its repository bases attached`, which stops the lifecycle so a workspace attaches the bases first. Still to verify live: the stuck workspaces leave `adm list` after `adm update`.
 
+## 2026-12-22 — a slow image pull is waited for (ADM-221)
+
+- Before: create ran `kubectl wait --timeout=180s` and update `kubectl rollout status --timeout=180s`. `club-203-build`'s pull took 2m54s, so its create was recorded as failed although its Pod became ready. Everything after the wait (preparing the checkout, starting Claude Code with its task) was skipped.
+- Now `src/pod_wait.rs` decides from the Pod's status and events. Three failures, not one, mean broken: the kubelet retries a pull and restarts a container by itself, so one registry blip or one crash doesn't fail a create.
+- Events are the only place that tells "pulling" from "attaching volumes" (both are `ContainerCreating`), so the lifecycle's ClusterRole may read events.
+- The workspace Deployment gets `progressDeadlineSeconds` 3600: `rollout status` fails at Kubernetes' default of 10 min. It is not in the Pod template, so it replaces no Pod.
+- An API that doesn't answer during the wait is waited out too; the lifecycle's own Lease ends the wait if it lasts.
+- The four worker threads became a limit of four busy operations: one gives its place back while it waits for a Pod or for an older update of the same workspace. Operations still start in the order they were admitted.
+- `adm resize` of a workspace waits for its running update, which can now take longer than 180 s.
+- Still to verify live: a create on a node that hasn't pulled the release's image shows `pulling image …` in `adm status` and gets ready; what happened to `club-203-build` after its create failed.
+
 ## 2026-12-22 — the agent queue reads Tracker's structured answer (ADM-220)
 
 - Before: `mcp_tool_call` parsed the first text block of `get_item`'s answer as JSON. Tracker has always answered with Markdown text and the data in `structuredContent`, so every ticket's priority was lost ("Tracker unavailable: decode get_item's answer") and agents queued on their project weight. The cluster test's fake Tracker answered with JSON text only, which hid it; it now answers like Tracker.
