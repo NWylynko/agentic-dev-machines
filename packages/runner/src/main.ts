@@ -38,6 +38,7 @@ import {
   claudeAgentUnsupportedActions,
   claudeStateDirectory,
 } from "./claude-agent.ts";
+import { pullClaudeLogin, watchClaudeLogin } from "./claude-login.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
 import {
   agentMessageInput,
@@ -562,6 +563,14 @@ async function openWorkspace(
     connectorLifecycleFromEnvironment({ lifecycleUrl, tokenFile }),
   );
   workspaces.set(config.id, workspace);
+  // A turn the shared login's renewal stopped goes on by itself (ADM-217).
+  if (workspace.claudeCode && !passive)
+    await watchClaudeLogin(workspace.claudeCode, (resume) =>
+      serialized(async () => {
+        await assertActive(config.id);
+        await resume();
+      }),
+    );
   return workspace;
 }
 if (values["workspace-config"]) {
@@ -1425,6 +1434,24 @@ const server = createServer(async (request, response) => {
       if (!workspace)
         throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
       return json(response, 200, await runtimeStatusReport(workspace));
+    }
+    // The lifecycle's push after a Claude login refresh (ADM-217). Like
+    // runtime-status, only the NetworkPolicy guards it: it carries nothing and
+    // only makes this Pod fetch its own login again.
+    const claudeLoginId =
+      request.method === "POST"
+        ? /^\/v1\/workspaces\/([^/]+)\/claude-login$/.exec(url.pathname)?.[1]
+        : undefined;
+    if (claudeLoginId !== undefined) {
+      const claude = workspaces.get(claudeLoginId)?.claudeCode;
+      if (!claude)
+        throw new ApiError(
+          404,
+          "NOT_A_CLAUDE_AGENT",
+          "No Claude Code agent with this workspace ID runs here",
+        );
+      await pullClaudeLogin(claude);
+      return json(response, 200, { written: true });
     }
     const authorization = await authorizeRuntimeRequest(
       request,

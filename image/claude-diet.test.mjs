@@ -14,6 +14,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { claudeUnderTest } from "./claude-under-test.mjs";
 import { startFakeAnthropic } from "./fake-anthropic.mjs";
+import { GUIDE_AGENTS_BOT_NOTE, MANAGED_AGENT_NOTE } from "../packages/runner/src/manager-messages.ts";
 
 const admClaude = new URL("./adm-claude", import.meta.url).pathname;
 const { skip } = await claudeUnderTest();
@@ -44,7 +45,7 @@ test(
     await mkdir(state);
     await writeFile(join(state, "mcp.json"), '{"mcpServers":{}}\n');
     const workspace = join(directory, "workspace.json");
-    await writeFile(workspace, JSON.stringify({ name: "diet", cwd: checkout, repositories: true }));
+    await writeFile(workspace, JSON.stringify({ name: "diet", cwd: checkout, repositories: true, manager: "manager-bot" }));
 
     const child = spawn(admClaude, ["run", "-p", "hello"], {
       cwd: checkout,
@@ -78,6 +79,8 @@ test(
       assert.ok(!sent.includes(bundled), `bundled skill ${bundled} is not listed`);
     assert.ok(sent.includes("repo-release"), "the repo's own skill is still listed");
     assert.ok(sent.includes("kept on this machine's local disk"), "the /repos note is in the prompt");
+    // An agent with a manager bot, told as Pi's is (ADM-206, ADM-207).
+    assert.ok(sent.includes(JSON.stringify(MANAGED_AGENT_NOTE).slice(1, -1)), "the managed-agent note is in the prompt");
     // Agents are told to keep non-repository work under ~, so ~ is a working
     // directory: reading it must not stop an unattended session on a prompt.
     assert.ok(sent.includes("own folder under ~"), "the storage note is in the prompt");
@@ -133,6 +136,8 @@ test(
     assert.ok(!sent.includes("kept on this machine's local disk"), "a bot has no /repos");
     // A Claude bot (TASK-255) gets every report, not only its own agents'.
     assert.ok(sent.includes("Every coding agent you manage"), "the bot's Claude is told its agents report to it");
+    assert.ok(sent.includes(JSON.stringify(GUIDE_AGENTS_BOT_NOTE).slice(1, -1)), "the bot's Claude is told to guide its agents");
+    assert.ok(!sent.includes("You work for a bot that manages you"), "a workspace with no manager is not told it has one");
     const tools = turn.tools.map((tool) => tool.name);
     for (const name of ["mcp__bot__listAgents", "mcp__bot__promptAgent", "mcp__bot__createAgent"])
       assert.ok(tools.includes(name), `${name} in ${tools}`);
