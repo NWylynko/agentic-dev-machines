@@ -501,6 +501,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Tests: `tests/lifecycle.rs` `a_lifecycle_without_its_lease_or_store_fence_answers_runtime_renewals_503`; the earlier 400 assertions for a fenced owner are now 503; `http-lifecycle-outage.test.mjs` serves the lifecycle's exact 503 body.
 - Still to verify live: a short API blip leaves workspace runtimes running.
 
+## 2026-12-22 — the managed-shell test waits for every process (ADM-147)
+
+- Killing the lifecycle left a kubectl it had started (a Lease renewal) writing into the temp folder while the test removed it: ENOTEMPTY. The lifecycle now runs in its own process group, and every `adm` the test starts gets an extra pipe that its kubectls inherit; the pipe's close means they have all exited.
+- The same load run found a second race: the kubectl arguments and their KUBECONFIG went to two files, read one after the other while the lifecycle kept calling kubectl. They are one line in one file now.
+
 ## 2026-12-18 — provider-auth re-arms; a failed after-lease boot reruns on reconnect (ADM-195)
 
 - Before: provider-auth's owner guard `process.exit(1)`ed on any request that saw a new lifecycle epoch, or none once it had one. Every lifecycle restart (and every API outage, which drops the lifecycle's Lease) killed it, and kubelet's CrashLoopBackOff (10 s doubling to 5 min, reset after 10 min clean) kept it down. A Pod booting meanwhile ran `adm-claude boot` once after its lease, got 503 `PROVIDER_AUTH_UNAVAILABLE` from `adm-claude-mcp config`, and Claude stayed dead until someone ran `adm-claude boot` (2026-12-16 update, 2026-12-17 08:34Z outage).
