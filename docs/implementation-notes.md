@@ -227,6 +227,12 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - `scripts/patch-pi-interactive.mjs` stamps each group with its hash, so a rerun skips it; every replacement is strict (the old "at most one" entries upgraded copies an earlier patch version had written).
 - Not yet verified live: needs a release; the one live workspace is to be recreated (Durable 1.5.0 rewrites `pi.live` in a form 1.2.0 cannot read).
 
+## 2026-12-22 — npm overrides on Pi 1.5.0 (ADM-162)
+
+- `package.json` `overrides` move four packages that Pi 1.5.0 pins or locks to patched releases: cross-spawn 7.1.1, minimatch 11.0.10, semver 7.8.6, ws 8.23.1. `npm audit` reports 0 vulnerabilities. minimatch 11.0.8, the first fix, has a later low advisory of its own (11.0.6 to 11.0.9).
+- Remove the overrides when Pi is upgraded (`//overrides` in `package.json` says so): they would hold back what a newer Pi asks for.
+- Edit the lockfile with npm 11 (Node 24's). npm 10 also adds `dev` flags to every esbuild platform package.
+
 ## 2026-11-16 — Claude Code on a diet
 
 - `adm-claude run` now owns Claude's command line (the tmux session runs it), so the image test drives exactly what the Pod runs. `ADM_CLAUDE_STATE`/`ADM_WORKSPACE_CONFIG` override the paths for tests and for live measuring.
