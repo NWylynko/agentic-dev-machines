@@ -1,0 +1,47 @@
+# Weekly, grouped update pull requests for every dependency file. The versions
+# in the comments beside pinned action SHAs are updated with the SHAs.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      github-actions:
+        patterns: ["*"]
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      # The terminal patches Pi's sources, so its upgrades are reviewed alone.
+      pi:
+        patterns: ["@earendil-works/*"]
+      npm:
+        patterns: ["*"]
+        exclude-patterns: ["@earendil-works/*"]
+
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      cargo:
+        patterns: ["*"]
+
+  - package-ecosystem: gomod
+    directory: /packages/repositories
+    schedule:
+      interval: weekly
+    groups:
+      gomod:
+        patterns: ["*"]
+
+  - package-ecosystem: docker
+    directory: /image
+    schedule:
+      interval: weekly
+    groups:
+      docker:
+        patterns: ["*"]
