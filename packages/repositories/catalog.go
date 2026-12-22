@@ -730,7 +730,7 @@ func (node *repositoryView) activate(ctx context.Context) syscall.Errno {
 			return syscall.EIO
 		}
 		node.local = &fs.LoopbackRoot{Path: local, RootNode: node, NewNode: newNode}
-		node.ignore = &ignoredPaths{checkout: path, gitDir: filepath.Join(node.server.config.GitRoot, node.repo.Owner, node.repo.Name), patterns: map[string]ignoreFile{}}
+		node.ignore = &ignoredPaths{checkout: path, gitDir: filepath.Join(node.server.config.GitRoot, node.repo.Owner, node.repo.Name), git: node.server.config.gitExecutable(), patterns: map[string]ignoreFile{}}
 	}
 	node.RootData = &fs.LoopbackRoot{Path: path, Dev: 0, RootNode: node, NewNode: newNode}
 	node.ready = true
@@ -881,16 +881,12 @@ func (server *catalogServer) acquire(repo Repository) (string, error) {
 	// kernel mount notifications, never by arbitrary startup sleeps.
 	ctx, cancel := context.WithTimeout(server.ctx, 2*time.Minute)
 	defer cancel()
-	gitExecutable := "git"
-	if config.GitWrapper != "" {
-		gitExecutable = config.GitWrapper
-	}
 	gitEnv, err := config.gitEnvironment()
 	if err != nil {
 		return "", err
 	}
 	gitCommand := func(args ...string) *exec.Cmd {
-		command := exec.CommandContext(ctx, gitExecutable, args...)
+		command := exec.CommandContext(ctx, config.gitExecutable(), args...)
 		command.Env = gitEnv
 		return command
 	}
