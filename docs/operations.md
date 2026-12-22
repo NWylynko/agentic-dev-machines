@@ -345,11 +345,13 @@ When the cluster runs [Kueue](https://kueue.sigs.k8s.io/) with the ClusterQueue 
 
 ```sh
 adm create fix-login --repo OWNER/REPO --ticket ADM-184   # may come back "queued"
-adm list                                                  # ACTIVITY: queued 2 of 5
-adm status fix-login                                      # Queued: … (place 2 of 5 waiting); Queue: ticket, priority and why
+adm list                                                  # ACTIVITY: queued ~2 of 5
+adm status fix-login                                      # Queued: … (estimated place 2 of 5 waiting); Queue: ticket, priority and why
 ```
 
 Each queued agent gets, in its own namespace, a LocalQueue named after its ticket's project (`agents` without a ticket) pointing at the ClusterQueue, and a Kueue Workload `agent` asking for one `claude-slots` (`queue-slot-resource`) plus its `--cpu` and `--memory`. Its Deployments stay at 0 replicas until Kueue admits the Workload, then it starts as usual. The slot is held until the agent is destroyed; a Pod restart or failover never puts a running agent back in line. Destroying a queued agent just removes it from the line.
+
+The place in line is an estimate: ADM orders the ClusterQueue's waiting Workloads by priority, then age, as Kueue does, but Kueue's default `BestEffortFIFO` lets a smaller agent start ahead of one that doesn't fit yet. It doesn't use Kueue's visibility API, so a cluster can leave that out.
 
 Priority is decided once, at create: an urgent ticket beats everything; otherwise the project's weight times the ticket's priority (none 1, low 2, medium 3, high 4). The weight is the value of the WorkloadPriorityClass `project-<key>` (for `ADM-184`, `project-adm`), 1 when there is none. The ticket's priority is read from Tracker's `get_item` through the MCP connector named by `queue-tracker-connector` (default `tracker`, see `adm mcp`); if Tracker can't be read, or there is no `--ticket`, the agent queues on the plain weight. ADM only reads Tracker.
 

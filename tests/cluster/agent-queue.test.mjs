@@ -109,9 +109,6 @@ metadata: {name: project-high}
 value: 5
 `),
   );
-  await eventually("the visibility API serving", () =>
-    kubectl("get", "--raw", "/apis/visibility.kueue.x-k8s.io/v1beta2/clusterqueues/coding-agents/pendingworkloads"),
-  );
 });
 
 // KUEUE_QUEUE_RUNS repeats this test on the same Kueue (a manual CI run's
@@ -169,10 +166,10 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
   const line = await queue();
   assert.deepEqual([line["ci-q-urgent"].priority, line["ci-q-high"].priority, line["ci-q-weight"].priority], [1_000_000, 20, 5]);
   const status = await adm("status", "ci-q-high");
-  assert.match(status, /Queued: waiting for a slot in Kueue ClusterQueue coding-agents \(place 2 of 3 waiting\)/, status);
+  assert.match(status, /Queued: waiting for a slot in Kueue ClusterQueue coding-agents \(estimated place 2 of 3 waiting\)/, status);
   assert.match(status, /Queue: ticket HIGH-1, LocalQueue high, priority 20 \(HIGH-1 priority high \(×4\) × project weight 5 \(project-high\)\)/, status);
   assert.match(await adm("status", "ci-q-weight"), /priority 5 \(project weight 5 \(project-high\); Tracker unavailable: .*HIGH-2/);
-  assert.match(await adm("list"), /ci-q-urgent .*queued 1 of 3/);
+  assert.match(await adm("list"), /ci-q-urgent .*queued ~1 of 3/);
   // Nothing of a queued agent runs: no Pods, Deployments at 0.
   const waiting = await agent("ci-q-urgent");
   assert.deepEqual(await workspacePod(waiting.namespace), []);

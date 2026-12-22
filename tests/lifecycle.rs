@@ -527,6 +527,13 @@ elif args[:3] == ['get','workloads.kueue.x-k8s.io','agent']:
     # `kueue-pending`: Kueue never answers, so the agent stays queued.
     admitted='False' if (root/'kueue-pending').exists() else 'True'
     print(json.dumps({'metadata':{'name':'agent'},'status':{'conditions':[{'type':'QuotaReserved','status':admitted},{'type':'Admitted','status':admitted}]}}))
+elif args[:2] == ['get','workloads.kueue.x-k8s.io,localqueues.kueue.x-k8s.io']:
+    # The line (ADM-203): what ADM applied, created one second apart, plus other tenants' `kueue-others.json`.
+    items=[item for item in load_live().values() if item['kind'] in ('Workload','LocalQueue')]
+    created=json.loads((root/'kueue-created.json').read_text())
+    for item in items:
+        if item['kind']=='Workload': item['metadata']['creationTimestamp']='2026-01-01T00:01:%02dZ' % created.index(resource_key(item))
+    print(json.dumps({'kind':'List','items':json.loads((root/'kueue-others.json').read_text())+items}))
 elif args[:2] == ['get','workloads.kueue.x-k8s.io'] and '--watch' in args:
     # The admission watcher: no event comes while a test keeps an agent queued.
     while (root/'kueue-pending').exists(): time.sleep(.05)
@@ -681,7 +688,11 @@ elif args[0] == 'apply':
         state=load_state()
         put(root/'applied', json.dumps(doc))
         live=load_live()
-        for item in doc.get('items',[doc]): live[resource_key(item)]=item
+        for item in doc.get('items',[doc]):
+            if item['kind']=='Workload' and resource_key(item) not in live:
+                created=json.loads((root/'kueue-created.json').read_text()) if (root/'kueue-created.json').exists() else []
+                put(root/'kueue-created.json', json.dumps(created+[resource_key(item)]))
+            live[resource_key(item)]=item
         put(root/'live.json', json.dumps(live))
         if doc.get('kind') == 'Deployment' and doc['metadata'].get('name') == 'workspace':
             put(root/'current-deployment.json', json.dumps(doc))
@@ -712,6 +723,14 @@ elif args[:2] == ['replace','-f']:
     if doc['spec']['holderIdentity']==current['spec']['holderIdentity']:
         (root/'lease-renewed').write_text('yes')
     print(json.dumps(doc))
+# ADM-221: while `slow-pod.json` (the workspace's Pod and its events) exists, no
+# workspace gets ready: each wait ends at its --timeout, without the time passing.
+elif (args[0] == 'wait' or args[:2] == ['rollout','status']) and 'deployment/workspace' in args and (root/'slow-pod.json').exists():
+    print('error: timed out waiting for the condition',file=sys.stderr); sys.exit(1)
+elif args[:2] == ['get','pods,events']:
+    with locked(): workspace_id=load_state()[args[args.index('-n')+1]]['metadata']['labels']['adm.dev/workspace-id']
+    pod=(root/'slow-pod.json').read_text() if (root/'slow-pod.json').exists() else '[]'
+    print(json.dumps({'kind':'List','items':json.loads(pod.replace('WORKSPACE_ID',workspace_id))}))
 elif args[:3] == ['rollout','status','deployment/workspace']:
     if (root/'fail-wait').exists() and 'deployment/workspace' in args:
         print('injected workspace rollout readiness failure',file=sys.stderr); sys.exit(1)
@@ -10240,6 +10259,169 @@ fn a_newer_workspace_update_supersedes_an_older_failed_or_unfinished_one() {
     );
 }
 
+/// `slow-pod.json` for the fake kubectl: a Pod whose image is being pulled, or
+/// was refused by the registry `failed_pulls` times.
+fn pod_pulling(image: &str, failed_pulls: u64) -> String {
+    let event = |reason: &str, message: String, count: u64| json!({"kind":"Event","involvedObject":{"uid":"pod"},"reason":reason,"message":message,"count":count});
+    let (waiting, mut objects) = if failed_pulls == 0 {
+        ("ContainerCreating", vec![])
+    } else {
+        let refused = format!("Failed to pull image \"{image}\": {image}: not found");
+        (
+            "ImagePullBackOff",
+            vec![event("Failed", refused, failed_pulls)],
+        )
+    };
+    objects.push(event("Pulling", format!("Pulling image \"{image}\""), 1));
+    objects.push(json!({"kind":"Pod",
+        "metadata":{"uid":"pod","creationTimestamp":"2026-01-01T00:00:00Z","labels":{"adm.dev/workspace-id":"WORKSPACE_ID"}},
+        "status":{"phase":"Pending","containerStatuses":[{"name":"dev","image":image,"ready":false,"restartCount":0,"state":{"waiting":{"reason":waiting}}}]}}));
+    json!(objects).to_string()
+}
+
+/// ADM-221: an image pull slower than the old 180 s limit only takes longer.
+/// Creates and updates wait for it and say so, more of them than there are
+/// workers don't hold up other operations, each Claude agent gets its task
+/// once, and a pull the registry keeps refusing fails with its reason.
+#[test]
+fn a_slow_image_pull_is_waited_for_and_one_that_cannot_work_fails_with_its_reason() {
+    let login = tempfile::tempdir().unwrap();
+    fs::write(login.path().join("claude-login"), "authenticated").unwrap();
+    let (authority_url, authority_port, authority) = start_claude_login_authority(login.path());
+    let fixture = start_maintenance_fixture_with_env(
+        Some("v9.9.9"),
+        &[("ADM_PROVIDER_AUTH_URL", &authority_url)],
+    );
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let root = fixture.root.path().to_owned();
+    let slow = root.join("slow-pod.json");
+    let start = |body: Value| -> String {
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let mut body = body;
+        body["operationId"] = json!(operation_id);
+        let (status, receipt) = fixture.admin("POST", "/v1/operations", Some(&body));
+        assert_eq!(status, 202, "{receipt}");
+        operation_id
+    };
+    let receipt = |operation_id: &str| {
+        fixture
+            .admin("GET", &format!("/v1/operations/{operation_id}"), None)
+            .1
+    };
+    let reaches = |operation_id: &str, status: &str| {
+        wait_for(|| Some(receipt(operation_id)).filter(|receipt| receipt["status"] == status))
+    };
+    let pulling = |image: &str| format!("waiting for deployment readiness: pulling image {image}");
+    let shows = |operation_id: &str, stage: &str| {
+        wait_for(|| (receipt(operation_id)["stage"] == stage).then_some(()));
+    };
+    let waits = |namespace: &str| {
+        fixture
+            .kubectl_invocations()
+            .lines()
+            .filter(|line| line.contains("--timeout=5s") && line.contains(namespace))
+            .count()
+    };
+    let bystander = fixture.ready_workspace(workspace_spec("bystander"));
+
+    // Five creates wait for the image, one more than there are workers.
+    fs::write(&slow, pod_pulling("test-image", 0)).unwrap();
+    let mut claude = workspace_spec("slow-claude");
+    claude["harness"] = json!("claude");
+    claude["prompt"] = json!("fix the login page");
+    let claude = start(json!({"kind":"create","spec":claude}));
+    let mut creates = vec![claude.clone()];
+    for number in 1..=4 {
+        let spec = workspace_spec(&format!("slow-{number}"));
+        creates.push(start(json!({"kind":"create","spec":spec})));
+    }
+    for create in &creates {
+        shows(create, &pulling("test-image"));
+    }
+    // Meanwhile another operation still runs.
+    let destroy = start(json!({"kind":"delete","workspaceId":bystander["id"]}));
+    reaches(&destroy, "completed");
+    let output = run_released_adm(&fixture, "v9.9.9", proxy, &["status", "slow-claude"]);
+    let status = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        status.contains(
+            "In progress: create, waiting for deployment readiness: pulling image test-image"
+        ),
+        "{status}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Past the old limit: more 5 s waits than fit in 180 s.
+    let workspace_id = receipt(&claude)["workspaceId"].as_str().unwrap().to_owned();
+    let (_, workspace) = fixture.admin("GET", &format!("/v1/workspaces/{workspace_id}"), None);
+    assert_eq!(workspace["phase"], "provisioning", "{workspace}");
+    let namespace = workspace["namespace"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while waits(namespace) <= 180 / 5 {
+        assert!(Instant::now() < deadline, "{}", receipt(&claude));
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::remove_file(&slow).unwrap();
+    for create in &creates {
+        reaches(create, "completed");
+    }
+    let (_, workspace) = fixture.admin("GET", &format!("/v1/workspaces/{workspace_id}"), None);
+    assert_eq!(workspace["phase"], "ready", "{workspace}");
+    assert!(
+        workspace["runtime_status"].get("operation").is_none(),
+        "{workspace}"
+    );
+    let exec_log = fs::read_to_string(root.join("exec-log")).unwrap();
+    let prompts: Vec<Value> = exec_log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|exec| exec["args"].to_string().contains("adm-claude"))
+        .map(|exec| exec["stdin"].clone())
+        .collect();
+    assert_eq!(prompts, [json!("fix the login page")], "{exec_log}");
+
+    // An update waits the same way, and stops for a newer one.
+    let update =
+        |image: &str| start(json!({"kind":"update","workspaceId":workspace_id,"image":image}));
+    fs::write(&slow, pod_pulling("new-image", 0)).unwrap();
+    let older = update("new-image");
+    shows(&older, &pulling("new-image"));
+    let output = run_released_adm(&fixture, "v9.9.9", proxy, &["status", "slow-claude"]);
+    let status = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        status.contains("In progress: update, waiting for deployment readiness: pulling image"),
+        "{status}"
+    );
+    let newer = update("newer-image");
+    reaches(&older, "superseded");
+    fs::remove_file(&slow).unwrap();
+    reaches(&newer, "completed");
+
+    // The registry has no such image: both fail with its reason, at once.
+    for (attempt, kind) in ["create", "update"].iter().enumerate() {
+        fs::write(&slow, pod_pulling("gone-image", 3)).unwrap();
+        let failed = if attempt == 0 {
+            start(json!({"kind":kind,"spec":workspace_spec("gone")}))
+        } else {
+            update("gone-image")
+        };
+        let failed = reaches(&failed, "failed");
+        assert!(
+            failed["lastError"]
+                .as_str()
+                .unwrap()
+                .contains("image gone-image can't be pulled (3 attempts): gone-image: not found"),
+            "{failed}"
+        );
+        if attempt == 0 {
+            let id = failed["workspaceId"].as_str().unwrap();
+            let (_, workspace) = fixture.admin("GET", &format!("/v1/workspaces/{id}"), None);
+            assert_eq!(waits(workspace["namespace"].as_str().unwrap()), 1);
+        }
+    }
+    drop(fixture);
+    stop_http_stub(authority_port, authority);
+}
+
 /// TASK-268: `adm create NAME --harness none` makes a coding workspace with no
 /// agent, just a shell. The runner never opens Pi there, admission refuses
 /// every option only an agent uses, `default-harness none` is allowed, and a
@@ -10512,6 +10694,131 @@ fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
         assert!(status.contains(from), "{status}");
         assert!(!status.contains("token-for-tracker"), "{status}");
     }
+    stop_http_stub(authority_port, authority);
+    stop_http_stub(runner_port, runner);
+}
+
+/// ADM-203: a queued agent's place in line comes from the cluster's Workloads
+/// (priority, then age), other tenants' in the same ClusterQueue included,
+/// and never from Kueue's visibility API, which this cluster does not serve.
+#[test]
+fn queued_agents_show_their_estimated_place_in_line_from_workloads() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("connectors.json"), r#"["tracker"]"#).unwrap();
+    let answer = |priority: &str| json!({"content":[{"type":"text","text":priority}],"structuredContent":{"priority":priority}});
+    fs::write(
+        root.path().join("tracker-answers.json"),
+        json!({"ADM-1":answer("low"),"ADM-2":answer("urgent"),"ADM-3":answer("low")}).to_string(),
+    )
+    .unwrap();
+    // Another tenant's Workloads. Only `ahead` waits in coding-agents' line,
+    // at priority 3; the rest have a slot, are done, are off, are going away
+    // or wait in another ClusterQueue.
+    let other = |name: &str, queue: &str| json!({"kind":"Workload","metadata":{"name":name,"namespace":"ci","creationTimestamp":"2026-01-01T00:00:00Z"},"spec":{"queueName":queue,"priority":3}});
+    let with_condition = |name: &str, condition: &str| {
+        let mut workload = other(name, "runners");
+        workload["status"]["conditions"] = json!([{"type":condition,"status":"True"}]);
+        workload
+    };
+    let mut inactive = other("inactive", "runners");
+    inactive["spec"]["active"] = json!(false);
+    let mut deleting = other("deleting", "runners");
+    deleting["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+    fs::write(
+        root.path().join("kueue-others.json"),
+        json!([
+            {"kind":"LocalQueue","metadata":{"name":"runners","namespace":"ci"},"spec":{"clusterQueue":"coding-agents"}},
+            {"kind":"LocalQueue","metadata":{"name":"batch","namespace":"ci"},"spec":{"clusterQueue":"batch"}},
+            other("ahead", "runners"), other("elsewhere", "batch"),
+            with_condition("running", "QuotaReserved"), with_condition("finished", "Finished"),
+            inactive, deleting,
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let (authority_url, authority_port, authority) = start_connector_authority(root.path());
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    fs::write(root.path().join("kueue-installed"), "yes").unwrap();
+    fs::write(root.path().join("kueue-pending"), "yes").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let adm = |arguments: &[&str]| -> String {
+        let output = adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "adm {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for (name, ticket) in [
+        ("low-first", "ADM-1"),
+        ("urgent", "ADM-2"),
+        ("low-second", "ADM-3"),
+    ] {
+        let created: Value = serde_json::from_str(&adm(&[
+            "create",
+            name,
+            "--ticket",
+            ticket,
+            "--no-repositories",
+            "--no-attach",
+        ]))
+        .unwrap();
+        assert_eq!(created["phase"], "queued", "{created}");
+    }
+    // Priorities: urgent 1,000,000, `ahead` 3, both low agents 2.
+    let listed: Value = serde_json::from_str(&adm(&["list", "--json"])).unwrap();
+    for (name, place) in [("urgent", 1), ("low-first", 3), ("low-second", 4)] {
+        let workspace = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|workspace| workspace["name"] == name)
+            .unwrap();
+        let activity = &workspace["activity"];
+        assert_eq!(activity["place"], place, "{name}: {workspace}");
+        assert_eq!(activity["waiting"], 4, "{name}: {workspace}");
+        assert!(activity.get("error").is_none(), "{name}: {workspace}");
+    }
+    let table = adm(&["list"]);
+    assert!(table.contains("queued ~3 of 4"), "{table}");
+    let status = adm(&["status", "low-first"]);
+    assert!(
+        status.contains("(estimated place 3 of 4 waiting)"),
+        "{status}"
+    );
+    let calls = fs::read_to_string(root.path().join("kubectl-invocations")).unwrap();
+    assert!(!calls.contains("visibility"), "{calls}");
     stop_http_stub(authority_port, authority);
     stop_http_stub(runner_port, runner);
 }
@@ -12406,6 +12713,45 @@ fn a_runner_hears_that_its_start_still_has_prompts_to_deliver() {
     fs::remove_file(fixture.file("hold-input")).unwrap();
     fixture.operation_reaches(&start, "completed");
     assert_eq!(renew(), false);
+}
+
+/// Stops that wait for their agents' work take none of the four workers, and a
+/// start waits for a slow image pull as create does (ADM-221), saying so.
+#[test]
+fn pending_stops_hold_no_worker_and_a_start_waits_for_a_slow_image_pull() {
+    let fixture = start_power_fixture();
+    let (_, stopped) = fixture.stopped_workspace("puller");
+    let stops: Vec<_> = (1..=5)
+        .map(|number| {
+            let busy = fixture.ready_workspace(workspace_spec(&format!("busy-{number}")));
+            let id = busy["id"].as_str().unwrap();
+            fs::write(fixture.file(&format!("busy-{id}")), "the current turn").unwrap();
+            let stop = fixture.admitted("stop", id, json!({}));
+            wait_for(|| {
+                let waits = fixture.lines("drains").contains(&format!("{id} begin"));
+                waits.then_some(())
+            });
+            stop
+        })
+        .collect();
+    fixture.ready_workspace(workspace_spec("newcomer"));
+    for stop in stops {
+        assert_eq!(fixture.operation(&stop)["status"], "running");
+    }
+
+    fs::write(fixture.file("slow-pod.json"), pod_pulling("test-image", 0)).unwrap();
+    let start = fixture.admitted("start", &stopped, json!({}));
+    wait_for(|| {
+        let stage = fixture.operation(&start)["stage"].clone();
+        (stage == "waiting for deployment readiness: pulling image test-image").then_some(())
+    });
+    let status = fixture.cli_ok(&["status", "puller"]).0;
+    assert!(
+        status.contains("In progress: start, waiting for deployment readiness: pulling image"),
+        "{status}"
+    );
+    fs::remove_file(fixture.file("slow-pod.json")).unwrap();
+    fixture.operation_reaches(&start, "completed");
 }
 
 /// An agent's report starts its stopped manager bot and is delivered once.

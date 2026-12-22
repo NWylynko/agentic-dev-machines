@@ -601,7 +601,19 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - A prompt waits in the lifecycle's database, not on the operation's request, so several prompts keep their order over several starts and survive a stop, a failed start and a lifecycle restart.
 - Listed workspaces leave out `waiting_prompts` when it is 0: a list record is re-posted as a create spec in places, and the create API refuses unknown fields.
 - To verify live: an idle and a busy stop on a real Pi and Claude agent, a start on another node (the volume detaches there first), and a stop with the queue full on the homelab's ClusterQueue.
+- With ADM-221 (Pod waits): a start waits through `pod_wait::until_ready` too. Stops and starts take none of the four workers (`HOLDS_WORKER` in `src/lifecycle.rs`): releasing one around each of their waits could deadlock, because they also hold per-workspace locks while they wait for each other. Test: `pending_stops_hold_no_worker_and_a_start_waits_for_a_slow_image_pull`.
 - With ADM-217 (login refresh): a stop waits for a turn that is about to resume on a renewed login, but not for one whose newer login has not arrived, since it may never come; that turn resumes on the next start, whose boot fetches the login before Claude runs. The start's waiting prompts go first: a resumed turn would make a waiting `--conversation clear` prompt fail with `AGENT_BUSY`. The runner knows from `starting` in its lease answers, so a resume after a start can be up to one renewal (10 s) late. A resume on a cold cache is still refused and shown in `adm status`, as in ADM-217. Tests: `claude-login-refresh.test.mjs` `a stop waits for a turn its renewed login resumes…`, `tests/lifecycle.rs` `a_claude_login_push_skips_stopped_workspaces`, `a_runner_hears_that_its_start_still_has_prompts_to_deliver`.
+
+## 2026-12-22 — a slow image pull is waited for (ADM-221)
+
+- Before: create ran `kubectl wait --timeout=180s` and update `kubectl rollout status --timeout=180s`. `club-203-build`'s pull took 2m54s, so its create was recorded as failed although its Pod became ready. Everything after the wait (preparing the checkout, starting Claude Code with its task) was skipped.
+- Now `src/pod_wait.rs` decides from the Pod's status and events. Three failures, not one, mean broken: the kubelet retries a pull and restarts a container by itself, so one registry blip or one crash doesn't fail a create.
+- Events are the only place that tells "pulling" from "attaching volumes" (both are `ContainerCreating`), so the lifecycle's ClusterRole may read events.
+- The workspace Deployment gets `progressDeadlineSeconds` 3600: `rollout status` fails at Kubernetes' default of 10 min. It is not in the Pod template, so it replaces no Pod.
+- An API that doesn't answer during the wait is waited out too; the lifecycle's own Lease ends the wait if it lasts.
+- The four worker threads became a limit of four busy operations: one gives its place back while it waits for a Pod or for an older update of the same workspace. Operations still start in the order they were admitted.
+- `adm resize` of a workspace waits for its running update, which can now take longer than 180 s.
+- Still to verify live: a create on a node that hasn't pulled the release's image shows `pulling image …` in `adm status` and gets ready; what happened to `club-203-build` after its create failed.
 
 ## 2026-12-22 — the agent queue reads Tracker's structured answer (ADM-220)
 
@@ -610,3 +622,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - A queued agent keeps the priority it was created with, so agents already in line keep the wrong one.
 - Test: `tests/lifecycle.rs` `a_tickets_priority_is_read_from_structured_or_json_text_answers`.
 - Still to verify live: `adm status` on an agent with a ticket shows the ticket's priority and no Tracker error.
+
+## 2026-12-22 — a queued agent's place in line comes from Workloads (ADM-203)
+
+- Before: `show_places_in_line` asked Kueue's visibility API. The homelab removes it on purpose: it is an aggregated API, so while Kueue is down it breaks API discovery, which stalls namespace deletion. Every queued agent there showed `place in line unknown: … NotFound`.
+- Now one `kubectl get workloads,localqueues --all-namespaces`, only while something is queued. The line is every Workload whose LocalQueue points at the ClusterQueue, other tenants' included, that has no quota yet and isn't finished, inactive or being deleted, by priority, then creation time.
+- It is an estimate: `BestEffortFIFO` starts a smaller Workload ahead of one that doesn't fit, and Kueue orders an evicted Workload by its eviction time (ADM's queue has no preemption). `adm list` shows `queued ~2 of 5`, `adm status` `estimated place 2 of 5 waiting`, and listAgents `estimatedPlaceInLine` (was `placeInLine`).
+- The lifecycle's ClusterRole no longer asks for `visibility.kueue.x-k8s.io`.
+- Test: `tests/lifecycle.rs` `queued_agents_show_their_estimated_place_in_line_from_workloads`; the cluster test checks the order against a real Kueue.

@@ -16,7 +16,9 @@
 use crate::{
     Cli,
     lifecycle::{OperationReceipt, OperationRequest, UpdateLocks, ensure_operation_current},
-    workspaces::{Workspace, WorkspaceStore, kubectl, lifecycle_receipt, lifecycle_stage},
+    workspaces::{
+        READINESS_STAGE, Workspace, WorkspaceStore, kubectl, lifecycle_receipt, lifecycle_stage,
+    },
 };
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -911,21 +913,20 @@ fn apply_running(cli: &Cli, w: &Workspace) -> Result<()> {
 }
 
 fn wait_for_rollout(cli: &Cli, w: &Workspace) -> Result<()> {
-    lifecycle_stage(cli, "start", &w.name, "waiting for readiness", || {
-        kubectl(
+    lifecycle_stage(cli, "start", &w.name, READINESS_STAGE, || {
+        crate::pod_wait::until_ready(
             cli,
+            "start",
+            w,
+            READINESS_STAGE,
             &[
                 "rollout",
                 "status",
                 "deployment/workspace",
                 "-n",
                 &w.namespace,
-                "--timeout=180s",
             ],
-            None,
         )
-        .map_err(|error| crate::workspaces::explain_unscheduled_volumes(cli, w, error))?;
-        Ok(())
     })
 }
 
