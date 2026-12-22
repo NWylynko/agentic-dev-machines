@@ -530,6 +530,10 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     let token = token.trim().to_owned();
     ensure!(!token.is_empty(), "lifecycle bearer token file is empty");
     let listener = TcpListener::bind((bind, port)).context("bind lifecycle service")?;
+    // Port 0 lets the system pick one; the ready line below says which.
+    let address = listener
+        .local_addr()
+        .context("read lifecycle service address")?;
     let (wake, work) = mpsc::channel::<String>();
     let work = Arc::new(Mutex::new(work));
     let active_operations = Arc::new(Mutex::new(ActiveOperations::default()));
@@ -588,7 +592,7 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     });
     let release: Arc<Option<String>> =
         Arc::new(crate::client_release::lifecycle_release_from_env());
-    eprintln!("adm lifecycle ready on {bind}:{port}");
+    eprintln!("adm lifecycle ready on {address}");
     for incoming in listener.incoming() {
         let mut stream = incoming?;
         let request_cli = cli.clone_for_lifecycle();
