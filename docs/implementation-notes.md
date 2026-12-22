@@ -532,6 +532,12 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Test: `tests/install.test.mjs` `the installer works and stays strict with mawk|gawk as awk` puts a PATH dir with `awk` → that awk first, installs, and refuses malformed checksums (short, long, uppercase, non-hex) and bad `current` targets. It skips an awk that isn't installed, except mawk under `CI`; CI `verify` installs mawk. It failed on mawk before the fix.
 - Already-installed clients keep the old embedded installer (`include_str!` in `src/update.rs`), so they need one fresh `install.sh` from main, or gawk as awk, before `adm update` works.
 
+## 2026-12-22 — Linux adm built against an older glibc (ADM-222)
+
+- Before: linked on ubuntu-24.04 (glibc 2.39), `adm` asked weakly for GLIBC_2.39 (`pidfd_spawnp`, `pidfd_getpid`, which Rust's standard library uses where they exist). It ran on older systems, but the loader printed `weak version ... not found` on every command.
+- Now the `binaries` job builds the two Linux targets in `rust:<version>-bookworm` (glibc 2.36, which has neither symbol). Chosen over cargo-zigbuild: it adds no tool, and the `adm-control` image already builds on it. The Rust cache has its own key, because cached C objects (ring, SQLite) carry the glibc headers they were built with.
+- `RUSTUP_TOOLCHAIN` is set in the container, or rustup would try to add the clippy and rustfmt that `rust-toolchain.toml` lists.
+
 ## 2026-12-22 — one set of tool versions, and npm run ci (ADM-213, ADM-164)
 
 - Before: the images and CI each chose their own Rust (floating), Go (1.26.5 and 1.26.0) and Node, and nothing ran verify's steps as a whole. Now each version is named once and checked by `tests/ci.test.mjs`, and `npm run ci` is verify's list of steps.

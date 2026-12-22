@@ -270,7 +270,10 @@ jobs:
       # The version and components in rust-toolchain.toml.
       - run: rustup toolchain install
 
+      # A cache of its own: C objects built on the runner carry its glibc.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: bookworm
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -287,12 +290,22 @@ jobs:
           sudo apt-get install -y zsh
           zsh --version
 
+      # Linux builds in Debian 12's Rust image, the one the adm-control image is
+      # built with: linked on the runner, adm asks for the runner's newer glibc
+      # and warns about it on every command on older systems (ADM-222).
       - name: Build release binaries
         run: |
           set -eu
-          cargo build --release --locked
           if [ "${{ runner.os }}" = Linux ]; then
+            rust=$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)
+            docker run --rm --user "$(id -u):$(id -g)" \
+              --env RUSTUP_TOOLCHAIN="$rust" --env CARGO_TERM_COLOR --env CARGO_HOME="$HOME/.cargo" \
+              --volume "$HOME/.cargo:$HOME/.cargo" --volume "$PWD:$PWD" --workdir "$PWD" \
+              "rust:$rust-bookworm" cargo build --release --locked
+            node scripts/check-glibc.mjs target/release/adm
             CGO_ENABLED=0 go build -C packages/repositories -trimpath -ldflags='-s -w' -o /tmp/adm-repositories .
+          else
+            cargo build --release --locked
           fi
 
       - name: Package native client release
