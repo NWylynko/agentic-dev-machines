@@ -587,6 +587,12 @@ fn fixture_with_runner(runner_override: Option<&str>) -> TestFixture {
     fs::write(root.path().join("offline-token"), "fixture-token\n").unwrap();
     fs::write(&kubectl, r##"#!/usr/bin/env python3
 import json, os, pathlib, subprocess, sys
+# The lifecycle and its Lease renewal run several of these at once, so a file is
+# replaced whole: reading one mid-write lost the Lease and failed the test.
+def put(path, text):
+    scratch = path.with_name(path.name+'.'+str(os.getpid())+'.tmp')
+    scratch.write_text(text)
+    os.replace(scratch, path)
 path = pathlib.Path(__file__).parent / 'cluster.json'
 state = json.loads(path.read_text()) if path.exists() else {}
 args = sys.argv[1:]
@@ -613,14 +619,14 @@ if args[:2] == ['get','lease']:
     print(lease.read_text())
 elif args[:2] == ['create','-f']:
     lease=json.load(sys.stdin); lease['metadata']['resourceVersion']='1'
-    (pathlib.Path(__file__).parent / 'lease.json').write_text(json.dumps(lease));print(json.dumps(lease))
+    put(pathlib.Path(__file__).parent / 'lease.json', json.dumps(lease));print(json.dumps(lease))
 elif args[:2] == ['replace','-f']:
     lease=json.load(sys.stdin); leasepath=pathlib.Path(__file__).parent / 'lease.json'
     current=json.loads(leasepath.read_text())
     if lease['metadata'].get('resourceVersion') != current['metadata']['resourceVersion']:
         print('Error from server (Conflict): resourceVersion conflict',file=sys.stderr);sys.exit(1)
     lease['metadata']['resourceVersion']=str(int(current['metadata']['resourceVersion'])+1)
-    leasepath.write_text(json.dumps(lease));print(json.dumps(lease))
+    put(leasepath, json.dumps(lease));print(json.dumps(lease))
 elif args[:2] == ['get','pods'] and '-n' in args:
     ready = (pathlib.Path(__file__).parent / 'ready-pod').exists()
     init_waiting = (pathlib.Path(__file__).parent / 'init-waiting').exists()
@@ -689,7 +695,7 @@ elif args[0] == 'apply':
     (pathlib.Path(__file__).parent / 'last-manifest.json').write_text(json.dumps(doc))
     for item in doc['items']:
         if item['kind']=='Namespace': state[item['metadata']['name']]=item
-    path.write_text(json.dumps(state)); print('applied')
+    put(path, json.dumps(state)); print('applied')
 elif args[:2] == ['get','namespace']:
     if (pathlib.Path(__file__).parent / 'fail-status').exists():
         print('Error from server: connection refused',file=sys.stderr);sys.exit(1)
@@ -697,7 +703,7 @@ elif args[:2] == ['get','namespace']:
     else: print('Error from server (NotFound): namespaces not found',file=sys.stderr);sys.exit(1)
 elif args[:2] == ['delete','namespace']:
     wait_for_release('delete')
-    state.pop(args[2],None);path.write_text(json.dumps(state)); print('deleted')
+    state.pop(args[2],None);put(path, json.dumps(state)); print('deleted')
 elif args[0] == 'wait':
     if '--for=jsonpath=' in ' '.join(args) and pathlib.Path(__file__).parent.joinpath('real-kubectl-parser').exists():
         parser = pathlib.Path(__file__).parent.joinpath('real-kubectl-parser').read_text().strip()
