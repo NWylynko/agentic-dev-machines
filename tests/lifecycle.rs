@@ -527,6 +527,13 @@ elif args[:3] == ['get','workloads.kueue.x-k8s.io','agent']:
     # `kueue-pending`: Kueue never answers, so the agent stays queued.
     admitted='False' if (root/'kueue-pending').exists() else 'True'
     print(json.dumps({'metadata':{'name':'agent'},'status':{'conditions':[{'type':'QuotaReserved','status':admitted},{'type':'Admitted','status':admitted}]}}))
+elif args[:2] == ['get','workloads.kueue.x-k8s.io,localqueues.kueue.x-k8s.io']:
+    # The line (ADM-203): what ADM applied, created one second apart, plus other tenants' `kueue-others.json`.
+    items=[item for item in load_live().values() if item['kind'] in ('Workload','LocalQueue')]
+    created=json.loads((root/'kueue-created.json').read_text())
+    for item in items:
+        if item['kind']=='Workload': item['metadata']['creationTimestamp']='2026-01-01T00:01:%02dZ' % created.index(resource_key(item))
+    print(json.dumps({'kind':'List','items':json.loads((root/'kueue-others.json').read_text())+items}))
 elif args[:2] == ['get','workloads.kueue.x-k8s.io'] and '--watch' in args:
     # The admission watcher: no event comes while a test keeps an agent queued.
     while (root/'kueue-pending').exists(): time.sleep(.05)
@@ -658,7 +665,11 @@ elif args[0] == 'apply':
         state=load_state()
         put(root/'applied', json.dumps(doc))
         live=load_live()
-        for item in doc.get('items',[doc]): live[resource_key(item)]=item
+        for item in doc.get('items',[doc]):
+            if item['kind']=='Workload' and resource_key(item) not in live:
+                created=json.loads((root/'kueue-created.json').read_text()) if (root/'kueue-created.json').exists() else []
+                put(root/'kueue-created.json', json.dumps(created+[resource_key(item)]))
+            live[resource_key(item)]=item
         put(root/'live.json', json.dumps(live))
         if doc.get('kind') == 'Deployment' and doc['metadata'].get('name') == 'workspace':
             put(root/'current-deployment.json', json.dumps(doc))
@@ -10645,6 +10656,131 @@ fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
         assert!(status.contains(from), "{status}");
         assert!(!status.contains("token-for-tracker"), "{status}");
     }
+    stop_http_stub(authority_port, authority);
+    stop_http_stub(runner_port, runner);
+}
+
+/// ADM-203: a queued agent's place in line comes from the cluster's Workloads
+/// (priority, then age), other tenants' in the same ClusterQueue included,
+/// and never from Kueue's visibility API, which this cluster does not serve.
+#[test]
+fn queued_agents_show_their_estimated_place_in_line_from_workloads() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("connectors.json"), r#"["tracker"]"#).unwrap();
+    let answer = |priority: &str| json!({"content":[{"type":"text","text":priority}],"structuredContent":{"priority":priority}});
+    fs::write(
+        root.path().join("tracker-answers.json"),
+        json!({"ADM-1":answer("low"),"ADM-2":answer("urgent"),"ADM-3":answer("low")}).to_string(),
+    )
+    .unwrap();
+    // Another tenant's Workloads. Only `ahead` waits in coding-agents' line,
+    // at priority 3; the rest have a slot, are done, are off, are going away
+    // or wait in another ClusterQueue.
+    let other = |name: &str, queue: &str| json!({"kind":"Workload","metadata":{"name":name,"namespace":"ci","creationTimestamp":"2026-01-01T00:00:00Z"},"spec":{"queueName":queue,"priority":3}});
+    let with_condition = |name: &str, condition: &str| {
+        let mut workload = other(name, "runners");
+        workload["status"]["conditions"] = json!([{"type":condition,"status":"True"}]);
+        workload
+    };
+    let mut inactive = other("inactive", "runners");
+    inactive["spec"]["active"] = json!(false);
+    let mut deleting = other("deleting", "runners");
+    deleting["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+    fs::write(
+        root.path().join("kueue-others.json"),
+        json!([
+            {"kind":"LocalQueue","metadata":{"name":"runners","namespace":"ci"},"spec":{"clusterQueue":"coding-agents"}},
+            {"kind":"LocalQueue","metadata":{"name":"batch","namespace":"ci"},"spec":{"clusterQueue":"batch"}},
+            other("ahead", "runners"), other("elsewhere", "batch"),
+            with_condition("running", "QuotaReserved"), with_condition("finished", "Finished"),
+            inactive, deleting,
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let (authority_url, authority_port, authority) = start_connector_authority(root.path());
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    fs::write(root.path().join("kueue-installed"), "yes").unwrap();
+    fs::write(root.path().join("kueue-pending"), "yes").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let adm = |arguments: &[&str]| -> String {
+        let output = adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "adm {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    for (name, ticket) in [
+        ("low-first", "ADM-1"),
+        ("urgent", "ADM-2"),
+        ("low-second", "ADM-3"),
+    ] {
+        let created: Value = serde_json::from_str(&adm(&[
+            "create",
+            name,
+            "--ticket",
+            ticket,
+            "--no-repositories",
+            "--no-attach",
+        ]))
+        .unwrap();
+        assert_eq!(created["phase"], "queued", "{created}");
+    }
+    // Priorities: urgent 1,000,000, `ahead` 3, both low agents 2.
+    let listed: Value = serde_json::from_str(&adm(&["list", "--json"])).unwrap();
+    for (name, place) in [("urgent", 1), ("low-first", 3), ("low-second", 4)] {
+        let workspace = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|workspace| workspace["name"] == name)
+            .unwrap();
+        let activity = &workspace["activity"];
+        assert_eq!(activity["place"], place, "{name}: {workspace}");
+        assert_eq!(activity["waiting"], 4, "{name}: {workspace}");
+        assert!(activity.get("error").is_none(), "{name}: {workspace}");
+    }
+    let table = adm(&["list"]);
+    assert!(table.contains("queued ~3 of 4"), "{table}");
+    let status = adm(&["status", "low-first"]);
+    assert!(
+        status.contains("(estimated place 3 of 4 waiting)"),
+        "{status}"
+    );
+    let calls = fs::read_to_string(root.path().join("kubectl-invocations")).unwrap();
+    assert!(!calls.contains("visibility"), "{calls}");
     stop_http_stub(authority_port, authority);
     stop_http_stub(runner_port, runner);
 }

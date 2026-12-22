@@ -614,3 +614,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - A queued agent keeps the priority it was created with, so agents already in line keep the wrong one.
 - Test: `tests/lifecycle.rs` `a_tickets_priority_is_read_from_structured_or_json_text_answers`.
 - Still to verify live: `adm status` on an agent with a ticket shows the ticket's priority and no Tracker error.
+
+## 2026-12-22 — a queued agent's place in line comes from Workloads (ADM-203)
+
+- Before: `show_places_in_line` asked Kueue's visibility API. The homelab removes it on purpose: it is an aggregated API, so while Kueue is down it breaks API discovery, which stalls namespace deletion. Every queued agent there showed `place in line unknown: … NotFound`.
+- Now one `kubectl get workloads,localqueues --all-namespaces`, only while something is queued. The line is every Workload whose LocalQueue points at the ClusterQueue, other tenants' included, that has no quota yet and isn't finished, inactive or being deleted, by priority, then creation time.
+- It is an estimate: `BestEffortFIFO` starts a smaller Workload ahead of one that doesn't fit, and Kueue orders an evicted Workload by its eviction time (ADM's queue has no preemption). `adm list` shows `queued ~2 of 5`, `adm status` `estimated place 2 of 5 waiting`, and listAgents `estimatedPlaceInLine` (was `placeInLine`).
+- The lifecycle's ClusterRole no longer asks for `visibility.kueue.x-k8s.io`.
+- Test: `tests/lifecycle.rs` `queued_agents_show_their_estimated_place_in_line_from_workloads`; the cluster test checks the order against a real Kueue.
