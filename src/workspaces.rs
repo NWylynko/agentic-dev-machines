@@ -3271,6 +3271,9 @@ pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {
         },
     )?;
     if w.repository_bases.is_some() {
+        // Not waited for (ADM-196): a node has one VolumeAttachment for every
+        // workspace's bases PV, so Kubernetes can keep this one Terminating
+        // until the other workspaces on its node are gone. It holds no data.
         let volume = repository_bases_volume_name(&w);
         lifecycle_stage(
             cli,
@@ -3280,7 +3283,13 @@ pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {
             || {
                 kubectl(
                     cli,
-                    &["delete", "pv", &volume, "--ignore-not-found=true"],
+                    &[
+                        "delete",
+                        "pv",
+                        &volume,
+                        "--ignore-not-found=true",
+                        "--wait=false",
+                    ],
                     None,
                 )?;
                 Ok(())
