@@ -32,7 +32,21 @@ const GI: f64 = 1024.0 * 1024.0 * 1024.0;
 const MI: f64 = 1024.0 * 1024.0;
 
 /// How long the kubelet gets to apply a resize before it is put back.
-const RESIZE_DEADLINE: Duration = Duration::from_secs(60);
+/// `ADM_RESIZE_DEADLINE_SECONDS` shortens it in tests.
+fn resize_deadline() -> Duration {
+    let seconds = std::env::var("ADM_RESIZE_DEADLINE_SECONDS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(60);
+    Duration::from_secs(seconds)
+}
+
+/// The kubelet has no memory reading for a container yet, so it won't lower
+/// its limit (`cannot decrease memory limits: missing container "bot" memory
+/// usage`). It tries again by itself, so this isn't a refusal (ADM-210).
+fn is_missing_memory_usage(message: &str) -> bool {
+    message.contains("missing container") && message.contains("memory usage")
+}
 
 /// A ready, schedulable node: what it can hold and what ADM Pods on it
 /// already commit.
@@ -387,6 +401,7 @@ fn patch_resources(
 /// infeasible or in error, else at the deadline.
 fn wait_until_applied(cli: &Cli, namespace: &str, governed: &[Governed]) -> Result<()> {
     let started = Instant::now();
+    let deadline = resize_deadline();
     loop {
         let pods: Value = serde_json::from_slice(&kubectl(
             cli,
@@ -394,6 +409,7 @@ fn wait_until_applied(cli: &Cli, namespace: &str, governed: &[Governed]) -> Resu
             None,
         )?)?;
         let mut pending = Vec::new();
+        let mut unread_memory = None;
         for target in governed {
             let Some(pod) = pods["items"]
                 .as_array()
@@ -410,10 +426,14 @@ fn wait_until_applied(cli: &Cli, namespace: &str, governed: &[Governed]) -> Resu
                     _ => false,
                 };
                 if stuck && condition["status"] == "True" {
+                    let message = condition["message"].as_str().unwrap_or("no reason given");
+                    if is_missing_memory_usage(message) {
+                        unread_memory = Some(target.pod.clone());
+                        continue;
+                    }
                     bail!(
-                        "the kubelet did not apply it to Pod {}: {}",
-                        target.pod,
-                        condition["message"].as_str().unwrap_or("no reason given")
+                        "the kubelet did not apply it to Pod {}: {message}",
+                        target.pod
                     );
                 }
             }
@@ -436,11 +456,17 @@ fn wait_until_applied(cli: &Cli, namespace: &str, governed: &[Governed]) -> Resu
         if pending.is_empty() {
             return Ok(());
         }
-        if started.elapsed() > RESIZE_DEADLINE {
+        if started.elapsed() > deadline {
+            if let Some(pod) = unread_memory {
+                bail!(
+                    "the kubelet could not read how much memory Pod {pod} uses for {} s, so it did not lower the limit",
+                    deadline.as_secs()
+                );
+            }
             bail!(
                 "the kubelet had not applied it to {} after {} s",
                 pending.join(", "),
-                RESIZE_DEADLINE.as_secs()
+                deadline.as_secs()
             );
         }
         std::thread::sleep(Duration::from_millis(500));

@@ -396,11 +396,16 @@ mod forward_pipe_tests {
         fs::write(&kubeconfig, "fixture").unwrap();
         let marker = directory.path().join("drained");
         let kubectl = directory.path().join("kubectl");
+        // Several times a pipe's 64 KiB on each stream, so a pipe nobody drains
+        // blocks kubectl before the marker. It then runs until the test kills it:
+        // nothing ever opens the FIFO it reads.
+        let hold = directory.path().join("hold");
         fs::write(
             &kubectl,
             format!(
-                "#!/bin/sh\nprintf 'Forwarding from 127.0.0.1:39423 -> 7432\\n'\ni=0\nwhile [ \"$i\" -lt 10000 ]; do printf 'Handling connection for 7432\\n'; printf 'long-lived diagnostic\\n' >&2; i=$((i + 1)); done\ntouch '{}'\nsleep 5\n",
-                marker.display()
+                "#!/bin/sh\nprintf 'Forwarding from 127.0.0.1:39423 -> 7432\\n'\nyes 'Handling connection for 7432' | head -n 20000\nyes 'long-lived diagnostic' | head -n 20000 >&2\ntouch '{}'\nmkfifo '{hold}'\nread -r _ < '{hold}'\n",
+                marker.display(),
+                hold = hold.display()
             ),
         )
         .unwrap();

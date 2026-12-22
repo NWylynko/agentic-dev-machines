@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { parseArgs } from "node:util";
 import {
+  claudeLoginPush,
   createProviderAuthAuthority,
   createRearmingProviderAuth,
 } from "./provider-auth-authority.ts";
@@ -39,6 +40,8 @@ const authority = await createRearmingProviderAuth({
           }
         : {}),
       ownerGuard,
+      // The lifecycle knows the workspaces; it takes this from loopback only.
+      pushClaudeLogin: claudeLoginPush(values["lifecycle-url"]!),
     }),
 });
 authority.server.listen(Number(values.port), values.host);
