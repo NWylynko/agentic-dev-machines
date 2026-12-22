@@ -142,7 +142,11 @@ test(
     };
     const screen = () => tmuxIn("capture-pane", "-p", "-t", "=claude:");
     // Claude's own record of the running session (research/claude-code/tui-driving.md).
-    const sessionRecord = async (status) => {
+    // With sessionId, only a record of that conversation counts: a --continue
+    // start first writes a fresh sessionId and switches to the resumed one
+    // about 50 ms later (Claude Code 2.1.337), so its first idle record can
+    // still carry the fresh one on a slow machine (main 5c3c865, CI run 49889638184).
+    const sessionRecord = async (status, sessionId) => {
       const pid = (await tmuxIn("display-message", "-p", "-t", "=claude:", "#{pane_pid}")).trim();
       const file = join(config, "sessions", `${pid}.json`);
       await mkdir(join(config, "sessions"), { recursive: true });
@@ -150,7 +154,8 @@ test(
         const watcher = watch(join(config, "sessions"));
         const check = async () => {
           const record = await claudeSessionRecord(file);
-          if (record?.status === status) watcher.close(), resolve(record);
+          if (record?.status === status && (sessionId === undefined || record.sessionId === sessionId))
+            watcher.close(), resolve(record);
         };
         watcher.on("change", check);
         check();
@@ -185,7 +190,12 @@ test(
     await tmuxIn("kill-server");
     await run("tail", ["--pid", String(first.pid), "-f", "/dev/null"]);
     await admClaude(["boot"]);
-    const resumed = await within(sessionRecord("idle"), 30000, "Claude idle after the restart");
+    // Times out if boot never resumes the same conversation.
+    const resumed = await within(
+      sessionRecord("idle", first.sessionId),
+      30000,
+      "Claude idle on the same conversation after the restart",
+    );
     assert.notEqual(resumed.pid, first.pid);
     assert.equal(resumed.sessionId, first.sessionId, "boot continues the same conversation");
     assert.equal(api.requests.length, requestsBefore, "the task is never sent again");
