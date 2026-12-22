@@ -30,7 +30,7 @@ pub const NODE_CACHE_HOST_PATH: &str = "/var/lib/adm/node-cache";
 /// value in `deploy/lifecycle/control-plane.yaml`: change it there.
 const DEFAULT_CAP: &str = "30Gi";
 /// An entry used this recently is never deleted, even past the cap. Use is
-/// read from atime and mtime; under the usual `relatime` mount a read moves
+/// read from files' atime and mtime; under the usual `relatime` mount a read moves
 /// atime at least once a day, so a day guarantees an entry being read right
 /// now looks used. Go also moves a build cache entry's mtime on use.
 const GRACE_SECONDS: i64 = 24 * 3600;
@@ -187,8 +187,14 @@ fn mounted_noatime(root: &Path) -> Result<bool> {
     Ok(stat.f_flag & libc::ST_NOATIME != 0)
 }
 
+/// A folder counts by mtime only: listing one moves its atime, and this
+/// sweep lists every folder each time it runs (ADM-194).
 fn used(metadata: &fs::Metadata) -> i64 {
-    metadata.atime().max(metadata.mtime())
+    if metadata.is_dir() {
+        metadata.mtime()
+    } else {
+        metadata.atime().max(metadata.mtime())
+    }
 }
 
 fn allocated(metadata: &fs::Metadata) -> u64 {

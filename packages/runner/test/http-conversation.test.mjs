@@ -566,8 +566,11 @@ test(
     };
     assert.equal((await runner.request(path, "PUT", config)).status, 200);
 
+    const release = join(directory, "release");
+    const made = spawn("mkfifo", [release]);
+    assert.equal((await once(made, "exit"))[0], 0);
     await runner.request(path + "/input", "POST", {
-      message: "/faux-fail-once finish the pending request",
+      message: `/faux-fail-once-then-wait ${release} finish the pending request`,
       requestId: "provider-failure",
     });
     const failure = await nextEvent(
@@ -590,8 +593,12 @@ test(
     assert.equal(recovered.body.error, failure.data.error);
     const resumed = await runner.request(path + "/resume", "POST", {});
     assert.equal(resumed.status, 202);
+    // The resumed model call waits on the FIFO, so the duplicate always lands
+    // while the resumed turn is still running.
     const duplicate = await runner.request(path + "/resume", "POST", {});
+    assert.equal(duplicate.status, 202, JSON.stringify(duplicate.body));
     assert.equal(duplicate.body.submissionId, resumed.body.submissionId);
+    await writeFile(release, "continue\n");
     await nextEvent(
       runner,
       id,

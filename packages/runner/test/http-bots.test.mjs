@@ -6,6 +6,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { unusedFixedPort } from "./fixed-port.mjs";
 import {
+  GUIDE_AGENTS_BOT_NOTE,
+  MANAGED_AGENT_NOTE,
+} from "../src/manager-messages.ts";
+import {
   startRunner,
   startPodRunner,
   startBotLifecycle,
@@ -1363,6 +1367,33 @@ test(
     const sections = JSON.parse(inspected.data.text).at(-1).content;
     assert.match(sections["bot-profile"], /\[agent NAME ID\]/);
     assert.match(sections["bot-profile"], /not from the user/);
+    assert.ok(sections["bot-profile"].includes(GUIDE_AGENTS_BOT_NOTE));
+
+    // Only an agent with a manager is told how to work for one (ADM-206, ADM-207).
+    const agentSections = async (pod) => {
+      const id = pod.workspace.id;
+      await authRequest(pod, `/v1/workspaces/${id}/input`, "POST", {
+        message: "/faux-inspect-system-prompt",
+        requestId: "inspect-agent-sections",
+      });
+      const event = await nextEvent(
+        pod.runner,
+        id,
+        (event) =>
+          event.kind === "assistant" && event.data.text.includes('"sections"'),
+        0,
+        true,
+        20000,
+        pod.token,
+      );
+      return JSON.parse(event.data.text).at(-1).content;
+    };
+    assert.ok(
+      (await agentSections(coder))["managed-agent"].includes(
+        MANAGED_AGENT_NOTE,
+      ),
+    );
+    assert.equal((await agentSections(loner))["managed-agent"], undefined);
 
     // A stopped bot fails the tool loudly.
     await bot.runner.stop();

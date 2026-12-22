@@ -42,7 +42,6 @@ const root = await mkdtemp(join(tmpdir(), "adm-managed-shell-"));
 const stateFile = join(root, "cluster.json");
 const leaseFile = join(root, "lifecycle-lease.json");
 const execLog = join(root, "exec.jsonl");
-const hostEnvLog = join(root, "host-env.jsonl");
 const envLog = join(root, "remote-env.jsonl");
 const requestLog = join(root, "requests.jsonl");
 const kube = join(root, "kubectl");
@@ -70,6 +69,15 @@ async function waitFor(promise, message) {
     clearTimeout(timer);
   }
 }
+// Every adm the script starts gets one more pipe, which the kubectls it starts
+// inherit. "close" fires once nobody holds it, so once all of them have exited:
+// an adm that has exited can leave a kubectl still writing into root (ADM-147).
+const gone = [];
+const spawnAdm = (args, { stdio, ...options }) => {
+  const child = spawn(adm, args, { ...options, stdio: [...stdio, "pipe"] });
+  gone.push(once(child, "close"));
+  return child;
+};
 const server = createServer(async (request, response) => {
   const chunks = [];
   for await (const chunk of request) chunks.push(chunk);
@@ -165,8 +173,7 @@ import { createServer as createTcpServer, createConnection } from "node:net";
 import { appendFile, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 const args = process.argv.slice(2);
-await appendFile(${JSON.stringify(execLog)}, JSON.stringify(args) + "\\n");
-await appendFile(${JSON.stringify(hostEnvLog)}, JSON.stringify(process.env.KUBECONFIG ?? "<unset>") + "\\n");
+await appendFile(${JSON.stringify(execLog)}, JSON.stringify({ args, kubeconfig: process.env.KUBECONFIG ?? "<unset>" }) + "\\n");
 const statePath = ${JSON.stringify(stateFile)};
 const leasePath = ${JSON.stringify(leaseFile)};
 const shellPidPath = ${JSON.stringify(join(root, "shell.pid"))};
@@ -313,8 +320,7 @@ else if (args[0] === "exec") {
   await writeFile(lifecycleTokenFile, "test-only-lifecycle-token\n", {
     mode: 0o600,
   });
-  lifecycleProcess = spawn(
-    adm,
+  lifecycleProcess = spawnAdm(
     [
       "--state-dir",
       join(root, "lifecycle-state"),
@@ -333,7 +339,9 @@ else if (args[0] === "exec") {
       String(lifecyclePort),
     ],
     {
-      stdio: "ignore",
+      stdio: ["ignore", "ignore", "ignore"],
+      // Its own process group, so stopping it stops its kubectls too.
+      detached: true,
       env: {
         ...process.env,
         ADM_PROVIDER_AUTH_URL: runnerUrl,
@@ -369,8 +377,7 @@ else if (args[0] === "exec") {
   delete env.ADM_STATE_DIR;
   const run = (args) =>
     new Promise((resolve, reject) => {
-      const child = spawn(
-        adm,
+      const child = spawnAdm(
         [
           "--state-dir",
           join(root, "state"),
@@ -404,8 +411,7 @@ else if (args[0] === "exec") {
     });
   const runInteractive = (args, input) =>
     new Promise((resolve, reject) => {
-      const child = spawn(
-        adm,
+      const child = spawnAdm(
         [
           "--state-dir",
           join(root, "state"),
@@ -489,27 +495,21 @@ if adm destroy sibling-workspace 2>/dev/null; then exit 42; else echo VERB_DENIE
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));
-  const hostKubeconfigs = (await readFile(hostEnvLog, "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  assert.equal(hostKubeconfigs.length, kubectlCalls.length);
+  // This covers the relay's and the interactive shell's calls below too.
   assert.ok(
-    hostKubeconfigs.every((value) => value === selectedKubeconfig),
-    `every host kubectl call, including relay and interactive shell, must use the selected kubeconfig: ${hostKubeconfigs}`,
+    kubectlCalls.every(({ kubeconfig }) => kubeconfig === selectedKubeconfig),
+    `every host kubectl call must use the selected kubeconfig: ${JSON.stringify(kubectlCalls)}`,
   );
   const managedRelay = kubectlCalls.find(
-    (args) =>
+    ({ args }) =>
       args[0] === "exec" &&
       args.includes("-i") &&
       args[args.indexOf("--") + 1] === "sh",
   );
   assert.ok(managedRelay, "managed session opens an stdin/stdout relay exec");
-  assert.equal(
-    hostKubeconfigs[kubectlCalls.indexOf(managedRelay)],
-    selectedKubeconfig,
+  const remoteCommand = managedRelay.args.slice(
+    managedRelay.args.indexOf("--") + 1,
   );
-  const remoteCommand = managedRelay.slice(managedRelay.indexOf("--") + 1);
   assert.deepEqual(remoteCommand.slice(0, 8), [
     "sh",
     "-lc",
@@ -526,15 +526,11 @@ if adm destroy sibling-workspace 2>/dev/null; then exit 42; else echo VERB_DENIE
     /runner-url|state-dir|HOST_SENTINEL|credential/i,
   );
   const remoteShell = kubectlCalls.find(
-    (args) => args[0] === "exec" && args[args.indexOf("--") + 1] === "env",
+    ({ args }) => args[0] === "exec" && args[args.indexOf("--") + 1] === "env",
   );
   assert.ok(
     remoteShell,
     "shell receives only its private client path and socket",
-  );
-  assert.equal(
-    hostKubeconfigs[kubectlCalls.indexOf(remoteShell)],
-    selectedKubeconfig,
   );
   const remoteEnvs = (await readFile(envLog, "utf8"))
     .trim()
@@ -592,8 +588,7 @@ if adm destroy sibling-workspace 2>/dev/null; then exit 42; else echo VERB_DENIE
   );
   assert.ok(shell.stdout.includes("prior"));
 
-  const detached = spawn(
-    adm,
+  const detached = spawnAdm(
     [
       "--state-dir",
       join(root, "state"),
@@ -662,17 +657,18 @@ if adm destroy sibling-workspace 2>/dev/null; then exit 42; else echo VERB_DENIE
     .trim()
     .split("\n")
     .map((line) => JSON.parse(line));
-  const allHostKubeconfigs = (await readFile(hostEnvLog, "utf8"))
-    .trim()
-    .split("\n")
-    .map((line) => JSON.parse(line));
-  assert.equal(allHostKubeconfigs.length, allKubectlCalls.length);
-  assert.ok(allHostKubeconfigs.every((value) => value === selectedKubeconfig));
+  assert.ok(
+    allKubectlCalls.every(
+      ({ kubeconfig }) => kubeconfig === selectedKubeconfig,
+    ),
+  );
 } finally {
-  if (lifecycleProcess && lifecycleProcess.exitCode === null) {
-    lifecycleProcess.kill("SIGTERM");
-    await once(lifecycleProcess, "exit");
-  }
+  if (lifecycleProcess && lifecycleProcess.exitCode === null)
+    process.kill(-lifecycleProcess.pid, "SIGTERM");
+  await waitFor(
+    Promise.all(gone),
+    "a process outlived the adm that started it",
+  );
   await new Promise((resolve) => server.close(resolve));
   await rm(root, { recursive: true });
 }
