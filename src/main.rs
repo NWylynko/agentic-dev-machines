@@ -20,6 +20,7 @@ mod manager_messages;
 mod models;
 mod node_cache;
 mod node_report;
+mod pod_wait;
 mod port_forward;
 mod provider_auth;
 mod registry_pull;
@@ -746,11 +747,19 @@ impl Cli {
         action: &str,
         name: &str,
     ) -> Result<workspaces::Workspace> {
-        let deadline = Instant::now() + Duration::from_secs(210);
+        // The lifecycle bounds every operation, and refreshes a waiting one's
+        // `updatedAt` every few seconds: give up only on one that stands still.
+        let limit = Duration::from_secs(210);
+        let mut deadline = Instant::now() + limit;
+        let mut last_update = Value::Null;
         let mut last_stage = String::new();
         loop {
             let receipt =
                 self.request_lifecycle("GET", &format!("/v1/operations/{operation_id}"), None)?;
+            if receipt["updatedAt"] != last_update {
+                last_update = receipt["updatedAt"].clone();
+                deadline = Instant::now() + limit;
+            }
             let stage = receipt["stage"].as_str().unwrap_or("pending");
             if stage != last_stage {
                 eprintln!("adm: {action} {name}: {stage}");
@@ -1209,6 +1218,10 @@ fn print_status(status: &Value) {
     }
     if let Some(problem) = models::stored_model_problem(&status["workspace"]) {
         println!("Warning: {problem}");
+    }
+    let operation = &status["workspace"]["runtime_status"]["operation"];
+    if let (Some(kind), Some(stage)) = (operation["kind"].as_str(), operation["stage"].as_str()) {
+        println!("In progress: {kind}, {stage}");
     }
     for line in agent_queue::status_lines(&status["workspace"], &status["activity"]) {
         println!("{line}");

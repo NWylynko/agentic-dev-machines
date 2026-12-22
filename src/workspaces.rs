@@ -16,6 +16,9 @@ use uuid::Uuid;
 
 pub const MANAGED_BY: &str = "adm";
 
+/// The stage of a create or update that waits for the workspace's Pod.
+const READINESS_STAGE: &str = "waiting for deployment readiness";
+
 fn lifecycle_stage<T>(
     cli: &Cli,
     operation: &str,
@@ -1585,6 +1588,28 @@ impl WorkspaceStore {
         );
         Ok(())
     }
+    /// Shows what a running operation's stage is doing right now. Also marks
+    /// the operation as alive: `updated_at` moves even when the text doesn't.
+    pub fn show_lifecycle_stage(&self, operation_id: &str, stage: &str) -> Result<()> {
+        ensure_store_fence(&self.connection, self.fencing_token)?;
+        self.connection.execute(
+            "UPDATE lifecycle_operations SET stage=?2,updated_at=?3 WHERE operation_id=?1 AND status='running'",
+            params![operation_id, stage, now() as i64],
+        )?;
+        Ok(())
+    }
+    /// The kind and stage of each workspace's running operation, by workspace ID.
+    pub fn running_operations(
+        &self,
+    ) -> Result<std::collections::HashMap<String, (String, String)>> {
+        let mut statement = self.connection.prepare(
+            "SELECT workspace_id,kind,stage FROM lifecycle_operations WHERE status='running' AND stage IS NOT NULL ORDER BY rowid",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, (row.get(1)?, row.get(2)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
     pub fn record_workspace_error(&self, workspace_id: &str, error: &str) -> Result<()> {
         ensure_store_fence(&self.connection, self.fencing_token)?;
         let raw: String = self.connection.query_row(
@@ -2296,7 +2321,7 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
             .unwrap()
             .push(crate::node_cache::bot_mount());
     }
-    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata(w,"workspace"),"spec":{"replicas":replicas(w),"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"serviceAccountName":"adm-runtime","automountServiceAccountToken":false,"terminationGracePeriodSeconds":30,"initContainers":init_containers,"containers":containers,"volumes":volumes}}}});
+    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata(w,"workspace"),"spec":{"replicas":replicas(w),"progressDeadlineSeconds":crate::pod_wait::PROGRESS_DEADLINE_SECONDS,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"serviceAccountName":"adm-runtime","automountServiceAccountToken":false,"terminationGracePeriodSeconds":30,"initContainers":init_containers,"containers":containers,"volumes":volumes}}}});
     let mut deployment = deployment;
     deployment["spec"]["template"]["spec"]["affinity"] = json!({"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[workspace_spread_term()]}});
     if w.role == "coding" {
@@ -2666,36 +2691,21 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
                 Ok(())
             },
         )?;
-        lifecycle_stage(
-            cli,
-            "create",
-            &w.name,
-            "waiting for deployment readiness",
-            || {
-                kubectl(
-                    cli,
-                    &[
-                        "wait",
-                        "--for=condition=available",
-                        "deployment/workspace",
-                        "-n",
-                        &w.namespace,
-                        "--timeout=180s",
-                    ],
-                    None,
-                )
-                .map_err(|error| {
-                    match crate::longhorn_storage::unscheduled_volumes(cli, &w.namespace) {
-                        Ok(reasons) if !reasons.is_empty() => error.context(format!(
-                            "Longhorn could not place this workspace's storage: {}",
-                            reasons.join("; ")
-                        )),
-                        _ => error,
-                    }
-                })?;
-                Ok(())
-            },
-        )?;
+        lifecycle_stage(cli, "create", &w.name, READINESS_STAGE, || {
+            crate::pod_wait::until_ready(
+                cli,
+                "create",
+                &w,
+                READINESS_STAGE,
+                &[
+                    "wait",
+                    "--for=condition=available",
+                    "deployment/workspace",
+                    "-n",
+                    &w.namespace,
+                ],
+            )
+        })?;
         // The checkout is cloned only once the runner holds its lease: Pod
         // readiness waits for it, and git's credential helper gets the GitHub
         // token from the lifecycle only for the lease holder.
@@ -2853,18 +2863,21 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
         Some(&serde_json::to_vec(&resources)?),
     )
     .context("apply selected workspace resources for the image update")?;
-    kubectl(
-        cli,
-        &[
-            "rollout",
-            "status",
-            "deployment/workspace",
-            "-n",
-            &workspace.namespace,
-            "--timeout=180s",
-        ],
-        None,
-    )
+    lifecycle_stage(cli, "update", &workspace.name, READINESS_STAGE, || {
+        crate::pod_wait::until_ready(
+            cli,
+            "update",
+            &workspace,
+            READINESS_STAGE,
+            &[
+                "rollout",
+                "status",
+                "deployment/workspace",
+                "-n",
+                &workspace.namespace,
+            ],
+        )
+    })
     .context("wait for selected workspace Deployment rollout")?;
     crate::lifecycle::ensure_operation_current(cli)?;
     verify_ownership(cli, &workspace)
