@@ -1,6 +1,7 @@
 mod agent_queue;
 mod agents_file;
 mod claude_agents;
+mod claude_login;
 mod client_release;
 mod connectors;
 mod create_dialogue;

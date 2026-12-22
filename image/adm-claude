@@ -9,6 +9,8 @@
 #   boot    container start: start it only if it was ever enabled here
 #   run [CLAUDE ARGS]  exec Claude as the tmux session runs it: the
 #           workspace's config dir, its MCP config, and the diet below
+#   credentials  rewrite the login now, if Claude is enabled here: the runner
+#           runs it when the shared login was refreshed (ADM-217)
 #   credentials-loop  the claude-credentials session: rewrite the login when
 #           due. The one timer; a shell + sleep, so it holds ~2 MB, not Node.
 set -eu
@@ -21,6 +23,11 @@ log() {
   echo "adm-claude: $*" >&2
   mkdir -p "$state"
   echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$state/claude.log"
+}
+# One writer at a time, from request to file: a login fetched just before a
+# refresh never lands on top of the one fetched after it (ADM-217).
+write_credentials() {
+  flock "$state/credentials.lock" adm-claude-credentials write "$state/config"
 }
 case "$action" in
   start | attach | boot) ;;
@@ -186,11 +193,15 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
       --settings "$settings" \
       "$@"
     ;;
+  credentials)
+    if [ -f "$state/enabled" ]; then write_credentials > /dev/null; fi
+    exit 0
+    ;;
   credentials-loop)
     while :; do
       # A failure is logged by the writer; Claude keeps the last token until
       # it expires, then shows the login as expired. Ask again in a minute.
-      due=$(adm-claude-credentials write "$state/config") || due=60
+      due=$(write_credentials) || due=60
       sleep "$due"
     done
     ;;
@@ -238,7 +249,7 @@ adm-claude-agents-file start "$state" 2>> "$state/agents-file.log" || true
 # "=NAME" matches the session exactly: plain "claude" would prefix-match
 # "claude-credentials".
 if ! tmux has-session -t =claude-credentials 2>/dev/null; then
-  adm-claude-credentials write "$state/config" > /dev/null
+  write_credentials > /dev/null
   tmux new-session -d -s claude-credentials \
     "exec adm-claude credentials-loop >> '$state/credentials.log' 2>&1"
 fi

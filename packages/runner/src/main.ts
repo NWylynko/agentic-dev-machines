@@ -19,6 +19,7 @@ import { randomUUID } from "node:crypto";
 import { timingSafeEqual } from "node:crypto";
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { Workspace } from "./workspace.ts";
@@ -38,6 +39,7 @@ import {
   claudeAgentUnsupportedActions,
   claudeStateDirectory,
 } from "./claude-agent.ts";
+import { pullClaudeLogin, watchClaudeLogin } from "./claude-login.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
 import {
   agentMessageInput,
@@ -136,8 +138,11 @@ let runtimeLease:
       holder: string;
       fencingToken: number;
       expiresAt: number;
+      /** A start still delivers the prompts that waited for it (ADM-68). */
+      starting: boolean;
     }
   | undefined;
+const startOver = new EventEmitter();
 let runtimeLeaseError: Error | undefined;
 let fenceShutdown: Promise<void> | undefined;
 let leaseExpiryTimer: NodeJS.Timeout | undefined;
@@ -412,6 +417,7 @@ async function lifecycleRuntimeCall(
     holder?: string;
     expiresAt?: number;
     maintenanceId?: string | null;
+    starting?: boolean;
     valid?: boolean;
     acknowledged?: boolean;
     reason?: string;
@@ -568,6 +574,16 @@ async function openWorkspace(
     connectorLifecycleFromEnvironment({ lifecycleUrl, tokenFile }),
   );
   workspaces.set(config.id, workspace);
+  // A turn the shared login's renewal stopped goes on by itself (ADM-217),
+  // unless a prompt that waited for this start comes first (ADM-68).
+  if (workspace.claudeCode && !passive)
+    await watchClaudeLogin(workspace.claudeCode, async (resume) => {
+      if (runtimeLease?.starting) await once(startOver, "over");
+      await serialized(async () => {
+        await assertActive(config.id);
+        await resume();
+      });
+    });
   return workspace;
 }
 if (values["workspace-config"]) {
@@ -710,6 +726,7 @@ async function acquireStartupRuntimeLease() {
       holder,
       fencingToken: acquired.fencingToken!,
       expiresAt: acquired.expiresAt!,
+      starting: acquired.starting === true,
     };
     runtimeLeaseWait = undefined;
     scheduleLeaseExpiry(runtimeLease.expiresAt);
@@ -737,6 +754,8 @@ function startRuntimeLeaseRenewal() {
           "Lifecycle returned an invalid renewed workspace lease",
         );
       runtimeLease.expiresAt = renewed.expiresAt!;
+      runtimeLease.starting = renewed.starting === true;
+      if (!runtimeLease.starting) startOver.emit("over");
       scheduleLeaseExpiry(runtimeLease.expiresAt);
       if (renewed.maintenanceId) {
         const acknowledgement = await lifecycleRuntimeCall(
@@ -1431,6 +1450,24 @@ const server = createServer(async (request, response) => {
       if (!workspace)
         throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
       return json(response, 200, await runtimeStatusReport(workspace));
+    }
+    // The lifecycle's push after a Claude login refresh (ADM-217). Like
+    // runtime-status, only the NetworkPolicy guards it: it carries nothing and
+    // only makes this Pod fetch its own login again.
+    const claudeLoginId =
+      request.method === "POST"
+        ? /^\/v1\/workspaces\/([^/]+)\/claude-login$/.exec(url.pathname)?.[1]
+        : undefined;
+    if (claudeLoginId !== undefined) {
+      const claude = workspaces.get(claudeLoginId)?.claudeCode;
+      if (!claude)
+        throw new ApiError(
+          404,
+          "NOT_A_CLAUDE_AGENT",
+          "No Claude Code agent with this workspace ID runs here",
+        );
+      await pullClaudeLogin(claude);
+      return json(response, 200, { written: true });
     }
     const authorization = await authorizeRuntimeRequest(
       request,
