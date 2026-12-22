@@ -41,6 +41,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # Also NODE_VERSION in image/Dockerfile (tests/ci.test.mjs).
+  NODE_VERSION: 24.18.0
 
 jobs:
   verify:
@@ -50,7 +52,7 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.18.0
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -58,10 +60,8 @@ jobs:
           go-version-file: packages/repositories/go.mod
           cache-dependency-path: packages/repositories/go.sum
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
+      # The version and components in rust-toolchain.toml.
+      - run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -79,26 +79,15 @@ jobs:
           time chromium --headless --no-sandbox --user-data-dir="$(mktemp -d)" --dump-dom about:blank >/dev/null
           zsh --version
 
+      # From here on, the same steps in the same order as `npm run ci`
+      # (scripts/ci.mjs); tests/ci.test.mjs fails if the two differ.
       - run: npm ci
       - run: npm run test:pi-patch
-
-      - name: Build adm-repositories
-        run: CGO_ENABLED=0 go build -C packages/repositories -trimpath -ldflags='-s -w' -o /tmp/adm-repositories .
-
-      # Fails on a vulnerability in Cargo.lock; unsound, unmaintained and yanked
-      # crates only warn. A new advisory can fail a commit that passed before.
-      - name: Check the Rust crates for known advisories
-        env:
-          VERSION: 0.23.0
-          SHA256: 4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811
-        run: |
-          set -eu
-          name="cargo-audit-x86_64-unknown-linux-musl-v$VERSION"
-          curl -fsSL -o /tmp/cargo-audit.tgz "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$VERSION/$name.tgz"
-          echo "$SHA256  /tmp/cargo-audit.tgz" | sha256sum --check
-          tar -xzf /tmp/cargo-audit.tgz -C /tmp
-          "/tmp/$name/cargo-audit" audit
-
+      - run: CGO_ENABLED=0 go build -C packages/repositories -trimpath -ldflags='-s -w' -o /tmp/adm-repositories .
+      # Both fail on a known vulnerability, so a new advisory can fail a commit
+      # that passed before. govulncheck counts only code that is reachable.
+      - run: npm run audit:go
+      - run: npm run audit:rust
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
@@ -122,7 +111,7 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.18.0
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
       - run: npm ci
@@ -206,7 +195,7 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.18.0
+          node-version: ${{ env.NODE_VERSION }}
 
       - name: Require a change note for shipped code
         env:
@@ -275,12 +264,11 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.18.0
+          node-version: ${{ env.NODE_VERSION }}
           cache: npm
 
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
-        with:
-          toolchain: stable
+      # The version and components in rust-toolchain.toml.
+      - run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
@@ -354,7 +342,7 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.18.0
+          node-version: ${{ env.NODE_VERSION }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -445,7 +433,7 @@ jobs:
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.18.0
+          node-version: ${{ env.NODE_VERSION }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:

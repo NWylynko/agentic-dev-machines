@@ -532,6 +532,17 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Test: `tests/install.test.mjs` `the installer works and stays strict with mawk|gawk as awk` puts a PATH dir with `awk` → that awk first, installs, and refuses malformed checksums (short, long, uppercase, non-hex) and bad `current` targets. It skips an awk that isn't installed, except mawk under `CI`; CI `verify` installs mawk. It failed on mawk before the fix.
 - Already-installed clients keep the old embedded installer (`include_str!` in `src/update.rs`), so they need one fresh `install.sh` from main, or gawk as awk, before `adm update` works.
 
+## 2026-12-22 — one set of tool versions, and npm run ci (ADM-213, ADM-164)
+
+- Before: the images and CI each chose their own Rust (floating), Go (1.26.5 and 1.26.0) and Node, and nothing ran verify's steps as a whole. Now each version is named once and checked by `tests/ci.test.mjs`, and `npm run ci` is verify's list of steps.
+- The workflow uses `rustup toolchain install`, which reads `rust-toolchain.toml`, in place of the rust-toolchain action, whose `toolchain` input would have been another copy of the version.
+- Go 1.26.12, golang.org/x/net 0.64.0 (x/sys 0.50.0 came with it) and kubectl 1.36.8, which is inside the skew of the k3s v1.36 cluster. 1.34.1 was not.
+- `adm-dev` gained gawk, for the installer test that runs on both awks. mawk stays the default awk.
+- The image smoke (`smokeCiTools`) checks the tools and versions with no network, so a toolchain that rustup or Go would download shows up as a failure.
+- Dependabot doesn't follow versions behind a Dockerfile `ARG`, so Rust, Go and Node bumps are by hand, in the two places the test names.
+- Still different until CI runs in the image (ADM-214): the OS, tmux (3.3a and 3.4) and the browser (Debian Chromium and Google Chrome).
+- Still to verify live: `npm run ci` in a fresh workspace on the new `adm-dev` image.
+
 ## 2026-12-22 — cargo audit in CI (ADM-163)
 
 - Updated the flagged crates in `Cargo.lock`: rustls-webpki 0.103.17, webpki-roots 1.0.12, serde_json 1.0.157, url 2.5.9, rustix 1.1.7, serde, serde_core and serde_derive 1.0.230, pin-project-lite 0.2.19 (libc and form_urlencoded came with them). `cargo audit` went from 6 vulnerabilities and 5 warnings to none.
