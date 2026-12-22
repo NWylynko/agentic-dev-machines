@@ -263,7 +263,10 @@ def main(adm, root, workspace):
             if value > seen:
                 return value
 
-    counter = "i=0; while :; do i=$((i+1)); echo tick-$i; sleep 0.2; done"
+    # In a sh of its own, so Ctrl-C always ends it. A loop in the zsh itself goes on
+    # when Ctrl-C lands as a sleep is ending: only that sleep's process group gets the
+    # signal, and what is typed next waits for a prompt that never comes (ADM-181).
+    counter = "sh -c 'i=0; while :; do i=$((i+1)); echo tick-$i; sleep 0.2; done'"
 
     # A plain shell behaves like one: the tool has to leave Ctrl-Z to the shell.
     first = shell()
@@ -336,7 +339,6 @@ def main(adm, root, workspace):
     third.expect("another terminal")
     check(third.finish() == 0, f"a taken-over client should exit cleanly:\n{third.output}")
     fourth.send("\x03")
-    time.sleep(2)
     fourth.run("echo kept-$((6*7))", "kept-42")
 
     # Plain `adm shell` opens a new session rather than joining an existing one.
