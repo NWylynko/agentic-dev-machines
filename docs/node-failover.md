@@ -13,6 +13,7 @@ What happens when one node dies, and how to test it live.
 - **Lease revocation on move.** When a runtime claims a lease held by another Pod, the lifecycle lists the workspace's Pods; if the holder's Pod no longer exists (force deleted by adm-failover, evicted, `kubectl delete pod`) it revokes the old holder (`runtime_lease_revocations`) and grants the claim at once. The old holder, if it is still alive behind a partition, gets 403 on its next renewal and stops. While the old Pod still exists the claim stays 403.
 - RBAC: `adm-failover` may get/list nodes, namespaces and PVs, get/list/delete Pods and VolumeAttachments. The lifecycle no longer reads nodes or deletes Pods.
 - `adm setup` and `adm update` apply the Deployment with the controller image.
+- `adm doctor` has a Failover section: one line when every replica is ready on the lifecycle's release, otherwise a warning naming the Pod and why (not ready, not scheduled, or on another release than the lifecycle). With no replica ready, workspaces won't be moved off a dead node. On a single-node cluster the second replica always stays Pending, because replicas never share a node; doctor notes that without calling it a fault. If the cluster refuses the read it says "couldn't check".
 
 ## Known costs
 

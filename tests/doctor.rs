@@ -732,3 +732,254 @@ else: print('unexpected '+repr(a),file=sys.stderr); sys.exit(2)
         "only ADM workspaces are named: {text}"
     );
 }
+
+/// `adm doctor`'s Failover section, text and JSON, for a cluster with these
+/// nodes, Deployments and failover Pods. A null fails that kubectl call.
+fn failover_doctor(nodes: usize, deployments: Value, pods: Value) -> (String, Value) {
+    let root = tempfile::tempdir().unwrap();
+    let kubectl = root.path().join("kubectl");
+    let nodes = (0..nodes)
+        .map(|index| json!({"metadata":{"name":format!("node-{index}")},"status":{"conditions":[{"type":"Ready","status":"True"}]}}))
+        .collect::<Vec<_>>();
+    for (file, answer) in [
+        ("nodes", json!({ "items": nodes })),
+        ("deployments", deployments),
+        ("pods", pods),
+    ] {
+        fs::write(root.path().join(file), answer.to_string()).unwrap();
+    }
+    fs::write(
+        &kubectl,
+        r#"#!/usr/bin/python3
+import json,os,sys
+args=sys.argv[1:]
+def answer(name):
+ value=json.load(open(os.path.join(os.path.dirname(__file__),name)))
+ if value is None: sys.exit('Error from server (Forbidden): '+name+' is forbidden')
+ if value!='': print(json.dumps(value))
+if args[:2]==['get','nodes']: answer('nodes')
+elif args[:5]==['-n','adm-system','get','deployments','adm-failover']: answer('deployments')
+elif args[:4]==['-n','adm-system','get','pods'] and 'app.kubernetes.io/name=adm-failover' in args: answer('pods')
+else: sys.exit(2)
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
+    // Read through kubectl alone: it still works while the lifecycle is down.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let invoke = |arguments: &[&str]| {
+        let output = adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("state"))
+            .args(["--kubectl"])
+            .arg(&kubectl)
+            .args(["--lifecycle-url", &url])
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let text = invoke(&["doctor"]);
+    let section = text
+        .split_once("Failover:\n")
+        .unwrap_or_else(|| panic!("no Failover section:\n{text}"))
+        .1
+        .lines()
+        .take_while(|line| line.starts_with("  "))
+        .map(|line| format!("{}\n", line.trim_start()))
+        .collect();
+    let report: Value = serde_json::from_str(&invoke(&["doctor", "--json"])).unwrap();
+    (section, report["failover"].clone())
+}
+
+fn failover_pod_spec(container: &str, release: &str) -> Value {
+    json!({"containers":[{
+        "name":container,
+        "image":format!("registry.test/adm-control@{release}"),
+        "env":[{"name":"ADM_RELEASE","value":release}],
+    }]})
+}
+
+fn failover_deployments() -> Value {
+    json!({"items":[
+        {"metadata":{"name":"adm-failover"},"spec":{"replicas":2,"template":{"spec":failover_pod_spec("failover", "sha-new")}}},
+        {"metadata":{"name":"adm-lifecycle"},"spec":{"replicas":1,"template":{"spec":failover_pod_spec("lifecycle", "sha-new")}}},
+    ]})
+}
+
+fn running_failover_pod(name: &str, node: &str, release: &str) -> Value {
+    let mut spec = failover_pod_spec("failover", release);
+    spec["nodeName"] = json!(node);
+    json!({"metadata":{"name":name},"spec":spec,"status":{"phase":"Running","conditions":[
+        {"type":"PodScheduled","status":"True"},{"type":"Ready","status":"True"},
+    ]}})
+}
+
+fn unscheduled_failover_pod(name: &str) -> Value {
+    json!({"metadata":{"name":name},"spec":failover_pod_spec("failover", "sha-new"),"status":{"phase":"Pending","conditions":[
+        {"type":"PodScheduled","status":"False","message":"no node fits: 1 node(s) didn't match pod anti-affinity rules."},
+    ]}})
+}
+
+#[test]
+fn doctor_says_in_one_line_that_failover_is_healthy() {
+    let mut leaving = running_failover_pod("adm-failover-leaving", "node-2", "sha-old");
+    leaving["metadata"]["deletionTimestamp"] = json!("2026-12-22T19:00:00Z");
+    let (section, report) = failover_doctor(
+        3,
+        failover_deployments(),
+        json!({"items":[
+            running_failover_pod("adm-failover-a", "node-0", "sha-new"),
+            running_failover_pod("adm-failover-b", "node-1", "sha-new"),
+            leaving,
+        ]}),
+    );
+    assert_eq!(
+        section,
+        "2 of 2 replicas ready, on the lifecycle's release\n"
+    );
+    assert_eq!(report["status"], "ok", "{report}");
+    assert_eq!(report["wanted"], 2);
+    assert_eq!(report["ready"], 2);
+    assert_eq!(report["lifecycleRelease"], "sha-new");
+    assert_eq!(report["replicas"].as_array().unwrap().len(), 2, "{report}");
+    assert_eq!(report["replicas"][0]["release"], "sha-new");
+}
+
+#[test]
+fn doctor_warns_when_no_failover_replica_is_ready_and_says_why() {
+    let mut pod = running_failover_pod("adm-failover-a", "node-0", "sha-new");
+    pod["status"] = json!({"phase":"Pending","conditions":[
+        {"type":"PodScheduled","status":"True"},{"type":"Ready","status":"False"},
+    ],"containerStatuses":[{"name":"failover","state":{"waiting":{"reason":"ImagePullBackOff","message":"Back-off pulling image"}}}]});
+    let (section, report) = failover_doctor(3, failover_deployments(), json!({ "items": [pod] }));
+    for expected in [
+        "0 of 2 replicas ready\n",
+        "Warning: adm-failover-a is not ready (Pending): ImagePullBackOff: Back-off pulling image\n",
+        "Warning: no replica is ready, so workspaces won't be moved off a dead node: see kubectl -n adm-system describe pods -l app.kubernetes.io/name=adm-failover\n",
+    ] {
+        assert!(
+            section.contains(expected),
+            "{expected:?} missing:\n{section}"
+        );
+    }
+    assert_eq!(report["status"], "warning", "{report}");
+    assert_eq!(report["ready"], 0);
+
+    // No Pod at all: only the Deployment can say why.
+    let (section, _) = failover_doctor(3, failover_deployments(), json!({"items":[]}));
+    assert!(
+        section.contains("see kubectl -n adm-system describe deployment adm-failover\n"),
+        "{section}"
+    );
+    // One ready Pod and no second one, such as over a quota: not healthy.
+    let (section, report) = failover_doctor(
+        3,
+        failover_deployments(),
+        json!({"items":[running_failover_pod("adm-failover-a", "node-0", "sha-new")]}),
+    );
+    assert!(
+        section.contains("Warning: only 1 of 2 replicas exist: "),
+        "{section}"
+    );
+    assert_eq!(report["status"], "warning", "{report}");
+    // Not installed: kubectl prints nothing with --ignore-not-found.
+    let (section, report) = failover_doctor(3, json!(""), json!({"items":[]}));
+    assert!(
+        section.contains("Warning: adm-failover is not installed in namespace adm-system"),
+        "{section}"
+    );
+    assert_eq!(report["status"], "warning", "{report}");
+}
+
+#[test]
+fn doctor_names_a_failover_replica_on_another_release_than_the_lifecycle() {
+    // From before its Pods named their release: known by its image.
+    let mut unnamed = running_failover_pod("adm-failover-older", "node-1", "sha-older");
+    unnamed["spec"]["containers"][0]["env"] = json!([]);
+    let (section, report) = failover_doctor(
+        3,
+        failover_deployments(),
+        json!({"items":[running_failover_pod("adm-failover-old", "node-0", "sha-old"), unnamed]}),
+    );
+    for expected in [
+        "2 of 2 replicas ready\n",
+        "Warning: adm-failover-old runs adm sha-old, but the lifecycle runs adm sha-new. Run adm update",
+        "Warning: adm-failover-older runs image registry.test/adm-control@sha-older, but the lifecycle runs adm sha-new. Run adm update",
+    ] {
+        assert!(
+            section.contains(expected),
+            "{expected:?} missing:\n{section}"
+        );
+    }
+    assert_eq!(report["status"], "warning", "{report}");
+    assert_eq!(report["replicas"][0]["release"], "sha-old");
+
+    // Right after the update that adds the name, an unnamed Pod can still run
+    // the lifecycle's image; that is not another release.
+    let mut same = running_failover_pod("adm-failover-a", "node-0", "sha-new");
+    same["spec"]["containers"][0]["env"] = json!([]);
+    let (_, report) = failover_doctor(
+        3,
+        failover_deployments(),
+        json!({"items":[same, running_failover_pod("adm-failover-b", "node-1", "sha-new")]}),
+    );
+    assert_eq!(report["status"], "ok", "{report}");
+}
+
+#[test]
+fn doctor_expects_a_pending_second_failover_replica_on_a_single_node_only() {
+    let pods = json!({"items":[
+        running_failover_pod("adm-failover-a", "node-0", "sha-new"),
+        unscheduled_failover_pod("adm-failover-b"),
+    ]});
+    let (section, report) = failover_doctor(1, failover_deployments(), pods.clone());
+    assert_eq!(
+        section,
+        "1 of 2 replicas ready, on the lifecycle's release\n\
+         Note: adm-failover-b stays Pending: replicas never share a node, and this cluster has one\n"
+    );
+    assert_eq!(report["status"], "ok", "{report}");
+
+    // With more nodes, the same Pod has no such excuse.
+    let (section, report) = failover_doctor(3, failover_deployments(), pods);
+    assert!(
+        section.contains(
+            "Warning: adm-failover-b is not ready (Pending): not scheduled: no node fits"
+        ),
+        "{section}"
+    );
+    assert_eq!(report["status"], "warning", "{report}");
+    // Nor when it is the only one, even on one node.
+    let (_, report) = failover_doctor(
+        1,
+        failover_deployments(),
+        json!({"items":[unscheduled_failover_pod("adm-failover-b")]}),
+    );
+    assert_eq!(report["status"], "warning", "{report}");
+}
+
+#[test]
+fn doctor_never_calls_failover_healthy_when_it_could_not_check() {
+    let pods = json!({"items":[running_failover_pod("adm-failover-a", "node-0", "sha-new")]});
+    for (deployments, pods, denied) in [
+        (Value::Null, pods, "deployments"),
+        (failover_deployments(), Value::Null, "pods"),
+    ] {
+        let (section, report) = failover_doctor(3, deployments, pods);
+        assert!(section.starts_with("couldn't check: "), "{section}");
+        assert!(
+            section.contains(&format!("{denied} is forbidden")),
+            "{section}"
+        );
+        assert_eq!(report["status"], "unavailable", "{report}");
+    }
+}

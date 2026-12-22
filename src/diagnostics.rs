@@ -120,7 +120,8 @@ pub fn doctor(cli: &Cli, storage_class: &str, json_output: bool) -> Result<()> {
         }
     };
     let external_mcp = external_mcp_report(cli, &lifecycle);
-    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"lifecycle":lifecycle,"externalMcp":external_mcp,"providers":providers,"infisical":infisical,"state":cli.state_path()});
+    let failover = failover_report(cli, nodes.as_array().map(Vec::len));
+    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"lifecycle":lifecycle,"externalMcp":external_mcp,"failover":failover,"providers":providers,"infisical":infisical,"state":cli.state_path()});
     if json_output {
         print_json(&report)
     } else {
@@ -138,22 +139,7 @@ fn external_mcp_report(cli: &Cli, lifecycle: &Value) -> Value {
         Ok(None) => return json!({"status":"not_served"}),
         Err(error) => return json!({"status":"unavailable","error":format!("{error:#}")}),
     };
-    let pods = match workspaces::kubectl(
-        cli,
-        &[
-            "-n",
-            &cli.lifecycle_namespace,
-            "get",
-            "pods",
-            "-l",
-            "app.kubernetes.io/name=adm-external-mcp",
-            "-o",
-            "json",
-        ],
-        None,
-    )
-    .and_then(|bytes| Ok(serde_json::from_slice::<Value>(&bytes)?))
-    {
+    let pods = match live_pods(cli, "adm-external-mcp") {
         Ok(pods) => pods,
         Err(error) => {
             return json!({"status":"unavailable","url":url,"error":format!("{error:#}")});
@@ -166,30 +152,11 @@ fn external_mcp_report(cli: &Cli, lifecycle: &Value) -> Value {
         .flatten();
     let mut replicas = Vec::new();
     let mut problems = Vec::new();
-    for pod in pods["items"].as_array().into_iter().flatten() {
-        if !pod["metadata"]["deletionTimestamp"].is_null() {
-            continue;
-        }
+    for pod in &pods {
         let name = pod["metadata"]["name"].as_str().unwrap_or("?");
-        let release = pod["spec"]["containers"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .flat_map(|container| container["env"].as_array().into_iter().flatten())
-            .find(|variable| variable["name"] == "ADM_RELEASE")
-            .map_or(Value::Null, |variable| variable["value"].clone());
-        let conditions = pod["status"]["conditions"].as_array();
-        let condition = |kind: &str| {
-            conditions
-                .into_iter()
-                .flatten()
-                .find(|condition| condition["type"] == kind)
-        };
-        let ready = condition("Ready").is_some_and(|ready| ready["status"] == "True");
-        let reason = condition("PodScheduled")
-            .filter(|scheduled| scheduled["status"] == "False")
-            .and_then(|scheduled| scheduled["message"].as_str())
-            .map(|message| format!("not scheduled: {message}"));
+        let release = release_of(&pod["spec"]);
+        let ready = pod_ready(pod);
+        let reason = unscheduled_reason(pod);
         let shown = |release: &Value| {
             release
                 .as_str()
@@ -236,6 +203,263 @@ fn external_mcp_report(cli: &Cli, lifecycle: &Value) -> Value {
         "replicas": replicas,
         "problems": problems,
     })
+}
+
+/// The Pods of one adm-system service, without those already being deleted.
+fn live_pods(cli: &Cli, service: &str) -> Result<Vec<Value>> {
+    let output = workspaces::kubectl(
+        cli,
+        &[
+            "-n",
+            &cli.lifecycle_namespace,
+            "get",
+            "pods",
+            "-l",
+            &format!("app.kubernetes.io/name={service}"),
+            "-o",
+            "json",
+        ],
+        None,
+    )?;
+    let mut pods: Value =
+        serde_json::from_slice(&output).context("kubectl returned invalid Pod JSON")?;
+    let Value::Array(mut pods) = pods["items"].take() else {
+        anyhow::bail!("kubectl Pod response has no items array");
+    };
+    pods.retain(|pod| pod["metadata"]["deletionTimestamp"].is_null());
+    Ok(pods)
+}
+
+fn pod_condition<'a>(pod: &'a Value, kind: &str) -> Option<&'a Value> {
+    pod["status"]["conditions"]
+        .as_array()?
+        .iter()
+        .find(|condition| condition["type"] == kind)
+}
+
+fn pod_ready(pod: &Value) -> bool {
+    pod_condition(pod, "Ready").is_some_and(|ready| ready["status"] == "True")
+}
+
+fn unscheduled_reason(pod: &Value) -> Option<String> {
+    pod_condition(pod, "PodScheduled")
+        .filter(|scheduled| scheduled["status"] == "False")
+        .and_then(|scheduled| scheduled["message"].as_str())
+        .map(|message| format!("not scheduled: {message}"))
+}
+
+/// The release setup and update wrote into a Pod spec (`ADM_RELEASE`); null
+/// for an unreleased build and for Pods from before their service had it.
+fn release_of(pod_spec: &Value) -> Value {
+    pod_spec["containers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .flat_map(|container| container["env"].as_array().into_iter().flatten())
+        .find(|variable| variable["name"] == "ADM_RELEASE")
+        .map_or(Value::Null, |variable| variable["value"].clone())
+}
+
+fn container_image<'a>(pod_spec: &'a Value, container: &str) -> Option<&'a str> {
+    pod_spec["containers"]
+        .as_array()?
+        .iter()
+        .find(|candidate| candidate["name"] == container)?["image"]
+        .as_str()
+}
+
+/// ADM-226: `adm update` doesn't wait for the adm-failover rollout, so this is
+/// where a failed one shows: no ready replica, or one on another release than
+/// the lifecycle. Setup gives both the same control image, so the images
+/// decide; `ADM_RELEASE` only names the releases. `nodes` is the cluster's
+/// node count, `None` when it could not be read.
+fn failover_report(cli: &Cli, nodes: Option<usize>) -> Value {
+    match inspect_failover(cli, nodes) {
+        Ok(report) => report,
+        Err(error) => json!({"status":"unavailable","error":format!("{error:#}")}),
+    }
+}
+
+fn inspect_failover(cli: &Cli, nodes: Option<usize>) -> Result<Value> {
+    let namespace = &cli.lifecycle_namespace;
+    let output = workspaces::kubectl(
+        cli,
+        &[
+            "-n",
+            namespace,
+            "get",
+            "deployments",
+            "adm-failover",
+            "adm-lifecycle",
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ],
+        None,
+    )?;
+    // kubectl prints nothing at all when neither exists.
+    let deployments: Value = if output.trim_ascii().is_empty() {
+        json!({"items":[]})
+    } else {
+        serde_json::from_slice(&output).context("kubectl returned invalid Deployment JSON")?
+    };
+    let deployments = deployments["items"]
+        .as_array()
+        .context("kubectl Deployment response has no items array")?;
+    let deployment = |name: &str| {
+        deployments
+            .iter()
+            .find(|deployment| deployment["metadata"]["name"] == name)
+    };
+    let Some(failover) = deployment("adm-failover") else {
+        return Ok(json!({
+            "status":"warning",
+            "wanted":0,
+            "ready":0,
+            "replicas":[],
+            "notes":[],
+            "problems":[format!("adm-failover is not installed in namespace {namespace}, so workspaces won't be moved off a dead node. Run adm update to install it")],
+        }));
+    };
+    let wanted = failover["spec"]["replicas"].as_u64().unwrap_or(1);
+    let lifecycle = deployment("adm-lifecycle").map(|lifecycle| {
+        let pod = &lifecycle["spec"]["template"]["spec"];
+        (container_image(pod, "lifecycle"), release_of(pod))
+    });
+    let shown = |release: &Value, image: Option<&str>| match (release.as_str(), image) {
+        (Some(release), _) => format!("adm {release}"),
+        (None, Some(image)) => format!("image {image}"),
+        (None, None) => "an unknown image".to_owned(),
+    };
+
+    let mut replicas = Vec::new();
+    let mut notes = Vec::new();
+    let mut problems = Vec::new();
+    let mut ready_replicas = 0;
+    let pods = live_pods(cli, "adm-failover")?;
+    let any_ready = pods.iter().any(pod_ready);
+    for pod in &pods {
+        let name = pod["metadata"]["name"].as_str().unwrap_or("?");
+        let image = container_image(&pod["spec"], "failover");
+        let release = release_of(&pod["spec"]);
+        let ready = pod_ready(pod);
+        ready_replicas += u64::from(ready);
+        let unscheduled = unscheduled_reason(pod);
+        let reason = unscheduled.clone().or_else(|| waiting_reason(pod));
+        if let Some((lifecycle_image, lifecycle_release)) = &lifecycle
+            && *lifecycle_image != image
+        {
+            problems.push(format!(
+                "{name} runs {}, but the lifecycle runs {}. Run adm update to roll both to one release",
+                shown(&release, image),
+                shown(lifecycle_release, *lifecycle_image)
+            ));
+        }
+        if !ready {
+            // Two replicas never share a node, so one node has room for one.
+            if nodes == Some(1) && any_ready && unscheduled.is_some() {
+                notes.push(format!(
+                    "{name} stays Pending: replicas never share a node, and this cluster has one"
+                ));
+            } else {
+                problems.push(format!(
+                    "{name} is not ready ({}){}",
+                    pod["status"]["phase"].as_str().unwrap_or("unknown phase"),
+                    reason
+                        .as_ref()
+                        .map(|reason| format!(": {reason}"))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+        replicas.push(json!({
+            "name":name,
+            "node":pod["spec"]["nodeName"],
+            "phase":pod["status"]["phase"],
+            "ready":ready,
+            "release":release,
+            "image":image,
+            "reason":reason,
+        }));
+    }
+    if ready_replicas == 0 {
+        // Without Pods, only the Deployment can say why.
+        let subject = if pods.is_empty() {
+            "deployment adm-failover"
+        } else {
+            "pods -l app.kubernetes.io/name=adm-failover"
+        };
+        problems.push(format!(
+            "no replica is ready, so workspaces won't be moved off a dead node: see kubectl -n {namespace} describe {subject}"
+        ));
+    }
+    if ready_replicas > 0 && (pods.len() as u64) < wanted {
+        problems.push(format!(
+            "only {} of {wanted} replicas exist: see kubectl -n {namespace} describe replicasets -l app.kubernetes.io/name=adm-failover",
+            pods.len()
+        ));
+    }
+    if lifecycle.is_none() {
+        problems.push(format!(
+            "couldn't compare its release: namespace {namespace} has no adm-lifecycle Deployment"
+        ));
+    }
+    let (lifecycle_image, lifecycle_release) = lifecycle.unwrap_or((None, Value::Null));
+    Ok(json!({
+        "status": if problems.is_empty() { "ok" } else { "warning" },
+        "wanted": wanted,
+        "ready": ready_replicas,
+        "lifecycleRelease": lifecycle_release,
+        "lifecycleImage": lifecycle_image,
+        "replicas": replicas,
+        "notes": notes,
+        "problems": problems,
+    }))
+}
+
+/// Why a scheduled Pod's container has not started, such as an image that
+/// can't be pulled.
+fn waiting_reason(pod: &Value) -> Option<String> {
+    let waiting = pod["status"]["containerStatuses"]
+        .as_array()?
+        .iter()
+        .map(|container| &container["state"]["waiting"])
+        .find(|waiting| waiting.is_object())?;
+    Some(
+        [waiting["reason"].as_str(), waiting["message"].as_str()]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(": "),
+    )
+    .filter(|reason| !reason.is_empty())
+}
+
+fn print_failover_report(report: &Value) {
+    println!("Failover:");
+    if report["status"] == "unavailable" {
+        println!(
+            "  couldn't check: {}",
+            report["error"].as_str().unwrap_or("unknown error")
+        );
+        return;
+    }
+    println!(
+        "  {} of {} replicas ready{}",
+        report["ready"],
+        report["wanted"],
+        if report["status"] == "ok" {
+            ", on the lifecycle's release"
+        } else {
+            ""
+        }
+    );
+    for note in report["notes"].as_array().into_iter().flatten() {
+        println!("  Note: {}", note.as_str().unwrap_or(""));
+    }
+    for problem in report["problems"].as_array().into_iter().flatten() {
+        println!("  Warning: {}", problem.as_str().unwrap_or(""));
+    }
 }
 
 fn print_external_mcp_report(report: &Value) {
@@ -448,6 +672,7 @@ fn print_doctor_report(report: &Value) {
     if let Some(action) = report["lifecycle"]["action"].as_str() {
         println!("  Next: {action}");
     }
+    print_failover_report(&report["failover"]);
     print_external_mcp_report(&report["externalMcp"]);
     println!("Providers:");
     if let Some(providers) = report["providers"].as_array() {
