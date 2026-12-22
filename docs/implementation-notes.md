@@ -531,6 +531,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Tests: `provider-auth-authority.test.mjs` (same process across epochs 1→2→none→3; a login pending across the change is refused and the same server serves the new owner), `after-lease-rerun.test.mjs` (real runner, `adm-after-lease`, `adm-claude`, claude, tmux; ~42 s, two 10 s renewal waits).
 - Still to verify live: after a lifecycle restart, `adm system-log --service provider-auth` shows `owner_changed`/`armed` and no container restart; Claude agents come back after an API outage.
 
+## 2026-12-22 — the crash-replay test doesn't race the Pod list (ADM-150)
+
+- Reproduced: the lifecycle's 1 s for a listing's runtime status includes `kubectl get pods`, and under load the Python fake kubectl alone used it up ("runtime status collection exceeded its 1-second deadline"). The one-connection-at-a-time stub was not the cause, and the product's bound is unchanged.
+- The runner's own cause and the named timeout are now unit tests of `collect_runtime_status`, which has no kubectl in it. The crash-replay test waits for a listing that has the running report.
+
 ## 2026-12-21 — update-workspace moves custom images to their latest build (ADM-215)
 
 - Before: ADM-193 refused a custom-image workspace without `--image`, and one of them in a list blocked all the others (`lab` blocked nine).
