@@ -543,3 +543,10 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Workspaces on an older image answer the push with an error until `adm update-workspace`.
 - Tests: `packages/runner/test/claude-login-refresh.test.mjs`, `tests/lifecycle.rs` `a_claude_login_push_reaches_every_claude_workspace_at_once`, cluster test `Claude Code comes back by itself after its workspace Pod restarts`.
 - Still to verify live: at the next refresh, `claude_login_pushed` lists every Claude workspace with a `durationMs` under 2000, and agents mid-turn keep working.
+
+## 2026-12-22 — destroy no longer waits for the repository bases PV (ADM-196)
+
+- Live 2026-12-17 a destroy stopped at "removing the repository bases volume" and the workspace stayed `deleting`. Cause (from Kubernetes v1.36 `pkg/volume/csi/csi_attacher.go` and external-attacher `csi_handler.go`): a VolumeAttachment's name is a hash of volume handle, driver and node, and it names only the PV that attached first; external-attacher keeps its finalizer on that PV while the attachment exists. All bases PVs share one handle, so the first workspace's PV stays Terminating while any other Pod on the node uses the bases. On the lifecycle's own node the attachment usually names the lifecycle's PV, so the hang came and went.
+- `kubectl delete` without `--timeout` waits up to 168 h, and each stuck destroy held one of the lifecycle's four operation workers. Destroy now passes `--wait=false`; a refused or failed delete still fails it.
+- Records already stuck need nothing: a `running` or `failed` delete replays when `adm update` replaces the lifecycle Pod.
+- Tests: `tests/lifecycle.rs` `destroy_finishes_while_a_finalizer_holds_its_repository_bases_volume` (also the replay and a refused delete); cluster test `adm destroy finishes while other workspaces on the node keep its repository bases attached`, which stops the lifecycle so a workspace attaches the bases first. Still to verify live: the stuck workspaces leave `adm list` after `adm update`.
