@@ -185,6 +185,7 @@ Dated log of what each ticket changed, the gotchas found, and what was still to 
 
 Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and reading failed CI runs.
 
+- 2026-12-22 (ADM-148): `a pending wakeup survives the runner being killed…` armed a wakeup 2 s ahead and raced it against a kill and restart (15 of 16 runs failed under load). It now arms one an hour ahead, sees it pending after a restart, and makes it due by starting the next runner with `Date.now` an hour ahead (`NODE_OPTIONS=--import=FILE`).
 - `admitted_create_survives_service_crash…`: killing only the service left a Lease renewal in flight, which overwrote the Lease after the test aged it, so the restart answered `held by another active owner`. `ServiceProcess::crash` kills the process group and waits for it to empty. Proved by holding a renewal in flight: old kill failed 4/4, `crash` passed 4/4.
 - `herdr_watch_replays…`: `.find().unwrap()` on `adm list` while cleanup ran in the background.
 - Terminal PTY tests: 3-10 s budgets against a ~2.5 s Pi startup. All now use `packages/terminal/test/wait-budget.ts`, with `unref()` so unused timers do not hold the process open.
