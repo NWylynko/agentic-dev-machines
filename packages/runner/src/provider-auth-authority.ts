@@ -43,7 +43,29 @@ type AuthorityOptions = {
   claudeOAuth?: any;
   /** Anthropic's account profile endpoint, read for Claude Pods' `.claude.json`. */
   claudeProfileUrl?: string;
+  /**
+   * Makes every Claude workspace fetch the login again; answers which could
+   * not. A refresh revokes the old access token at once (ADM-217).
+   */
+  pushClaudeLogin?: ReturnType<typeof claudeLoginPush>;
 };
+
+/** Pushes through the lifecycle, which knows the workspaces (src/claude_login.rs). */
+export function claudeLoginPush(lifecycleUrl: string) {
+  return async () => {
+    const response = await fetch(`${lifecycleUrl}/v1/claude-login/push`, {
+      method: "POST",
+    });
+    if (!response.ok)
+      throw new Error(
+        `the lifecycle answered ${response.status}: ${await response.text()}`,
+      );
+    return (await response.json()) as {
+      pushed: string[];
+      failed: { name: string; error: string }[];
+    };
+  };
+}
 
 // `adm login claude` (TASK-90): Claude Code's own login, stored under its own
 // provider ID so it never shares Pi's `anthropic` credential. Same OAuth client
@@ -563,8 +585,28 @@ export async function createProviderAuthAuthority({
   catalogProviderTimeoutMs = CATALOG_PROVIDER_TIMEOUT_MS,
   claudeOAuth,
   claudeProfileUrl = "https://api.anthropic.com/api/oauth/profile",
+  pushClaudeLogin,
 }: AuthorityOptions) {
   const log = createProviderAuthLog(writeLog);
+  // Never awaited by a refresh or login: a failed push is only logged, and a
+  // workspace it missed still fetches the login on its own schedule.
+  function pushLoginToClaudeWorkspaces(providerId: string) {
+    if (providerId !== CLAUDE_PROVIDER_ID || !pushClaudeLogin) return;
+    const startedAt = Date.now();
+    pushClaudeLogin().then(
+      ({ pushed, failed }) =>
+        log(failed.length ? "error" : "info", "claude_login_pushed", {
+          workspaces: pushed,
+          failed,
+          durationMs: Date.now() - startedAt,
+        }),
+      (error) =>
+        log("error", "claude_login_push_failed", {
+          cause: providerAuthCauseChain(error),
+          durationMs: Date.now() - startedAt,
+        }),
+    );
+  }
   const authDirectory = dirname(authPath);
   await mkdir(authDirectory, { recursive: true, mode: 0o700 });
   const directoryInfo = await lstat(authDirectory);
@@ -655,6 +697,7 @@ export async function createProviderAuthAuthority({
           durationMs: Date.now() - startedAt,
         });
         providerLoginsExpired.delete(providerId);
+        pushLoginToClaudeWorkspaces(providerId);
         await scheduleProviderCredentialRefresh(providerId);
         return credential;
       } catch (error) {
@@ -1190,6 +1233,7 @@ export async function createProviderAuthAuthority({
                 durationMs: Date.now() - loginStartedAt,
               });
               providerLoginsExpired.delete(provider);
+              pushLoginToClaudeWorkspaces(provider);
               await scheduleProviderCredentialRefresh(provider);
               publish(operation, { type: "complete" });
             },
