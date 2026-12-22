@@ -413,6 +413,12 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
   - the nodes' filesystem under `/var/lib/adm` is not mounted `noatime` (the sweep logs `mounted noatime` and evicts nothing if it is);
   - the cluster tests ran only on CI's single-node cluster: no multi-node run, and no run at the real 30Gi cap.
 
+## 2026-12-22 — one way to run git in the /repos sidecar (ADM-160)
+
+- `Config.gitExecutable` picks the git for every call: the wrapper `packages/repositories/git`, or plain git where none is configured, as in the tests. The index listing for ignored paths uses it too, and turns `core.fsmonitor` off, since it only needs the index.
+- `git_calls_test.go` reads the sidecar's source for direct calls, checks the wrapper, and places an ignored path on a real mount.
+- `TestRepositoryServiceReportsBackendFailure` times out after 10 s on a cloud agent's machine, with or without this change.
+
 ## 2026-12-13 — adm storage's read-only test counted the lifecycle fixture's Lease renewals (TASK-171 test)
 
 - PR #19's verify (run 49046800490) failed `tests/cli.rs` `storage_shows_each_nodes_room_what_uses_it_and_what_can_be_removed`: `adm storage must only read: ["replace", "-f", "-"]`. Not #19 and not `adm storage`: the `fixture()` lifecycle runs on the same fake kubectl and renews its Lease (`lease::acquire`, every `DURATION_SECONDS / 3` = 5 s, with `replace -f -`), and the test's call log is the whole fixture's. When the stretch between clearing and reading the log spans a renewal (slow CI), the test fails. Passed locally every time; reproduced on main by sleeping 6 s before the read.

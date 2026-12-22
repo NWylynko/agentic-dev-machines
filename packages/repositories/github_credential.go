@@ -28,6 +28,15 @@ func shellQuote(value string) string {
 	return "'" + strings.ReplaceAll(value, "'", `'"'"'`) + "'"
 }
 
+// gitExecutable is the Git every sidecar call runs: the image's wrapper, which
+// drops the sidecar's privileges, or plain git where there is none (tests).
+func (config Config) gitExecutable() string {
+	if config.GitWrapper != "" {
+		return config.GitWrapper
+	}
+	return "git"
+}
+
 // gitEnvironment is the environment for every Git and ArtifactFS child: no
 // prompts, and this binary as the credential helper for the GitHub origin.
 // Existing GIT_CONFIG_* entries are kept.
