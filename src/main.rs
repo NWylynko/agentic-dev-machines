@@ -34,6 +34,7 @@ mod storage_report;
 mod system_log;
 mod update;
 mod update_check;
+mod workspace_power;
 mod workspace_size;
 mod workspaces;
 
@@ -242,8 +243,13 @@ pub enum Action {
         #[arg(long, default_value_t = 0)]
         after: u64,
     },
-    /// Explain workspace runtime startup (no host runner).
-    Start,
+    /// Start a stopped workspace and wait until it is ready.
+    ///
+    /// It gets its files, repositories and agent history back, on the images last
+    /// recorded for it. A coding agent the cluster queues waits for a slot again;
+    /// it starts by itself when one is free, also if you stop waiting here.
+    /// Cancels a stop that still waits for the agent's work.
+    Start { name: String },
     /// Explain workspace runtime ownership (no host runner).
     Serve,
     /// Run the in-cluster lifecycle owner.
@@ -272,8 +278,23 @@ pub enum Action {
     },
     /// Keep a foreground loopback connection to the lifecycle service.
     LifecycleForward,
-    /// Explain workspace runtime shutdown (no host runner).
-    Stop,
+    /// Stop a workspace and free its CPU, memory and agent slot, keeping its work.
+    ///
+    /// Kept: ~, /repos (commits, branches, uncommitted edits) and the agent's history.
+    /// Lost: running shells and dev servers, and everything on the scratch disk, which is
+    /// caches, git-ignored files in /repos (node_modules, build output, .env files) and all
+    /// Docker state (images, containers, volumes and databases in them).
+    ///
+    /// A busy agent finishes first: the stop waits for its turn, running loop iteration and
+    /// active goals, and it takes no new work meanwhile. Ctrl-C leaves the stop pending; run it
+    /// again to pick it up, or adm start NAME to cancel it. adm start, or any command that
+    /// needs the workspace, starts it again.
+    Stop {
+        name: String,
+        /// Abort the agent's current work and stop now.
+        #[arg(long)]
+        force: bool,
+    },
     /// Check prerequisites, cluster access, storage, and lifecycle health.
     Doctor {
         /// StorageClass to inspect; otherwise use the configured default.
@@ -494,6 +515,8 @@ impl Cli {
             "list",
             "status",
             "inspect",
+            "stop",
+            "start",
             "destroy",
             "reconnect",
             "attach",
@@ -674,6 +697,10 @@ impl Cli {
             workspace.name
         );
         Ok(workspace)
+    }
+    /// For commands that need the Pod: starts a stopped workspace (ADM-68).
+    pub fn awake_workspace(&self, name_or_id: &str) -> Result<workspaces::Workspace> {
+        workspace_power::awake(self, self.active_workspace(name_or_id)?)
     }
     pub fn workspaces(&self, include_deleted: bool) -> Result<Vec<workspaces::Workspace>> {
         let items: Vec<workspaces::Workspace> =
@@ -955,6 +982,8 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 11] {
         let pod_phase = runtime["podPhase"].as_str().unwrap_or("Unknown");
         let readiness = if runtime["podPhase"] == "Queued" {
             "queued".to_owned()
+        } else if runtime["podPhase"] == "Stopped" {
+            "stopped".to_owned()
         } else if runtime["podPhase"] == "Missing" {
             "missing".to_owned()
         } else if runtime["podPhase"] == "Failed" {
@@ -1108,6 +1137,7 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
     // TASK-176: a cache the image put on the replicated work volume.
     let caches = if workspace.phase == "deleted"
         || workspace.phase == agent_queue::QUEUED
+        || workspace.phase == workspace_power::STOPPED
         || workspace.role != "coding"
     {
         Value::Null
@@ -1203,6 +1233,9 @@ fn print_status(status: &Value) {
         println!("Warning: {problem}");
     }
     for line in agent_queue::status_lines(&status["workspace"], &status["activity"]) {
+        println!("{line}");
+    }
+    for line in workspace_power::status_lines(&status["workspace"]) {
         println!("{line}");
     }
     print_summary_errors(status);
@@ -1530,7 +1563,7 @@ fn require_agent(workspace: &workspaces::Workspace) -> Result<()> {
         workspace.name
     );
     anyhow::ensure!(
-        workspace.phase != agent_queue::QUEUED,
+        workspace.phase != agent_queue::QUEUED || workspace.stopped_at.is_some(),
         "{} is queued for a coding-agent slot and has not started; adm status {} shows its place in line",
         workspace.name,
         workspace.name
@@ -1674,7 +1707,7 @@ fn open_agent(
         workspace.id
     );
     anyhow::ensure!(
-        workspace.phase != agent_queue::QUEUED,
+        workspace.phase != agent_queue::QUEUED || workspace.stopped_at.is_some(),
         "{} is queued for a coding-agent slot and has not started; adm status {} shows its place in line",
         workspace.name,
         workspace.name
@@ -1690,10 +1723,11 @@ fn open_agent(
                 workspace.name
             );
         }
-        return open_no_agent_shell(cli, workspace);
+        return open_no_agent_shell(cli, &workspace_power::awake(cli, workspace.clone())?);
     }
     if !is_claude(workspace) {
-        return runtime_access::attach(cli, workspace, options);
+        let workspace = workspace_power::awake(cli, workspace.clone())?;
+        return runtime_access::attach(cli, &workspace, options);
     }
     for (given, option) in [
         (options.new_conversation, "--new"),
@@ -1711,7 +1745,7 @@ fn open_agent(
         workspace.name,
         workspace.name
     );
-    attach_claude(cli, workspace)
+    attach_claude(cli, &workspace_power::awake(cli, workspace.clone())?)
 }
 
 /// Attach this terminal to the workspace's long-lived Claude Code
@@ -1946,6 +1980,7 @@ fn run(cli: &Cli) -> Result<()> {
                 workspace.role == "coding",
                 "only Kubernetes coding workspaces have a kubeconfig binding to reconnect"
             );
+            let workspace = workspace_power::awake(cli, workspace)?;
             workspaces::verify_ownership(cli, &workspace)
                 .context("verify workspace namespace ownership using the selected kubeconfig")?;
             print_json(&cli.request(
@@ -1978,7 +2013,7 @@ fn run(cli: &Cli) -> Result<()> {
             manage,
             command,
         } => {
-            let workspace = cli.active_workspace(name)?;
+            let workspace = cli.awake_workspace(name)?;
             workspaces::verify_ownership(cli, &workspace)?;
             let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             anyhow::ensure!(
@@ -2025,12 +2060,12 @@ fn run(cli: &Cli) -> Result<()> {
             Ok(())
         }
         Action::Shells { name } => {
-            let workspace = cli.active_workspace(name)?;
+            let workspace = cli.awake_workspace(name)?;
             workspaces::verify_ownership(cli, &workspace)?;
             shell_sessions::list(cli, &workspace)
         }
         Action::Exec { name, command } => {
-            let workspace = cli.active_workspace(name)?;
+            let workspace = cli.awake_workspace(name)?;
             workspaces::verify_ownership(cli, &workspace)?;
             let status = cli
                 .kubectl_command()?
@@ -2059,6 +2094,7 @@ fn run(cli: &Cli) -> Result<()> {
         } => {
             let workspace = cli.active_workspace(name)?;
             anyhow::ensure!(workspace.role == "coding", "bots have no development ports");
+            let workspace = workspace_power::awake(cli, workspace)?;
             workspaces::verify_ownership(cli, &workspace)?;
             let local = local_port.unwrap_or(*port);
             let bind = if *lan { "0.0.0.0" } else { bind.as_str() };
@@ -2092,6 +2128,13 @@ fn run(cli: &Cli) -> Result<()> {
         } => {
             let workspace = cli.active_workspace(name)?;
             require_agent(&workspace)?;
+            if workspace_power::needs_start(&workspace) {
+                eprintln!(
+                    "adm: the prompt is sent once {} is ready; Ctrl-C before that starts it without sending the prompt",
+                    workspace.name
+                );
+            }
+            let workspace = workspace_power::awake(cli, workspace)?;
             let mut body = match request_id {
                 Some(request_id) => json!({"message":message,"requestId":request_id}),
                 None => json!({"message":message}),
@@ -2125,6 +2168,7 @@ fn run(cli: &Cli) -> Result<()> {
         Action::Abort { name, background } => {
             let workspace = cli.active_workspace(name)?;
             require_agent(&workspace)?;
+            let workspace = workspace_power::awake(cli, workspace)?;
             print_json(&cli.request(
                 "POST",
                 &format!("/v1/workspaces/{}/abort", workspace.id),
@@ -2134,17 +2178,14 @@ fn run(cli: &Cli) -> Result<()> {
         Action::History { name, after } => {
             let workspace = cli.workspace(name, true)?;
             require_agent(&workspace)?;
+            let workspace = workspace_power::awake(cli, workspace)?;
             print_json(&cli.request(
                 "GET",
                 &format!("/v1/workspaces/{}/history?after={after}", workspace.id),
                 None,
             )?)
         }
-        Action::Start => {
-            anyhow::bail!(
-                "agent runtimes start inside workspace Pods. Run `adm setup` to install and connect the lifecycle control plane, then `adm doctor`, `adm create NAME`, and `adm attach NAME`"
-            )
-        }
+        Action::Start { name } => workspace_power::run_start(cli, name),
         Action::Serve => anyhow::bail!(
             "the host does not run agent harnesses; workspace Pods own runtime execution"
         ),
@@ -2154,9 +2195,7 @@ fn run(cli: &Cli) -> Result<()> {
         Action::FailoverServe { once } => failover::serve_failover(cli, *once),
         Action::NodeCacheServe { root, once } => node_cache::serve(root, *once),
         Action::LifecycleForward => setup_connection::serve(cli),
-        Action::Stop => anyhow::bail!(
-            "there is no host agent runner to stop; workspace Pods own agent execution"
-        ),
+        Action::Stop { name, force } => workspace_power::run_stop(cli, name, *force),
         Action::Doctor {
             storage_class,
             json,
@@ -2240,6 +2279,7 @@ fn run_browser(
         workspace.role == "coding",
         "bots have no coding browser environment"
     );
+    let workspace = workspace_power::awake(cli, workspace)?;
     workspaces::verify_ownership(cli, &workspace)?;
     if let Some(path) = screenshot {
         ensure_client_screenshot_path(path)?;
@@ -2685,9 +2725,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
                 | Action::NodeCacheServe { .. }
                 | Action::LifecycleForward
                 | Action::Manifest(_)
-                | Action::Start
                 | Action::Serve
-                | Action::Stop
                 | Action::Herdr {
                     command: None
                         | Some(herdr::HerdrAction::Hook)

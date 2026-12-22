@@ -16,6 +16,7 @@ import { realpathSync, watch } from "node:fs";
 import { access, mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import { shortReason } from "./drain.ts";
 import { diskFullNote } from "./disk-full.ts";
 import { dockerResetNote } from "./docker-reset.ts";
 import {
@@ -532,6 +533,79 @@ export class ClaudeCodeSession {
   }
 
   /** Escape to Claude, as a person would: ends the turn or Claude's question. */
+  /** Calls `changed` whenever Claude writes a session record. */
+  async whenSessionChanges(changed: () => void) {
+    const sessions = join(this.configDir, "sessions");
+    await mkdir(sessions, { recursive: true });
+    const watcher = watch(sessions, changed);
+    // The caller's own recheck interval still notices a change.
+    watcher.on("error", (error) => {
+      process.stderr.write(
+        `${JSON.stringify({ level: "error", event: "claude_session_watch_failed", workspace: this.config.id, error: String(error) })}\n`,
+      );
+    });
+    return () => watcher.close();
+  }
+
+  /**
+   * What a stop waits for (ADM-68). A background shell is no turn: like any
+   * running process, it is lost on a stop.
+   */
+  async unfinishedWork(): Promise<string[]> {
+    const status = await this.status();
+    if (status.status === "waiting") {
+      const question = (
+        status.pendingQuestions?.[0] as { question?: unknown } | undefined
+      )?.question;
+      return [
+        `an answer to Claude's question${typeof question === "string" ? ` "${shortReason(question)}"` : ""} (adm ${this.config.name})`,
+      ];
+    }
+    if (status.status === "running" && !status.backgroundShell)
+      return ["the current turn"];
+    if (status.status === "unavailable" && (await this.pane()))
+      return ["Claude Code to finish starting"];
+    return [];
+  }
+
+  /**
+   * Resolves once Claude takes prompts, for a start (ADM-68): adm-claude boot
+   * runs after the runner has its lease, so Claude comes up after the Pod is
+   * ready. Fails at once with this Pod's boot failure.
+   */
+  async whenReady() {
+    const sessions = join(this.configDir, "sessions");
+    await mkdir(sessions, { recursive: true });
+    return whenDirectoryShows(
+      [sessions, this.state],
+      async () => {
+        const status = await this.status();
+        if (["idle", "running", "waiting"].includes(status.status))
+          return status;
+        const failure = await stat(join(this.state, "boot-failed.json")).catch(
+          () => undefined,
+        );
+        if (failure && failure.mtimeMs > performance.timeOrigin)
+          throw new ApiError(
+            409,
+            "CLAUDE_CODE_NOT_READY",
+            (await this.bootFailure()) ?? "adm-claude boot failed",
+          );
+        return undefined;
+      },
+      async () => {
+        const status = await this.status();
+        return new ApiError(
+          409,
+          "CLAUDE_CODE_NOT_READY",
+          status.error ??
+            `Claude Code did not start within ${CLAUDE_READY_DEADLINE_MS / 1000} s`,
+        );
+      },
+      CLAUDE_READY_DEADLINE_MS,
+    );
+  }
+
   async abort() {
     const before = await this.status();
     // Escape when idle does nothing useful, and two in a row open Claude's

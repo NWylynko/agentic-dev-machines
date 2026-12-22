@@ -151,8 +151,19 @@ fn workspaces_blocking_update(cli: &Cli) -> Result<Vec<String>> {
             // Claude and none (TASK-268) run one harness or none by spec.
             // A queued agent (ADM-184) has no runtime yet; it starts on
             // whatever images it was created with.
+            // Nor has a stopped one (ADM-68), whose next start runs one
+            // harness; one stopping or starting counts while it can be read.
+            let pod_missing = workspace.runtime_status.as_ref().is_some_and(|status| {
+                matches!(status["podPhase"].as_str(), Some("Missing" | "Pending"))
+            });
             workspace.phase != "deleting"
                 && workspace.phase != crate::agent_queue::QUEUED
+                && workspace.phase != crate::workspace_power::STOPPED
+                && !(pod_missing
+                    && matches!(
+                        workspace.phase.as_str(),
+                        crate::workspace_power::STOPPING | crate::workspace_power::STARTING
+                    ))
                 && !matches!(
                     workspace.harness.as_deref(),
                     Some(
@@ -165,7 +176,10 @@ fn workspaces_blocking_update(cli: &Cli) -> Result<Vec<String>> {
             let label = format!("{} ({})", workspace.name, workspace.id);
             let status = workspace.runtime_status.as_ref();
             let activity = status.map(|status| &status["activity"]);
-            if workspace.phase != "ready" {
+            if !matches!(
+                workspace.phase.as_str(),
+                "ready" | crate::workspace_power::STOPPING | crate::workspace_power::STARTING
+            ) {
                 Some(format!(
                     "  {label}: unknown, it is {} so its harness can't be checked",
                     workspace.phase
@@ -395,7 +409,10 @@ fn select_ready_workspaces(cli: &Cli, requested: &[String]) -> Result<Vec<worksp
             .find(|workspace| workspace.id == *selector || workspace.name == *selector)
             .with_context(|| format!("workspace not found: {selector}"))?;
         ensure!(
-            workspace.phase == "ready",
+            matches!(
+                workspace.phase.as_str(),
+                "ready" | crate::workspace_power::STOPPED
+            ),
             "workspace {} ({}) is not ready for an image update",
             workspace.name,
             workspace.id
@@ -936,8 +953,9 @@ fn upgrade_selected(
     let timezone = crate::setup::read_config()?.timezone;
     for update in updates {
         let workspace = cli.active_workspace(&update.workspace_id)?;
+        let stopped = workspace.phase == crate::workspace_power::STOPPED;
         ensure!(
-            workspace.phase == "ready",
+            workspace.phase == "ready" || stopped,
             "workspace {} is not ready for an image update",
             workspace.name
         );
@@ -956,10 +974,17 @@ fn upgrade_selected(
         {
             continue;
         }
-        eprintln!(
-            "adm: update: selected workspace {} ({}) will be interrupted while its role image is applied; identity, repository files, and agent history remain on its existing workspace volume",
-            workspace.name, workspace.id
-        );
+        if stopped {
+            eprintln!(
+                "adm: update: {} ({}) is stopped and stays stopped; its next start runs the new images",
+                workspace.name, workspace.id
+            );
+        } else {
+            eprintln!(
+                "adm: update: selected workspace {} ({}) will be interrupted while its role image is applied; identity, repository files, and agent history remain on its existing workspace volume",
+                workspace.name, workspace.id
+            );
+        }
         eprintln!(
             "adm: update: workspace operation {} targets immutable ID {}",
             request.operation_id(),

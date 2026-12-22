@@ -583,6 +583,20 @@ fn mcp_tool_call(url: &str, token: &str, tool: &str, arguments: Value) -> Result
 /// logged and the destroy goes on. A Workload still pending holds no quota,
 /// so deleting it frees nothing.
 pub fn release_slot(cli: &Cli, w: &Workspace) {
+    match delete_workload(cli, w) {
+        Ok(()) => {}
+        // The destroy goes on: a half-destroyed workspace would be worse
+        // than a line that waits for Kueue's next change.
+        Err(error) => eprintln!(
+            "adm lifecycle: {}: could not free its Kueue slot before deleting its namespace; deleting the namespace anyway, and Kueue may not give the slot to the next agent until its queue changes again: {error:#}",
+            w.name
+        ),
+    }
+}
+
+/// Deletes the agent's Workload, which frees its slot. A stop fails when this
+/// does: a stopped agent must hold none (ADM-68).
+pub fn delete_workload(cli: &Cli, w: &Workspace) -> Result<()> {
     match kubectl(
         cli,
         &[
@@ -597,18 +611,16 @@ pub fn release_slot(cli: &Cli, w: &Workspace) {
         ],
         None,
     ) {
-        Ok(_) => {}
+        Ok(_) => Ok(()),
         // Kueue itself was removed: there is no line to move.
-        Err(error) if absent(&error) => eprintln!(
-            "adm lifecycle: {} held a Kueue slot, but Kueue is gone from the cluster: nothing to free",
-            w.name
-        ),
-        // The destroy goes on: a half-destroyed workspace would be worse
-        // than a line that waits for Kueue's next change.
-        Err(error) => eprintln!(
-            "adm lifecycle: {}: could not free its Kueue slot before deleting its namespace; deleting the namespace anyway, and Kueue may not give the slot to the next agent until its queue changes again: {error:#}",
-            w.name
-        ),
+        Err(error) if absent(&error) => {
+            eprintln!(
+                "adm lifecycle: {} held a Kueue slot, but Kueue is gone from the cluster: nothing to free",
+                w.name
+            );
+            Ok(())
+        }
+        Err(error) => Err(error.context("delete the agent's Kueue Workload")),
     }
 }
 
@@ -701,14 +713,15 @@ fn watch_while_queued(cli: &Cli, wake: &Sender<String>) -> Result<()> {
                 let id = object["metadata"]["labels"]["adm.dev/workspace-id"]
                     .as_str()
                     .unwrap_or("");
-                if let Some(w) = queued_workspaces(cli)?.into_iter().find(|w| w.id == id)
-                    && let Some(operation) = &w.creation_operation_id
-                {
-                    eprintln!(
-                        "adm lifecycle: Kueue admitted {} ({}); starting it (operation {operation})",
-                        w.name, w.id
-                    );
-                    let _ = wake.send(operation.clone());
+                if let Some(w) = queued_workspaces(cli)?.into_iter().find(|w| w.id == id) {
+                    // Its create, or the starts since it was stopped (ADM-68).
+                    for operation in cli.store()?.queued_operations(&w.id)? {
+                        eprintln!(
+                            "adm lifecycle: Kueue admitted {} ({}); starting it (operation {operation})",
+                            w.name, w.id
+                        );
+                        let _ = wake.send(operation);
+                    }
                 }
             }
             if queued_workspaces(cli)?.is_empty() {

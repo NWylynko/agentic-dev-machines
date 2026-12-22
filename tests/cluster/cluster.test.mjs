@@ -624,3 +624,51 @@ test("adm destroy finishes while other workspaces on the node keep its repositor
     await startLifecycle();
   }
 });
+
+// ADM-68: a stop leaves the volume and nothing running; whatever needs the Pod
+// brings the workspace back, with the same files and Claude conversation.
+test("adm stop frees a Claude agent's Pods and a prompt brings it back with its conversation and files", async () => {
+  await adm("create", "ci-stop", "--harness", "claude", "--prompt", "Say hello.", ...small);
+  const history = async () => JSON.parse(await adm("history", "ci-stop")).events.map((event) => [event.kind, event.data.text]);
+  const record = async () => JSON.parse(await adm("list", "--json")).find((w) => w.name === "ci-stop");
+  await eventually("the first turn over", async () => {
+    assert.equal((await record()).activity.status, "idle");
+    assert.ok((await history()).some(([kind]) => kind === "assistant"));
+  }, 300_000);
+  await inWorkspace("ci-stop", "echo kept > ~/stop-proof && echo gone > /var/lib/adm-scratch/stop-proof");
+  const before = await history();
+  const { id, namespace } = await record();
+  const pods = async () => JSON.parse(await kubectl("-n", namespace, "get", "pods", "-o", "json")).items;
+  const bases = (await kubectl("get", "pv", "-o", "name")).split("\n").find((pv) => pv.endsWith(`${namespace}-repository-bases`));
+
+  await adm("stop", "ci-stop");
+  assert.deepEqual(await pods(), [], "neither the agent nor its Docker engine runs");
+  assert.equal((await kubectl("get", "pv", "-o", "name")).split("\n").find((pv) => pv.endsWith(`${namespace}-repository-bases`)), bases);
+  assert.deepEqual([(await record()).phase, (await record()).id], ["stopped", id]);
+  assert.match(await adm("status", "ci-stop"), /[Ss]topped/);
+  // Neither looking at it, nor updating it, nor a lifecycle restart starts it.
+  await adm("update-workspace", "ci-stop");
+  await kubectl("-n", "adm-system", "rollout", "restart", "deploy/adm-lifecycle");
+  await kubectl("-n", "adm-system", "rollout", "status", "deploy/adm-lifecycle", "--timeout=300s");
+  await eventually("the lifecycle back", async () => assert.equal((await record()).phase, "stopped"));
+  assert.deepEqual(await pods(), []);
+
+  await adm("prompt", "ci-stop", "Are you back?", "--conversation", "continue");
+  assert.equal((await record()).phase, "ready");
+  const after = await eventually("the prompt answered", async () => {
+    const events = await history();
+    assert.ok(events.length >= before.length + 2, JSON.stringify(events));
+    return events;
+  });
+  assert.deepEqual(after.slice(0, before.length), before);
+  assert.equal(after.filter(([kind, text]) => kind === "user" && text.includes("Are you back?")).length, 1);
+  assert.equal((await inWorkspace("ci-stop", "cat ~/stop-proof; ls /var/lib/adm-scratch/stop-proof 2>/dev/null || true")).trim(), "kept");
+  await eventually("Docker back", () => inWorkspace("ci-stop", "docker info >/dev/null"));
+
+  // A shell command wakes it too, and a stopped workspace can be destroyed.
+  await adm("stop", "ci-stop");
+  assert.equal((await inWorkspace("ci-stop", "cat ~/stop-proof")).trim(), "kept");
+  await adm("stop", "ci-stop", "--force");
+  await adm("destroy", "ci-stop", "--wait");
+  assert.equal(await record(), undefined);
+});

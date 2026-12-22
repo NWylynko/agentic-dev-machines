@@ -8,6 +8,8 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   list: "exposed",
   status: "exposed",
   inspect: "exposed",
+  stop: "exposed",
+  start: "exposed",
   destroy: "exposed",
   reconnect:
     "blocked: local machine: it rebinds a workspace to the caller's kubeconfig",
@@ -22,12 +24,10 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   browser: "exposed",
   manifest:
     "blocked: local machine: it prints manifests from the client's defaults",
-  start: "blocked: local machine: it only explains the host runtime",
   serve: "blocked: local machine: it only explains the host runtime",
   "lifecycle-serve": "blocked: local machine: it runs the lifecycle service",
   "lifecycle-forward":
     "blocked: local machine: it keeps a port-forward open on the caller's machine",
-  stop: "blocked: local machine: it only explains the host runtime",
   doctor: "exposed",
   storage: "exposed",
   images: "exposed",

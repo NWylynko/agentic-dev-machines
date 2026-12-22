@@ -16,6 +16,8 @@ import type { ConnectorLifecycle } from "./connectors.ts";
 import { ApiError, type WorkspaceConfig } from "./types.ts";
 
 export type AgentMessageAuthorization = {
+  /** The workspace is stopping (ADM-68). */
+  stopping?: boolean;
   allowed?: boolean;
   agent?: { id?: unknown; name?: unknown };
 };
@@ -71,6 +73,7 @@ export function managerMessageExtension(
             },
           );
           const reply = (await response.json().catch(() => ({}))) as {
+            status?: string;
             error?: { message?: string };
           };
           if (!response.ok)
@@ -79,7 +82,15 @@ export function managerMessageExtension(
             );
           return {
             output: [
-              { type: "text", text: `Delivered to manager bot ${manager}.` },
+              {
+                type: "text",
+                // The lifecycle starts a stopped bot and keeps the message
+                // until it is up (ADM-68).
+                text:
+                  reply.status === "waiting"
+                    ? `Manager bot ${manager} was stopped and is starting; your message is kept and delivered once when it is ready.`
+                    : `Delivered to manager bot ${manager}.`,
+              },
             ],
           };
         },

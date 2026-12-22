@@ -538,3 +538,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - `kubectl delete` without `--timeout` waits up to 168 h, and each stuck destroy held one of the lifecycle's four operation workers. Destroy now passes `--wait=false`; a refused or failed delete still fails it.
 - Records already stuck need nothing: a `running` or `failed` delete replays when `adm update` replaces the lifecycle Pod.
 - Tests: `tests/lifecycle.rs` `destroy_finishes_while_a_finalizer_holds_its_repository_bases_volume` (also the replay and a refused delete); cluster test `adm destroy finishes while other workspaces on the node keep its repository bases attached`, which stops the lifecycle so a workspace attaches the bases first. Still to verify live: the stuck workspaces leave `adm list` after `adm update`.
+
+## 2026-12-22 — stop and start workspaces (ADM-68)
+
+- Decided by Nick 2026-10-24: a stop waits for the turn, loops and goals; `--force` aborts; anything that needs the Pod wakes it; bots can stop and start. Read deliberately: a loop counts only while an iteration runs, or a stop would never end. Pi goals are `active`, `completed` or `cancelled`; there is no paused goal to exempt. From the manager's review: `monitorAgent` doesn't wake by default, and `promptAgent` never waits for a slot.
+- The runner's drain is a held-open response rather than a state the lifecycle sets: closing it is the only "cancel", so a lifecycle that dies mid-stop can't leave a workspace that never runs its loops. The replayed stop opens a new one.
+- A prompt waits in the lifecycle's database, not on the operation's request, so several prompts keep their order over several starts and survive a stop, a failed start and a lifecycle restart.
+- Listed workspaces leave out `waiting_prompts` when it is 0: a list record is re-posted as a create spec in places, and the create API refuses unknown fields.
+- To verify live: an idle and a busy stop on a real Pi and Claude agent, a start on another node (the volume detaches there first), and a stop with the queue full on the homelab's ClusterQueue.

@@ -43,6 +43,10 @@ import {
   agentMessageInput,
   type AgentMessageAuthorization,
 } from "./manager-messages.ts";
+import {
+  refuseNewScheduleWhileStopping,
+  streamWorkspaceDrain,
+} from "./drain.ts";
 import { ApiError, workspaceIdPattern, type WorkspaceConfig } from "./types.ts";
 import {
   attachEntriesPage,
@@ -432,6 +436,8 @@ function runtimeAction(method: string, pathname: string): string {
   if (method !== "POST") return "read";
   if (endpoint === "input") return "prompt";
   if (endpoint === "abort") return "abort";
+  // Only the lifecycle itself may drain (ADM-68).
+  if (endpoint === "drain" || endpoint === "agent-ready") return "lifecycle";
   if (endpoint === "resume" || endpoint === "retry") return "resume";
   if (endpoint === "goals") return "goal";
   if (endpoint === "loops" || endpoint === "wakeup") return "loop";
@@ -1444,7 +1450,7 @@ const server = createServer(async (request, response) => {
         ),
       });
     const match =
-      /^\/v1\/workspaces\/([^/]+)(?:\/(input|agent-messages|abort|events|entries|history|notes|goals|loops|wakeup|resume|retry|kubernetes-connection|model|models|branches|branch|tree|new|import|compact|reset|settings|queue\/clear|queue|tools|resources\/reload|resources|trust|extensions(?:\/.*)?|bash(?:\/[^/]+(?:\/events|\/abort)?)?))?$/.exec(
+      /^\/v1\/workspaces\/([^/]+)(?:\/(input|agent-messages|agent-ready|drain|abort|events|entries|history|notes|goals|loops|wakeup|resume|retry|kubernetes-connection|model|models|branches|branch|tree|new|import|compact|reset|settings|queue\/clear|queue|tools|resources\/reload|resources|trust|extensions(?:\/.*)?|bash(?:\/[^/]+(?:\/events|\/abort)?)?))?$/.exec(
         url.pathname,
       );
     if (!match) throw new ApiError(404, "NOT_FOUND", "Unknown endpoint");
@@ -1496,6 +1502,28 @@ const server = createServer(async (request, response) => {
           await workspace.input(content, requestId, "followUp"),
         );
       });
+    }
+    if (request.method === "POST" && action === "drain") {
+      const data = await body(request);
+      const workspace = workspaces.get(id);
+      if (!workspace)
+        throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
+      return await streamWorkspaceDrain(
+        workspace,
+        data.force === true,
+        response,
+      );
+    }
+    if (request.method === "POST" && action === "agent-ready") {
+      await body(request);
+      const workspace = workspaces.get(id);
+      if (!workspace)
+        throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
+      return json(
+        response,
+        200,
+        (await workspace.claudeCode?.whenReady()) ?? { status: "ready" },
+      );
     }
     // A Claude Code agent (TASK-141/142): Claude in tmux answers status;
     // routes that would run Pi refuse.
@@ -2259,6 +2287,10 @@ const server = createServer(async (request, response) => {
       return json(response, 200, await workspace.status());
     if (request.method === "POST" && action === "goals") {
       const data = await body(request);
+      refuseNewScheduleWhileStopping(
+        authorization,
+        "value" in data ? data.value : data,
+      );
       return await serialized(async () => {
         await assertActive(id, requestSignal);
         return json(
@@ -2276,6 +2308,7 @@ const server = createServer(async (request, response) => {
     if (request.method === "POST" && action === "wakeup") {
       const data = await body(request);
       const wakeup = "value" in data ? data.value : data;
+      refuseNewScheduleWhileStopping(authorization, wakeup);
       if (
         workspace.claudeCode &&
         (wakeup as { stop?: unknown; target?: unknown } | null)?.stop !==
@@ -2297,6 +2330,10 @@ const server = createServer(async (request, response) => {
     }
     if (request.method === "POST" && action === "loops") {
       const data = await body(request);
+      refuseNewScheduleWhileStopping(
+        authorization,
+        "value" in data ? data.value : data,
+      );
       return await serialized(async () => {
         await assertActive(id, requestSignal);
         return json(

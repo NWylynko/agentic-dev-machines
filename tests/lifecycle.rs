@@ -533,6 +533,11 @@ elif args[:3] == ['get','workloads.kueue.x-k8s.io','agent']:
 elif args[:2] == ['get','workloads.kueue.x-k8s.io'] and '--watch' in args:
     # The admission watcher: no event comes while a test keeps an agent queued.
     while (root/'kueue-pending').exists(): time.sleep(.05)
+    # Kueue freed its slots: every agent waiting is admitted.
+    with locked(): state=load_state()
+    for namespace, item in state.items():
+        print(json.dumps({'type':'MODIFIED','object':{'metadata':{'namespace':namespace,'labels':item['metadata']['labels']},'status':{'conditions':[{'type':'Admitted','status':'True'}]}}}),flush=True)
+    time.sleep(.2)
 elif args[:3] == ['delete','workloads.kueue.x-k8s.io','agent']:
     if (root/'kueue-workload-delete-times-out').exists():
         print('error: timed out waiting for the condition on workloads/agent',file=sys.stderr); sys.exit(1)
@@ -572,6 +577,8 @@ elif args[:2] == ['get','pods']:
         if selected_namespace and namespace != selected_namespace: continue
         workspace_id=resource['metadata']['labels'].get('adm.dev/workspace-id')
         if selected_workspace and workspace_id != selected_workspace: continue
+        # A workspace scaled to 0 (stopped or queued) has no Pod (ADM-68).
+        if load_live().get('apps.v1.Deployment.'+namespace+'.workspace',{}).get('spec',{}).get('replicas')==0: continue
         pod_uid=(root/'expected-pod-uid').read_text() if (root/'expected-pod-uid').exists() else '4b53eaa6-4e4d-42dd-9a02-4702a842155a'
         if (root/'expected-bot-namespace').exists() and namespace == (root/'expected-bot-namespace').read_text():
             pod_uid=(root/'expected-bot-pod-uid').read_text()
@@ -591,6 +598,21 @@ elif args[:2] == ['get','pods']:
     if not selected_namespace and not selected_workspace and (root/'cluster-pods.json').exists():
         items.extend(json.loads((root/'cluster-pods.json').read_text()))
     print(json.dumps({'kind':'PodList','items':items}))
+elif args[:2] == ['get','pod']:
+    namespace=args[args.index('-n')+1]
+    with locked(): labels=load_state()[namespace]['metadata']['labels']
+    print(json.dumps({'kind':'Pod','metadata':{'name':args[2],'namespace':namespace,'uid':(root/'expected-pod-uid').read_text(),'labels':labels},'spec':{'serviceAccountName':'adm-runtime'},'status':{'phase':'Running','conditions':[{'type':'Ready','status':'True'}]}}))
+# A client's way to the runner: the fixture's runner stub itself.
+elif args[0] == 'port-forward':
+    print('Forwarding from 127.0.0.1:'+(root/'runtime-status-port').read_text().strip()+' -> 7432',flush=True)
+    while os.getppid() != 1: time.sleep(.05)
+# adm stop's scale-down (ADM-68).
+elif args[:2] == ['patch','deployment']:
+    namespace=args[args.index('-n')+1]
+    with locked():
+        live=load_live()
+        live['apps.v1.Deployment.'+namespace+'.'+args[2]]['spec'].update(json.loads(args[args.index('-p')+1])['spec'])
+        put(root/'live.json', json.dumps(live))
 elif args[:3] == ['get','limitrange','workspace-size']:
     lr=limit_range(args[args.index('-n')+1])
     if lr: print(json.dumps(lr))
@@ -694,8 +716,11 @@ elif args[:2] == ['replace','-f']:
 elif args[:3] == ['rollout','status','deployment/workspace']:
     if (root/'fail-wait').exists() and 'deployment/workspace' in args:
         print('injected workspace rollout readiness failure',file=sys.stderr); sys.exit(1)
-    with locked(): deployment=json.loads((root/'current-deployment.json').read_text())
     namespace=args[args.index('-n')+1]
+    if (root/'hold-rollout').exists():
+        (root/'rollout-entered').write_text('yes')
+        while (root/'hold-rollout').exists(): time.sleep(.01)
+    with locked(): deployment=load_live()['apps.v1.Deployment.'+namespace+'.workspace']
     workspace_id=deployment['metadata']['labels']['adm.dev/workspace-id']
     # A coding workspace's container is dev, a bot's is bot (src/workspaces.rs).
     put(root/'pod-image', next(container['image'] for container in deployment['spec']['template']['spec']['containers'] if container['name'] in ('dev','bot')))
@@ -724,6 +749,10 @@ elif args[0] == 'diff':
     changed=[key for key,item in ((resource_key(item),item) for item in doc['items']) if live.get(key)!=item]
     for key in changed: print('diff -u -N /tmp/LIVE-1/'+key+' /tmp/MERGED-1/'+key)
     sys.exit(1 if changed else 0)
+elif args[:3] == ['wait','--for=delete','pod']:
+    if (root/'hold-pod-delete').exists():
+        (root/'pod-delete-entered').write_text('yes')
+        while (root/'hold-pod-delete').exists(): time.sleep(.01)
 elif args[0] == 'wait':
     if (root/'fail-wait').exists() and 'deployment/workspace' in args:
         print('injected workspace rollout readiness failure',file=sys.stderr); sys.exit(1)
@@ -745,6 +774,8 @@ elif args[:2] == ['delete','pod']:
         with (root/'deleted-pods').open('a') as deleted: deleted.write(' '.join(args[2:])+'\n')
 elif args[0] == 'exec':
     # A command the lifecycle runs in a workspace container, with its stdin (TASK-141).
+    if args[-2:] == ['cat','/var/run/secrets/kubernetes.io/serviceaccount/token']:
+        print('target-token:'+args[args.index('-n')+1]+':'+(root/'expected-pod-uid').read_text()); sys.exit(0)
     stdin=sys.stdin.read()
     with locked():
         with (root/'exec-log').open('a') as log: log.write(json.dumps({'args':args[1:],'stdin':stdin})+'\n')
@@ -3975,6 +4006,9 @@ fn failover_moves_adm_pods_and_the_lifecycle_off_a_dead_node_and_releases_only_t
             namespace("adm-ws-dead", workspace_labels("ws-dead")),
             namespace("adm-ws-flapping", workspace_labels("ws-flapping")),
             namespace("adm-ws-healthy", workspace_labels("ws-healthy")),
+            // Stopped (ADM-68): no Pods, so nothing to move, but the dead
+            // node may still hold its volume, which its next start needs.
+            namespace("adm-ws-stopped", workspace_labels("ws-stopped")),
             namespace("other-app", json!({})),
         ],
         "pvs": [
@@ -3982,6 +4016,7 @@ fn failover_moves_adm_pods_and_the_lifecycle_off_a_dead_node_and_releases_only_t
             pv("pvc-ws-dead", "adm-ws-dead", "work"),
             pv("pvc-ws-flapping", "adm-ws-flapping", "work"),
             pv("pvc-ws-healthy", "adm-ws-healthy", "work"),
+            pv("pvc-ws-stopped", "adm-ws-stopped", "work"),
             pv("pvc-database", "other-app", "data"),
         ],
         "volumeattachments": [
@@ -3989,6 +4024,7 @@ fn failover_moves_adm_pods_and_the_lifecycle_off_a_dead_node_and_releases_only_t
             attachment("csi-ws-dead", "pvc-ws-dead", "dead-node"),
             attachment("csi-ws-flapping", "pvc-ws-flapping", "flapping-node"),
             attachment("csi-ws-healthy", "pvc-ws-healthy", "healthy-node"),
+            attachment("csi-ws-stopped", "pvc-ws-stopped", "dead-node"),
             attachment("csi-database", "pvc-database", "dead-node"),
         ],
     });
@@ -4034,6 +4070,7 @@ fn failover_moves_adm_pods_and_the_lifecycle_off_a_dead_node_and_releases_only_t
             "pods adm-ws-dead/workspace-1",
             "volumeattachments csi-lifecycle",
             "volumeattachments csi-ws-dead",
+            "volumeattachments csi-ws-stopped",
         ],
         "{logs}"
     );
@@ -4060,7 +4097,7 @@ fn failover_moves_adm_pods_and_the_lifecycle_off_a_dead_node_and_releases_only_t
             .unwrap()
             .lines()
             .count(),
-        5
+        6
     );
     // Every action names the workspace (or adm-lifecycle), node, PV and how
     // long the node has been NotReady.
@@ -11210,4 +11247,1028 @@ fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
     );
 
     stop_http_stub(runner_port, runner);
+}
+
+// --- Stop and start (ADM-68) ---------------------------------------------------
+
+/// Every workspace's runner, for stop and start. It speaks the runner's side
+/// of the drain protocol and checks each caller with the lifecycle, as the
+/// real one does. Files in the fixture root steer it:
+/// - `busy-ID`: that workspace works; its text is what a stop waits for.
+/// - `refuse-input`: prompts are answered 409 with this text.
+/// - `hold-input`: a prompt is taken (`turns`), but not answered yet.
+///
+/// It logs `drains` (`ID begin|force|end|drained`) and `turns` (one JSON line
+/// per prompt it runs; a repeated requestId runs once).
+fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
+    use std::io::{Read, Write};
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let root = root.to_path_buf();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(
+        std::collections::HashSet::<String>::new(),
+    ));
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let (root, lifecycle, seen) = (root.clone(), lifecycle.clone(), seen.clone());
+            thread::spawn(move || {
+                let mut request = Vec::new();
+                let mut chunk = [0; 4096];
+                let (head, body) = loop {
+                    let Ok(count @ 1..) = stream.read(&mut chunk) else {
+                        return;
+                    };
+                    request.extend_from_slice(&chunk[..count]);
+                    let text = String::from_utf8_lossy(&request).into_owned();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else {
+                        continue;
+                    };
+                    let length = head
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .and_then(|value| value.trim().parse::<usize>().ok())
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break (head.to_owned(), body.to_owned());
+                    }
+                };
+                let mut words = head.split_whitespace();
+                let (method, path) = (words.next().unwrap(), words.next().unwrap());
+                let mut parts = path.strip_prefix("/v1/workspaces/").unwrap().splitn(2, '/');
+                let id = parts.next().unwrap().to_owned();
+                let action = parts
+                    .next()
+                    .unwrap_or("")
+                    .split('?')
+                    .next()
+                    .unwrap()
+                    .to_owned();
+                let answer = |stream: &mut std::net::TcpStream, status: u16, body: String| {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                };
+                let log = |name: &str, line: String| {
+                    fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(root.join(name))
+                        .unwrap()
+                        .write_all(format!("{line}\n").as_bytes())
+                        .unwrap();
+                };
+                let busy = root.join(format!("busy-{id}"));
+                if action == "runtime-status" {
+                    let status = if busy.exists() { "running" } else { "idle" };
+                    return answer(
+                        &mut stream,
+                        200,
+                        json!({"activity":{"status":status}}).to_string(),
+                    );
+                }
+                let bearer = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .starts_with("authorization:")
+                            .then(|| line.split_once(' ').unwrap().1.trim().to_owned())
+                    })
+                    .unwrap_or_default();
+                let wanted = match (method, action.as_str()) {
+                    ("POST", "input") => "prompt",
+                    ("POST", "drain" | "agent-ready") => "lifecycle",
+                    ("POST", "abort") => "abort",
+                    _ => "read",
+                };
+                let allowed = reqwest::blocking::Client::new()
+                    .post(format!("{lifecycle}/v1/workspaces/{id}/runtime/authorize"))
+                    .header("authorization", bearer)
+                    .json(&json!({"action":wanted}))
+                    .send()
+                    .unwrap();
+                if allowed.status() != 200 {
+                    let status = allowed.status().as_u16();
+                    return answer(&mut stream, status, allowed.text().unwrap());
+                }
+                let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                match action.as_str() {
+                    "drain" => {
+                        let force = body["force"] == true;
+                        log(
+                            "drains",
+                            format!("{id} {}", if force { "force" } else { "begin" }),
+                        );
+                        if force {
+                            let _ = fs::remove_file(&busy);
+                        }
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/x-ndjson\r\nconnection: close\r\n\r\n"
+                        );
+                        if let Ok(reason) = fs::read_to_string(&busy) {
+                            let _ = writeln!(stream, "{}", json!({"waitingFor":[reason]}));
+                        }
+                        while busy.exists() {
+                            if stream.write_all(b"\n").is_err() {
+                                return log("drains", format!("{id} end"));
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        let _ = writeln!(stream, "{}", json!({"drained":true}));
+                        log("drains", format!("{id} drained"));
+                    }
+                    "input" => {
+                        if let Ok(reason) = fs::read_to_string(root.join("refuse-input")) {
+                            return answer(
+                                &mut stream,
+                                409,
+                                json!({"error":{"code":"MODEL_REQUIRED","message":reason}})
+                                    .to_string(),
+                            );
+                        }
+                        if seen
+                            .lock()
+                            .unwrap()
+                            .insert(format!("{id} {}", body["requestId"]))
+                        {
+                            log("turns", json!({"id":id,"message":body["message"],"conversation":body["conversation"]}).to_string());
+                        }
+                        while root.join("hold-input").exists() {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        answer(&mut stream, 202, r#"{"status":"admitted"}"#.into());
+                    }
+                    _ => answer(&mut stream, 200, r#"{"status":"idle"}"#.into()),
+                }
+            });
+        }
+    });
+    port
+}
+
+/// The fixture on `start_power_runner`; its lifecycle was restarted once to
+/// pick up the runner's port.
+fn start_power_fixture() -> MaintenanceFixture {
+    let fixture = with_power_runner(start_maintenance_fixture());
+    set_default_model_pi(&fixture.url, "faux/faux-default");
+    fixture
+}
+
+fn with_power_runner(mut fixture: MaintenanceFixture) -> MaintenanceFixture {
+    let port = start_power_runner(fixture.root.path(), fixture.url.clone());
+    fs::write(
+        fixture.root.path().join("runtime-status-port"),
+        port.to_string(),
+    )
+    .unwrap();
+    fixture.restart();
+    fixture
+}
+
+impl MaintenanceFixture {
+    fn file(&self, name: &str) -> std::path::PathBuf {
+        self.root.path().join(name)
+    }
+
+    fn lines(&self, name: &str) -> Vec<String> {
+        fs::read_to_string(self.file(name))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn operate(&self, kind: &str, id: &str, extra: Value) -> (u16, Value) {
+        let mut request =
+            json!({"operationId":uuid::Uuid::new_v4().to_string(),"kind":kind,"workspaceId":id});
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            request[key] = value.clone();
+        }
+        self.admin("POST", "/v1/operations", Some(&request))
+    }
+
+    fn admitted(&self, kind: &str, id: &str, extra: Value) -> String {
+        let (status, receipt) = self.operate(kind, id, extra);
+        assert_eq!(status, 202, "{kind}: {receipt}");
+        receipt["operationId"].as_str().unwrap().to_owned()
+    }
+
+    fn operation(&self, id: &str) -> Value {
+        self.admin("GET", &format!("/v1/operations/{id}"), None).1
+    }
+
+    #[track_caller]
+    fn operation_reaches(&self, id: &str, status: &str) -> Value {
+        wait_for(|| {
+            let receipt = self.operation(id);
+            (receipt["status"] == status).then_some(receipt)
+        })
+    }
+
+    fn record(&self, id: &str) -> Value {
+        self.admin("GET", &format!("/v1/workspaces/{id}"), None).1
+    }
+
+    #[track_caller]
+    fn phase_reaches(&self, id: &str, phase: &str) -> Value {
+        wait_for(|| {
+            let workspace = self.record(id);
+            (workspace["phase"] == phase).then_some(workspace)
+        })
+    }
+
+    /// Replicas of the workspace's own and Docker engine Deployments.
+    fn replicas(&self, workspace: &Value) -> (Option<u64>, Option<u64>) {
+        let live: Value =
+            serde_json::from_slice(&fs::read(self.file("live.json")).unwrap()).unwrap();
+        let of = |name: &str| {
+            live[format!(
+                "apps.v1.Deployment.{}.{name}",
+                workspace["namespace"].as_str().unwrap()
+            )]["spec"]["replicas"]
+                .as_u64()
+        };
+        (of("workspace"), of("docker"))
+    }
+
+    fn cli(&self, arguments: &[&str]) -> Command {
+        let mut command = adm_command();
+        command
+            .env("XDG_CONFIG_HOME", self.file("client-config"))
+            .args(["--state-dir"])
+            .arg(self.file("client-state"))
+            .args(["--kubectl"])
+            .arg(self.file("kubectl"))
+            .args(["--lifecycle-url", &self.url, "--lifecycle-token-file"])
+            .arg(self.file("token"))
+            .args(arguments)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    #[track_caller]
+    fn cli_ok(&self, arguments: &[&str]) -> (String, String) {
+        let output = self.cli(arguments).output().unwrap();
+        let (stdout, stderr) = (
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        );
+        assert!(
+            output.status.success(),
+            "adm {arguments:?}: {stdout}{stderr}"
+        );
+        (stdout, stderr)
+    }
+
+    #[track_caller]
+    fn stopped_workspace(&self, name: &str) -> (Value, String) {
+        let workspace = self.ready_workspace(workspace_spec(name));
+        let id = workspace["id"].as_str().unwrap().to_owned();
+        let stop = self.admitted("stop", &id, json!({}));
+        self.operation_reaches(&stop, "completed");
+        (workspace, id)
+    }
+
+    /// Asks as the workspace's own Pod, like `adm prompt` does.
+    fn authorize(&self, workspace: &Value, action: &str) -> (u16, Value) {
+        let uid = fs::read_to_string(self.file("expected-pod-uid")).unwrap();
+        let token = format!(
+            "target-token:{}:{uid}",
+            workspace["namespace"].as_str().unwrap()
+        );
+        let response = request_with_token(
+            &self.url,
+            "POST",
+            &format!(
+                "/v1/workspaces/{}/runtime/authorize",
+                workspace["id"].as_str().unwrap()
+            ),
+            Some(&json!({"action":action})),
+            Some(&token),
+        )
+        .unwrap();
+        (response.status().as_u16(), response.json().unwrap())
+    }
+
+    /// A workspace whose Pod (`expected-pod-uid`) holds its lease.
+    fn leased_agent(&self, name: &str) -> Value {
+        let (id, _, _) = self.leased_workspace(name);
+        self.record(&id)
+    }
+
+    /// A bot whose Pod answers to `bot-token`.
+    fn leased_bot(&self, name: &str) -> Value {
+        let mut spec = workspace_spec(name);
+        spec["role"] = "bot".into();
+        let bot = self.ready_workspace(spec);
+        let uid = "6a0f2a8e-2a7b-4d0c-9a51-1d0e5b6f7c01";
+        for (file, text) in [
+            ("expected-bot-namespace", bot["namespace"].as_str().unwrap()),
+            ("expected-bot-pod-uid", uid),
+            ("expected-bot-token-uid", uid),
+        ] {
+            fs::write(self.file(file), text).unwrap();
+        }
+        // The fake TokenReview reads these for every token.
+        if !self.file("expected-namespace").exists() {
+            fs::write(self.file("expected-namespace"), "adm-none").unwrap();
+            fs::write(
+                self.file("expected-pod-uid"),
+                "00000000-0000-4000-8000-000000000000",
+            )
+            .unwrap();
+        }
+        let (status, lease) = self.as_bot(
+            "POST",
+            &format!(
+                "/v1/workspaces/{}/runtime/lease",
+                bot["id"].as_str().unwrap()
+            ),
+            Some(&json!({"holder":uid})),
+        );
+        assert_eq!(status, 200, "{lease}");
+        bot
+    }
+
+    fn as_bot(&self, method: &str, path: &str, body: Option<&Value>) -> (u16, Value) {
+        let response =
+            request_with_token(&self.url, method, path, body, Some("bot-token")).unwrap();
+        (
+            response.status().as_u16(),
+            response.json().unwrap_or(Value::Null),
+        )
+    }
+
+    fn bot_operates(&self, kind: &str, id: &str, extra: Value) -> (u16, Value) {
+        let mut request =
+            json!({"operationId":uuid::Uuid::new_v4().to_string(),"kind":kind,"workspaceId":id});
+        for (key, value) in extra.as_object().into_iter().flatten() {
+            request[key] = value.clone();
+        }
+        self.as_bot("POST", "/v1/runtime/operations", Some(&request))
+    }
+
+    fn turn_messages(&self) -> Vec<String> {
+        self.lines("turns")
+            .iter()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["message"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect()
+    }
+}
+
+/// Stopping an idle workspace scales both its Deployments to 0 and keeps its
+/// namespace, claim and repository bases PV; it stays stopped through a
+/// lifecycle restart and `adm list`, and starts again on the same identity.
+#[test]
+fn stop_scales_an_idle_workspace_to_zero_and_start_brings_it_back() {
+    let mut fixture = start_power_fixture();
+    let workspace = fixture.leased_agent("idle-agent");
+    let id = workspace["id"].as_str().unwrap().to_owned();
+    assert_eq!(fixture.replicas(&workspace), (Some(1), Some(1)));
+
+    let (_, stderr) = fixture.cli_ok(&["stop", "idle-agent"]);
+    assert!(stderr.contains("stopped"), "{stderr}");
+    let stopped = fixture.record(&id);
+    assert_eq!(stopped["phase"], "stopped", "{stopped}");
+    assert!(stopped["stopped_at"].as_u64().is_some(), "{stopped}");
+    assert_eq!(
+        stopped["runtime_status"]["activity"]["status"], "stopped",
+        "{stopped}"
+    );
+    assert_eq!(
+        stopped["runtime_status"]["activity"]["since"],
+        stopped["stopped_at"]
+    );
+    assert_eq!(fixture.replicas(&workspace), (Some(0), Some(0)));
+    assert_eq!(
+        fixture.lines("drains"),
+        [format!("{id} begin"), format!("{id} drained")]
+    );
+    assert!(
+        !fixture
+            .lines("kubectl-invocations")
+            .iter()
+            .any(|call| call.starts_with(r#"["delete", "namespace""#)
+                || call.starts_with(r#"["delete", "pv""#)),
+        "a stop deletes neither the namespace nor the repository bases PV"
+    );
+    // Its Pod is gone, so a controller update waits for no acknowledgement of it.
+    let window = uuid::Uuid::new_v4().to_string();
+    let (status, opened) = fixture.admin(
+        "POST",
+        "/v1/runtime/maintenance/extend",
+        Some(&json!({"maintenanceId":window,"durationSeconds":240})),
+    );
+    assert_eq!(
+        (status, &opened["workspaceIds"]),
+        (200, &json!([])),
+        "{opened}"
+    );
+    fixture.admin(
+        "POST",
+        "/v1/runtime/maintenance/cancel",
+        Some(&json!({"maintenanceId":window})),
+    );
+
+    fixture.restart();
+    let (list, _) = fixture.cli_ok(&["list"]);
+    assert!(list.contains("stopped"), "{list}");
+    assert!(!list.contains("Pod is missing"), "{list}");
+    let (status, _) = fixture.cli_ok(&["status", "idle-agent"]);
+    assert!(
+        status.contains("Stopped") && status.contains("adm start idle-agent"),
+        "{status}"
+    );
+    // Stopping it again has nothing to do.
+    fixture.cli_ok(&["stop", "idle-agent"]);
+    assert_eq!(fixture.record(&id)["phase"], "stopped");
+    assert_eq!(fixture.replicas(&workspace), (Some(0), Some(0)));
+    assert!(
+        !service_log(fixture.root.path()).contains("replaying"),
+        "{}",
+        service_log(fixture.root.path())
+    );
+
+    let (_, stderr) = fixture.cli_ok(&["start", "idle-agent"]);
+    assert!(stderr.contains("starting idle-agent"), "{stderr}");
+    let started = fixture.record(&id);
+    assert_eq!(started["phase"], "ready", "{started}");
+    assert_eq!(started["stopped_at"], Value::Null, "{started}");
+    assert_eq!(started["namespace"], workspace["namespace"]);
+    assert_eq!(fixture.replicas(&workspace), (Some(1), Some(1)));
+}
+
+/// A stop waits for the agent's work, says for what, refuses new work and
+/// survives a lifecycle restart; `--force` ends the work.
+#[test]
+fn a_busy_agent_stops_when_its_work_ends_or_at_once_with_force() {
+    let mut fixture = start_power_fixture();
+    let workspace = fixture.leased_agent("busy-agent");
+    let id = workspace["id"].as_str().unwrap().to_owned();
+    let busy = fixture.file(&format!("busy-{id}"));
+    fs::write(&busy, "the current turn").unwrap();
+    assert_eq!(fixture.authorize(&workspace, "prompt").0, 200);
+
+    let mut waiting = fixture.cli(&["stop", "busy-agent"]).spawn().unwrap();
+    let stopping = wait_for(|| {
+        let workspace = fixture.record(&id);
+        (workspace["runtime_status"]["stopWaitsFor"] == json!(["the current turn"]))
+            .then_some(workspace)
+    });
+    assert_eq!(stopping["phase"], "stopping", "{stopping}");
+    let operation = stopping["stop_operation_id"].as_str().unwrap().to_owned();
+    for (action, expected) in [
+        ("prompt", 409),
+        ("resume", 409),
+        ("read", 200),
+        ("abort", 200),
+    ] {
+        let (status, answer) = fixture.authorize(&workspace, action);
+        assert_eq!(status, expected, "{action}: {answer}");
+        if expected == 409 {
+            assert_eq!(answer["error"]["code"], "WORKSPACE_STOPPING", "{answer}");
+        }
+    }
+    // Finishing or cancelling a goal is how a stop ends: the runner decides.
+    assert_eq!(fixture.authorize(&workspace, "goal").1["stopping"], true);
+    let (list, _) = fixture.cli_ok(&["list"]);
+    assert!(list.contains("stopping"), "{list}");
+    let (status, _) = fixture.cli_ok(&["status", "busy-agent"]);
+    assert!(
+        status.contains("waits for the current turn") && status.contains("--force"),
+        "{status}"
+    );
+    assert_eq!(fixture.replicas(&workspace), (Some(1), Some(1)));
+
+    // Ctrl-C ends the client only; the stop goes on, also in a new lifecycle.
+    waiting.kill().unwrap();
+    waiting.wait().unwrap();
+    fixture.restart();
+    wait_for(|| {
+        (fixture
+            .lines("drains")
+            .iter()
+            .filter(|line| line.ends_with("begin"))
+            .count()
+            == 2)
+            .then_some(())
+    });
+    assert_eq!(fixture.record(&id)["phase"], "stopping");
+    assert_eq!(fixture.replicas(&workspace), (Some(1), Some(1)));
+    // A drain does not keep a controller update waiting: its runner still acks.
+    let window = uuid::Uuid::new_v4().to_string();
+    let uid = fs::read_to_string(fixture.file("expected-pod-uid")).unwrap();
+    let (_, opened) = fixture.admin(
+        "POST",
+        "/v1/runtime/maintenance/extend",
+        Some(&json!({"maintenanceId":window,"durationSeconds":240})),
+    );
+    assert_eq!(opened["workspaceIds"], json!([id]), "{opened}");
+    let (_, claimed) = fixture.runtime(
+        &format!("/v1/workspaces/{id}/runtime/lease"),
+        &json!({"holder":uid}),
+    );
+    let (status, renewed) = fixture.runtime(
+        &format!("/v1/workspaces/{id}/runtime/lease/renew"),
+        &json!({"holder":uid,"fencingToken":claimed["fencingToken"]}),
+    );
+    assert_eq!(
+        (status, &renewed["maintenanceId"]),
+        (200, &json!(window)),
+        "{renewed}"
+    );
+    fixture.admin(
+        "POST",
+        "/v1/runtime/maintenance/cancel",
+        Some(&json!({"maintenanceId":window})),
+    );
+
+    // Rerunning adm stop picks up the same operation and sees it through.
+    let again = fixture.cli(&["stop", "busy-agent"]).spawn().unwrap();
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(fixture.record(&id)["stop_operation_id"], json!(operation));
+    fs::remove_file(&busy).unwrap();
+    let output = again.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(fixture.operation(&operation)["status"], "completed");
+    assert_eq!(fixture.record(&id)["phase"], "stopped");
+    assert_eq!(fixture.replicas(&workspace), (Some(0), Some(0)));
+
+    // --force replaces a pending stop, aborts the work and scales down.
+    fixture.cli_ok(&["start", "busy-agent"]);
+    fs::write(&busy, "the goal ship it").unwrap();
+    let pending = fixture.admitted("stop", &id, json!({}));
+    wait_for(|| {
+        fixture.record(&id)["runtime_status"]["stopWaitsFor"]
+            .is_array()
+            .then_some(())
+    });
+    fixture.cli_ok(&["stop", "busy-agent", "--force"]);
+    assert_eq!(fixture.record(&id)["phase"], "stopped");
+    assert_eq!(fixture.operation(&pending)["status"], "superseded");
+    assert!(!busy.exists(), "the work was aborted");
+    assert_eq!(fixture.replicas(&workspace), (Some(0), Some(0)));
+}
+
+/// `adm start` cancels a stop that still waits; once the scale-down began it
+/// waits for `stopped` and then starts.
+#[test]
+fn start_cancels_a_pending_stop_until_its_scale_down_begins() {
+    let fixture = start_power_fixture();
+    let workspace = fixture.leased_agent("racing-agent");
+    let id = workspace["id"].as_str().unwrap().to_owned();
+    let busy = fixture.file(&format!("busy-{id}"));
+    fs::write(&busy, "the current turn").unwrap();
+    let stop = fixture.admitted("stop", &id, json!({}));
+    wait_for(|| {
+        fixture.record(&id)["runtime_status"]["stopWaitsFor"]
+            .is_array()
+            .then_some(())
+    });
+    let start = fixture.admitted("start", &id, json!({}));
+    fixture.operation_reaches(&start, "completed");
+    assert_eq!(fixture.operation(&stop)["status"], "superseded");
+    assert_eq!(fixture.record(&id)["phase"], "ready");
+    // The runner is told: its drain ended, so loops run again.
+    wait_for(|| {
+        fixture
+            .lines("drains")
+            .contains(&format!("{id} end"))
+            .then_some(())
+    });
+    assert_eq!(fixture.replicas(&workspace), (Some(1), Some(1)));
+    assert_eq!(fixture.authorize(&workspace, "prompt").0, 200);
+    fs::remove_file(&busy).unwrap();
+
+    fs::write(fixture.file("hold-pod-delete"), "").unwrap();
+    let stop = fixture.admitted("stop", &id, json!({}));
+    wait_for(|| fixture.file("pod-delete-entered").exists().then_some(()));
+    let start = fixture.admitted("start", &id, json!({}));
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(fixture.operation(&stop)["status"], "running");
+    assert_eq!(fixture.replicas(&workspace), (Some(0), Some(0)));
+    fs::remove_file(fixture.file("hold-pod-delete")).unwrap();
+    fixture.operation_reaches(&start, "completed");
+    assert_eq!(fixture.operation(&stop)["status"], "completed");
+    assert_eq!(fixture.record(&id)["phase"], "ready");
+    assert_eq!(fixture.replicas(&workspace), (Some(1), Some(1)));
+}
+
+/// Destroy wins from stopping, stopped, starting and queued after a start.
+#[test]
+fn destroy_wins_from_every_stop_and_start_phase() {
+    let fixture = start_power_fixture();
+    let gone = |id: &str, namespace: &Value, superseded: &str| {
+        let destroy = fixture.admitted("delete", id, json!({}));
+        assert!(
+            ["superseded", "completed"]
+                .contains(&fixture.operation(superseded)["status"].as_str().unwrap()),
+            "{}",
+            fixture.operation(superseded)
+        );
+        let _ = fs::remove_file(fixture.file("hold-rollout"));
+        fixture.operation_reaches(&destroy, "completed");
+        assert_eq!(fixture.record(id)["phase"], "deleted");
+        thread::sleep(Duration::from_millis(300));
+        let cluster: Value =
+            serde_json::from_slice(&fs::read(fixture.file("cluster.json")).unwrap()).unwrap();
+        assert!(
+            cluster.get(namespace.as_str().unwrap()).is_none(),
+            "nothing brings the namespace back"
+        );
+    };
+
+    let workspace = fixture.ready_workspace(workspace_spec("gone-stopping"));
+    let id = workspace["id"].as_str().unwrap();
+    fs::write(fixture.file(&format!("busy-{id}")), "the current turn").unwrap();
+    let stop = fixture.admitted("stop", id, json!({}));
+    wait_for(|| {
+        fixture.record(id)["runtime_status"]["stopWaitsFor"]
+            .is_array()
+            .then_some(())
+    });
+    gone(id, &workspace["namespace"], &stop);
+    wait_for(|| {
+        fixture
+            .lines("drains")
+            .contains(&format!("{id} end"))
+            .then_some(())
+    });
+
+    let (workspace, id) = fixture.stopped_workspace("gone-stopped");
+    let stop = fixture.record(&id)["stop_operation_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    gone(&id, &workspace["namespace"], &stop);
+
+    let (workspace, id) = fixture.stopped_workspace("gone-starting");
+    fs::write(fixture.file("hold-rollout"), "").unwrap();
+    let start = fixture.admitted("start", &id, json!({}));
+    wait_for(|| fixture.file("rollout-entered").exists().then_some(()));
+    assert_eq!(fixture.record(&id)["phase"], "starting");
+    gone(&id, &workspace["namespace"], &start);
+
+    fs::write(fixture.file("kueue-installed"), "").unwrap();
+    let (workspace, id) = fixture.stopped_workspace("gone-queued");
+    fs::write(fixture.file("kueue-pending"), "").unwrap();
+    let start = fixture.admitted("start", &id, json!({}));
+    fixture.operation_reaches(&start, "queued");
+    assert_eq!(fixture.record(&id)["phase"], "queued");
+    gone(&id, &workspace["namespace"], &start);
+}
+
+/// A start that failed can be stopped (which frees its Kueue slot), started
+/// again and destroyed.
+#[test]
+fn a_failed_start_can_be_stopped_started_again_or_destroyed() {
+    let fixture = start_power_fixture();
+    fs::write(fixture.file("kueue-installed"), "").unwrap();
+    let (workspace, id) = fixture.stopped_workspace("failing-agent");
+    let slots_freed = || {
+        fixture
+            .lines("kubectl-invocations")
+            .iter()
+            .filter(|call| {
+                call.contains("delete")
+                    && call.contains("workloads.kueue")
+                    && call.contains(workspace["namespace"].as_str().unwrap())
+            })
+            .count()
+    };
+    assert_eq!(slots_freed(), 1);
+    fs::write(fixture.file("fail-wait"), "").unwrap();
+    let output = fixture.cli(&["start", "failing-agent"]).output().unwrap();
+    assert!(!output.status.success());
+    let failed = fixture.record(&id);
+    assert_eq!(failed["phase"], "starting", "{failed}");
+    assert!(
+        failed["last_error"]
+            .as_str()
+            .unwrap()
+            .contains("readiness failure"),
+        "{failed}"
+    );
+    let stop = fixture.admitted("stop", &id, json!({}));
+    fixture.operation_reaches(&stop, "completed");
+    let stopped = fixture.record(&id);
+    assert_eq!(
+        (&stopped["phase"], &stopped["last_error"]),
+        (&json!("stopped"), &Value::Null),
+        "{stopped}"
+    );
+    assert_eq!(slots_freed(), 2);
+    assert_eq!(fixture.replicas(&workspace), (Some(0), Some(0)));
+
+    let start = fixture.admitted("start", &id, json!({}));
+    fixture.operation_reaches(&start, "failed");
+    fs::remove_file(fixture.file("fail-wait")).unwrap();
+    fixture.cli_ok(&["start", "failing-agent"]);
+    let started = fixture.record(&id);
+    assert_eq!(
+        (&started["phase"], &started["last_error"]),
+        (&json!("ready"), &Value::Null),
+        "{started}"
+    );
+
+    fixture.cli_ok(&["stop", "failing-agent"]);
+    fs::write(fixture.file("fail-wait"), "").unwrap();
+    let start = fixture.admitted("start", &id, json!({}));
+    fixture.operation_reaches(&start, "failed");
+    fixture.cli_ok(&["destroy", "failing-agent", "--wait"]);
+    assert_eq!(fixture.record(&id)["phase"], "deleted");
+}
+
+/// Commands that need the Pod start a stopped workspace first; `adm prompt`
+/// then delivers its prompt once. `adm list` and `adm status` leave it.
+#[test]
+fn adm_prompt_wakes_a_stopped_workspace_and_delivers_once() {
+    let fixture = start_power_fixture();
+    let (workspace, id) = fixture.stopped_workspace("sleeping-agent");
+    fixture.cli_ok(&["list"]);
+    fixture.cli_ok(&["status", "sleeping-agent"]);
+    assert_eq!(fixture.record(&id)["phase"], "stopped");
+    let (_, stderr) = fixture.cli_ok(&["prompt", "sleeping-agent", "carry on"]);
+    assert!(stderr.contains("starting sleeping-agent…"), "{stderr}");
+    assert_eq!(fixture.record(&id)["phase"], "ready");
+    assert_eq!(fixture.replicas(&workspace), (Some(1), Some(1)));
+    assert_eq!(fixture.turn_messages(), ["carry on"]);
+
+    for arguments in [
+        &["exec", "sleeping-agent", "--", "true"][..],
+        &["history", "sleeping-agent"][..],
+        &["abort", "sleeping-agent"][..],
+    ] {
+        fixture.cli_ok(&["stop", "sleeping-agent"]);
+        let (_, stderr) = fixture.cli_ok(arguments);
+        assert!(
+            stderr.contains("starting sleeping-agent…"),
+            "{arguments:?}: {stderr}"
+        );
+        assert_eq!(fixture.record(&id)["phase"], "ready", "{arguments:?}");
+    }
+    assert_eq!(fixture.turn_messages(), ["carry on"]);
+}
+
+/// With the queue full a started agent waits in line, and stopping another
+/// frees its slot. Prompts from a bot are kept meanwhile, in order, through a
+/// lifecycle restart, and each is delivered once.
+#[test]
+fn a_bots_prompts_to_a_queued_agent_are_kept_and_delivered_once_in_order() {
+    let mut fixture = start_power_fixture();
+    fs::write(fixture.file("kueue-installed"), "").unwrap();
+    let bot = fixture.leased_bot("boss");
+    let running = fixture.ready_workspace(workspace_spec("holds-the-slot"));
+    let running_id = running["id"].as_str().unwrap();
+    let agent = fixture.ready_workspace(workspace_spec("waits"));
+    let id = agent["id"].as_str().unwrap().to_owned();
+
+    // The bot tools' stop: same pending and force semantics as adm stop.
+    let (status, receipt) = fixture.bot_operates("stop", &id, json!({}));
+    assert_eq!(status, 202, "{receipt}");
+    fixture.operation_reaches(receipt["operationId"].as_str().unwrap(), "completed");
+    let (status, refused) = fixture.bot_operates("stop", bot["id"].as_str().unwrap(), json!({}));
+    assert_eq!(status, 403, "a bot stops coding agents only: {refused}");
+    let (_, directory) = fixture.as_bot("GET", "/v1/runtime/workspaces", None);
+    let listed = directory
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["id"] == json!(id))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (
+            &listed["phase"],
+            &listed["runtime_status"]["activity"]["status"]
+        ),
+        (&json!("stopped"), &json!("stopped")),
+        "{listed}"
+    );
+
+    fs::write(fixture.file("kueue-pending"), "").unwrap();
+    let prompt = |message: &str, request: &str| json!({"prompt":{"message":message,"requestId":request,"whenBusy":"followUp"}});
+    let (status, first) = fixture.bot_operates("start", &id, prompt("first", "bot:1"));
+    assert_eq!(status, 202, "{first}");
+    let first = first["operationId"].as_str().unwrap().to_owned();
+    fixture.operation_reaches(&first, "queued");
+    let queued = fixture.record(&id);
+    assert_eq!(
+        (&queued["phase"], &queued["waiting_prompts"]),
+        (&json!("queued"), &json!(1)),
+        "{queued}"
+    );
+    let (status, second) = fixture.bot_operates("start", &id, prompt("second", "bot:2"));
+    assert_eq!(status, 202, "{second}");
+    // The same prompt again (a lost acknowledgement) is still one prompt.
+    let (status, _) = fixture.bot_operates("start", &id, prompt("second", "bot:2"));
+    assert_eq!(status, 202);
+    fixture.restart();
+    thread::sleep(Duration::from_millis(500));
+    let queued = fixture.record(&id);
+    assert_eq!(
+        (&queued["phase"], &queued["waiting_prompts"]),
+        (&json!("queued"), &json!(2)),
+        "{queued}"
+    );
+    assert!(fixture.lines("turns").is_empty());
+    // A second start never becomes a second create of the queued agent.
+    let (status, refused) = fixture.admin("POST", "/v1/operations", Some(&json!({"operationId":uuid::Uuid::new_v4().to_string(),"kind":"create","spec":workspace_spec("waits")})));
+    assert_eq!(status, 400, "{refused}");
+    assert!(refused.to_string().contains("already exists"), "{refused}");
+
+    // The lifecycle dies after the runner took the first prompt, before it
+    // heard so: the prompt is sent again under its request ID and runs once.
+    fs::write(fixture.file("hold-input"), "").unwrap();
+    let stop = fixture.admitted("stop", running_id, json!({}));
+    fixture.operation_reaches(&stop, "completed");
+    fs::remove_file(fixture.file("kueue-pending")).unwrap();
+    wait_for(|| (fixture.turn_messages() == ["first"]).then_some(()));
+    fixture.service.crash();
+    fs::remove_file(fixture.file("hold-input")).unwrap();
+    fixture.restart();
+    fixture.phase_reaches(&id, "ready");
+    wait_for(|| (fixture.turn_messages().len() == 2).then_some(()));
+    fixture.operation_reaches(&first, "completed");
+    fixture.operation_reaches(second["operationId"].as_str().unwrap(), "completed");
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(fixture.turn_messages(), ["first", "second"]);
+    assert!(fixture.record(&id)["waiting_prompts"].is_null());
+}
+
+/// What a runner refuses is reported on the start, and the agent is up; a
+/// stopped Claude agent needs its conversation chosen before it starts.
+#[test]
+fn a_refused_wake_up_prompt_is_reported_and_a_claude_agent_needs_its_conversation_chosen() {
+    let fixture = start_power_fixture();
+    fixture.leased_bot("boss");
+    let (_, id) = fixture.stopped_workspace("picky");
+    fs::write(
+        fixture.file("refuse-input"),
+        "Select a model before submitting input",
+    )
+    .unwrap();
+    let prompt = json!({"prompt":{"message":"go","requestId":"bot:1","whenBusy":"steer"}});
+    let (_, receipt) = fixture.bot_operates("start", &id, prompt.clone());
+    let failed = fixture.operation_reaches(receipt["operationId"].as_str().unwrap(), "failed");
+    assert!(
+        failed["lastError"]
+            .as_str()
+            .unwrap()
+            .contains("Select a model"),
+        "{failed}"
+    );
+    let record = fixture.record(&id);
+    assert_eq!(
+        (&record["phase"], &record["waiting_prompts"]),
+        (&json!("ready"), &Value::Null),
+        "{record}"
+    );
+
+    fixture.stop_directly(&id);
+    fixture
+        .database()
+        .execute(
+            "UPDATE workspaces SET spec=json_set(spec,'$.harness','claude') WHERE id=?1",
+            [&id],
+        )
+        .unwrap();
+    let (status, refused) = fixture.bot_operates("start", &id, prompt);
+    assert_eq!(status, 409, "{refused}");
+    assert!(refused.to_string().contains("conversation"), "{refused}");
+    assert_eq!(
+        fixture.record(&id)["phase"],
+        "stopped",
+        "a refused prompt starts nothing"
+    );
+}
+
+impl MaintenanceFixture {
+    fn stop_directly(&self, id: &str) {
+        let stop = self.admitted("stop", id, json!({"force":true}));
+        self.operation_reaches(&stop, "completed");
+    }
+}
+
+/// An agent's report starts its stopped manager bot and is delivered once.
+#[test]
+fn an_agents_report_wakes_its_stopped_manager_bot() {
+    let fixture = start_power_fixture();
+    let bot = fixture.leased_bot("boss");
+    let bot_id = bot["id"].as_str().unwrap();
+    let agent = fixture.leased_agent("reporter");
+    fixture
+        .database()
+        .execute(
+            "UPDATE workspaces SET spec=json_set(spec,'$.manager',?2) WHERE id=?1",
+            [agent["id"].as_str().unwrap(), bot_id],
+        )
+        .unwrap();
+    fixture.stop_directly(bot_id);
+    let report = || {
+        fixture.runtime(
+            &format!("/v1/workspaces/{bot_id}/runtime/message"),
+            &json!({"text":"PR is open","requestId":"report-1"}),
+        )
+    };
+    let (status, answer) = report();
+    assert_eq!(status, 202, "{answer}");
+    fixture.phase_reaches(bot_id, "ready");
+    wait_for(|| (!fixture.lines("turns").is_empty()).then_some(()));
+    assert_eq!(
+        fixture.turn_messages(),
+        [format!(
+            "[agent reporter {}] PR is open",
+            agent["id"].as_str().unwrap()
+        )]
+    );
+}
+
+/// `adm update` passes a stopped workspace by; `adm update-workspace` records
+/// its new images without a Pod, and the next start runs them.
+#[test]
+fn updates_leave_a_stopped_workspace_stopped_and_it_starts_on_the_new_images() {
+    let fixture = with_power_runner(start_maintenance_fixture_on_release(Some("v9.9.9")));
+    let workspace = fixture.ready_workspace(stock_workspace_spec("asleep"));
+    let id = workspace["id"].as_str().unwrap().to_owned();
+    fs::write(
+        fixture.file(&format!("runtime-status-{id}.json")),
+        r#"{"activity":{"status":"idle"}}"#,
+    )
+    .unwrap();
+    fixture.stop_directly(&id);
+    let updated = run_released_adm(
+        &fixture,
+        "v9.9.9",
+        fixture.port,
+        &["update-workspace", "asleep"],
+    );
+    assert!(
+        updated.status.success(),
+        "{}",
+        String::from_utf8_lossy(&updated.stderr)
+    );
+    let record = fixture.record_from("v9.9.9", &id);
+    assert_eq!(
+        (&record["phase"], &record["image"]),
+        (&json!("stopped"), &json!("ghcr.io/example/adm-code:v9.9.9")),
+        "{record}"
+    );
+    assert_eq!(fixture.replicas(&workspace), (Some(0), Some(0)));
+    let again = run_released_adm(
+        &fixture,
+        "v9.9.9",
+        fixture.port,
+        &["update-workspace", "asleep"],
+    );
+    assert!(again.status.success());
+    assert!(
+        String::from_utf8_lossy(&again.stdout).contains("already current"),
+        "{again:?}"
+    );
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let services = run_adm_update_services(&fixture, proxy);
+    assert!(
+        services.status.success(),
+        "{}",
+        update_report(&fixture, &services)
+    );
+    assert_eq!(fixture.record_from("v9.9.9", &id)["phase"], "stopped");
+    let started = run_released_adm(&fixture, "v9.9.9", fixture.port, &["start", "asleep"]);
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
+    let deployment = applied_workspace_deployment(fixture.root.path());
+    assert_eq!(deployment["spec"]["replicas"], 1);
+    assert!(
+        deployment
+            .to_string()
+            .contains("ghcr.io/example/adm-code:v9.9.9"),
+        "{deployment}"
+    );
+}
+
+impl MaintenanceFixture {
+    fn record_from(&self, release: &str, id: &str) -> Value {
+        self.admin_from_release(Some(release), "GET", &format!("/v1/workspaces/{id}"), None)
+            .1
+    }
 }
