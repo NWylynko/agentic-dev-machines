@@ -466,6 +466,7 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 
 ## 2026-12-16 — cluster setup waits for the k3s node to exist (ADM-190)
 
+- 2026-12-22 (ADM-223): `up.sh` wrote the test logins into `/var/lib/adm/provider-auth` before provider-auth had made it (main run 51131231250, `ENOENT … github.json`). Since ADM-195 provider-auth makes its folder when it arms, which is on its first request if it started before the lifecycle had an owner. The set-up now makes the folder itself.
 - Main's cluster job (run 49718421506) failed in `tests/cluster/up.sh` with `error: no matching resources found`: `kubectl wait --for=condition=Ready node --all` fails at once when k3s has not registered its node yet, instead of waiting.
 - `tests/cluster/wait.sh` (sourced by up.sh): `wait_until SECONDS MESSAGE COMMAND...` polls once a second, bounded, and fails with MESSAGE; `wait_for_node_ready` waits up to 120 s for `kubectl get nodes` to list a node, then runs the Ready wait. The csidriver loop now uses it, and `ds/longhorn-csi-plugin` (created by Longhorn's driver deployer, not by the apply) is waited for to exist before its `rollout status`. Other `rollout status` calls in up.sh and the cluster tests follow an apply of the same object, so they need no guard.
 - Test: `tests/cluster/wait.test.mjs` (in `npm test`): a fake kubectl with no node for its first calls; the old line fails at once, the new wait passes, and a node that never registers fails with `no k3s node registered within N s`.

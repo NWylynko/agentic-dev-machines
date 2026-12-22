@@ -99,9 +99,12 @@ fake="http://$node_ip:8080"
 kubectl -n adm-system create configmap adm-outside-services \
   --from-literal=ADM_GITHUB_API_URL="$fake/github" \
   --from-literal=ANTHROPIC_BASE_URL="$fake"
+# provider-auth makes its folder only when it arms, on its first request if it
+# started before the lifecycle had an owner, so setup can finish first (ADM-223).
 kubectl -n adm-system exec deploy/adm-lifecycle -c provider-auth -- env CLUSTER_GITHUB_TOKEN="$CLUSTER_GITHUB_TOKEN" node --input-type=module -e "
-  import { readFileSync, writeFileSync } from 'node:fs';
+  import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
   const dir = '/var/lib/adm/provider-auth';
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(dir + '/github.json', JSON.stringify({ token: process.env.CLUSTER_GITHUB_TOKEN, account: 'adm-ci', loggedInAt: new Date().toISOString() }), { mode: 0o600 });
   let auth = {};
   try { auth = JSON.parse(readFileSync(dir + '/auth.json', 'utf8')); } catch {}
