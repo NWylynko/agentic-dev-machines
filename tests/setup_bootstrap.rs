@@ -390,6 +390,17 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         "{}",
         external["Deployment"]
     );
+    // ADM-226: so do adm-failover's Pods, for `adm doctor`.
+    let failover = applied["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "Deployment" && item["metadata"]["name"] == "adm-failover")
+        .unwrap();
+    assert_eq!(
+        failover["spec"]["template"]["spec"]["containers"][0]["env"],
+        json!([{"name":"ADM_RELEASE","value":"v7.7.7"}])
+    );
     let position = |kind: &str| {
         applied["items"]
             .as_array()

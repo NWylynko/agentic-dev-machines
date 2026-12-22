@@ -100,6 +100,10 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
             .with_context(|| format!("{name} {kind} has no containers"))?
         {
             container["image"] = json!(image);
+            // So adm doctor can name the release of each replica (ADM-226).
+            if name == "adm-failover" {
+                set_pod_release(container, &cli.project_dir)?;
+            }
         }
     }
 
@@ -220,7 +224,7 @@ fn configure_external_mcp(cli: &Cli, resources: &mut Vec<Value>, image: &str) ->
             .context("adm-external-mcp Deployment has no containers")?
         {
             container["image"] = json!(image);
-            set_external_mcp_release(container, &cli.project_dir)?;
+            set_pod_release(container, &cli.project_dir)?;
         }
     }
     let mut release = serde_json::Map::new();
@@ -246,18 +250,19 @@ fn configure_external_mcp(cli: &Cli, resources: &mut Vec<Value>, image: &str) ->
     Ok(())
 }
 
-/// The server's own release is `ADM_RELEASE` in its Pod template, not the
-/// shared release ConfigMap, which a running Pod of the previous ReplicaSet
-/// would see change under it (ADM-182). Its readiness compares it with the
-/// lifecycle's, and a new release always changes the template, so it always
-/// rolls out.
-fn set_external_mcp_release(container: &mut Value, project_dir: &std::path::Path) -> Result<()> {
+/// Names the installing client's release (`ADM_RELEASE`) in a container of a
+/// Pod template, for the external MCP and adm-failover. The external MCP can't
+/// take it from the shared release ConfigMap, which a running Pod of the
+/// previous ReplicaSet would see change under it (ADM-182): its readiness
+/// compares it with the lifecycle's, and a new release always changes the
+/// template, so it always rolls out.
+fn set_pod_release(container: &mut Value, project_dir: &std::path::Path) -> Result<()> {
     if container["env"].is_null() {
         container["env"] = json!([]);
     }
     let env = container["env"]
         .as_array_mut()
-        .context("adm-external-mcp container env is not a list")?;
+        .context("control-plane container env is not a list")?;
     env.retain(|variable| variable["name"] != "ADM_RELEASE");
     if let Some(release) = crate::client_release::installed_release(project_dir)? {
         env.push(json!({"name":"ADM_RELEASE","value":release}));

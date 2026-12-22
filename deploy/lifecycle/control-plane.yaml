@@ -27,6 +27,11 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
+  # What a Pod that isn't ready yet is doing, such as pulling its image
+  # (ADM-221, src/pod_wait.rs). Read-only.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
   # adm resize (TASK-310): a running Pod's resources change in place through
   # the resize subresource (kubectl patch reads it first); the Pod itself
   # stays read-only.
@@ -73,17 +78,15 @@ rules:
     verbs: ["get", "list", "create", "update", "patch", "delete"]
   # Coding agents wait in line for a slot when the cluster has Kueue
   # (ADM-184, src/agent_queue.rs): read the ClusterQueue and project weights,
-  # own each agent's LocalQueue and Workload, read its place in line. None of
-  # these exist without Kueue, and ADM then starts agents straight away.
+  # own each agent's LocalQueue and Workload, list them all for its place in
+  # line. None of these exist without Kueue, and ADM then starts agents
+  # straight away.
   - apiGroups: ["kueue.x-k8s.io"]
     resources: ["clusterqueues", "workloadpriorityclasses"]
     verbs: ["get", "list"]
   - apiGroups: ["kueue.x-k8s.io"]
     resources: ["localqueues", "workloads"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["visibility.kueue.x-k8s.io"]
-    resources: ["clusterqueues/pendingworkloads"]
-    verbs: ["get"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
