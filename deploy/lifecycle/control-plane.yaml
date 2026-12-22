@@ -387,6 +387,15 @@ metadata:
   namespace: adm-system
 spec:
   replicas: 2
+  # A rollout replaces both Pods at once (ADM-183). An old Pod keeps a new one
+  # off its node, so replacing them one at a time needs a node without a
+  # failover Pod: with one node, the old Pod would stay on its release for
+  # good. The gap is far below the 180 s a node must be down to be acted on.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: adm-failover
