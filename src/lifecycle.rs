@@ -2723,6 +2723,78 @@ mod provider_auth_wait_tests {
         }
     }
 
+    /// The activity `collect_runtime_status` reports for one workspace whose
+    /// runner is `answer`, with `limit` to read it in.
+    fn collected_activity(
+        limit: Duration,
+        answer: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> Value {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let runner = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&chunk[..count]);
+            }
+            answer(stream);
+        });
+        let cli =
+            crate::Cli::try_parse_from(["adm", "--runtime-status-port", &port, "list"]).unwrap();
+        let id = "a1a1a1a1a1a14a1a8a1a1a1a1a1a1a1a";
+        let mut workspaces: Vec<Workspace> = vec![
+            serde_json::from_value(serde_json::json!({
+                "id":id, "name":"status-test", "role":"coding", "namespace":"adm-status-test",
+                "phase":"ready", "image":"adm-dev:test", "storage_class":"test",
+                "storage_size":"1Gi", "cpu":"1", "memory":"1Gi", "agent_enabled":true,
+                "repositories":false, "catalog":{}, "model":null, "created_at":1,
+                "runtime_status":{}
+            }))
+            .unwrap(),
+        ];
+        let target = RuntimeStatusTarget {
+            index: 0,
+            workspace_id: id.into(),
+            ip: "127.0.0.1".parse().unwrap(),
+        };
+        collect_runtime_status(&cli, &mut workspaces, vec![target], Instant::now() + limit);
+        runner.join().unwrap();
+        workspaces[0].runtime_status.as_ref().unwrap()["activity"].clone()
+    }
+
+    #[test]
+    fn a_starting_runner_s_own_cause_reaches_its_activity() {
+        // Distinguishes a lifecycle the runner cannot reach from an unavailable agent.
+        let activity = collected_activity(Duration::from_secs(60), |mut stream| {
+            let body = r#"{"error":{"code":"RUNTIME_STARTING","message":"Workspace runtime is waiting for its lifecycle lease: Workspace lifecycle lease request failed: The operation was aborted due to timeout"}}"#;
+            write!(stream, "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        assert_eq!(activity["status"], "unavailable");
+        assert_eq!(
+            activity["error"],
+            "runtime status returned HTTP 503 Service Unavailable: RUNTIME_STARTING: Workspace runtime is waiting for its lifecycle lease: Workspace lifecycle lease request failed: The operation was aborted due to timeout"
+        );
+    }
+
+    #[test]
+    fn a_silent_runner_is_given_up_on_and_its_timeout_is_named() {
+        // It never answers: it reads until the lifecycle closes the connection.
+        let activity = collected_activity(RUNTIME_STATUS_TIMEOUT, |mut stream| {
+            let mut chunk = [0; 1024];
+            while stream.read(&mut chunk).is_ok_and(|count| count > 0) {}
+        });
+        assert_eq!(activity["status"], "unavailable");
+        assert!(
+            activity["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("timed out")),
+            "the cause names the underlying timeout, not only reqwest's top-level message: {activity}"
+        );
+    }
+
     #[test]
     fn provider_login_event_waits_for_browser_completion_without_standard_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
