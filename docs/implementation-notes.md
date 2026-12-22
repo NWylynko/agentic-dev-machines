@@ -477,6 +477,12 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - A literal `/clear` message gets no special handling (out of scope); automatic clears are ADM-186.
 - Tests: `packages/runner/test/claude-agent.test.mjs` (real `adm` → fake kubectl port-forward → real runner → real claude against the fake API), `tests/cli.rs` `prompt_conversation_takes_only_clear_or_continue`, external-mcp `adm prompt --conversation clear through MCP…`. Still to verify live: a cold agent on the homelab cluster.
 
+## 2026-12-22 — node cache folders count as used by mtime only (ADM-194)
+
+- The sweep took a folder's atime as use, but listing a folder moves its atime, and the sweep itself lists every folder every 5 minutes (so do `du` and backups). Under `relatime` that made extracted Go modules, unpacked crates and Cargo git folders look used once a day, so they were kept while files used later were evicted. It also made `the_node_cache_evicts_…` fail whenever something walked the temp folder between the test's `age` and its sweep: "608Ki over the cap" is exactly the module and the crate left behind.
+- Files still count by `max(atime, mtime)`: a build reads them. A folder's mtime covers one still being unpacked, which has no files yet.
+- The test now lists every folder before it sweeps. Still to verify live: `adm system-log --service node-cache` evicting module folders on a node past its cap.
+
 ## 2026-12-16 — a Claude bot's wakeups fire (ADM-192)
 
 - Seen live: the adm-dev and tracker-dev Claude bots' `scheduleWakeup` calls answered `pending` and nothing was ever typed into Claude (tracker-dev's 15 h overdue); homelab's (model opus) fired but failed `CLAUDE_CODE_CACHE_COLD`.
@@ -532,8 +538,9 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Test: `tests/install.test.mjs` `the installer works and stays strict with mawk|gawk as awk` puts a PATH dir with `awk` → that awk first, installs, and refuses malformed checksums (short, long, uppercase, non-hex) and bad `current` targets. It skips an awk that isn't installed, except mawk under `CI`; CI `verify` installs mawk. It failed on mawk before the fix.
 - Already-installed clients keep the old embedded installer (`include_str!` in `src/update.rs`), so they need one fresh `install.sh` from main, or gawk as awk, before `adm update` works.
 
-## 2026-12-22 — node cache folders count as used by mtime only (ADM-194)
+## 2026-12-22 — destroy no longer waits for the repository bases PV (ADM-196)
 
-- The sweep took a folder's atime as use, but listing a folder moves its atime, and the sweep itself lists every folder every 5 minutes (so do `du` and backups). Under `relatime` that made extracted Go modules, unpacked crates and Cargo git folders look used once a day, so they were kept while files used later were evicted. It also made `the_node_cache_evicts_…` fail whenever something walked the temp folder between the test's `age` and its sweep: "608Ki over the cap" is exactly the module and the crate left behind.
-- Files still count by `max(atime, mtime)`: a build reads them. A folder's mtime covers one still being unpacked, which has no files yet.
-- The test now lists every folder before it sweeps. Still to verify live: `adm system-log --service node-cache` evicting module folders on a node past its cap.
+- Live 2026-12-17 a destroy stopped at "removing the repository bases volume" and the workspace stayed `deleting`. Cause (from Kubernetes v1.36 `pkg/volume/csi/csi_attacher.go` and external-attacher `csi_handler.go`): a VolumeAttachment's name is a hash of volume handle, driver and node, and it names only the PV that attached first; external-attacher keeps its finalizer on that PV while the attachment exists. All bases PVs share one handle, so the first workspace's PV stays Terminating while any other Pod on the node uses the bases. On the lifecycle's own node the attachment usually names the lifecycle's PV, so the hang came and went.
+- `kubectl delete` without `--timeout` waits up to 168 h, and each stuck destroy held one of the lifecycle's four operation workers. Destroy now passes `--wait=false`; a refused or failed delete still fails it.
+- Records already stuck need nothing: a `running` or `failed` delete replays when `adm update` replaces the lifecycle Pod.
+- Tests: `tests/lifecycle.rs` `destroy_finishes_while_a_finalizer_holds_its_repository_bases_volume` (also the replay and a refused delete); cluster test `adm destroy finishes while other workspaces on the node keep its repository bases attached`, which stops the lifecycle so a workspace attaches the bases first. Still to verify live: the stuck workspaces leave `adm list` after `adm update`.
