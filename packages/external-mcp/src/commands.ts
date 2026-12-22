@@ -31,6 +31,7 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
     "blocked: local machine: it keeps a port-forward open on the caller's machine",
   doctor: "exposed",
   storage: "exposed",
+  nodes: "exposed",
   images: "exposed",
   "system-log": "exposed",
   setup:

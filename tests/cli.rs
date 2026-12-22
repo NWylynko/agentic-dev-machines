@@ -423,6 +423,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
         "stop",
         "doctor",
         "storage",
+        "nodes",
         "images",
         "system-log",
         "herdr",
@@ -590,6 +591,13 @@ if args[:2] == ['get','pods']:
 # every 5 s) from those of the adm command under test.
 with open(pathlib.Path(__file__).parent / 'kubectl-all-calls', 'a') as calls: calls.write(json.dumps({'caller':os.getppid(),'args':args})+'\n')
 # Nodes with no allocatable: the lifecycle's size check (TASK-310) has nothing to judge by.
+# A test may give nodes, the Pods on them and their metrics (ADM-173).
+for resource, name in [('nodes','nodes.json'),('nodes.metrics.k8s.io','node-metrics.json'),('pods','node-pods.json')]:
+    given = pathlib.Path(__file__).parent / name
+    if args[:2] == ['get',resource] and given.exists() and (resource != 'pods' or '-A' in args):
+        print(given.read_text()); sys.exit(0)
+if args[:2] == ['get','nodes.metrics.k8s.io']:
+    print('error: the server doesn\'t have a resource type "nodes"',file=sys.stderr); sys.exit(1)
 if args[:2] == ['get','nodes']:
     print(json.dumps({'kind':'NodeList','items':[]})); sys.exit(0)
 def wait_for_release(stage):
@@ -6870,6 +6878,150 @@ fn storage_shows_each_nodes_room_what_uses_it_and_what_can_be_removed() {
         checked > 0,
         "no kubectl call from adm storage was seen:\n{calls}"
     );
+}
+
+/// ADM-173: `adm nodes` shows what each node has, uses now and has given to
+/// workspaces, and warns by the rule `adm create` and `adm resize` warn by.
+#[test]
+fn nodes_shows_each_nodes_headroom_and_warns_when_limits_exceed_it() {
+    let root = fixture();
+    let node = |name: &str, ready: &str| {
+        json!({"metadata":{"name":name},"spec":{},"status":{
+            "conditions":[{"type":"Ready","status":ready}],
+            "capacity":{"cpu":"6","memory":"12Gi"},
+            "allocatable":{"cpu":"5500m","memory":"11Gi"}}})
+    };
+    fs::write(
+        root.path().join("nodes.json"),
+        json!({"items":[node("node-a", "True"), node("node-b", "True"), node("node-c", "False")]})
+            .to_string(),
+    )
+    .unwrap();
+    let container = |requests: [&str; 2], limits: [&str; 2]| {
+        json!({"resources":{
+            "requests":{"cpu":requests[0],"memory":requests[1]},
+            "limits":{"cpu":limits[0],"memory":limits[1]}}})
+    };
+    let pod = |node: &str, phase: &str, labels: Value, containers: Vec<Value>| {
+        json!({"metadata":{"labels":labels},"spec":{"nodeName":node,"containers":containers},
+            "status":{"phase":phase}})
+    };
+    let agent = || container(["500m", "1Gi"], ["2", "4Gi"]);
+    let docker = || container(["50m", "128Mi"], ["2", "4Gi"]);
+    let repos = || container(["10m", "64Mi"], ["2", "512Mi"]);
+    fs::write(
+        root.path().join("node-pods.json"),
+        json!({"items":[
+            // Two coding workspaces on node-a, one with its Docker engine.
+            pod("node-a", "Running", json!({"adm.dev/workspace-id":"one"}), vec![agent(), repos()]),
+            pod("node-a", "Running", json!({"adm.dev/docker-engine-of":"one"}), vec![docker()]),
+            pod("node-a", "Running", json!({"adm.dev/workspace-id":"two"}), vec![agent()]),
+            // A Pod that ended holds nothing.
+            pod("node-a", "Failed", json!({"adm.dev/workspace-id":"two"}), vec![agent()]),
+            // A bot on node-b.
+            pod("node-b", "Running", json!({"adm.dev/workspace-id":"three"}),
+                vec![container(["100m", "128Mi"], ["500m", "1Gi"])]),
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    // metrics-server knows node-a only.
+    fs::write(
+        root.path().join("node-metrics.json"),
+        json!({"items":[{"metadata":{"name":"node-a"},
+            "usage":{"cpu":"1250000000n","memory":"5767168Ki"}}]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::remove_file(root.path().join("kubectl-all-calls")).ok();
+
+    let text = assert_ok_text(adm(root.path(), &["nodes"]));
+    let rows: Vec<Vec<&str>> = text
+        .lines()
+        .take(7)
+        .map(|line| {
+            line.split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect()
+        })
+        .collect();
+    let none = "metrics unavailable";
+    assert_eq!(
+        rows,
+        [
+            vec![
+                "NODE",
+                "WORKSPACES",
+                "CAPACITY",
+                "ALLOCATABLE",
+                "USED",
+                "REQUESTED",
+                "LIMITS"
+            ],
+            vec![
+                "node-a", "2", "memory", "12Gi", "11Gi", "5.5Gi", "2.2Gi", "12.5Gi"
+            ],
+            vec!["cpu", "6", "5.5", "1.3", "1.1", "8"],
+            vec![
+                "node-b", "1", "memory", "12Gi", "11Gi", none, "128Mi", "1Gi"
+            ],
+            vec!["cpu", "6", "5.5", none, "100m", "500m"],
+            vec![
+                "node-c (not ready)",
+                "0",
+                "memory",
+                "12Gi",
+                "11Gi",
+                none,
+                "0Mi",
+                "0Mi"
+            ],
+            vec!["cpu", "6", "5.5", none, "0m", "0m"],
+        ],
+        "{text}"
+    );
+    assert!(
+        text.contains("Warning: node-a is overcommitted: its memory limits add up to 12.5Gi, and it has 11Gi allocatable.")
+            && text.contains("Warning: node-a is overcommitted: its cpu limits add up to 8, and it has 5.5 allocatable."),
+        "{text}"
+    );
+    assert_eq!(text.matches("Warning:").count(), 2, "{text}");
+
+    let report = assert_ok(adm(root.path(), &["nodes", "--json"]));
+    let gib = (1u64 << 30) as f64;
+    let a = &report["nodes"][0];
+    assert_eq!(a["workspaces"], 2);
+    assert_eq!(a["memory"]["used"], json!(5.5 * gib));
+    assert_eq!(a["memory"]["limits"], json!(12.5 * gib));
+    assert_eq!(a["memory"]["overcommitted"], true);
+    assert_eq!(a["cpu"]["limits"], json!(8.0));
+    let b = &report["nodes"][1];
+    assert_eq!(b["memory"]["used"], Value::Null);
+    assert_eq!(b["memory"]["overcommitted"], false);
+    assert_eq!(report["nodes"][2]["problem"], "not ready");
+    assert_eq!(report["metricsError"], Value::Null);
+    assert_eq!(report["warnings"].as_array().unwrap().len(), 2);
+
+    // Without metrics-server the rest still shows, with why.
+    fs::remove_file(root.path().join("node-metrics.json")).unwrap();
+    let text = assert_ok_text(adm(root.path(), &["nodes"]));
+    assert_eq!(text.matches(none).count(), 6, "{text}");
+    assert!(
+        text.contains("Current use is unavailable: ") && text.contains("have a resource type"),
+        "{text}"
+    );
+
+    // It only reads. The lifecycle fixture's own Lease renewals don't count.
+    let lifecycle = root.lifecycle.id();
+    let calls = fs::read_to_string(root.path().join("kubectl-all-calls")).unwrap();
+    let own: Vec<Value> = calls
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["caller"] != lifecycle)
+        .collect();
+    assert!(!own.is_empty(), "{calls}");
+    assert!(own.iter().all(|entry| entry["args"][0] == "get"), "{own:?}");
 }
 
 fn human_bytes(bytes: u64) -> String {
