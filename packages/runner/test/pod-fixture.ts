@@ -25,6 +25,8 @@ export async function startPodLifecycle({
   const connectorRequests: { sourceId: string; path: string }[] = [];
   const agentsFileRequests: { sourceId: string; path: string }[] = [];
   let failAgentsFile = false;
+  /** Pods' Claude login requests wait for it: a login that arrives late. */
+  let holdClaudeLogin: Promise<void> | undefined;
   const server = createServer(async (request, response) => {
     const headers = { "content-type": "application/json" };
     const source = identities.get(
@@ -55,6 +57,18 @@ export async function startPodLifecycle({
         );
       agentsFileRequests.push({ sourceId, path: requestUrl });
       const upstream = await fetch(authorityUrl + requestUrl);
+      return response
+        .writeHead(upstream.status, headers)
+        .end(await upstream.text());
+    }
+    if (
+      request.method === "POST" &&
+      requestUrl === "/v1/runtime/claude/credentials"
+    ) {
+      await holdClaudeLogin;
+      const upstream = await fetch(authorityUrl + requestUrl, {
+        method: "POST",
+      });
       return response
         .writeHead(upstream.status, headers)
         .end(await upstream.text());
@@ -114,6 +128,9 @@ export async function startPodLifecycle({
     },
     set failAgentsFile(value: boolean) {
       failAgentsFile = value;
+    },
+    set holdClaudeLogin(value: Promise<void> | undefined) {
+      holdClaudeLogin = value;
     },
     async close() {
       server.closeAllConnections();

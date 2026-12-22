@@ -830,6 +830,9 @@ fn handle_http(
     reader.read_exact(&mut bytes)?;
     let public_health = method == "GET" && path == "/health";
     let runtime_route = is_runtime_auth_route(method, path) && authorization.starts_with("Bearer ");
+    // provider-auth, in this Pod (ADM-217).
+    let claude_login_push = crate::claude_login::is_claude_login_push(method, path)
+        && stream.peer_addr()?.ip().is_loopback();
     let operator = authorization == format!("Bearer {token}");
     let other_release = (operator && !public_health)
         .then(|| {
@@ -845,7 +848,7 @@ fn handle_http(
             426,
             serde_json::json!({"error":{"code":"CLIENT_RELEASE_MISMATCH","message":message}}),
         ))
-    } else if public_health || operator || runtime_route {
+    } else if public_health || operator || runtime_route || claude_login_push {
         route(cli, wake, method, path, &bytes, &authorization)
     } else {
         Ok((
@@ -1124,6 +1127,9 @@ fn route(
     }
     if let Some(response) = crate::update_check::operator_route(cli, method, path, body) {
         return response;
+    }
+    if crate::claude_login::is_claude_login_push(method, path) {
+        return crate::claude_login::push_claude_login(cli);
     }
     let mut store = cli.store()?;
     if method == "POST" && path == "/v1/runtime/maintenance/extend" {
