@@ -490,6 +490,12 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - A literal `/clear` message gets no special handling (out of scope); automatic clears are ADM-186.
 - Tests: `packages/runner/test/claude-agent.test.mjs` (real `adm` → fake kubectl port-forward → real runner → real claude against the fake API), `tests/cli.rs` `prompt_conversation_takes_only_clear_or_continue`, external-mcp `adm prompt --conversation clear through MCP…`. Still to verify live: a cold agent on the homelab cluster.
 
+## 2026-12-22 — node cache folders count as used by mtime only (ADM-194)
+
+- The sweep took a folder's atime as use, but listing a folder moves its atime, and the sweep itself lists every folder every 5 minutes (so do `du` and backups). Under `relatime` that made extracted Go modules, unpacked crates and Cargo git folders look used once a day, so they were kept while files used later were evicted. It also made `the_node_cache_evicts_…` fail whenever something walked the temp folder between the test's `age` and its sweep: "608Ki over the cap" is exactly the module and the crate left behind.
+- Files still count by `max(atime, mtime)`: a build reads them. A folder's mtime covers one still being unpacked, which has no files yet.
+- The test now lists every folder before it sweeps. Still to verify live: `adm system-log --service node-cache` evicting module folders on a node past its cap.
+
 ## 2026-12-16 — a Claude bot's wakeups fire (ADM-192)
 
 - Seen live: the adm-dev and tracker-dev Claude bots' `scheduleWakeup` calls answered `pending` and nothing was ever typed into Claude (tracker-dev's 15 h overdue); homelab's (model opus) fired but failed `CLAUDE_CODE_CACHE_COLD`.
