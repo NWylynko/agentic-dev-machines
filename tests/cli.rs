@@ -311,7 +311,7 @@ fn start_runner_stub(upstreams: PathBuf) -> (String, u16, std::thread::JoinHandl
                 )
             } else if first_line.starts_with("GET /v1/connectors ") {
                 // Two installation MCP connectors (TASK-230).
-                ("200 OK", r#"[{"name":"a","url":"https://a.example/mcp"},{"name":"b","url":"https://b.example/mcp"}]"#.to_owned())
+                ("200 OK", r#"[{"name":"a","access":"default","url":"https://a.example/mcp"},{"name":"b","access":"default","url":"https://b.example/mcp"}]"#.to_owned())
             } else if first_line.starts_with("GET /v1/runtime/repos/token ") {
                 // Not logged in: shared bases clone public repositories.
                 (

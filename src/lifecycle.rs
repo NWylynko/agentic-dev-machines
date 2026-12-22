@@ -120,9 +120,17 @@ pub struct CreateIntent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
     /// The installation MCP connectors this workspace gets (`adm create
-    /// --mcp`, TASK-230); none means every connector.
+    /// --mcp`, TASK-230), exactly; none asks for the default ones (ADM-218).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connectors: Option<Vec<String>>,
+    /// Connectors to add to the default ones (`adm create --with-mcp`, ADM-218).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub with_connectors: Option<Vec<String>>,
+    /// What admission gave the workspace (`connectors::admit_create_connectors`).
+    /// Never part of the request, so sending a create again after the defaults
+    /// changed is still the same request.
+    #[serde(skip)]
+    pub admitted_connectors: Option<Vec<String>>,
     /// The Tracker ticket a coding agent works on; its project and priority
     /// place the agent in Kueue's line (ADM-184).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -164,6 +172,8 @@ impl CreateIntent {
             prompt: workspace.prompt.clone(),
             effort: workspace.effort.clone(),
             connectors: workspace.connectors.clone(),
+            with_connectors: None,
+            admitted_connectors: None,
             ticket: workspace.ticket.clone(),
             unknown_fields: serde_json::Map::new(),
         }
@@ -173,7 +183,10 @@ impl CreateIntent {
         crate::workspaces::validate_name(&self.name)?;
         let harness = crate::claude_agents::admit_harness(self.harness, &self.prompt)?;
         let agent_enabled = harness.as_deref() != Some(crate::claude_agents::NO_AGENT_HARNESS);
-        crate::connectors::validate_workspace_connectors(&self.connectors)?;
+        // None on a workspace means every connector, so never store it here.
+        let connectors = self
+            .admitted_connectors
+            .context("create was not given its MCP connectors at admission")?;
         ensure!(
             self.role == "coding" || self.manager.is_none(),
             "only coding workspaces have a manager bot"
@@ -322,7 +335,7 @@ impl CreateIntent {
             harness,
             prompt: self.prompt,
             effort: self.effort,
-            connectors: self.connectors,
+            connectors: Some(connectors),
             ticket: self.ticket,
             queue: None,
             created_at: crate::workspaces::now(),
@@ -1313,8 +1326,8 @@ fn route(
             matches!(caller.phase.as_str(), "provisioning" | "ready"),
             "workspace lifecycle is not active for provider requests"
         );
-        // A workspace created with --mcp sees and gets tokens for only its
-        // own connectors (TASK-230).
+        // A workspace sees and gets tokens for only its own connectors
+        // (TASK-230); one from before ADM-218 may have no list, which is all.
         if path == "/v1/runtime/connectors/token" {
             crate::connectors::require_runtime_connector(&caller.connectors, body)?;
         }
@@ -1389,8 +1402,8 @@ fn route(
             // The creating bot manages the agent (TASK-140), whatever the spec says.
             value["spec"]["manager"] = Value::String(caller.id.clone());
         }
-        let request = request_from_json(&value)?;
-        match &request {
+        let mut request = request_from_json(&value)?;
+        match &mut request {
             OperationRequest::Create { spec, .. } => {
                 ensure!(
                     spec.role == "coding",
@@ -1401,8 +1414,7 @@ fn route(
                 crate::claude_agents::require_claude_task(spec)?;
                 crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
                 crate::claude_agents::require_model_login(spec)?;
-                crate::connectors::validate_workspace_connectors(&spec.connectors)?;
-                crate::connectors::require_known_workspace_connectors(&spec.connectors)?;
+                crate::connectors::admit_create_connectors(spec)?;
             }
             OperationRequest::Delete { workspace_id, .. } => {
                 let target = store.find(workspace_id)?;
@@ -1453,13 +1465,12 @@ fn route(
         crate::models::admit_create_effort(&store, &mut value)?;
         let size_warnings = crate::workspace_size::admit_create(cli, &value)?;
         crate::manager_messages::resolve_create_manager(&store, &mut value)?;
-        let request = request_from_json(&value)?;
-        if let OperationRequest::Create { spec, .. } = &request {
+        let mut request = request_from_json(&value)?;
+        if let OperationRequest::Create { spec, .. } = &mut request {
             crate::claude_agents::require_no_agent_options(spec, defaulted)?;
             crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
             crate::claude_agents::require_model_login(spec)?;
-            crate::connectors::validate_workspace_connectors(&spec.connectors)?;
-            crate::connectors::require_known_workspace_connectors(&spec.connectors)?;
+            crate::connectors::admit_create_connectors(spec)?;
         }
         let operation_id = request.operation_id().to_owned();
         let receipt = admit(&mut store, &request)?;
@@ -1820,6 +1831,7 @@ fn is_connector_route(method: &str, path: &str) -> bool {
         && matches!(
             (method, action),
             ("DELETE", "")
+                | ("POST", "access")
                 | ("POST", "logout")
                 | ("POST", "sign-in")
                 | ("DELETE", "sign-in")

@@ -74,6 +74,11 @@ async function startRunnerStub() {
           status: "authenticated",
         })),
       );
+    if (path === "/v1/connectors")
+      return reply(200, [
+        { name: "notify", access: "default" },
+        { name: "cloudflare", access: "opt-in" },
+      ]);
     if (path === "/v1/runtime/repos/token")
       return reply(409, {
         error: { code: "GITHUB_NOT_LOGGED_IN", message: "not logged in" },

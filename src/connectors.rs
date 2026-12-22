@@ -16,7 +16,7 @@ use std::thread;
 
 #[derive(Subcommand)]
 pub enum McpAction {
-    /// Add a remote MCP server for every agent, then sign in to it in the browser.
+    /// Add a remote MCP server for new workspaces, then sign in to it in the browser.
     Add {
         name: String,
         url: String,
@@ -27,6 +27,18 @@ pub enum McpAction {
         /// line when it is not a terminal.
         #[arg(long)]
         client_id: Option<String>,
+        /// Give it only to workspaces created with --with-mcp NAME or --mcp,
+        /// not to every new one.
+        #[arg(long)]
+        opt_in: bool,
+    },
+    /// Choose whether new workspaces get a connector by default; existing ones keep theirs.
+    Set {
+        name: String,
+        /// default: every new workspace gets it. opt-in: only one created with
+        /// --with-mcp NAME or --mcp.
+        #[arg(long, value_parser = ["default", "opt-in"])]
+        access: String,
     },
     /// Sign in to an added connector again.
     Login { name: String },
@@ -34,7 +46,7 @@ pub enum McpAction {
     Logout { name: String },
     /// Remove a connector from every agent.
     Remove { name: String },
-    /// List connectors and their sign-in state.
+    /// List connectors, whether new workspaces get them, and their sign-in state.
     List {
         /// Print the connector records as JSON.
         #[arg(long)]
@@ -48,6 +60,7 @@ pub fn run(cli: &Cli, action: &McpAction) -> Result<()> {
             name,
             url,
             client_id,
+            opt_in,
         } => {
             validate_connector_name(name)?;
             let mut body = json!({"name":name,"url":url});
@@ -55,8 +68,29 @@ pub fn run(cli: &Cli, action: &McpAction) -> Result<()> {
                 body["clientId"] = Value::String(client_id.clone());
                 body["clientSecret"] = Value::String(read_client_secret(name)?);
             }
-            cli.request_lifecycle("POST", "/v1/connectors", Some(&body))?;
+            if *opt_in {
+                body["access"] = json!("opt-in");
+            }
+            let added = cli.request_lifecycle("POST", "/v1/connectors", Some(&body))?;
+            println!(
+                "Added MCP connector {name} ({}): {}",
+                connector_access(&added)?,
+                who_gets_it(name, connector_access(&added)?)
+            );
             sign_in(cli, name)
+        }
+        McpAction::Set { name, access } => {
+            validate_connector_name(name)?;
+            let connector = cli.request_lifecycle(
+                "POST",
+                &format!("/v1/connectors/{name}/access"),
+                Some(&json!({"access":access})),
+            )?;
+            println!(
+                "MCP connector {name} is now {access}: {}",
+                who_gets_it(name, connector_access(&connector)?)
+            );
+            Ok(())
         }
         McpAction::Login { name } => {
             validate_connector_name(name)?;
@@ -85,7 +119,7 @@ pub fn run(cli: &Cli, action: &McpAction) -> Result<()> {
                 println!("No MCP connectors. Add one with `adm mcp add NAME URL`.");
                 return Ok(());
             }
-            println!("{:<20} {:<14} URL", "NAME", "STATE");
+            println!("{:<20} {:<9} {:<14} URL", "NAME", "ACCESS", "STATE");
             for item in &items {
                 let name = item["name"].as_str().unwrap_or("?");
                 let state = if item["signedIn"] == true {
@@ -94,7 +128,8 @@ pub fn run(cli: &Cli, action: &McpAction) -> Result<()> {
                     "needs sign-in"
                 };
                 println!(
-                    "{name:<20} {state:<14} {}",
+                    "{name:<20} {:<9} {state:<14} {}",
+                    connector_access(item)?,
                     item["url"].as_str().unwrap_or("")
                 );
                 if let Some(error) = item["error"].as_str() {
@@ -104,6 +139,25 @@ pub fn run(cli: &Cli, action: &McpAction) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn connector_access(connector: &Value) -> Result<&str> {
+    connector["access"]
+        .as_str()
+        .context("the lifecycle returned an MCP connector without its access")
+}
+
+/// Who a connector's access reaches. A workspace's list is fixed at create
+/// (ADM-218), so a change never reaches one that has a list.
+fn who_gets_it(name: &str, access: &str) -> String {
+    let new = if access == "opt-in" {
+        format!("new workspaces get it only with --with-mcp {name} or --mcp")
+    } else {
+        "new workspaces get it".to_owned()
+    };
+    format!(
+        "{new}. Existing workspaces keep the connectors they were created with; only those created without a connector list (`all` in adm inspect NAME) get every connector."
+    )
 }
 
 /// The OAuth app's client secret: a hidden prompt on a terminal, else the
@@ -179,7 +233,7 @@ fn sign_in(cli: &Cli, name: &str) -> Result<()> {
         })
         .unwrap_or_default();
     println!(
-        "Signed in to {name}. Every ADM agent can use its tools: {}",
+        "Signed in to {name}. Its tools: {}",
         if tools.is_empty() {
             "none offered"
         } else {
@@ -414,59 +468,79 @@ fn open_browser(url: &str) {
         .spawn();
 }
 
-// A workspace's MCP connectors (TASK-230). `adm create --mcp a,b` stores
-// `connectors: ["a","b"]` on the workspace; none means every connector. The
-// lifecycle enforces the list from the calling Pod's identity on the runtime
-// catalog and token routes, so neither Pi nor Claude Code in the Pod can use
-// or fetch a token for a connector it was not given.
+// A workspace's MCP connectors (TASK-230, ADM-218). Its `connectors` list is
+// fixed at create: exactly `--mcp a,b`, or else the connectors that are
+// `default` at that moment plus any `--with-mcp`. An empty list is none. A
+// workspace from before ADM-218 may have no list, which is every connector.
+// The lifecycle enforces the list from the calling Pod's identity on the
+// runtime catalog and token routes, so neither Pi nor Claude Code in the Pod
+// can use or fetch a token for a connector it was not given.
 
-/// Checks a create's `connectors` list on its own: at least one name, each a
-/// valid connector name, none twice.
-pub(crate) fn validate_workspace_connectors(connectors: &Option<Vec<String>>) -> Result<()> {
-    let Some(connectors) = connectors else {
-        return Ok(());
-    };
+/// Decides the connectors a create gets (`CreateIntent::admitted_connectors`)
+/// and refuses one naming a connector the installation doesn't have.
+/// Signed-out connectors count: they work once signed in.
+pub(crate) fn admit_create_connectors(spec: &mut crate::lifecycle::CreateIntent) -> Result<()> {
     ensure!(
-        !connectors.is_empty(),
-        "--mcp needs at least one MCP connector name; omit it to give the workspace every connector"
+        spec.connectors.is_none() || spec.with_connectors.is_none(),
+        "--mcp names a workspace's MCP connectors exactly, so it can't be combined with --with-mcp"
     );
-    for (index, name) in connectors.iter().enumerate() {
-        validate_connector_name(name)
-            .with_context(|| format!("invalid MCP connector name {name:?} in --mcp"))?;
-        ensure!(
-            !connectors[..index].contains(name),
-            "MCP connector {name} is named twice in --mcp"
-        );
-    }
-    Ok(())
-}
-
-/// Refuses a create naming a connector the installation doesn't have, listing
-/// the ones it has. Signed-out connectors count: they work once signed in.
-pub(crate) fn require_known_workspace_connectors(connectors: &Option<Vec<String>>) -> Result<()> {
-    let Some(connectors) = connectors else {
-        return Ok(());
-    };
     let (status, installed) = crate::lifecycle::proxy_provider_auth("GET", "/v1/connectors", b"")?;
     ensure!(
         status == 200,
-        "cannot read the installation's MCP connectors to check --mcp (provider auth answered {status}): {installed}"
+        "cannot read the installation's MCP connectors (provider auth answered {status}): {installed}"
     );
-    let known: Vec<&str> = installed
+    let mut known = Vec::new();
+    let mut defaults = Vec::new();
+    for connector in installed
         .as_array()
         .context("provider auth returned an invalid MCP connector list")?
-        .iter()
-        .filter_map(|connector| connector["name"].as_str())
-        .collect();
-    for name in connectors {
+    {
+        let name = connector["name"]
+            .as_str()
+            .context("provider auth returned an MCP connector without a name")?;
+        known.push(name);
+        match connector["access"].as_str() {
+            Some("default") => defaults.push(name.to_owned()),
+            Some("opt-in") => {}
+            _ => bail!("provider auth returned MCP connector {name} without its access"),
+        }
+    }
+    for (option, names) in [
+        ("--mcp", &spec.connectors),
+        ("--with-mcp", &spec.with_connectors),
+    ] {
+        require_known_connectors(option, names.as_deref().unwrap_or_default(), &known)?;
+    }
+    spec.admitted_connectors = Some(match &spec.connectors {
+        Some(exactly) => exactly.clone(),
+        None => {
+            for name in spec.with_connectors.iter().flatten() {
+                if !defaults.contains(name) {
+                    defaults.push(name.clone());
+                }
+            }
+            defaults
+        }
+    });
+    Ok(())
+}
+
+fn require_known_connectors(option: &str, names: &[String], known: &[&str]) -> Result<()> {
+    for (index, name) in names.iter().enumerate() {
+        validate_connector_name(name)
+            .with_context(|| format!("invalid MCP connector name {name:?} in {option}"))?;
+        ensure!(
+            !names[..index].contains(name),
+            "MCP connector {name} is named twice in {option}"
+        );
         if !known.contains(&name.as_str()) {
             if known.is_empty() {
                 bail!(
-                    "unknown MCP connector {name} in --mcp: this installation has no MCP connectors; add one with adm mcp add NAME URL"
+                    "unknown MCP connector {name} in {option}: this installation has no MCP connectors; add one with adm mcp add NAME URL"
                 );
             }
             bail!(
-                "unknown MCP connector {name} in --mcp; this installation's connectors are: {} (adm mcp list)",
+                "unknown MCP connector {name} in {option}; this installation's connectors are: {} (adm mcp list)",
                 known.join(", ")
             );
         }
@@ -475,7 +549,7 @@ pub(crate) fn require_known_workspace_connectors(connectors: &Option<Vec<String>
 }
 
 /// The runtime catalog as the calling workspace may see it: only its own
-/// connectors when it was created with --mcp.
+/// connectors, when it has a list.
 pub(crate) fn restrict_runtime_catalog(
     connectors: &Option<Vec<String>>,
     (status, catalog): (u16, Value),
@@ -517,8 +591,12 @@ pub(crate) fn require_runtime_connector(
         .context("MCP connector token request needs a name")?;
     ensure!(
         connectors.iter().any(|allowed| allowed == name),
-        "MCP connector {name} is not one of this workspace's connectors ({}; adm create --mcp)",
-        connectors.join(", ")
+        "MCP connector {name} is not one of this workspace's connectors ({}; adm create --mcp or --with-mcp)",
+        if connectors.is_empty() {
+            "none".to_owned()
+        } else {
+            connectors.join(", ")
+        }
     );
     Ok(())
 }

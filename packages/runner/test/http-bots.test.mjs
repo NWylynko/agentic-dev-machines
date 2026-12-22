@@ -536,6 +536,23 @@ test(
     );
     assert.equal("harness" in defaultSpec, false);
     assert.equal(defaultSpec.prompt, "Fix the build.");
+    // Connectors go as asked (ADM-218); left out, the lifecycle gives the defaults.
+    assert.equal("connectors" in defaultSpec, false);
+    assert.equal("with_connectors" in defaultSpec, false);
+    assert.deepEqual(
+      (await specOf({ name: "exact-mcp", mcp: ["github"] }, "create-mcp"))
+        .connectors,
+      ["github"],
+    );
+    assert.deepEqual(
+      (
+        await specOf(
+          { name: "with-mcp", withMcp: ["cloudflare"] },
+          "create-with-mcp",
+        )
+      ).with_connectors,
+      ["cloudflare"],
+    );
     // Without a repository the agent sees every registered repository in
     // /repos, like `adm create` (2026-12-08: a bot-created agent found /repos
     // empty and cloned both repos by hand).

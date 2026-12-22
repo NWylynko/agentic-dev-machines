@@ -1,4 +1,4 @@
-import { bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
 import type { Context } from "@earendil-works/chord";
 import {
   defineDoc,
@@ -507,6 +507,18 @@ export function botExtension(
                 "Git ref for a new branch, such as origin/release; requires repository and branch. Existing remote branches take precedence.",
             }),
           ),
+          mcp: opt(
+            arr(str({ minLength: 1 }), {
+              description:
+                "Exactly the installation MCP connectors the agent gets, by name (adm mcp list), opt-in ones included; an empty list gives it none. Omit it for the default ones. The list can't change after create.",
+            }),
+          ),
+          withMcp: opt(
+            arr(str({ minLength: 1 }), {
+              description:
+                "MCP connectors to give the agent on top of the default ones, for connectors that are opt-in. Not together with mcp.",
+            }),
+          ),
           ticket: opt(
             str({
               minLength: 1,
@@ -547,6 +559,11 @@ export function botExtension(
             ...(args.prompt === undefined ? {} : { prompt: args.prompt }),
             ...(args.effort === undefined ? {} : { effort: args.effort }),
             ...(args.ticket === undefined ? {} : { ticket: args.ticket }),
+            // Neither: the lifecycle gives the default connectors (ADM-218).
+            ...(args.mcp === undefined ? {} : { connectors: args.mcp }),
+            ...(args.withMcp === undefined
+              ? {}
+              : { with_connectors: args.withMcp }),
             credential_env: [],
             herdr_space: null,
           };

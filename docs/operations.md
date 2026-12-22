@@ -336,12 +336,13 @@ If the server exits, the call in flight fails with `Browser tools stopped; they 
 
 ## MCP connectors
 
-An MCP connector is a remote MCP server shared by every coding agent and bot in the installation. Add one and sign in with the browser:
+An MCP connector is a remote MCP server the installation shares with its coding agents and bots. Add one and sign in with the browser:
 
 ```sh
 adm mcp add linear https://mcp.linear.app/mcp
 adm mcp list
 adm mcp login linear    # sign in again, for example after the grant was revoked
+adm mcp set linear --access opt-in   # new workspaces get it only when asked
 adm mcp logout linear   # every agent loses its tools until the next sign-in
 adm mcp remove linear
 ```
@@ -354,18 +355,25 @@ adm mcp add github https://api.githubcopilot.com/mcp/ --client-id CLIENT_ID
 
 adm asks for the client secret with a hidden prompt (or reads stdin's first line when it is not a terminal; empty means a public client). The authority keeps the client with the connector, so `adm mcp login` reuses it and refreshes authenticate with it; `adm mcp list --json` shows `clientId`, never the secret. Adding again with another client replaces it and signs in afresh. The CLI also listens on a loopback port, so a browser on the same device finishes sign-in by itself and only the one-time code is passed to the authority. Over SSH the browser is on another device and cannot reach that port: when adm prints `Or paste the URL your browser ended up on:`, paste the full URL from the browser's address bar. Whichever arrives first finishes the sign-in. With stdin closed, adm waits on the loopback port only. The authority stores the grant on its persistent volume beside provider credentials, refreshes it centrally, and gives workspace Pods only access tokens after validating their projected identity. Refresh tokens never reach a Pod, and no token is written to ADM config, workspace files, logs or chat.
 
-Running agents pick up connector changes at their next turn without being recreated. Their tools are named `mcp_<connector>_<tool>`, are available to bot Code Mode scripts, and each call fetches a current access token, so a removed or signed-out connector fails visibly even before its tools are withdrawn. The agent's prompt lists each connector's state and the `adm mcp login NAME` command when one needs sign-in. `adm status NAME` prints `MCP connector NAME unavailable for ...` with the cause. Aborting a turn cancels its in-flight MCP call, and closing or deleting a workspace closes its MCP sessions. Read-only MCP tools may replay after recovery when the server marks them read-only; other calls are not replayed after interruption.
+Running agents pick up changes to the connectors they were given at their next turn without being recreated. Their tools are named `mcp_<connector>_<tool>`, are available to bot Code Mode scripts, and each call fetches a current access token, so a removed or signed-out connector fails visibly even before its tools are withdrawn. The agent's prompt lists each connector's state and the `adm mcp login NAME` command when one needs sign-in. `adm status NAME` prints `MCP connector NAME unavailable for ...` with the cause. Aborting a turn cancels its in-flight MCP call, and closing or deleting a workspace closes its MCP sessions. Read-only MCP tools may replay after recovery when the server marks them read-only; other calls are not replayed after interruption.
 
 Only remote Streamable HTTP servers with OAuth sign-in are supported. The per-workspace `--mcp-config` stdio grants were removed.
 
-By default every agent receives every connector. To give a workspace only some of them, name them at create time:
+### Which workspaces get a connector
+
+Each connector is `default` or `opt-in`, shown in the ACCESS column of `adm mcp list` (`access` with `--json`). New connectors are `default`; add one with `adm mcp add NAME URL --opt-in`, or change it with `adm mcp set NAME --access opt-in` (or `default`). A new workspace, coding or bot, gets the `default` ones. Ask for others at create time:
 
 ```sh
-adm create my-agent --mcp github,linear
+adm create my-agent --with-mcp cloudflare   # the default ones and cloudflare
+adm create my-agent --mcp github,linear     # exactly these, opt-in or not
 adm create my-agent --mcp github,linear --harness claude   # the same for a Claude Code agent
 ```
 
-Each name must be in `adm mcp list` (signed out is fine; it works once signed in), or the create fails, lists the installation's connectors and creates nothing. `adm inspect NAME` shows the list as `MCP connectors` (`all` without `--mcp`). The lifecycle enforces it from the Pod's identity: the workspace's Pi and Claude Code see only those connectors, and a token request for any other one is refused (403). A listed connector removed later with `adm mcp remove` simply drops out. The list can't be changed after create, and the built-in `browser`, `bot` and `manager` servers are not connectors and are unaffected.
+Each name must be in `adm mcp list` (signed out is fine; it works once signed in), or the create fails, lists the installation's connectors and creates nothing. A bot's `createAgent` takes the same choices as `mcp` and `withMcp`.
+
+The workspace's list is fixed at create, and `adm inspect NAME` shows it as `MCP connectors` (`none` when it is empty). So a connector you add later, or make `default` later, does not reach workspaces that already exist, and one you make `opt-in` stays with those that have it. Workspaces created without `--mcp` before connectors had an access have no list: they show `all` and keep getting every connector, opt-in and later ones included.
+
+ The lifecycle enforces it from the Pod's identity: the workspace's Pi and Claude Code see only those connectors, and a token request for any other one is refused (403). A listed connector removed later with `adm mcp remove` simply drops out. The built-in `browser`, `bot` and `manager` servers are not connectors and are unaffected.
 
 ## GitHub login
 
