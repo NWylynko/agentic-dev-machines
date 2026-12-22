@@ -450,6 +450,13 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Test: `packages/runner/test/claude-agents-file.test.mjs`. It fails against the previous `adm-claude` (Claude doesn't have the block).
 - Still to verify live: an existing Claude agent gets `CLAUDE.md` after `adm update-workspace` (its next start), and an `adm agents-file` save reaches it on the next prompt.
 
+## 2026-12-22 — agents own their CI and their ticket, bots guide (ADM-206, ADM-207)
+
+- Nick, 2026-12-22: "coding agents work closely with CI to get everything happy, bot agents shouldn't micromanage, they should guide" and "coding agents should use tickets as there source of truth". So no CI watcher and no transcript export: prompt text only.
+- The text is in the system prompt, not the task prompt (`initial_claude_prompt`), so it survives `/clear`, compaction and a restart. An agent already running gets it when its workspace moves to a new image.
+- Pi and Claude Code get the same two notes (`MANAGED_AGENT_NOTE`, `GUIDE_AGENTS_BOT_NOTE` in `packages/runner/src/manager-messages.ts`, repeated in `image/adm-claude`). Only a workspace with a `manager` gets the agent's.
+- Not enforced: a model can still skip the comment, and nothing redacts it beyond the instruction to leave secrets out. Still to verify live: an agent waits out a red and a green CI run and comments on its ticket before it reports.
+
 ## 2026-12-16 — coding agents queue for a slot through Kueue (ADM-184)
 
 - Asked: the cluster (LAB-1: Kueue with CPU, RAM and `claude-slots` quotas) decides how many coding agents run at once; ADM only labels agents so Kueue can queue them, and must start them straight away as before when there is no Kueue.
