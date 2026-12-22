@@ -83,6 +83,17 @@ test("Claude Code comes back by itself after its workspace Pod restarts", async 
   const claudeRunning = async () =>
     assert.equal((await inWorkspace("ci-claude", "tmux display-message -p -t =claude: '#{pane_current_command}'")).trim(), "claude");
   await eventually("Claude running after adm create --harness claude", claudeRunning);
+  // ADM-217: provider-auth's push after a login refresh reaches the workspace
+  // from the lifecycle Pod's loopback, and nobody else may ask for it.
+  const pushLogin = "fetch(process.argv[1] + '/v1/claude-login/push', { method: 'POST' }).then(async (r) => console.log(JSON.stringify({ status: r.status, body: await r.json() })))";
+  const push = JSON.parse(
+    (await run("kubectl", ["-n", "adm-system", "exec", "deploy/adm-lifecycle", "-c", "provider-auth", "--", "node", "-e", pushLogin, "http://127.0.0.1:7433"])).stdout,
+  );
+  assert.equal(push.status, 200, JSON.stringify(push));
+  assert.ok(push.body.pushed.includes("ci-claude"), JSON.stringify(push));
+  assert.deepEqual(push.body.failed, []);
+  const fromWorkspace = JSON.parse(await inWorkspace("ci-claude", `node -e "${pushLogin}" "$ADM_LIFECYCLE_URL"`));
+  assert.equal(fromWorkspace.status, 401, JSON.stringify(fromWorkspace));
   await restartPod("ci-claude");
   await eventually("Claude running after a restart", claudeRunning);
   await destroyPassed("ci-claude");

@@ -27,6 +27,11 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
+  # What a Pod that isn't ready yet is doing, such as pulling its image
+  # (ADM-221, src/pod_wait.rs). Read-only.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
   # adm resize (TASK-310): a running Pod's resources change in place through
   # the resize subresource (kubectl patch reads it first); the Pod itself
   # stays read-only.
