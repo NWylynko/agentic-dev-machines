@@ -241,6 +241,13 @@ A Pi bot that wakes after its provider's prompt cache has expired (anthropic and
 
 Bots and coding agents get external tools from the installation's MCP connectors (see [MCP connectors](#mcp-connectors)).
 
+**Agents own the work, bots guide.** An agent with a manager bot is told so in its system prompt, Pi and Claude Code alike:
+
+- It sees its own pull request through: after each push it waits for the checks, fixes what fails, and reports the pull request ready only once they have passed, or says what blocks it.
+- The ticket is its source of truth. It reads the ticket first, records progress there, and before it reports done it adds a "How I got here" comment: what it tried, ruled out, guessed or is unsure of, and which tests it added, changed, skipped or removed. The pull request gets a short version. That comment is what is left once the workspace is deleted.
+
+The bot is told not to poll the agent's CI or relay logs, to keep a wakeup only as the fallback for a report that never comes, and to read that comment before it merges. These are instructions to the model: nothing in ADM checks that the comment was written or scans it for secrets, though the agent is told to leave them out.
+
 Bots discover all live coding agents with `listAgents` (which names each agent's manager bot) and address them by immutable workspace ID. A Claude Code agent that stops on its own `AskUserQuestion` is `waiting`: `monitorAgent`, `listAgents` and `adm status NAME` show the question and its options (`Waiting on its own question (answer it with adm NAME):`), and a prompt is refused until someone answers it in `adm NAME` or the bot aborts it. When an agent's manager bot was deleted, another bot takes it over with `adoptAgent`, and the agent's `messageManager` reports reach that bot from then on; an agent whose manager bot still exists cannot be adopted. They can inspect status and paginated history (including tool events), prompt, steer or follow up, resume or abort foreground/background work, manage goals and loops, change models, and admit create/delete operations. Operation IDs provide durable receipts; `monitorAgentOperation` reads completion and failure after admission. Every target call is authorized against the caller's current Pod identity and lease. A deleted target's receipt remains tied to its immutable ID if a name is reused. Bots have no coding filesystem, shell, or development browser, including through Code Mode. `adm attach supervisor --diagnostics` explicitly opts in to seeing diagnostics.
 
 `adm list` shows persisted workspace phase alongside live Pod readiness and agent activity. The lifecycle service makes one bounded Pod-directory request and reads every Pod's runtime status at once under a 1-second collection bound, so one hung runtime delays a list by at most about a second. Runtime status (activity and selected model only) needs no token: the workspace NetworkPolicy admits port 7432 only from the lifecycle Pod and, for coding workspaces, bot Pods. A failed status read stays `unavailable` with its cause. `adm list --json` includes an `activity` object and `release` (the `RELEASE` column, see Releases); add `--all` to include deleted workspaces. `adm status NAME` reports namespace, requested and selected model, resources, Pod readiness/node, activity, and available failure causes. `adm inspect NAME` provides the same labeled diagnostics, and JSON modes preserve the full payload. Deleted state takes precedence over any stale Pod/runtime report.
@@ -354,7 +361,21 @@ adm mcp add github https://api.githubcopilot.com/mcp/ --client-id CLIENT_ID
 
 adm asks for the client secret with a hidden prompt (or reads stdin's first line when it is not a terminal; empty means a public client). The authority keeps the client with the connector, so `adm mcp login` reuses it and refreshes authenticate with it; `adm mcp list --json` shows `clientId`, never the secret. Adding again with another client replaces it and signs in afresh. The CLI also listens on a loopback port, so a browser on the same device finishes sign-in by itself and only the one-time code is passed to the authority. Over SSH the browser is on another device and cannot reach that port: when adm prints `Or paste the URL your browser ended up on:`, paste the full URL from the browser's address bar. Whichever arrives first finishes the sign-in. With stdin closed, adm waits on the loopback port only. The authority stores the grant on its persistent volume beside provider credentials, refreshes it centrally, and gives workspace Pods only access tokens after validating their projected identity. Refresh tokens never reach a Pod, and no token is written to ADM config, workspace files, logs or chat.
 
-Running agents pick up connector changes at their next turn without being recreated. Their tools are named `mcp_<connector>_<tool>`, are available to bot Code Mode scripts, and each call fetches a current access token, so a removed or signed-out connector fails visibly even before its tools are withdrawn. The agent's prompt lists each connector's state and the `adm mcp login NAME` command when one needs sign-in. `adm status NAME` prints `MCP connector NAME unavailable for ...` with the cause. Aborting a turn cancels its in-flight MCP call, and closing or deleting a workspace closes its MCP sessions. Read-only MCP tools may replay after recovery when the server marks them read-only; other calls are not replayed after interruption.
+### GitHub Actions
+
+The `github` connector shows whether checks passed, but not their logs. GitHub serves its Actions tools at an address of their own, so they are a second connector, with the same OAuth app as `github`, which stays as it is:
+
+```sh
+adm mcp add github-actions https://api.githubcopilot.com/mcp/x/actions --client-id CLIENT_ID
+```
+
+It adds `actions_get`, `actions_list`, `actions_run_trigger` and `get_job_logs`: read runs and job logs, and also re-run, cancel and start workflows. Every bot and coding agent gets it, except workspaces created with an `--mcp` list that leaves it out. A Claude that is already running sees it only after it restarts.
+
+The coding agent that opened a pull request watches and fixes its own CI. A bot's access is the backup, for when that agent is stuck or gone.
+
+### How agents use connectors
+
+Pi agents pick up connector changes at their next turn without being recreated; Claude Code reads its connectors when it starts. Their tools are named `mcp_<connector>_<tool>`, are available to bot Code Mode scripts, and each call fetches a current access token, so a removed or signed-out connector fails visibly even before its tools are withdrawn. The agent's prompt lists each connector's state and the `adm mcp login NAME` command when one needs sign-in. `adm status NAME` prints `MCP connector NAME unavailable for ...` with the cause. Aborting a turn cancels its in-flight MCP call, and closing or deleting a workspace closes its MCP sessions. Read-only MCP tools may replay after recovery when the server marks them read-only; other calls are not replayed after interruption.
 
 Only remote Streamable HTTP servers with OAuth sign-in are supported. The per-workspace `--mcp-config` stdio grants were removed.
 
