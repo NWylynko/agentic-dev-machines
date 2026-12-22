@@ -5055,6 +5055,49 @@ fn home_directory_lives_on_the_work_volume_seeded_once_from_the_image() {
     assert_eq!(bot_runtime["localRoot"], "/workspace");
 }
 
+/// ADM-126: `kubectl drain` refuses a node while a Pod on it has an emptyDir
+/// of any kind, so no ADM Pod may have one.
+#[test]
+fn no_pod_has_an_empty_dir_that_would_stop_kubectl_drain() {
+    let root = tempfile::tempdir().unwrap();
+    let no_empty_dir = |pod: &Value, what: &str| {
+        for volume in pod["volumes"].as_array().unwrap() {
+            assert!(volume["emptyDir"].is_null(), "{what}: {volume}");
+        }
+    };
+    for role in ["coding", "bot"] {
+        let manifest = assert_ok(adm(
+            root.path(),
+            &["manifest", &format!("drain-{role}"), "--role", role],
+        ));
+        let mut pods = 0;
+        for item in manifest["items"].as_array().unwrap() {
+            if item["kind"] != "Deployment" {
+                continue;
+            }
+            pods += 1;
+            let pod = &item["spec"]["template"]["spec"];
+            no_empty_dir(pod, &format!("{role} {}", item["metadata"]["name"]));
+            if item["metadata"]["name"] == "workspace" {
+                // Browsers an agent starts itself need more than the 64Mi a
+                // container has by default, without using its memory.
+                assert!(
+                    pod["containers"][0]["volumeMounts"]
+                        .as_array()
+                        .unwrap()
+                        .contains(
+                            &json!({"name":"scratch","mountPath":"/dev/shm","subPath":"shm"})
+                        ),
+                    "{role}: {pod}"
+                );
+            }
+        }
+        assert_eq!(pods, if role == "coding" { 2 } else { 1 });
+    }
+    let control_plane = include_str!("../deploy/lifecycle/control-plane.yaml");
+    assert!(!control_plane.contains("emptyDir"));
+}
+
 #[test]
 fn repository_sidecar_runs_as_the_development_user_and_catalog_is_the_repos_view() {
     let root = tempfile::tempdir().unwrap();

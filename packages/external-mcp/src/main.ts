@@ -27,7 +27,7 @@ const tokenFile =
 // lifecycle turns away operator requests from any other release (426).
 const release = process.env.ADM_RELEASE || undefined;
 
-// The CLI's private state: the Pod's emptyDir, created fresh on each start.
+// The CLI's private state: in the container's own /tmp, fresh on each start.
 for (const name of [
   "HOME",
   "ADM_STATE_DIR",

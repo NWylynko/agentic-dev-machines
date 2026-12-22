@@ -686,23 +686,23 @@ spec:
                   fieldPath: metadata.namespace
             # What the in-Pod adm uses: in-cluster kubectl as this Pod's
             # ServiceAccount, the release's VERSION and images, and private state
-            # on the Pod's emptyDir. Nothing from a client machine.
+            # in the container's own /tmp. Nothing from a client machine.
             - name: KUBECONFIG
               value: /etc/adm/config
             - name: ADM_PROJECT_DIR
               value: /opt/adm/release
             - name: HOME
-              value: /var/lib/adm-external-mcp/home
+              value: /tmp/adm-external-mcp/home
             - name: ADM_STATE_DIR
-              value: /var/lib/adm-external-mcp/state
+              value: /tmp/adm-external-mcp/state
             - name: XDG_CONFIG_HOME
-              value: /var/lib/adm-external-mcp/config
+              value: /tmp/adm-external-mcp/config
             - name: XDG_DATA_HOME
-              value: /var/lib/adm-external-mcp/data
+              value: /tmp/adm-external-mcp/data
             - name: XDG_STATE_HOME
-              value: /var/lib/adm-external-mcp/xdg-state
+              value: /tmp/adm-external-mcp/xdg-state
             - name: XDG_CACHE_HOME
-              value: /var/lib/adm-external-mcp/cache
+              value: /tmp/adm-external-mcp/cache
           ports:
             - name: http
               containerPort: 8080
@@ -742,8 +742,6 @@ spec:
             - name: release
               mountPath: /opt/adm/release
               readOnly: true
-            - name: state
-              mountPath: /var/lib/adm-external-mcp
       volumes:
         # Same in-cluster kubeconfig as the lifecycle; it reads this Pod's own
         # ServiceAccount token.
@@ -759,8 +757,6 @@ spec:
         - name: release
           configMap:
             name: adm-external-mcp-release
-        - name: state
-          emptyDir: {}
 ---
 # Plain HTTP inside the cluster; the operator's tunnel provides HTTPS.
 apiVersion: v1

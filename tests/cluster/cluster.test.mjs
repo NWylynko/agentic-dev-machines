@@ -262,6 +262,41 @@ test("a coding workspace runs Docker containers through its own rootless Docker"
   await destroyPassed("ci-docker");
 });
 
+// ADM-126: an emptyDir in either Pod makes a plain `kubectl drain` refuse the
+// node. Only this workspace's Pods are drained: the cluster has one node.
+test("a plain kubectl drain moves a coding workspace and its Docker engine, and keeps their files", async () => {
+  await adm("create", "ci-drain", ...small);
+  const namespace = await namespaceOf("ci-drain");
+  const pods = async () => JSON.parse(await kubectl("-n", namespace, "get", "pods", "-o", "json")).items;
+  const before = await pods();
+  assert.equal(before.length, 2, before.map((pod) => pod.metadata.name).join(" "));
+  const node = before[0].spec.nodeName;
+  await inWorkspace("ci-drain", "echo kept > ~/drain-proof && echo kept > /workspace/drain-proof");
+  try {
+    for (const pod of before) {
+      const label = ["adm.dev/workspace-id", "adm.dev/docker-engine-of"].find((name) => pod.metadata.labels[name]);
+      await kubectl("drain", node, `--pod-selector=${label}=${pod.metadata.labels[label]}`, "--timeout=180s");
+    }
+  } finally {
+    await kubectl("uncordon", node);
+  }
+  for (const deployment of ["workspace", "docker"])
+    await kubectl("-n", namespace, "rollout", "status", `deploy/${deployment}`, "--timeout=300s");
+  const after = await pods();
+  for (const pod of before)
+    assert.ok(!after.some((other) => other.metadata.uid === pod.metadata.uid), `${pod.metadata.name} was replaced`);
+  assert.equal(await inWorkspace("ci-drain", "cat ~/drain-proof /workspace/drain-proof"), "kept\nkept\n");
+  await eventually("Docker running a container after the drain", async () =>
+    assert.equal((await inWorkspace("ci-drain", "docker run --rm busybox:1.37 echo from-a-container")).trim(), "from-a-container"),
+  );
+  // /dev/shm is on the scratch disk: open to every user, bigger than a
+  // container's own 64Mi, and enough for a browser an agent starts itself.
+  assert.equal((await inWorkspace("ci-drain", "stat -c %a /dev/shm")).trim(), "1777");
+  await inWorkspace("ci-drain", "head -c 100M /dev/zero > /dev/shm/proof && rm /dev/shm/proof");
+  assert.match(await inWorkspace("ci-drain", "chromium --headless --no-sandbox --dump-dom 'data:text/html,<p>after-the-drain</p>' 2>/dev/null"), /<p>after-the-drain<\/p>/);
+  await destroyPassed("ci-drain");
+});
+
 // TASK-171: Docker Hub pulls go through the cluster image cache, so a second
 // workspace's pull of the same image is served from the cache's copy.
 test("a second workspace's Docker Hub pull comes from the cluster image cache", async () => {
