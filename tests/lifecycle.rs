@@ -9559,6 +9559,8 @@ fn workspace_pods_cannot_reach_the_external_mcp_routes() {
 /// Provider auth with installation MCP connectors (TASK-230): the operator
 /// list and the runtime catalog read `connectors.json` (an array of names), a
 /// token request answers `token-for-NAME` and is logged to `token-requests`.
+/// Connector `tracker` is served here too, at `/tracker/mcp`: its `get_item`
+/// answers the ticket's result from `tracker-answers.json`.
 fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()>) {
     use std::io::{Read, Write};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -9607,7 +9609,14 @@ fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()
             let catalog = Value::Array(
                 names
                     .iter()
-                    .map(|name| json!({"name":name,"url":format!("https://{name}.example/mcp"),"revision":1,"signedIn":true,"addedAt":1}))
+                    .map(|name| {
+                        let url = if name == "tracker" {
+                            format!("http://127.0.0.1:{port}/tracker/mcp")
+                        } else {
+                            format!("https://{name}.example/mcp")
+                        };
+                        json!({"name":name,"url":url,"revision":1,"signedIn":true,"addedAt":1})
+                    })
                     .collect(),
             );
             let (status, body) = if first_line.starts_with("GET /v1/connectors ")
@@ -9624,6 +9633,23 @@ fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()
                     .unwrap();
                 writeln!(log, "{name}").unwrap();
                 ("200 OK", json!({"accessToken":format!("token-for-{name}")}))
+            } else if first_line.starts_with("POST /tracker/mcp ") {
+                assert!(headers.contains("Bearer token-for-tracker"), "{headers}");
+                let message: Value = serde_json::from_slice(&request[header_end..]).unwrap();
+                let result = if message["method"] == "tools/call" {
+                    assert_eq!(message["params"]["name"], "get_item");
+                    let answers: Value = serde_json::from_str(
+                        &fs::read_to_string(root.join("tracker-answers.json")).unwrap(),
+                    )
+                    .unwrap();
+                    answers[message["params"]["arguments"]["key"].as_str().unwrap()].clone()
+                } else {
+                    json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"tracker","version":"1"}})
+                };
+                (
+                    "200 OK",
+                    json!({"jsonrpc":"2.0","id":message["id"],"result":result}),
+                )
             } else if first_line.starts_with("GET /v1/runtime/repos/token ") {
                 (
                     "409 Conflict",
@@ -10373,6 +10399,120 @@ fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
         service_log()
     );
 
+    stop_http_stub(runner_port, runner);
+}
+
+/// ADM-220: a ticket's priority reaches the Kueue Workload whichever way
+/// Tracker's `get_item` answers: readable text with the data in
+/// `structuredContent` (Tracker itself), or only JSON text. An answer with
+/// neither still queues the agent, and `adm status` says what came back.
+#[test]
+fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    fs::write(root.path().join("connectors.json"), r#"["tracker"]"#).unwrap();
+    let markdown = "# ADM-1: Agent queue ignores ticket priority\n\nHigh bug.";
+    fs::write(
+        root.path().join("tracker-answers.json"),
+        json!({
+            "ADM-1":{"content":[{"type":"text","text":markdown}],
+                "structuredContent":{"key":"ADM-1","priority":"high"}},
+            "ADM-2":{"content":[{"type":"text","text":r#"{"key":"ADM-2","priority":"urgent"}"#}]},
+            "ADM-3":{"content":[{"type":"text","text":"# ADM-3\n\nHigh bug."}]},
+            "ADM-4":{"content":[{"type":"text","text":"# ADM-4"}],"structuredContent":{"key":"ADM-4"}},
+            "ADM-5":{"content":[{"type":"text","text":"item ADM-5 not found"}],"isError":true},
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (authority_url, authority_port, authority) = start_connector_authority(root.path());
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    fs::write(root.path().join("kueue-installed"), "yes").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let adm = |arguments: &[&str]| -> String {
+        let output = adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "adm {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).unwrap()
+    };
+    // The project has no weight class, so its weight is 1.
+    for (name, ticket, priority, from) in [
+        ("structured", "ADM-1", 4, "ADM-1 priority high (×4)"),
+        ("json-text", "ADM-2", 1_000_000, "ADM-2 is urgent"),
+        (
+            "text-only",
+            "ADM-3",
+            1,
+            r##"Tracker unavailable: get_item answered neither structuredContent nor JSON text: "# ADM-3\n\nHigh bug.""##,
+        ),
+        (
+            "no-priority",
+            "ADM-4",
+            1,
+            r#"Tracker unavailable: get_item's answer for ADM-4 has no priority: "{\"key\":\"ADM-4\"}""#,
+        ),
+        (
+            "missing",
+            "ADM-5",
+            1,
+            "Tracker unavailable: get_item: item ADM-5 not found",
+        ),
+    ] {
+        let created: Value = serde_json::from_str(&adm(&[
+            "create",
+            name,
+            "--ticket",
+            ticket,
+            "--no-repositories",
+            "--no-attach",
+        ]))
+        .unwrap();
+        assert_eq!(created["phase"], "ready", "{created}");
+        assert_eq!(created["queue"]["priority"], priority, "{created}");
+        let live: Value =
+            serde_json::from_slice(&fs::read(root.path().join("live.json")).unwrap()).unwrap();
+        let workload = &live[format!(
+            "kueue.x-k8s.io.v1beta2.Workload.{}.agent",
+            created["namespace"].as_str().unwrap()
+        )];
+        assert_eq!(workload["spec"]["priority"], priority, "{workload}");
+        let status = adm(&["status", name]);
+        assert!(status.contains(from), "{status}");
+        assert!(!status.contains("token-for-tracker"), "{status}");
+    }
+    stop_http_stub(authority_port, authority);
     stop_http_stub(runner_port, runner);
 }
 
