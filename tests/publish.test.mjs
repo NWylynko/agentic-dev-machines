@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { test } from "node:test";
@@ -200,6 +200,23 @@ else:
   };
 }
 
+test("every workflow action is pinned to a full commit SHA", async () => {
+  const directory = new URL("../.github/workflows/", import.meta.url);
+  const files = (await readdir(directory)).filter((name) => /\.ya?ml$/.test(name));
+  assert.ok(files.includes("build.yml"));
+  let count = 0;
+  for (const file of files) {
+    const { jobs } = YAML.parse(await readFile(new URL(file, directory), "utf8"));
+    for (const [name, job] of Object.entries(jobs))
+      for (const { uses } of [job, ...(job.steps ?? [])]) {
+        if (!uses) continue;
+        count += 1;
+        assert.match(uses, /^[\w.-]+(\/[\w.-]+)+@[0-9a-f]{40}$/, `${file} job ${name}: pin ${uses} to a commit SHA`);
+      }
+  }
+  assert.ok(count > 0, "the workflows use actions");
+});
+
 test("the release job reads the whole history and writes notes from scripts/release-notes.mjs", () => {
   const steps = workflow.jobs.release.steps;
   const checkout = steps.find((entry) => entry.uses?.startsWith("actions/checkout@"));
@@ -250,6 +267,10 @@ test("main and version builds publish only after verify, the image, the binaries
   assert.ok(
     imageSteps.indexOf("Inspect and smoke test role images") < imageSteps.indexOf("Push tested role images by digest"),
     "the image job pushes only images that passed the smoke tests",
+  );
+  assert.ok(
+    imageSteps.indexOf("Name the release the images are labelled with") < imageSteps.indexOf("Build role images"),
+    "the tested images carry the same release label as the pushed ones",
   );
   const platforms = workflow.jobs.binaries.strategy.matrix.include.map((entry) => entry.platform).sort();
   assert.deepEqual(platforms, ["darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64"]);

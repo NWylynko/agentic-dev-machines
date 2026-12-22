@@ -159,11 +159,27 @@ adm create my-project --repo OWNER/REPO --role coding --image registry.example.c
 
 `--image` replaces only the agent container. The init and repositories containers still come from the release. The Pod also gets `DOCKER_HOST`, `TESTCONTAINERS_HOST_OVERRIDE=docker` and `TZ` from the lifecycle, so don't set them in the image.
 
-Moving a workspace to a new build of your image:
+Moving a workspace to the newest build of your image:
 
-- Don't run `adm update-workspace NAME` on it. That command always applies the release's stock `adm-code` image, which drops your toolchains. Agent history and the volume are kept, but the next restart has no Rust, Go, etc.
-- `adm list` shows the release of the stock init and repositories containers (the `RELEASE` column), not your image's base, so a custom-image workspace looks current after it was created on the current release even if your image was built on an older one.
-- No command moves an existing workspace to a different custom image. Push the work, `adm destroy NAME` (this deletes the workspace's volume), then `adm create` it again with the new `--image`.
+```sh
+adm update-workspace my-project
+```
+
+- ADM looks up the `latest` tag of the image repository the workspace already runs and deploys that build by its digest (`my-project-dev@sha256:…`), so a Pod restart never changes the build. Have your image's build push `latest` alongside its `sha-<commit>` tag. The old and new image are printed, with the build's `sha-` tag or commit when the image has `org.opencontainers.image.version` or `org.opencontainers.image.revision` labels.
+- This replaces the workspace's Pod with one running the new build, and the init and repositories containers with the installed release's. The workspace keeps its ID and volume: `~`, `/workspace`, agent history and anything you logged into from `~` (a Tailscale login, say). As with every update, the Pod's scratch disk, Docker data and shell sessions are reset.
+- If the workspace already runs the `latest` build and everything else from the installed release, ADM says so and leaves it running. If only ADM's own containers or settings are behind, which is normal after `adm update`, it moves them and keeps the same image build.
+- If the repository has no `latest` tag or the registry can't be read, that workspace is left alone with the reason. The other workspaces in the command still update, stock ones included, and the command exits non-zero at the end, naming the ones it left. A custom image is never replaced with the release's stock `adm-code` (or `adm-bot`).
+- The cluster looks the image up, using its GitHub login for ghcr.io (`adm repos login github`, the login that pulls private packages) and no login for other registries.
+- `--image` picks the build yourself, for example to go back to an older one or when there is no `latest` tag. A workspace that already runs that build is left running, whatever the tag is called. A tag you pushed again counts as a new build and is deployed as `TAG@sha256:…`, because a node keeps the build it first pulled for a tag. If the registry can't be read, the update goes ahead with the image you named. It takes one workspace at a time, since images are per workspace:
+
+  ```sh
+  adm update-workspace my-project --image registry.example.com/my-project-dev:sha-<commit>
+  ```
+
+- A custom image is any role image outside the release's own `adm-code`/`adm-bot` repository, `adm-dev` included. ADM reads it from the workspace's record.
+- ADM warns when the `latest` build is built on another ADM release than the installed one, because the workspace then gets that release's agent runtime and Claude Code. Rebuild the image and run the command again. The release comes from the `dev.adm.release` label on ADM's images, which yours inherits; don't set it yourself. Images built on a release from before the label existed get no warning.
+- Run `adm update` first if the cluster is on an older release than your build: the release check refuses a mismatched client.
+- `adm list` shows the release of the stock init and repositories containers (the `RELEASE` column), not your image's base, so a custom-image workspace looks current after an update on the current release even if your image was built on an older one.
 
 ## Limits
 

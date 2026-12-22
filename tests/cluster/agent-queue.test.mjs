@@ -233,6 +233,12 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
   // Updating a started agent re-applies its manifest, Workload included: it
   // keeps its slot (an admitted Workload's pod sets can't change), even after
   // a resize, and the new Pod keeps the resized limit.
+  // First it is already current (ADM-215), so a label it puts back is changed.
+  const { namespace: highNamespace } = await agent("ci-q-high");
+  const [resizedPod] = await workspacePod(highNamespace);
+  assert.match(await adm("update-workspace", "ci-q-high"), /already current/);
+  assert.equal((await workspacePod(highNamespace))[0].metadata.uid, resizedPod.metadata.uid);
+  await kubectl("-n", highNamespace, "label", "configmap", "workspace-runtime", "adm.dev/role=stale", "--overwrite");
   await adm("update-workspace", "ci-q-high");
   const high = await agent("ci-q-high");
   assert.equal(high.phase, "ready");
@@ -241,6 +247,7 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
   assert.equal(highWorkload.status.conditions.find((c) => c.type === "Admitted").status, "True");
   assert.equal(highWorkload.spec.podSets[0].template.spec.containers[0].resources.requests.memory, "2Gi");
   const [highPod] = await workspacePod(high.namespace);
+  assert.notEqual(highPod.metadata.uid, resizedPod.metadata.uid);
   assert.equal(highPod.spec.containers.find((c) => c.name === "dev").resources.limits.memory, "3Gi");
   await destroy("ci-q-high");
   await eventually("every queued agent's workspace gone", async () =>

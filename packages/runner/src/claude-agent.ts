@@ -11,11 +11,16 @@
 // does not.
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { realpathSync, watch } from "node:fs";
-import { access, mkdir, readdir, readFile, stat } from "node:fs/promises";
+import { access, mkdir, open, readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
+import {
+  abortClaudeLoginFailure,
+  claudeLoginFailure,
+  claudeLoginFailureText,
+} from "./claude-login.ts";
 import { diskFullNote } from "./disk-full.ts";
 import { dockerResetNote } from "./docker-reset.ts";
 import {
@@ -135,6 +140,10 @@ export class ClaudeCodeSession {
   readonly state: string;
   readonly configDir: string;
   private reportedStuckPid?: number;
+  /** Why the newest login resumes no failed turn (ADM-217). */
+  loginResumeError?: string;
+  /** "change": loginResumeError was set, which no file Claude writes shows. */
+  readonly loginResumeEvents = new EventEmitter().setMaxListeners(0);
   // The workspace notes Pi gets as prompt sections, from the same renderers
   // and under the same conditions (packages/runner/src/workspace.ts).
   private readonly noteSources: [string, () => Promise<string | undefined>][];
@@ -233,6 +242,27 @@ export class ClaudeCodeSession {
     return `it exited with status ${exit.status} at ${exit.at}; its last screen:\n${exit.screen}`;
   }
 
+  /**
+   * Why the Pod's boot (`adm-claude boot`, run after the runner's lease) did
+   * not start Claude (ADM-195), from `$state/boot-failed.json`, which the next
+   * boot or start removes. The runner runs the boot again once the lifecycle
+   * reconnects (runAfterLeaseCommand in main.ts).
+   */
+  async bootFailure(): Promise<string | undefined> {
+    let failed: { status?: number; at?: string; reason?: string };
+    try {
+      failed = JSON.parse(
+        await readFile(join(this.state, "boot-failed.json"), "utf8"),
+      );
+    } catch {
+      return undefined; // none, or being written: the next read sees it
+    }
+    return `Claude Code did not start: adm-claude boot failed with status ${failed.status} at ${failed.at} (${failed.reason || "no reason given"}); it runs again when the lifecycle reconnects, or start it with adm ${this.config.name}`.slice(
+      0,
+      2000,
+    );
+  }
+
   async record(pid: number): Promise<ClaudeSessionRecord | undefined> {
     let text: string;
     try {
@@ -305,6 +335,8 @@ export class ClaudeCodeSession {
         () => false,
       );
       if (!started) return { status: "unavailable" };
+      const bootFailure = await this.bootFailure();
+      if (bootFailure) return { status: "error", error: bootFailure };
       const exit = await this.lastExit();
       return {
         status: "error",
@@ -346,8 +378,16 @@ export class ClaudeCodeSession {
       activity === "waiting"
         ? claudePendingQuestions(await this.transcriptEntries())
         : undefined;
+    // Idle, but because its login was refused mid-turn (ADM-217).
+    const loginFailure =
+      record.status === "idle" || record.status === "shell"
+        ? await claudeLoginFailure(this)
+        : undefined;
     return {
       status: activity,
+      ...(loginFailure
+        ? { error: claudeLoginFailureText(this, loginFailure).slice(0, 2000) }
+        : {}),
       ...(record.waitingFor ? { waitingFor: record.waitingFor } : {}),
       ...(question && "questions" in question
         ? { pendingQuestions: question.questions }
@@ -358,6 +398,12 @@ export class ClaudeCodeSession {
       ...(record.status === "shell" ? { backgroundShell: true as const } : {}),
       sessionId: record.sessionId,
     };
+  }
+
+  /** Claude is up and no turn or question is in progress. */
+  async takesPrompts() {
+    const { status, backgroundShell } = await this.status();
+    return status === "idle" || backgroundShell === true;
   }
 
   /**
@@ -517,8 +563,11 @@ export class ClaudeCodeSession {
     if (
       (before.status !== "running" && before.status !== "waiting") ||
       before.backgroundShell
-    )
-      return before;
+    ) {
+      // Nothing to stop, but a turn its login stopped would be resumed.
+      await abortClaudeLoginFailure(this);
+      return this.status();
+    }
     // Claude ignores answers to a question for its first 250 ms
     // (`answerGraceMs`/`ignoreAnswersWithinMs` = 250 in 2.1.316 and 2.1.326),
     // so a keypress meant for the screen before can't answer it. An Escape in
@@ -526,8 +575,9 @@ export class ClaudeCodeSession {
     // 2026-11-17: 2.1.316 half the runs, 2.1.326 every run). The window opens
     // no later than the question reaches the screen, so wait for it there,
     // then sit out Claude's own timer: there is no event for its end.
+    // The hint is "Esc to cancel" up to 2.1.337, "esc to cancel" on 2.1.354.
     if (before.status === "waiting") {
-      await this.whenScreenShows(/Esc to cancel/, "its question");
+      await this.whenScreenShows(/esc to cancel/i, "its question");
       await new Promise((resolve) =>
         setTimeout(resolve, CLAUDE_QUESTION_ANSWER_GRACE_MS),
       );
@@ -714,18 +764,27 @@ export class ClaudeCodeSession {
 
   private async transcriptEntries() {
     const file = await this.transcriptFile();
-    return file
-      ? (await readFile(file, "utf8"))
-          .split("\n")
-          .filter((line) => line.trim())
-          .flatMap((line) => {
-            try {
-              return [JSON.parse(line) as TranscriptEntry];
-            } catch {
-              return []; // the line Claude is writing now
-            }
-          })
-      : [];
+    return file ? parseTranscript(await readFile(file, "utf8")) : [];
+  }
+
+  /**
+   * The conversation's newest entries: its last 256 KiB, because status reads
+   * them on every `adm list` and a long transcript is many megabytes.
+   */
+  async transcriptTail() {
+    const file = await this.transcriptFile();
+    if (!file) return [];
+    const handle = await open(file);
+    try {
+      const { size } = await handle.stat();
+      const start = Math.max(0, size - 256 * 1024);
+      const buffer = Buffer.alloc(size - start);
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, start);
+      // A cut first line does not parse and is left out.
+      return parseTranscript(buffer.toString("utf8", 0, bytesRead));
+    } finally {
+      await handle.close();
+    }
   }
 
   /** How many history events the current conversation has. */
@@ -755,6 +814,21 @@ export class ClaudeCodeSession {
     const last = events.at(-1);
     if (events.length <= before || !last || last.kind === "user")
       return undefined;
+    const loginFailure = await claudeLoginFailure(this);
+    if (loginFailure) {
+      // About to be resumed: the turn goes on.
+      if (
+        loginFailure.newerLogin &&
+        !loginFailure.aborted &&
+        this.loginResumeError === undefined
+      )
+        return undefined;
+      return {
+        status: "failed",
+        seq: events.length,
+        error: claudeLoginFailureText(this, loginFailure),
+      };
+    }
     if (last.kind === "interrupted")
       return {
         status: "failed",
@@ -791,6 +865,7 @@ export class ClaudeCodeSession {
         () => this.turnOutcome(before),
         async () => stillRunning,
         waitMs,
+        this.loginResumeEvents,
       );
     } catch (error) {
       if (error === stillRunning) return { status: "running" };
@@ -872,7 +947,20 @@ const CLAUDE_INPUT_DEADLINE_MS = 15_000;
 /** Claude's 250 ms answer grace on a new question, plus timer slack. */
 const CLAUDE_QUESTION_ANSWER_GRACE_MS = 300;
 
-type TranscriptEntry = {
+function parseTranscript(text: string) {
+  return text
+    .split("\n")
+    .filter((line) => line.trim())
+    .flatMap((line) => {
+      try {
+        return [JSON.parse(line) as TranscriptEntry];
+      } catch {
+        return []; // the line Claude is writing now
+      }
+    });
+}
+
+export type TranscriptEntry = {
   type?: string;
   timestamp?: string;
   /** api-request: which loop sent it; repl_main_thread is the conversation. */
@@ -886,6 +974,9 @@ type TranscriptEntry = {
   content?: string;
   isMeta?: boolean;
   isSidechain?: boolean;
+  /** An answer Claude wrote itself for a failed request, and its kind. */
+  isApiErrorMessage?: boolean;
+  error?: string;
   attachment?: { type?: string; prompt?: string };
   message?: {
     model?: string;
@@ -1083,13 +1174,16 @@ export function claudeTranscriptHistory(entries: TranscriptEntry[]) {
  * Resolves once `check` finds what it looks for, re-checking whenever
  * `directory` (or any of several) changes. The deadline is unavoidable:
  * Claude may never write what is waited for (it ignored the keys), and only a
- * deadline can say so; every success is an event.
+ * deadline can say so; every success is an event. Without `failure` nobody
+ * waits for the answer, so there is no deadline and the process may exit.
+ * A "change" from `events` is one more reason to check.
  */
-function whenDirectoryShows<T>(
+export function whenDirectoryShows<T>(
   directory: string | string[],
   check: () => Promise<T | undefined>,
-  failure: () => Promise<Error>,
-  deadlineMs: number,
+  failure?: () => Promise<Error>,
+  deadlineMs?: number,
+  events?: EventEmitter,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     let done = false;
@@ -1102,14 +1196,18 @@ function whenDirectoryShows<T>(
       done = true;
       clearTimeout(deadline);
       for (const watcher of watchers) watcher.close();
+      events?.off("change", recheck);
       settle();
     };
-    const deadline = setTimeout(() => {
-      failure().then(
-        (error) => finish(() => reject(error)),
-        (error) => finish(() => reject(error)),
-      );
-    }, deadlineMs);
+    const deadline = failure
+      ? setTimeout(() => {
+          failure().then(
+            (error) => finish(() => reject(error)),
+            (error) => finish(() => reject(error)),
+          );
+        }, deadlineMs)
+      : undefined;
+    if (!failure) for (const watcher of watchers) watcher.unref();
     let checking = Promise.resolve();
     // At most one check running and one waiting: a burst of writes (a
     // transcript during a turn) needs only one more look after the current.
@@ -1130,6 +1228,7 @@ function whenDirectoryShows<T>(
       watcher.on("change", recheck);
       watcher.on("error", (error) => finish(() => reject(error)));
     }
+    events?.on("change", recheck);
     recheck();
   });
 }

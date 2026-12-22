@@ -1,6 +1,7 @@
 mod agent_queue;
 mod agents_file;
 mod claude_agents;
+mod claude_login;
 mod client_release;
 mod connectors;
 mod create_dialogue;
@@ -8,6 +9,7 @@ mod diagnostics;
 mod external_mcp;
 mod failover;
 mod herdr;
+mod image_builds;
 mod images;
 mod infisical;
 mod installation_defaults;
@@ -32,6 +34,7 @@ mod shell_sessions;
 mod storage_report;
 mod system_log;
 mod update;
+mod update_check;
 mod workspace_size;
 mod workspaces;
 
@@ -336,6 +339,8 @@ pub enum Action {
         memory: Option<String>,
     },
     /// Move workspaces to the installed ADM release's images, without updating ADM itself.
+    ///
+    /// A workspace on a custom image moves to the `latest` build of that image's repository.
     #[command(name = "update-workspace")]
     UpdateWorkspace {
         /// Workspace names or immutable IDs, updated one at a time in this order.
@@ -344,6 +349,9 @@ pub enum Action {
         /// Resume the same durable workspace update operation (one workspace only).
         #[arg(long)]
         operation_id: Option<String>,
+        /// Role image to run instead of the release's adm-code/adm-bot or a custom image's `latest` build (one workspace only).
+        #[arg(long, value_name = "IMAGE")]
+        image: Option<String>,
     },
     #[command(name = "__update-services", hide = true)]
     UpdateServices {
@@ -2182,7 +2190,8 @@ fn run(cli: &Cli) -> Result<()> {
         Action::UpdateWorkspace {
             workspaces,
             operation_id,
-        } => update::update_workspaces(cli, workspaces, operation_id.as_deref()),
+            image,
+        } => update::update_workspaces(cli, workspaces, operation_id.as_deref(), image.as_deref()),
         Action::Resize {
             workspace,
             cpu,

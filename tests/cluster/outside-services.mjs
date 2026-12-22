@@ -43,7 +43,11 @@ async function tracker(request, response) {
     const key = message.params.arguments?.key;
     const priority = TRACKER_TICKETS[key];
     if (!priority) return answer({ isError: true, content: [{ type: "text", text: `item ${key} not found` }] });
-    return answer({ content: [{ type: "text", text: JSON.stringify({ key, priority, title: `ticket ${key}` }) }] });
+    // Like Tracker: text to read, and the data beside it (ADM-220).
+    return answer({
+      content: [{ type: "text", text: `# ${key}: ticket ${key}\n\nPriority: ${priority}` }],
+      structuredContent: { key, priority, title: `ticket ${key}` },
+    });
   }
   return send(response, 400, { jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "not in the fake" } });
 }

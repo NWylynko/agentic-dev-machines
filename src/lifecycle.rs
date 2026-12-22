@@ -530,6 +530,10 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     let token = token.trim().to_owned();
     ensure!(!token.is_empty(), "lifecycle bearer token file is empty");
     let listener = TcpListener::bind((bind, port)).context("bind lifecycle service")?;
+    // Port 0 lets the system pick one; the ready line below says which.
+    let address = listener
+        .local_addr()
+        .context("read lifecycle service address")?;
     let (wake, work) = mpsc::channel::<String>();
     let work = Arc::new(Mutex::new(work));
     let active_operations = Arc::new(Mutex::new(ActiveOperations::default()));
@@ -588,7 +592,7 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     });
     let release: Arc<Option<String>> =
         Arc::new(crate::client_release::lifecycle_release_from_env());
-    eprintln!("adm lifecycle ready on {bind}:{port}");
+    eprintln!("adm lifecycle ready on {address}");
     for incoming in listener.incoming() {
         let mut stream = incoming?;
         let request_cli = cli.clone_for_lifecycle();
@@ -830,6 +834,9 @@ fn handle_http(
     reader.read_exact(&mut bytes)?;
     let public_health = method == "GET" && path == "/health";
     let runtime_route = is_runtime_auth_route(method, path) && authorization.starts_with("Bearer ");
+    // provider-auth, in this Pod (ADM-217).
+    let claude_login_push = crate::claude_login::is_claude_login_push(method, path)
+        && stream.peer_addr()?.ip().is_loopback();
     let operator = authorization == format!("Bearer {token}");
     let other_release = (operator && !public_health)
         .then(|| {
@@ -845,7 +852,7 @@ fn handle_http(
             426,
             serde_json::json!({"error":{"code":"CLIENT_RELEASE_MISMATCH","message":message}}),
         ))
-    } else if public_health || operator || runtime_route {
+    } else if public_health || operator || runtime_route || claude_login_push {
         route(cli, wake, method, path, &bytes, &authorization)
     } else {
         Ok((
@@ -894,7 +901,9 @@ fn handle_http(
 }
 
 fn runtime_http_error_status(error: &anyhow::Error, message: &str) -> (u16, &'static str) {
-    if error.is::<ProviderAuthUnavailable>() {
+    if error.is::<crate::lease::LifecycleOwnershipLost>() {
+        (503, "LIFECYCLE_UNAVAILABLE")
+    } else if error.is::<ProviderAuthUnavailable>() {
         (503, "PROVIDER_AUTH_UNAVAILABLE")
     } else if error.is::<KubernetesApiUnavailable>() {
         (503, "KUBERNETES_API_UNAVAILABLE")
@@ -1116,6 +1125,15 @@ fn route(
     // Operator routes of the external MCP's OAuth state (TASK-238).
     if let Some(response) = crate::external_mcp::route(cli, method, path, body)? {
         return Ok(response);
+    }
+    if let Some(response) = crate::image_builds::operator_route(cli, method, path, body) {
+        return response;
+    }
+    if let Some(response) = crate::update_check::operator_route(cli, method, path, body) {
+        return response;
+    }
+    if crate::claude_login::is_claude_login_push(method, path) {
+        return crate::claude_login::push_claude_login(cli);
     }
     let mut store = cli.store()?;
     if method == "POST" && path == "/v1/runtime/maintenance/extend" {
@@ -1525,6 +1543,7 @@ fn route(
         let space = value["spaceId"].as_str();
         return match store.bind_herdr_space(id, space) {
             Ok(workspace) => Ok((200, serde_json::to_value(workspace)?)),
+            Err(error) if error.is::<crate::lease::LifecycleOwnershipLost>() => Err(error),
             Err(error) => Ok((
                 404,
                 serde_json::json!({"error":{"code":"WORKSPACE_NOT_FOUND","message":format!("{error:#}")}}),
@@ -2712,6 +2731,78 @@ mod provider_auth_wait_tests {
                     .starts_with("HTTP/1.1 401 Unauthorized")
             );
         }
+    }
+
+    /// The activity `collect_runtime_status` reports for one workspace whose
+    /// runner is `answer`, with `limit` to read it in.
+    fn collected_activity(
+        limit: Duration,
+        answer: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> Value {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let runner = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut chunk).unwrap();
+                assert!(count > 0);
+                request.extend_from_slice(&chunk[..count]);
+            }
+            answer(stream);
+        });
+        let cli =
+            crate::Cli::try_parse_from(["adm", "--runtime-status-port", &port, "list"]).unwrap();
+        let id = "a1a1a1a1a1a14a1a8a1a1a1a1a1a1a1a";
+        let mut workspaces: Vec<Workspace> = vec![
+            serde_json::from_value(serde_json::json!({
+                "id":id, "name":"status-test", "role":"coding", "namespace":"adm-status-test",
+                "phase":"ready", "image":"adm-dev:test", "storage_class":"test",
+                "storage_size":"1Gi", "cpu":"1", "memory":"1Gi", "agent_enabled":true,
+                "repositories":false, "catalog":{}, "model":null, "created_at":1,
+                "runtime_status":{}
+            }))
+            .unwrap(),
+        ];
+        let target = RuntimeStatusTarget {
+            index: 0,
+            workspace_id: id.into(),
+            ip: "127.0.0.1".parse().unwrap(),
+        };
+        collect_runtime_status(&cli, &mut workspaces, vec![target], Instant::now() + limit);
+        runner.join().unwrap();
+        workspaces[0].runtime_status.as_ref().unwrap()["activity"].clone()
+    }
+
+    #[test]
+    fn a_starting_runner_s_own_cause_reaches_its_activity() {
+        // Distinguishes a lifecycle the runner cannot reach from an unavailable agent.
+        let activity = collected_activity(Duration::from_secs(60), |mut stream| {
+            let body = r#"{"error":{"code":"RUNTIME_STARTING","message":"Workspace runtime is waiting for its lifecycle lease: Workspace lifecycle lease request failed: The operation was aborted due to timeout"}}"#;
+            write!(stream, "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        assert_eq!(activity["status"], "unavailable");
+        assert_eq!(
+            activity["error"],
+            "runtime status returned HTTP 503 Service Unavailable: RUNTIME_STARTING: Workspace runtime is waiting for its lifecycle lease: Workspace lifecycle lease request failed: The operation was aborted due to timeout"
+        );
+    }
+
+    #[test]
+    fn a_silent_runner_is_given_up_on_and_its_timeout_is_named() {
+        // It never answers: it reads until the lifecycle closes the connection.
+        let activity = collected_activity(RUNTIME_STATUS_TIMEOUT, |mut stream| {
+            let mut chunk = [0; 1024];
+            while stream.read(&mut chunk).is_ok_and(|count| count > 0) {}
+        });
+        assert_eq!(activity["status"], "unavailable");
+        assert!(
+            activity["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("timed out")),
+            "the cause names the underlying timeout, not only reqwest's top-level message: {activity}"
+        );
     }
 
     #[test]

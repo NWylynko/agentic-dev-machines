@@ -1,4 +1,5 @@
 use crate::Cli;
+use crate::lease::LifecycleOwnershipLost;
 use anyhow::{Context, Result, bail, ensure};
 use clap::Args;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -257,10 +258,12 @@ pub struct CreateOptions {
     /// nothing; Docker, caches and node_modules live on the scratch disk (TASK-87).
     #[arg(long, default_value = "8Gi")]
     pub storage_size: String,
-    #[arg(long, default_value = "2")]
-    pub cpu: String,
-    #[arg(long, default_value = "4Gi")]
-    pub memory: String,
+    /// CPU limit [default: 2 for a coding workspace, 500m for a bot]
+    #[arg(long)]
+    pub cpu: Option<String>,
+    /// Memory limit [default: 4Gi for a coding workspace, 1Gi for a bot]
+    #[arg(long)]
+    pub memory: Option<String>,
     /// Leave /repos an ordinary directory instead of showing the registered repositories.
     #[arg(long)]
     pub no_repositories: bool,
@@ -435,6 +438,16 @@ fn parse_credential_env_ref(reference: &str) -> Result<CredentialEnvRef> {
     })
 }
 
+/// The CPU and memory limits `adm create` gives a role without `--cpu` and
+/// `--memory`. Bots are mostly idle and use about half of theirs (ADM-210).
+fn default_size(role: &str) -> (&'static str, &'static str) {
+    if role == "bot" {
+        ("500m", "1Gi")
+    } else {
+        ("2", "4Gi")
+    }
+}
+
 impl CreateOptions {
     /// The repository this workspace opens: --repo, or the one --new-repo creates.
     pub fn selected_repo(&self) -> Option<&String> {
@@ -495,6 +508,7 @@ impl CreateOptions {
             || "/repos".to_owned(),
             |repository| format!("/repos/{repository}"),
         );
+        let (default_cpu, default_memory) = default_size(&self.role);
         Ok(Workspace {
             id: id.clone(),
             name: self.name.clone(),
@@ -509,8 +523,8 @@ impl CreateOptions {
             repositories_image: self.repositories_image.clone(),
             storage_class: self.storage_class.clone(),
             storage_size: self.storage_size.clone(),
-            cpu: self.cpu.clone(),
-            memory: self.memory.clone(),
+            cpu: self.cpu.as_deref().unwrap_or(default_cpu).to_owned(),
+            memory: self.memory.as_deref().unwrap_or(default_memory).to_owned(),
             agent_enabled: true,
             allow_node_local_storage: self.allow_node_local_storage,
             repositories: !self.no_repositories
@@ -635,7 +649,7 @@ pub(crate) fn ensure_store_fence(connection: &Connection, fencing_token: u64) ->
     )?;
     ensure!(
         fencing_token as i64 >= latest,
-        "lifecycle database fencing token is stale"
+        LifecycleOwnershipLost("lifecycle database fencing token is stale".into())
     );
     Ok(())
 }
@@ -824,16 +838,12 @@ impl WorkspaceStore {
                     "UPDATE workspaces SET phase='deleting',spec=?2,fencing_token=?3 WHERE id=?1 AND fencing_token<=?3",
                     params![workspace.id, serde_json::to_string(&workspace)?, self.fencing_token as i64],
                 )?;
-                ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+                ensure!(
+                    changed == 1,
+                    LifecycleOwnershipLost("workspace lifecycle fencing token is stale".into())
+                );
             }
-            OperationRequest::Update {
-                workspace_id,
-                image,
-                workspace_image,
-                repositories_image,
-                timezone,
-                ..
-            } => {
+            OperationRequest::Update { workspace_id, .. } => {
                 let raw: String = transaction
                     .query_row(
                         "SELECT spec FROM workspaces WHERE id=?1",
@@ -852,16 +862,7 @@ impl WorkspaceStore {
                     "workspace {} is being deleted",
                     workspace.name
                 );
-                workspace.image = image.clone();
-                if let Some(workspace_image) = workspace_image {
-                    workspace.workspace_image = workspace_image.clone();
-                }
-                if let Some(repositories_image) = repositories_image {
-                    workspace.repositories_image = repositories_image.clone();
-                }
-                if let Some(timezone) = timezone {
-                    workspace.timezone = Some(timezone.clone());
-                }
+                workspace.apply_update(request);
                 workspace.last_error = None;
                 let changed = transaction.execute(
                     "UPDATE workspaces SET spec=?2,fencing_token=?3 WHERE id=?1 AND phase='ready' AND fencing_token<=?3",
@@ -895,6 +896,15 @@ impl WorkspaceStore {
         let receipt = lifecycle_receipt(&transaction, operation_id)?;
         transaction.commit()?;
         Ok(receipt)
+    }
+    /// An update of this workspace that failed or still runs. A newer update
+    /// supersedes it (TASK-163).
+    pub fn has_unfinished_update(&self, workspace_id: &str) -> Result<bool> {
+        Ok(self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lifecycle_operations WHERE workspace_id=?1 AND kind='update' AND status IN ('accepted','running','failed'))",
+            [workspace_id],
+            |row| row.get(0),
+        )?)
     }
     pub fn lifecycle_operation(
         &self,
@@ -1518,7 +1528,7 @@ impl WorkspaceStore {
         if changed == 0 {
             ensure!(
                 self.lifecycle_operation(operation_id)?.status == "superseded",
-                "lifecycle operation fencing token is stale"
+                LifecycleOwnershipLost("lifecycle operation fencing token is stale".into())
             );
         }
         Ok(())
@@ -1549,7 +1559,10 @@ impl WorkspaceStore {
             "UPDATE lifecycle_operations SET status='failed',stage='failed',last_error=?2,updated_at=?3,timings=json_set(timings,'$.elapsedSeconds',?4),fencing_token=?5 WHERE operation_id=?1 AND fencing_token<=?5",
             params![operation_id, error, now() as i64, elapsed, fence],
         )?;
-        ensure!(changed == 1, "lifecycle operation fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("lifecycle operation fencing token is stale".into())
+        );
         transaction.commit()?;
         Ok(None)
     }
@@ -1566,7 +1579,10 @@ impl WorkspaceStore {
             "UPDATE lifecycle_operations SET stage=?2,timings=?3,updated_at=?4 WHERE operation_id=?1 AND fencing_token<=?5 AND ?5>=(SELECT fencing_token FROM lifecycle_owner WHERE singleton=1)",
             params![operation_id, format!("{stage} {outcome}"), serde_json::to_string(&timings)?, now() as i64, self.fencing_token as i64],
         )?;
-        ensure!(changed == 1, "lifecycle operation fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("lifecycle operation fencing token is stale".into())
+        );
         Ok(())
     }
     pub fn record_workspace_error(&self, workspace_id: &str, error: &str) -> Result<()> {
@@ -1582,7 +1598,10 @@ impl WorkspaceStore {
             "UPDATE workspaces SET phase=CASE WHEN phase='provisioning' THEN 'failed' ELSE phase END,spec=json_set(spec,'$.last_error',?2,'$.phase',CASE WHEN phase='provisioning' THEN 'failed' ELSE phase END),fencing_token=?3 WHERE id=?1 AND fencing_token<=?3 AND ?3>=(SELECT fencing_token FROM lifecycle_owner WHERE singleton=1)",
             params![workspace_id, error, self.fencing_token as i64],
         )?;
-        ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("workspace lifecycle fencing token is stale".into())
+        );
         Ok(())
     }
     pub fn bind_herdr_space(
@@ -1616,7 +1635,10 @@ impl WorkspaceStore {
                 self.fencing_token as i64
             ],
         )?;
-        ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("workspace lifecycle fencing token is stale".into())
+        );
         transaction.commit()?;
         Ok(workspace)
     }
@@ -1660,7 +1682,10 @@ impl WorkspaceStore {
                 self.fencing_token as i64
             ],
         )?;
-        ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("workspace lifecycle fencing token is stale".into())
+        );
         transaction.commit()?;
         Ok(workspace)
     }
@@ -1752,7 +1777,10 @@ impl WorkspaceStore {
                 self.fencing_token as i64
             ],
         )?;
-        ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("workspace lifecycle fencing token is stale".into())
+        );
         transaction.commit()?;
         Ok(AgentAdoption::Adopted(Box::new(agent)))
     }
@@ -1781,7 +1809,10 @@ impl WorkspaceStore {
             "UPDATE workspaces SET phase=?2,spec=?3,fencing_token=?4 WHERE id=?1 AND fencing_token<=?4",
             params![w.id, w.phase, serde_json::to_string(w)?, self.fencing_token as i64],
         )?;
-        ensure!(changed == 1, "workspace lifecycle fencing token is stale");
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("workspace lifecycle fencing token is stale".into())
+        );
         Ok(())
     }
     pub fn save_if_phase(&self, w: &Workspace, expected: &str) -> Result<bool> {
@@ -2710,6 +2741,64 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
     Ok(w)
 }
 
+impl Workspace {
+    /// What admitting an update writes to the workspace's record.
+    pub(crate) fn apply_update(&mut self, update: &crate::lifecycle::OperationRequest) {
+        let crate::lifecycle::OperationRequest::Update {
+            image,
+            workspace_image,
+            repositories_image,
+            timezone,
+            ..
+        } = update
+        else {
+            return;
+        };
+        self.image = image.clone();
+        if let Some(workspace_image) = workspace_image {
+            self.workspace_image = workspace_image.clone();
+        }
+        if let Some(repositories_image) = repositories_image {
+            self.repositories_image = repositories_image.clone();
+        }
+        if let Some(timezone) = timezone {
+            self.timezone = Some(timezone.clone());
+        }
+    }
+}
+
+/// On the workspace's Pod template, new for each update, so an update always
+/// replaces the Pod.
+pub(crate) const UPDATE_ATTEMPT: &str = "adm.dev/update-attempt";
+
+/// What an update applies: the whole current manifest, as create applies it,
+/// not only the Deployment (a runtime ConfigMap from an older release, a bot
+/// without localRoot, crash-loops the new runner, and the Docker engine's
+/// settings would never reach existing workspaces), and a fresh pull Secret
+/// from the current GitHub login, or none when logged out.
+pub(crate) fn update_resources(
+    workspace: &Workspace,
+    attempt: Option<&str>,
+) -> Result<(Value, Option<Value>)> {
+    let mut resources = manifest(workspace)?;
+    let deployment = resources["items"]
+        .as_array_mut()
+        .context("workspace manifest is not a Kubernetes List")?
+        .iter_mut()
+        .find(|resource| {
+            resource["kind"] == "Deployment" && resource["metadata"]["name"] == "workspace"
+        })
+        .context("workspace manifest has no workspace Deployment")?;
+    let pull_secret = crate::registry_pull::registry_pull_secret(workspace)?;
+    if pull_secret.is_some() {
+        crate::registry_pull::use_registry_pull_secret(deployment);
+    }
+    if let Some(attempt) = attempt {
+        deployment["spec"]["template"]["metadata"]["annotations"][UPDATE_ATTEMPT] = json!(attempt);
+    }
+    Ok((resources, pull_secret))
+}
+
 pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
     let mut workspace = cli.store()?.find(workspace_id)?;
     ensure!(
@@ -2726,21 +2815,9 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
     let previous_holder = cli
         .store()?
         .revoke_runtime_lease_for_update(workspace_id, operation_id)?;
-    // The whole current manifest, as create applies it, not only the
-    // Deployment: a runtime ConfigMap from an older release (a bot without
-    // localRoot) crash-loops the new runner, and the Docker engine's settings
-    // would never reach existing workspaces.
-    let mut resources = manifest(&workspace)?;
-    let deployment = resources["items"]
-        .as_array_mut()
-        .context("workspace manifest is not a Kubernetes List")?
-        .iter_mut()
-        .find(|resource| {
-            resource["kind"] == "Deployment" && resource["metadata"]["name"] == "workspace"
-        })
-        .context("workspace manifest has no workspace Deployment")?;
-    // A fresh pull Secret from the current GitHub login, or none when logged out.
-    match crate::registry_pull::registry_pull_secret(&workspace)? {
+    let attempt = uuid::Uuid::new_v4().to_string();
+    let (resources, pull_secret) = update_resources(&workspace, Some(&attempt))?;
+    match pull_secret {
         Some(secret) => {
             kubectl(
                 cli,
@@ -2748,7 +2825,6 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
                 Some(&serde_json::to_vec(&secret)?),
             )
             .context("apply workspace image pull Secret")?;
-            crate::registry_pull::use_registry_pull_secret(deployment);
         }
         None => {
             kubectl(
@@ -2766,14 +2842,6 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
             .context("delete workspace image pull Secret of a logged-out GitHub login")?;
         }
     }
-    let annotations = deployment
-        .pointer_mut("/spec/template/metadata/annotations")
-        .and_then(Value::as_object_mut);
-    if annotations.is_none() {
-        deployment["spec"]["template"]["metadata"]["annotations"] = json!({});
-    }
-    deployment["spec"]["template"]["metadata"]["annotations"]["adm.dev/update-attempt"] =
-        json!(uuid::Uuid::new_v4().to_string());
     crate::lifecycle::ensure_operation_current(cli)?;
     eprintln!(
         "adm: update workspace {} ({}) image {}",
@@ -3216,6 +3284,9 @@ pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {
         },
     )?;
     if w.repository_bases.is_some() {
+        // Not waited for (ADM-196): a node has one VolumeAttachment for every
+        // workspace's bases PV, so Kubernetes can keep this one Terminating
+        // until the other workspaces on its node are gone. It holds no data.
         let volume = repository_bases_volume_name(&w);
         lifecycle_stage(
             cli,
@@ -3225,7 +3296,13 @@ pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {
             || {
                 kubectl(
                     cli,
-                    &["delete", "pv", &volume, "--ignore-not-found=true"],
+                    &[
+                        "delete",
+                        "pv",
+                        &volume,
+                        "--ignore-not-found=true",
+                        "--wait=false",
+                    ],
                     None,
                 )?;
                 Ok(())

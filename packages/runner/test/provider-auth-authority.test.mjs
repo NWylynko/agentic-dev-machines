@@ -14,6 +14,7 @@ import { workspaceProviderMetadata } from "../src/models.ts";
 import {
   createOwnerEpochGuard,
   createProviderAuthAuthority,
+  createRearmingProviderAuth,
 } from "../src/provider-auth-authority.ts";
 
 test("shared model selection preserves missing-login state and OAuth account model restrictions", async () => {
@@ -672,7 +673,7 @@ test("two existing and a new agent stream use shared auth without local or ambie
   }
 });
 
-test("a pending login cannot persist after its lifecycle owner epoch changes", async () => {
+test("a pending login cannot persist after its lifecycle owner epoch changes, and the same server re-arms for the new owner (ADM-195)", async () => {
   const directory = await mkdtemp(join(tmpdir(), "adm-provider-auth-fence-login-"));
   const authPath = join(directory, "auth.json");
   const owner = { epoch: 41 };
@@ -708,11 +709,23 @@ test("a pending login cannot persist after its lifecycle owner epoch changes", a
       throw new Error("not used");
     },
   };
+  const logs = [];
+  // Each owner's authority, behind the one server that never restarts.
+  const generations = [];
   const createAuthority = async () => {
-    const authority = await createProviderAuthAuthority({
-      authPath,
-      ownerGuard: createOwnerEpochGuard(async () => owner.epoch),
-      configure: (runtime) => runtime.registerNativeProvider(provider),
+    const authority = await createRearmingProviderAuth({
+      readOwnerEpoch: async () => owner.epoch,
+      createAuthority: async (ownerGuard) => {
+        const generation = await createProviderAuthAuthority({
+          authPath,
+          ownerGuard,
+          configure: (runtime) => runtime.registerNativeProvider(provider),
+          log: (line) => logs.push(line),
+        });
+        generations.push(generation);
+        return generation;
+      },
+      log: (line) => logs.push(line),
     });
     await new Promise((resolve) => authority.server.listen(0, "127.0.0.1", resolve));
     return {
@@ -736,8 +749,9 @@ test("a pending login cannot persist after its lifecycle owner epoch changes", a
     const { operationId } = await start.json();
     await loginStarted;
 
+    assert.equal(generations.length, 1);
     const pollAccepted = new Promise((resolve) => {
-      active.authority.server.once("request", (request) => {
+      generations[0].server.once("request", (request) => {
         if (request.url === `/v1/provider-auth/login/${operationId}/events`)
           resolve();
       });
@@ -746,6 +760,7 @@ test("a pending login cannot persist after its lifecycle owner epoch changes", a
       `${active.url}/v1/provider-auth/login/${operationId}/events`,
     );
     await pollAccepted;
+    // The poll reached the epoch-41 authority; the next read is a new owner.
     owner.epoch = 42;
     finishLogin({ type: "api_key", key: "must-not-persist-after-fence-loss" });
     const eventResponse = await pendingEvent;
@@ -755,12 +770,21 @@ test("a pending login cannot persist after its lifecycle owner epoch changes", a
       message:
         "adm-fenced-login: login failed (Lifecycle provider-auth owner fence is not current)",
     });
-    assert.equal((await fetch(`${active.url}/health`)).status, 503);
     assert.doesNotMatch(await readFile(authPath, "utf8"), /must-not-persist/);
 
-    await active.authority.close();
-    active = await createAuthority();
+    // No restart: the same server re-arms for epoch 42 and serves the request
+    // that noticed it.
+    const server = active.authority.server;
     assert.equal((await fetch(`${active.url}/health`)).status, 200);
+    assert.equal(active.authority.server, server);
+    assert.equal(generations.length, 2);
+    assert.ok(
+      logs.some((line) => {
+        const event = JSON.parse(line);
+        return event.event === "owner_changed" && event.from === 41 && event.to === 42;
+      }),
+      logs.join("\n"),
+    );
     const accepted = await post(active.url, "/v1/provider-auth/login", {
       provider: provider.id,
       type: "api_key",
@@ -1071,11 +1095,12 @@ test("shared auth retries a controller transport failure only after its lease ga
   }
 });
 
-test("provider-auth keeps serving through a lifecycle database outage and exits when the lifecycle owner changes", async (t) => {
+test("provider-auth keeps serving through a lifecycle database outage, re-arms in the same process when the lifecycle owner changes, and answers 503 with no owner (ADM-195)", async (t) => {
   const port = await unusedFixedPort();
   const probePort = await unusedFixedPort();
   let health = { status: 200, body: { status: "ok", ownerEpoch: 1 } };
-  const lifecycle = createServer((_request, response) => {
+  const lifecycle = createServer((request, response) => {
+    if (health === "down") return request.socket.destroy();
     response.writeHead(health.status, { "content-type": "application/json" });
     response.end(JSON.stringify(health.body));
   });
@@ -1091,37 +1116,53 @@ test("provider-auth keeps serving through a lifecycle database outage and exits 
       "--auth-path", join(directory, "auth.json"),
       "--lifecycle-url", `http://127.0.0.1:${lifecycle.address().port}`,
     ],
-    { stdio: ["ignore", "pipe", "inherit"] },
+    { stdio: ["ignore", "pipe", "pipe"] },
   );
-  const exited = once(child, "exit");
+  let exit;
+  child.once("exit", (code, signal) => (exit = { code, signal }));
   t.after(async () => {
     child.kill("SIGKILL");
     await rm(directory, { recursive: true });
   });
-  child.stdout.setEncoding("utf8");
   let output = "";
-  while (!output.includes("provider-auth liveness listening")) {
-    const [chunk] = await once(child.stdout, "data");
-    output += chunk;
-  }
-  const authorityHealth = () => fetch(`http://127.0.0.1:${port}/health`);
-  assert.equal((await authorityHealth()).status, 200);
+  child.stdout.setEncoding("utf8");
+  child.stderr.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => (output += chunk));
+  child.stderr.on("data", (chunk) => (output += chunk));
+  while (!output.includes("provider-auth liveness listening"))
+    await once(child.stdout, "data");
+  const authorityHealth = async () =>
+    (await fetch(`http://127.0.0.1:${port}/health`)).status;
+  const alive = () => assert.equal(exit, undefined, `provider-auth exited: ${output}`);
+  assert.equal(await authorityHealth(), 200);
 
   // The lifecycle still owns its Lease while its database is failing.
   health = {
     status: 503,
     body: { status: "unavailable", ownerEpoch: 1, error: "lifecycle database unavailable" },
   };
-  assert.equal((await authorityHealth()).status, 200);
+  assert.equal(await authorityHealth(), 200);
   health = { status: 200, body: { status: "ok", ownerEpoch: 1 } };
-  assert.equal((await authorityHealth()).status, 200);
+  assert.equal(await authorityHealth(), 200);
 
-  // A restarted lifecycle has a new epoch. Staying up would answer 503 forever
-  // behind a green liveness probe, so the container exits and kubelet restarts it.
+  // A restarted lifecycle has a new epoch: the request that sees it waits for
+  // the re-arm and is served, by the same process.
   health = { status: 200, body: { status: "ok", ownerEpoch: 2 } };
-  await authorityHealth().catch(() => undefined);
-  const [code] = await exited;
-  assert.notEqual(code, 0);
+  assert.equal(await authorityHealth(), 200);
+  alive();
+  assert.match(output, /"event":"owner_changed"[^\n]*"from":1,"to":2/);
+
+  // No owner (lifecycle without its Lease, or down): 503, and it stays up.
+  health = { status: 503, body: { status: "unavailable", error: "lease lost" } };
+  assert.equal(await authorityHealth(), 503);
+  health = "down";
+  assert.equal(await authorityHealth(), 503);
+  alive();
+  // The lifecycle comes back as a newer owner: served again, same process.
+  health = { status: 200, body: { status: "ok", ownerEpoch: 3 } };
+  assert.equal(await authorityHealth(), 200);
+  alive();
+  assert.match(output, /"event":"owner_changed"[^\n]*"from":2,"to":3/);
 });
 
 test("provider-auth answers kubelet liveness on the Pod IP while credentials stay loopback-only (TASK-94)", async (t) => {

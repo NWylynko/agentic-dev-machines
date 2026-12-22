@@ -9,6 +9,8 @@
 #   boot    container start: start it only if it was ever enabled here
 #   run [CLAUDE ARGS]  exec Claude as the tmux session runs it: the
 #           workspace's config dir, its MCP config, and the diet below
+#   credentials  rewrite the login now, if Claude is enabled here: the runner
+#           runs it when the shared login was refreshed (ADM-217)
 #   credentials-loop  the claude-credentials session: rewrite the login when
 #           due. The one timer; a shell + sleep, so it holds ~2 MB, not Node.
 set -eu
@@ -21,6 +23,11 @@ log() {
   echo "adm-claude: $*" >&2
   mkdir -p "$state"
   echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$state/claude.log"
+}
+# One writer at a time, from request to file: a login fetched just before a
+# refresh never lands on top of the one fetched after it (ADM-217).
+write_credentials() {
+  flock "$state/credentials.lock" adm-claude-credentials write "$state/config"
 }
 case "$action" in
   start | attach | boot) ;;
@@ -51,10 +58,26 @@ case "$action" in
     fi
     if [ "$role" = bot ]; then
       # A Claude bot (harness claude, TASK-255) gets every report from the
-      # agents it manages (packages/runner/src/main.ts agent-messages).
+      # agents it manages (packages/runner/src/main.ts agent-messages). Its last
+      # paragraph is GUIDE_AGENTS_BOT_NOTE in packages/runner/src/manager-messages.ts
+      # (a test checks).
       prompt="$prompt
 
-You are a bot: you drive coding agents with the mcp__bot__* tools (listAgents, createAgent, promptAgent, monitorAgent, abortAgent, ...). Every coding agent you manage (created with mcp__bot__createAgent, adopted, or made with you as its manager) reports back to you here, as messages starting [agent NAME ID]."
+You are a bot: you drive coding agents with the mcp__bot__* tools (listAgents, createAgent, promptAgent, monitorAgent, abortAgent, ...). Every coding agent you manage (created with mcp__bot__createAgent, adopted, or made with you as its manager) reports back to you here, as messages starting [agent NAME ID].
+
+Guide your coding agents and leave the work to them. The agent that opened a pull request watches its checks and fixes what fails, then reports: do not poll its CI or relay logs to it. Step in only when it reports a blocker, stops answering or is gone, and keep a wakeup as the fallback for a report that never comes. When a task has a ticket, name it in the prompt: the ticket is the source of truth. Before you merge, read the agent's How I got here comment there (or the pull request description) for what it guessed and which tests it changed or skipped."
+    fi
+    managed=$(node -p 'Boolean(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).manager)' "$config")
+    if [ "$managed" = true ]; then
+      # Keep this text identical to MANAGED_AGENT_NOTE in
+      # packages/runner/src/manager-messages.ts (a test checks).
+      prompt="$prompt
+
+You work for a bot that manages you. It guides; you own the work.
+
+Pull requests: one you open is yours until its checks pass. After every push, wait for the checks (gh pr checks NUMBER --watch, in the background, since CI can outlast a command; just after a push it may find none yet), read the log of any that fails and fix it. Tell the bot the pull request is ready only once every check has passed. If you cannot fix a failure, tell the bot which check it is and why.
+
+Tickets: when your task names a ticket, the ticket is the source of truth. Read it in full before you start, and record progress and decisions on it as you go. Before you report that you are done, add a How I got here comment to it: what you tried, what you ruled out, what you are unsure of or guessed, and every test you added, changed, skipped or removed. Put a short version in the pull request description; with no ticket, put all of it there. Your workspace may be deleted after you report, and anything written nowhere else goes with it. Never write tokens, passwords or .env values in either."
     fi
     if [ "$role" = coding ]; then
       # Bots have no browser (adm-claude-mcp config leaves it out for them).
@@ -186,17 +209,43 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
       --settings "$settings" \
       "$@"
     ;;
+  credentials)
+    if [ -f "$state/enabled" ]; then write_credentials > /dev/null; fi
+    exit 0
+    ;;
   credentials-loop)
     while :; do
       # A failure is logged by the writer; Claude keeps the last token until
       # it expires, then shows the login as expired. Ask again in a minute.
-      due=$(adm-claude-credentials write "$state/config") || due=60
+      due=$(write_credentials) || due=60
       sleep "$due"
     done
     ;;
   *) echo "usage: adm-claude start|attach|boot|run|exited" >&2; exit 2 ;;
 esac
 if [ "$action" = boot ] && [ ! -f "$state/enabled" ]; then exit 0; fi
+# A failed boot (ADM-195) keeps why in $state/boot-failed.json, which the
+# runner shows in status until the next boot or start; the runner runs boot
+# again once the lifecycle reconnects. The boot itself is this script run
+# again with its stderr kept, since the reason is the failing helper's line.
+if [ "$action" = boot ] && [ -z "${ADM_CLAUDE_BOOTING:-}" ]; then
+  mkdir -p "$state"
+  rm -f "$state/boot-failed.json"
+  status=0
+  ADM_CLAUDE_BOOTING=1 "$0" boot 2> "$state/boot.err" || status=$?
+  cat "$state/boot.err" >&2
+  if [ "$status" -ne 0 ]; then
+    log "boot failed with status $status"
+    node -e '
+      const fs = require("fs");
+      const [file, errors, status] = process.argv.slice(1);
+      const reason = fs.readFileSync(errors, "utf8").split("\n").filter((line) => line.trim()).slice(-5).join("\n").slice(-1000);
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify({ status: Number(status), at: new Date().toISOString(), reason }));
+      fs.renameSync(`${file}.tmp`, file);
+    ' "$state/boot-failed.json" "$state/boot.err" "$status"
+  fi
+  exit "$status"
+fi
 mkdir -p "$state/config"
 : > "$state/enabled"
 if [ "$action" = start ] && [ "${2:-}" = --task ]; then
@@ -216,7 +265,7 @@ adm-claude-agents-file start "$state" 2>> "$state/agents-file.log" || true
 # "=NAME" matches the session exactly: plain "claude" would prefix-match
 # "claude-credentials".
 if ! tmux has-session -t =claude-credentials 2>/dev/null; then
-  adm-claude-credentials write "$state/config" > /dev/null
+  write_credentials > /dev/null
   tmux new-session -d -s claude-credentials \
     "exec adm-claude credentials-loop >> '$state/credentials.log' 2>&1"
 fi
@@ -227,7 +276,7 @@ fi
 if ! tmux has-session -t =claude 2>/dev/null; then
   name=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).name' "$config")
   cwd=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).cwd' "$config")
-  rm -f "$state/exit.json"
+  rm -f "$state/exit.json" "$state/boot-failed.json"
   # The pane starts on a placeholder so remain-on-exit and the pane-died hook
   # are set before Claude runs: a Claude that exits at once still leaves its
   # status and screen (adm-claude exited). respawn-pane then execs Claude in

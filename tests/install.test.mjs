@@ -350,3 +350,56 @@ test("two installers cannot update the same installation concurrently", async (t
     "v1\n",
   );
 });
+
+// ADM-158: Debian/Ubuntu's default awk is mawk, which has no `{n}` intervals.
+// Every awk the installer may meet must install a release and refuse bad checksums.
+async function awkOnPath(name) {
+  try {
+    return (await execute("sh", ["-c", `command -v ${name}`])).stdout.trim();
+  } catch {
+    return null;
+  }
+}
+for (const name of ["mawk", "gawk"]) {
+  test(`the installer works and stays strict with ${name} as awk`, async (t) => {
+    const path = await awkOnPath(name);
+    if (!path) {
+      assert.ok(!(name === "mawk" && process.env.CI), "CI must install mawk (apt-get install mawk)");
+      return t.skip(`${name} is not installed`);
+    }
+    const f = await fixture(t),
+      pinned = join(f.directory, `awk-${name}`);
+    await mkdir(pinned);
+    await symlink(path, join(pinned, "awk"));
+    f.env.PATH = `${pinned}:${f.env.PATH}`;
+    const v1 = await f.release("v1");
+    let result = await f.install("v1");
+    assert.equal(result.code, undefined, result.stderr);
+    assert.equal((await execute(f.command, ["--version"], { env: f.env })).stdout, "v1\n");
+    result = await f.install("v1");
+    assert.equal(result.code, undefined, result.stderr);
+    assert.match(result.stdout, /already up to date/);
+
+    for (const checksum of [v1.checksum.slice(1), `${v1.checksum}0`, v1.checksum.toUpperCase(), `${v1.checksum.slice(1)}g`, ""]) {
+      await f.release("malformed");
+      f.assets.set("/malformed/SHA256SUMS", `${checksum}  adm-linux-amd64.tar.gz\n`);
+      result = await f.install("malformed");
+      assert.equal(result.code, 1, `checksum ${JSON.stringify(checksum)} was accepted`);
+      assert.match(result.stderr, checksum ? /invalid archive checksum/ : /exactly one archive checksum/);
+    }
+
+    const current = join(f.prefix, "current"),
+      target = await readlink(current),
+      hash = target.slice("releases/".length);
+    for (const bad of [`releases/${hash.slice(1)}`, `releases/${hash.toUpperCase()}`, `releases/${hash.slice(1)}z`, `elsewhere/${hash}`, `releases/${hash}/..`]) {
+      await rm(current);
+      await symlink(bad, current);
+      result = await f.install("v1");
+      assert.equal(result.code, 1, `current -> ${bad} was accepted`);
+      assert.match(result.stderr, /current symlink is not an ADM release/);
+    }
+    await rm(current);
+    await symlink(target, current);
+    assert.equal((await f.install("v1")).code, undefined);
+  });
+}

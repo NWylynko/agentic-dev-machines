@@ -1,8 +1,9 @@
 import { createServer } from "node:http";
 import { parseArgs } from "node:util";
 import {
-  createOwnerEpochGuard,
+  claudeLoginPush,
   createProviderAuthAuthority,
+  createRearmingProviderAuth,
 } from "./provider-auth-authority.ts";
 
 const { values } = parseArgs({
@@ -17,37 +18,31 @@ const { values } = parseArgs({
     },
   },
 });
-const authority = await createProviderAuthAuthority({
-  authPath: values["auth-path"]!,
-  // Only the CI cluster's fake Anthropic sets this (tests/cluster).
-  ...(process.env.ANTHROPIC_BASE_URL
-    ? {
-        claudeProfileUrl: `${process.env.ANTHROPIC_BASE_URL.replace(/\/$/, "")}/api/oauth/profile`,
-      }
-    : {}),
-  ownerGuard: createOwnerEpochGuard(
-    async () => {
-      try {
-        // A 503 still names the owner when only the lifecycle's database is
-        // failing; a 503 for a lost Lease names none.
-        const response = await fetch(`${values["lifecycle-url"]}/health`);
-        const health = (await response.json()) as { ownerEpoch?: unknown };
-        return typeof health.ownerEpoch === "number"
-          ? health.ownerEpoch
-          : undefined;
-      } catch {
-        return undefined;
-      }
-    },
-    // This authority can never serve again, and its liveness probe stays green,
-    // so exit: kubelet restarts the container against the current owner.
-    () => {
-      console.error(
-        "provider-auth exiting: the lifecycle owner changed or stopped answering",
-      );
-      process.exit(1);
-    },
-  ),
+// One server for the container's life; the authority behind it is rebuilt for
+// each lifecycle owner (ADM-195).
+const authority = await createRearmingProviderAuth({
+  readOwnerEpoch: async () => {
+    // A 503 still names the owner when only the lifecycle's database is
+    // failing; a 503 for a lost Lease names none.
+    const response = await fetch(`${values["lifecycle-url"]}/health`);
+    const health = (await response.json()) as { ownerEpoch?: unknown };
+    return typeof health.ownerEpoch === "number"
+      ? health.ownerEpoch
+      : undefined;
+  },
+  createAuthority: (ownerGuard) =>
+    createProviderAuthAuthority({
+      authPath: values["auth-path"]!,
+      // Only the CI cluster's fake Anthropic sets this (tests/cluster).
+      ...(process.env.ANTHROPIC_BASE_URL
+        ? {
+            claudeProfileUrl: `${process.env.ANTHROPIC_BASE_URL.replace(/\/$/, "")}/api/oauth/profile`,
+          }
+        : {}),
+      ownerGuard,
+      // The lifecycle knows the workspaces; it takes this from loopback only.
+      pushClaudeLogin: claudeLoginPush(values["lifecycle-url"]!),
+    }),
 });
 authority.server.listen(Number(values.port), values.host);
 // Kubelet probes connect to the Pod IP, but the authority (credentials) is

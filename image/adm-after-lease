@@ -8,14 +8,15 @@
 if command -v adm-git-identity >/dev/null 2>&1; then
   adm-git-identity &
 fi
-# Bring back the Claude Code session of a workspace that ran `adm claude`
-# (TASK-90). A failure is logged and left for the next `adm claude`, which
-# shows it; the Pi agent runs regardless.
+# Bring back the Claude Code session of a Claude workspace (TASK-90). A
+# failure is the exit status: the runner runs this script again once the
+# lifecycle reconnects (ADM-195), and the agent's status shows why meanwhile
+# ($state/boot-failed.json). adm-git-identity's result never counts.
 status=0
 if command -v adm-claude >/dev/null 2>&1; then
   adm-claude boot || {
     status=$?
-    echo "adm-claude: Claude Code did not start; run adm claude NAME to see why" >&2
+    echo "adm-claude: Claude Code did not start; it runs again when the lifecycle reconnects, or start it with adm NAME" >&2
   }
 fi
 wait

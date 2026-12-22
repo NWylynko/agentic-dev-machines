@@ -1,7 +1,14 @@
-use crate::{Cli, lifecycle, setup, setup_connection, setup_control_plane, workspaces};
+use crate::{
+    Cli,
+    image_builds::{ImageBuild, latest_build, split_image},
+    lifecycle, setup, setup_connection, setup_control_plane,
+    update_check::{UpdateCheck, check_update},
+    workspaces,
+};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     io::Write,
     path::PathBuf,
     process::{Command, Stdio},
@@ -19,6 +26,17 @@ struct WorkspaceImages {
     bot: String,
     workspace: String,
     repositories: String,
+}
+
+impl WorkspaceImages {
+    /// The release's stock image for this workspace's role.
+    fn role(&self, workspace: &workspaces::Workspace) -> &str {
+        if workspace.role == "bot" {
+            &self.bot
+        } else {
+            &self.code
+        }
+    }
 }
 
 pub fn run(
@@ -205,15 +223,149 @@ fn refuse_workspace_selection(workspaces: &[String], operation_id: Option<&str>)
 /// to the installed release's images, in order. No installer, no maintenance
 /// window, no controller change. Every selector is resolved before the first
 /// update, so a typo updates nothing.
-pub fn update_workspaces(cli: &Cli, selected: &[String], operation_id: Option<&str>) -> Result<()> {
+///
+/// ADM-193: `--image IMAGE` (one workspace only) runs IMAGE as the role image.
+/// Without it a workspace on a custom role image moves to that image's own
+/// `latest` build (ADM-215), never to stock.
+pub fn update_workspaces(
+    cli: &Cli,
+    selected: &[String],
+    operation_id: Option<&str>,
+    image: Option<&str>,
+) -> Result<()> {
     validate_selection(selected, operation_id)?;
-    let selected_ids = select_ready_workspaces(cli, selected)?;
-    upgrade_selected(
-        cli,
-        &selected_ids,
-        &release_workspace_images(cli)?,
-        operation_id,
-    )
+    if let Some(image) = image {
+        ensure!(
+            selected.len() == 1,
+            "--image requires exactly one workspace: images are per workspace"
+        );
+        ensure!(
+            !image.is_empty() && !image.chars().any(char::is_whitespace),
+            "invalid --image {image:?}"
+        );
+    }
+    let images = release_workspace_images(cli)?;
+    let selected = select_ready_workspaces(cli, selected)?;
+    // Resuming an operation repeats its request, whose image is the recorded one.
+    if image.is_some() || operation_id.is_some() {
+        let workspace = &selected[0];
+        let image = image.unwrap_or(if custom_role_image(workspace, &images) {
+            &workspace.image
+        } else {
+            images.role(workspace)
+        });
+        let update = RoleImageUpdate::new(workspace, image);
+        return upgrade_selected(cli, &[update], &images, operation_id);
+    }
+    let (updates, left_alone) = pick_role_images(cli, &selected, &images)?;
+    upgrade_selected(cli, &updates, &images, None)?;
+    ensure!(
+        left_alone.is_empty(),
+        "{} of {} selected workspaces were not updated, because the latest build of their custom image could not be looked up: {}",
+        left_alone.len(),
+        selected.len(),
+        left_alone.join(", ")
+    );
+    Ok(())
+}
+
+/// One workspace and the role image to run in it.
+struct RoleImageUpdate {
+    workspace_id: String,
+    image: String,
+    /// The recorded and the new image as printed, with a custom build's
+    /// readable name.
+    from: String,
+    to: String,
+}
+
+impl RoleImageUpdate {
+    fn new(workspace: &workspaces::Workspace, image: &str) -> Self {
+        Self {
+            workspace_id: workspace.id.clone(),
+            image: image.to_owned(),
+            from: workspace.image.clone(),
+            to: image.to_owned(),
+        }
+    }
+}
+
+/// Picks each workspace's role image, in the order selected: the release's for
+/// a stock one, the `latest` build of its own image's repository for a custom
+/// one (ADM-215), looked up once per repository and pinned to its digest. A
+/// custom workspace whose latest build can't be looked up is left alone, never
+/// moved to stock; those are the second list.
+fn pick_role_images(
+    cli: &Cli,
+    selected: &[workspaces::Workspace],
+    images: &WorkspaceImages,
+) -> Result<(Vec<RoleImageUpdate>, Vec<String>)> {
+    let mut recorded = BTreeMap::<&str, Vec<&str>>::new();
+    for workspace in selected {
+        if custom_role_image(workspace, images) {
+            recorded
+                .entry(split_image(&workspace.image).0)
+                .or_default()
+                .push(&workspace.image);
+        }
+    }
+    let builds = recorded
+        .into_iter()
+        .map(|(repository, images)| (repository, latest_build(cli, &images)))
+        .collect::<BTreeMap<_, _>>();
+    let installed_release = packaged_value(cli, "VERSION")?;
+    let mut updates = Vec::with_capacity(selected.len());
+    let mut left_alone = Vec::new();
+    for workspace in selected {
+        if !custom_role_image(workspace, images) {
+            updates.push(RoleImageUpdate::new(workspace, images.role(workspace)));
+            continue;
+        }
+        let label = format!("{} ({})", workspace.name, workspace.id);
+        let repository = split_image(&workspace.image).0;
+        let found = match &builds[repository] {
+            Ok(found) => found,
+            Err(error) => {
+                eprintln!(
+                    "adm: update: left workspace {label} alone on {}: {error:#}. To move it to a build you name, run `adm update-workspace {} --image IMAGE`",
+                    workspace.image, workspace.name
+                );
+                left_alone.push(label);
+                continue;
+            }
+        };
+        let latest = &found.latest;
+        // Built on another ADM release, `latest` brings that release's runtime.
+        // The release's image tag counts too: a `v*` release's images carry
+        // their commit's `sha-` release.
+        if let Some(base) = latest.adm_release.as_deref().filter(|base| {
+            *base != installed_release
+                && Some(*base) != crate::workspace_release(images.role(workspace))
+        }) {
+            eprintln!(
+                "adm: update: warning: the latest build of {repository} is built on ADM {base}, not the installed {installed_release}, so workspace {label} gets that release's runtime; rebuild the image on the installed release and run this again"
+            );
+        }
+        let image = format!("{repository}@{}", latest.digest);
+        updates.push(RoleImageUpdate {
+            from: found
+                .recorded
+                .get(&workspace.image)
+                .map_or(workspace.image.clone(), |build| {
+                    with_build(&workspace.image, build)
+                }),
+            to: with_build(&image, latest),
+            ..RoleImageUpdate::new(workspace, &image)
+        });
+    }
+    Ok((updates, left_alone))
+}
+
+fn with_build(image: &str, build: &ImageBuild) -> String {
+    match &build.build {
+        Some(name) if !image.ends_with(&format!(":{name}")) => format!("{image} ({name})"),
+        _ => image.to_owned(),
+    }
 }
 
 fn release_workspace_images(cli: &Cli) -> Result<WorkspaceImages> {
@@ -225,10 +377,18 @@ fn release_workspace_images(cli: &Cli) -> Result<WorkspaceImages> {
     })
 }
 
-/// Immutable IDs of `requested` (names or IDs), each of which must be ready.
-fn select_ready_workspaces(cli: &Cli, requested: &[String]) -> Result<Vec<String>> {
+/// A role image outside the release's own repository for that role (e.g.
+/// `ghcr.io/nwylynko/homelab-workspace`, or `adm-dev`) is the user's choice.
+/// Read from the lifecycle's record, which every workspace has, so workspaces
+/// created before ADM-193 are covered too.
+fn custom_role_image(workspace: &workspaces::Workspace, images: &WorkspaceImages) -> bool {
+    !release_owned(&workspace.image, images.role(workspace))
+}
+
+/// Ready workspaces for `requested` (names or IDs), in order.
+fn select_ready_workspaces(cli: &Cli, requested: &[String]) -> Result<Vec<workspaces::Workspace>> {
     let workspaces = cli.workspaces(false)?;
-    let mut selected_ids = Vec::with_capacity(requested.len());
+    let mut selected = Vec::with_capacity(requested.len());
     for selector in requested {
         let workspace = workspaces
             .iter()
@@ -240,9 +400,9 @@ fn select_ready_workspaces(cli: &Cli, requested: &[String]) -> Result<Vec<String
             workspace.name,
             workspace.id
         );
-        selected_ids.push(workspace.id.clone());
+        selected.push(workspace.clone());
     }
-    Ok(selected_ids)
+    Ok(selected)
 }
 
 fn installed_version(managed_command: &std::path::Path) -> Result<String> {
@@ -353,13 +513,24 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
     advance_saved_release_images(cli)?;
     // Only an older released client's `adm update --workspace` selects
     // workspaces here; this release's `adm update` never does (TASK-226).
+    // ADM-193: such a selection skips custom-image workspaces, saying so,
+    // rather than reverting them to stock or failing after the controller
+    // was replaced.
     if !selected.is_empty() {
-        upgrade_selected(
-            &connected,
-            selected,
-            &release_workspace_images(cli)?,
-            operation_id,
-        )?;
+        let images = release_workspace_images(cli)?;
+        let mut stock = Vec::with_capacity(selected.len());
+        for selector in selected {
+            let workspace = connected.active_workspace(selector)?;
+            if custom_role_image(&workspace, &images) {
+                eprintln!(
+                    "adm: update: skipping workspace {} ({}): it runs custom image {}; move it to its latest build with `adm update-workspace {}`",
+                    workspace.name, workspace.id, workspace.image, workspace.id
+                );
+            } else {
+                stock.push(RoleImageUpdate::new(&workspace, images.role(&workspace)));
+            }
+        }
+        upgrade_selected(&connected, &stock, &images, operation_id)?;
     }
     drop(connection);
     Ok(())
@@ -614,13 +785,7 @@ fn advance_saved_release_images(cli: &Cli) -> Result<()> {
             continue;
         };
         let target_image = packaged_value(cli, filename)?;
-        let saved_repository = image_repository(saved_image);
-        let target_repository = image_repository(&target_image);
-        let release_owned = saved_repository == target_repository
-            || target_repository
-                .strip_prefix(saved_repository)
-                .is_some_and(|role| role.starts_with("/adm-"));
-        if saved_image != target_image && release_owned {
+        if saved_image != target_image && release_owned(saved_image, &target_image) {
             eprintln!("adm: update: new workspaces now use {target_image} (was {saved_image})");
             *saved = Some(target_image);
         }
@@ -629,12 +794,16 @@ fn advance_saved_release_images(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-fn image_repository(image: &str) -> &str {
-    let image = image.split_once('@').map_or(image, |(name, _)| name);
-    match (image.rfind(':'), image.rfind('/')) {
-        (Some(tag), slash) if slash.is_none_or(|slash| tag > slash) => &image[..tag],
-        _ => image,
-    }
+/// Whether `image` comes from the release's repository for `release_image`.
+/// Before TASK-110 every role ran one image whose repository is the parent of
+/// the per-role ones, so that counts too.
+fn release_owned(image: &str, release_image: &str) -> bool {
+    let repository = split_image(image).0;
+    let release_repository = split_image(release_image).0;
+    repository == release_repository
+        || release_repository
+            .strip_prefix(repository)
+            .is_some_and(|role| role.starts_with("/adm-"))
 }
 
 fn packaged_value(cli: &Cli, filename: &str) -> Result<String> {
@@ -757,7 +926,7 @@ fn controller_storage_class(cli: &Cli) -> Result<String> {
 
 fn upgrade_selected(
     cli: &Cli,
-    names: &[String],
+    updates: &[RoleImageUpdate],
     images: &WorkspaceImages,
     operation_id: Option<&str>,
 ) -> Result<()> {
@@ -765,43 +934,41 @@ fn upgrade_selected(
     // applies the installation's (TASK-241), never this machine's, which is
     // UTC in the external MCP's Pod.
     let timezone = crate::setup::read_config()?.timezone;
-    for (index, name) in names.iter().enumerate() {
-        let workspace = cli.active_workspace(name)?;
+    for update in updates {
+        let workspace = cli.active_workspace(&update.workspace_id)?;
         ensure!(
             workspace.phase == "ready",
             "workspace {} is not ready for an image update",
             workspace.name
         );
+        let mut request = lifecycle::OperationRequest::Update {
+            operation_id: operation_id
+                .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned),
+            workspace_id: workspace.id.clone(),
+            image: update.image.clone(),
+            workspace_image: Some(images.workspace.clone()),
+            repositories_image: Some(images.repositories.clone()),
+            timezone: timezone.clone(),
+        };
+        // A resumed operation always runs; it isn't a new update to weigh.
+        if operation_id.is_none()
+            && !announce_update(cli, &workspace, update, images, &mut request)?
+        {
+            continue;
+        }
         eprintln!(
             "adm: update: selected workspace {} ({}) will be interrupted while its role image is applied; identity, repository files, and agent history remain on its existing workspace volume",
             workspace.name, workspace.id
         );
-        let operation_id = operation_id
-            .filter(|_| index == 0)
-            .map(str::to_owned)
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         eprintln!(
-            "adm: update: workspace operation {operation_id} targets immutable ID {}",
+            "adm: update: workspace operation {} targets immutable ID {}",
+            request.operation_id(),
             workspace.id
         );
         let receipt = cli.request_lifecycle(
             "POST",
             "/v1/operations",
-            Some(&serde_json::to_value(
-                lifecycle::OperationRequest::Update {
-                    operation_id,
-                    workspace_id: workspace.id.clone(),
-                    image: if workspace.role == "bot" {
-                        &images.bot
-                    } else {
-                        &images.code
-                    }
-                    .to_owned(),
-                    workspace_image: Some(images.workspace.clone()),
-                    repositories_image: Some(images.repositories.clone()),
-                    timezone: timezone.clone(),
-                },
-            )?),
+            Some(&serde_json::to_value(request)?),
         )?;
         let accepted_id = receipt["operationId"]
             .as_str()
@@ -833,4 +1000,55 @@ fn upgrade_selected(
         );
     }
     Ok(())
+}
+
+/// Prints what an update will change and returns true, or says that the
+/// workspace is already current and returns false: it is left running
+/// (ADM-215). A check that fails never stops an update.
+fn announce_update(
+    cli: &Cli,
+    workspace: &workspaces::Workspace,
+    update: &RoleImageUpdate,
+    images: &WorkspaceImages,
+    request: &mut lifecycle::OperationRequest,
+) -> Result<bool> {
+    let release_image = update.image == *images.role(workspace);
+    let found = check_update(cli, &serde_json::to_value(&*request)?, release_image).unwrap_or_else(
+        |error| UpdateCheck {
+            reason: format!("whether it is already current could not be checked: {error:#}"),
+            ..Default::default()
+        },
+    );
+    let label = format!("Workspace {} ({})", workspace.name, workspace.id);
+    let RoleImageUpdate { from, to, .. } = update;
+    if found.current {
+        println!("{label} is already current on {to}; left running");
+        return Ok(false);
+    }
+    if let (Some(pinned), lifecycle::OperationRequest::Update { image, .. }) =
+        (&found.image, request)
+    {
+        println!("{label}: {from} was pushed again -> {pinned}");
+        image.clone_from(pinned);
+    } else if !found.same_build {
+        println!("{label}: {from} -> {to}");
+        if !found.reason.is_empty() {
+            eprintln!("adm: update: {label}: {}", found.reason);
+        }
+    } else if workspace.workspace_image != images.workspace
+        || workspace.repositories_image != images.repositories
+    {
+        let release = |image| crate::workspace_release(image).unwrap_or(image).to_owned();
+        println!(
+            "{label}: image already current, {to}; moving ADM's own containers {} -> {}",
+            release(&workspace.workspace_image),
+            release(&images.workspace)
+        );
+    } else {
+        println!(
+            "{label}: image already current, {to}; applying what differs from this release: {}",
+            found.reason
+        );
+    }
+    Ok(true)
 }

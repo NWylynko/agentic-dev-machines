@@ -372,13 +372,14 @@ test(
         /not supported for Claude Code agents/,
       );
     }
-    // Claude 2.1.337 also asks the model to title the session; that request
-    // quotes the task in <session> tags and is not a conversation turn.
+    // Claude also asks the model to title the session; that request quotes
+    // the task in <session> tags (2.1.354 puts a <tools-used-before-summary>
+    // line before them) and is not a conversation turn.
     assert.deepEqual(
       c.api.requests
         .filter(
           (request) =>
-            request.text !== undefined && !request.text.startsWith("<session>"),
+            request.text !== undefined && !request.text.includes("<session>\n"),
         )
         .map((request) => request.text),
       ["first task HOLD"],
