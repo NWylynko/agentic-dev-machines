@@ -219,6 +219,25 @@ test(
     assert.equal(codeMode.isError, false);
     assert.match(codeMode.text, /project-bee/);
 
+    // An agent waiting for a slot shows its estimated place in line (ADM-203).
+    workspaces.push({
+      id: "gamma",
+      name: "project-cat",
+      role: "coding",
+      phase: "queued",
+      runtime_status: {
+        ready: false,
+        activity: { status: "queued", place: 2, waiting: 5 },
+      },
+    });
+    const queued = JSON.parse(
+      (await call("listAgents", {}, "list-queued")).text,
+    ).agents.find((agent) => agent.id === "gamma");
+    workspaces.pop();
+    assert.equal(queued.status, "queued");
+    assert.equal(queued.estimatedPlaceInLine, 2);
+    assert.equal(queued.waiting, 5);
+
     const target = targetRunner("alpha");
     const remoteInput = await authRequest(
       target,

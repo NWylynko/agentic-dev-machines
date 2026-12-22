@@ -168,7 +168,7 @@ export function botExtension(
         description:
           "List live coding agents in this ADM installation, with immutable IDs, names, runtime phase, agent activity, the bot that manages each (manager, an ID; yours is " +
           config.id +
-          "), for a Claude Code agent waiting on its own question, pendingQuestions, and for an agent queued for a slot (status queued), placeInLine (1 is next) of waiting.",
+          "), for a Claude Code agent waiting on its own question, pendingQuestions, and for an agent queued for a slot (status queued), estimatedPlaceInLine (1 is next) of waiting; it is an estimate, because a smaller agent can start ahead of a larger one.",
         parameters: obj({}),
         replay: "safe",
         execute: async (_args, _api, context) => {
@@ -194,7 +194,8 @@ export function botExtension(
                     // Waiting for a coding-agent slot (ADM-184): 1 is next.
                     ...(agent.runtime_status?.activity?.place
                       ? {
-                          placeInLine: agent.runtime_status.activity.place,
+                          estimatedPlaceInLine:
+                            agent.runtime_status.activity.place,
                           waiting: agent.runtime_status.activity.waiting,
                         }
                       : {}),

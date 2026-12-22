@@ -57,7 +57,6 @@ pub const URGENT_PRIORITY: i32 = 1_000_000;
 /// A project's weight is this WorkloadPriorityClass's value.
 pub const PROJECT_WEIGHT_CLASS_PREFIX: &str = "project-";
 const KUEUE_API: &str = "kueue.x-k8s.io";
-const VISIBILITY_API: &str = "/apis/visibility.kueue.x-k8s.io/v1beta2";
 /// How long create waits for Kueue's first answer on a new Workload. Kueue
 /// answers in well under a second; past this the agent is simply queued and
 /// the watcher starts it when Kueue gets to it.
@@ -342,61 +341,109 @@ pub fn first_decision(cli: &Cli, w: &Workspace) -> Result<bool> {
     admitted(cli, w)
 }
 
-/// A queued agent's place in its ClusterQueue's line.
-pub struct PlaceInLine {
-    namespace: String,
+/// A queued agent's estimated place in its ClusterQueue's line.
+struct PlaceInLine<'a> {
+    namespace: &'a str,
     /// 1 is next.
-    place: u64,
+    place: usize,
     /// How many wait in that ClusterQueue.
-    waiting: u64,
+    waiting: usize,
 }
 
-/// Each queued workspace's place in its ClusterQueue's line, by Kueue's own
-/// visibility API. Workspaces Kueue already admitted are absent (starting).
-pub fn places_in_line(cli: &Cli, cluster_queue: &str) -> Result<Vec<PlaceInLine>> {
+/// Every Kueue Workload and LocalQueue in the cluster, not only ADM's: other
+/// Workloads can wait in the same ClusterQueue.
+fn workloads_and_local_queues(cli: &Cli) -> Result<Vec<Value>> {
     let bytes = crate::workspaces::kubectl_bounded(
         cli,
         &[
             "get",
-            "--raw",
-            &format!("{VISIBILITY_API}/clusterqueues/{cluster_queue}/pendingworkloads"),
+            &format!("workloads.{KUEUE_API},localqueues.{KUEUE_API}"),
+            "--all-namespaces",
+            "-o",
+            "json",
         ],
         None,
     )?;
-    let summary: Value =
-        serde_json::from_slice(&bytes).context("decode Kueue's pending workloads")?;
-    let items = summary["items"].as_array().cloned().unwrap_or_default();
-    let waiting = items.len() as u64;
-    Ok(items
+    let mut list: Value = serde_json::from_slice(&bytes).context("decode Kueue's Workloads")?;
+    match list["items"].take() {
+        Value::Array(items) => Ok(items),
+        _ => bail!("Kueue's Workload list has no items"),
+    }
+}
+
+/// The agents waiting in a ClusterQueue, in the order Kueue tries them:
+/// highest priority first, then oldest. An estimate: `BestEffortFIFO` starts
+/// a smaller Workload ahead of one that does not fit yet. Worked out here
+/// because Kueue's visibility API is an aggregated API, which breaks API
+/// discovery while Kueue is down, so a cluster may leave it out (ADM-203).
+/// Workspaces Kueue already gave a slot are absent (starting).
+fn places_in_line<'a>(objects: &'a [Value], cluster_queue: &str) -> Vec<PlaceInLine<'a>> {
+    let local_queues: std::collections::HashSet<_> = objects
         .iter()
-        .filter(|item| item["metadata"]["name"] == WORKLOAD_NAME)
-        .filter_map(|item| {
+        .filter(|object| {
+            object["kind"] == "LocalQueue" && object["spec"]["clusterQueue"] == cluster_queue
+        })
+        .map(|queue| {
+            (
+                queue["metadata"]["namespace"].as_str(),
+                queue["metadata"]["name"].as_str(),
+            )
+        })
+        .collect();
+    let mut line: Vec<_> = objects
+        .iter()
+        .filter(|object| {
+            object["kind"] == "Workload"
+                && local_queues.contains(&(
+                    object["metadata"]["namespace"].as_str(),
+                    object["spec"]["queueName"].as_str(),
+                ))
+                && object["spec"]["active"] != false
+                && object["metadata"]["deletionTimestamp"].is_null()
+                && condition(object, "QuotaReserved") != Some(true)
+                && condition(object, "Finished") != Some(true)
+        })
+        .collect();
+    // RFC 3339 times in UTC sort as text.
+    line.sort_by_key(|workload| {
+        (
+            std::cmp::Reverse(workload["spec"]["priority"].as_i64().unwrap_or(0)),
+            workload["metadata"]["creationTimestamp"].as_str(),
+        )
+    });
+    let waiting = line.len();
+    line.iter()
+        .enumerate()
+        .filter(|(_, workload)| workload["metadata"]["name"] == WORKLOAD_NAME)
+        .filter_map(|(index, workload)| {
             Some(PlaceInLine {
-                namespace: item["metadata"]["namespace"].as_str()?.to_owned(),
-                place: item["positionInClusterQueue"].as_u64()? + 1,
+                namespace: workload["metadata"]["namespace"].as_str()?,
+                place: index + 1,
                 waiting,
             })
         })
-        .collect())
+        .collect()
 }
 
 /// Sets the activity of every queued workspace in a listing to `queued`,
-/// with its place in line (or why it is unknown). One visibility request per
-/// ClusterQueue.
+/// with its estimated place in line (or why it is unknown). One kubectl call,
+/// and none while nothing is queued.
 pub fn show_places_in_line(cli: &Cli, workspaces: &mut [Workspace]) {
-    let mut lines: std::collections::HashMap<String, Result<Vec<PlaceInLine>, String>> =
-        std::collections::HashMap::new();
+    if !workspaces
+        .iter()
+        .any(|w| w.phase == QUEUED && w.queue.is_some())
+    {
+        return;
+    }
+    let objects = workloads_and_local_queues(cli);
     for workspace in workspaces.iter_mut().filter(|w| w.phase == QUEUED) {
-        let Some(queue) = workspace.queue.clone() else {
+        let Some(queue) = &workspace.queue else {
             continue;
         };
-        let line = lines.entry(queue.cluster_queue.clone()).or_insert_with(|| {
-            places_in_line(cli, &queue.cluster_queue).map_err(|error| format!("{error:#}"))
-        });
         let mut activity =
             json!({"status":QUEUED,"clusterQueue":queue.cluster_queue,"priority":queue.priority});
-        match line {
-            Ok(line) => match line
+        match &objects {
+            Ok(objects) => match places_in_line(objects, &queue.cluster_queue)
                 .iter()
                 .find(|entry| entry.namespace == workspace.namespace)
             {
@@ -406,7 +453,7 @@ pub fn show_places_in_line(cli: &Cli, workspaces: &mut [Workspace]) {
                 }
                 None => activity["admitted"] = json!(true),
             },
-            Err(error) => activity["error"] = json!(format!("place in line unknown: {error}")),
+            Err(error) => activity["error"] = json!(format!("place in line unknown: {error:#}")),
         }
         workspace.runtime_status = Some(json!({
             "podName":null,"nodeName":null,"podPhase":"Queued","ready":false,
@@ -415,10 +462,10 @@ pub fn show_places_in_line(cli: &Cli, workspaces: &mut [Workspace]) {
     }
 }
 
-/// "queued 2 of 5", or plain "queued" when the place is unknown.
+/// "queued ~2 of 5" (an estimate), or plain "queued" when the place is unknown.
 pub fn describe_place(activity: &Value) -> String {
     match (activity["place"].as_u64(), activity["waiting"].as_u64()) {
-        (Some(place), Some(waiting)) => format!("{QUEUED} {place} of {waiting}"),
+        (Some(place), Some(waiting)) => format!("{QUEUED} ~{place} of {waiting}"),
         _ if activity["admitted"] == true => format!("{QUEUED} (admitted, starting)"),
         _ => QUEUED.to_owned(),
     }
@@ -439,7 +486,7 @@ pub fn status_lines(workspace: &Value, activity: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     if workspace["phase"] == QUEUED {
         let place = match (activity["place"].as_u64(), activity["waiting"].as_u64()) {
-            (Some(place), Some(waiting)) => format!("place {place} of {waiting} waiting"),
+            (Some(place), Some(waiting)) => format!("estimated place {place} of {waiting} waiting"),
             _ if activity["admitted"] == true => "admitted, starting".to_owned(),
             _ => activity["error"]
                 .as_str()
