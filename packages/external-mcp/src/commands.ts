@@ -30,6 +30,7 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   stop: "blocked: local machine: it only explains the host runtime",
   doctor: "exposed",
   storage: "exposed",
+  nodes: "exposed",
   images: "exposed",
   "system-log": "exposed",
   setup:

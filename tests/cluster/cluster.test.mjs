@@ -70,6 +70,20 @@ const small = ["--no-attach", "--no-repositories", "--storage-size", "2Gi", "--c
 
 test("a new coding workspace commits as the cluster's GitHub account, and again after its Pod restarts", async () => {
   await adm("create", "ci-git-author", ...small);
+  // ADM-173: adm nodes counts it on this cluster's one node, with real numbers
+  // from the kubelet and from k3s's metrics-server.
+  await eventually("adm nodes shows the CI node with its use", async () => {
+    const { nodes, metricsError } = JSON.parse(await adm("nodes", "--json"));
+    assert.equal(metricsError, null);
+    assert.equal(nodes.length, 1);
+    const [node] = nodes;
+    assert.equal(node.problem, null);
+    assert.ok(node.workspaces >= 1, JSON.stringify(node));
+    for (const resource of [node.memory, node.cpu]) {
+      assert.ok(resource.allocatable > 0 && resource.capacity >= resource.allocatable, JSON.stringify(node));
+      assert.ok(resource.used > 0 && resource.requested > 0 && resource.limits >= resource.requested, JSON.stringify(node));
+    }
+  });
   await eventually("git author on first start", async () => assert.equal(await author("ci-git-author"), CI_AUTHOR));
   await inWorkspace("ci-git-author", "rm /workspace/.adm/gitconfig");
   await restartPod("ci-git-author");

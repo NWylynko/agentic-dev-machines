@@ -18,6 +18,7 @@ mod longhorn_storage;
 mod manager_messages;
 mod models;
 mod node_cache;
+mod node_report;
 mod port_forward;
 mod provider_auth;
 mod registry_pull;
@@ -286,6 +287,12 @@ pub enum Action {
     /// Show each node's disk room, what uses it, and what can be removed.
     Storage {
         /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show each node's memory and CPU: what it has, what is used now, and what workspaces reserve and may use.
+    Nodes {
+        /// Print the report as JSON, in bytes and cores.
         #[arg(long)]
         json: bool,
     },
@@ -2162,6 +2169,7 @@ fn run(cli: &Cli) -> Result<()> {
             json,
         } => diagnostics::doctor(cli, storage_class, *json),
         Action::Storage { json } => storage_report::run_storage(cli, *json),
+        Action::Nodes { json } => node_report::run(cli, *json),
         Action::Images { command } => images::run_images(cli, command),
         Action::SystemLog {
             service,
