@@ -691,6 +691,14 @@ elif args[:2] == ['replace','-f']:
     if doc['spec']['holderIdentity']==current['spec']['holderIdentity']:
         (root/'lease-renewed').write_text('yes')
     print(json.dumps(doc))
+# ADM-221: while `slow-pod.json` (the workspace's Pod and its events) exists, no
+# workspace gets ready: each wait ends at its --timeout, without the time passing.
+elif (args[0] == 'wait' or args[:2] == ['rollout','status']) and 'deployment/workspace' in args and (root/'slow-pod.json').exists():
+    print('error: timed out waiting for the condition',file=sys.stderr); sys.exit(1)
+elif args[:2] == ['get','pods,events']:
+    with locked(): workspace_id=load_state()[args[args.index('-n')+1]]['metadata']['labels']['adm.dev/workspace-id']
+    pod=(root/'slow-pod.json').read_text() if (root/'slow-pod.json').exists() else '[]'
+    print(json.dumps({'kind':'List','items':json.loads(pod.replace('WORKSPACE_ID',workspace_id))}))
 elif args[:3] == ['rollout','status','deployment/workspace']:
     if (root/'fail-wait').exists() and 'deployment/workspace' in args:
         print('injected workspace rollout readiness failure',file=sys.stderr); sys.exit(1)
@@ -10212,6 +10220,169 @@ fn a_newer_workspace_update_supersedes_an_older_failed_or_unfinished_one() {
         !log.contains(&format!("operation {interrupted} failed")),
         "{log}"
     );
+}
+
+/// `slow-pod.json` for the fake kubectl: a Pod whose image is being pulled, or
+/// was refused by the registry `failed_pulls` times.
+fn pod_pulling(image: &str, failed_pulls: u64) -> String {
+    let event = |reason: &str, message: String, count: u64| json!({"kind":"Event","involvedObject":{"uid":"pod"},"reason":reason,"message":message,"count":count});
+    let (waiting, mut objects) = if failed_pulls == 0 {
+        ("ContainerCreating", vec![])
+    } else {
+        let refused = format!("Failed to pull image \"{image}\": {image}: not found");
+        (
+            "ImagePullBackOff",
+            vec![event("Failed", refused, failed_pulls)],
+        )
+    };
+    objects.push(event("Pulling", format!("Pulling image \"{image}\""), 1));
+    objects.push(json!({"kind":"Pod",
+        "metadata":{"uid":"pod","creationTimestamp":"2026-01-01T00:00:00Z","labels":{"adm.dev/workspace-id":"WORKSPACE_ID"}},
+        "status":{"phase":"Pending","containerStatuses":[{"name":"dev","image":image,"ready":false,"restartCount":0,"state":{"waiting":{"reason":waiting}}}]}}));
+    json!(objects).to_string()
+}
+
+/// ADM-221: an image pull slower than the old 180 s limit only takes longer.
+/// Creates and updates wait for it and say so, more of them than there are
+/// workers don't hold up other operations, each Claude agent gets its task
+/// once, and a pull the registry keeps refusing fails with its reason.
+#[test]
+fn a_slow_image_pull_is_waited_for_and_one_that_cannot_work_fails_with_its_reason() {
+    let login = tempfile::tempdir().unwrap();
+    fs::write(login.path().join("claude-login"), "authenticated").unwrap();
+    let (authority_url, authority_port, authority) = start_claude_login_authority(login.path());
+    let fixture = start_maintenance_fixture_with_env(
+        Some("v9.9.9"),
+        &[("ADM_PROVIDER_AUTH_URL", &authority_url)],
+    );
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let root = fixture.root.path().to_owned();
+    let slow = root.join("slow-pod.json");
+    let start = |body: Value| -> String {
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let mut body = body;
+        body["operationId"] = json!(operation_id);
+        let (status, receipt) = fixture.admin("POST", "/v1/operations", Some(&body));
+        assert_eq!(status, 202, "{receipt}");
+        operation_id
+    };
+    let receipt = |operation_id: &str| {
+        fixture
+            .admin("GET", &format!("/v1/operations/{operation_id}"), None)
+            .1
+    };
+    let reaches = |operation_id: &str, status: &str| {
+        wait_for(|| Some(receipt(operation_id)).filter(|receipt| receipt["status"] == status))
+    };
+    let pulling = |image: &str| format!("waiting for deployment readiness: pulling image {image}");
+    let shows = |operation_id: &str, stage: &str| {
+        wait_for(|| (receipt(operation_id)["stage"] == stage).then_some(()));
+    };
+    let waits = |namespace: &str| {
+        fixture
+            .kubectl_invocations()
+            .lines()
+            .filter(|line| line.contains("--timeout=5s") && line.contains(namespace))
+            .count()
+    };
+    let bystander = fixture.ready_workspace(workspace_spec("bystander"));
+
+    // Five creates wait for the image, one more than there are workers.
+    fs::write(&slow, pod_pulling("test-image", 0)).unwrap();
+    let mut claude = workspace_spec("slow-claude");
+    claude["harness"] = json!("claude");
+    claude["prompt"] = json!("fix the login page");
+    let claude = start(json!({"kind":"create","spec":claude}));
+    let mut creates = vec![claude.clone()];
+    for number in 1..=4 {
+        let spec = workspace_spec(&format!("slow-{number}"));
+        creates.push(start(json!({"kind":"create","spec":spec})));
+    }
+    for create in &creates {
+        shows(create, &pulling("test-image"));
+    }
+    // Meanwhile another operation still runs.
+    let destroy = start(json!({"kind":"delete","workspaceId":bystander["id"]}));
+    reaches(&destroy, "completed");
+    let output = run_released_adm(&fixture, "v9.9.9", proxy, &["status", "slow-claude"]);
+    let status = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        status.contains(
+            "In progress: create, waiting for deployment readiness: pulling image test-image"
+        ),
+        "{status}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    // Past the old limit: more 5 s waits than fit in 180 s.
+    let workspace_id = receipt(&claude)["workspaceId"].as_str().unwrap().to_owned();
+    let (_, workspace) = fixture.admin("GET", &format!("/v1/workspaces/{workspace_id}"), None);
+    assert_eq!(workspace["phase"], "provisioning", "{workspace}");
+    let namespace = workspace["namespace"].as_str().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while waits(namespace) <= 180 / 5 {
+        assert!(Instant::now() < deadline, "{}", receipt(&claude));
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::remove_file(&slow).unwrap();
+    for create in &creates {
+        reaches(create, "completed");
+    }
+    let (_, workspace) = fixture.admin("GET", &format!("/v1/workspaces/{workspace_id}"), None);
+    assert_eq!(workspace["phase"], "ready", "{workspace}");
+    assert!(
+        workspace["runtime_status"].get("operation").is_none(),
+        "{workspace}"
+    );
+    let exec_log = fs::read_to_string(root.join("exec-log")).unwrap();
+    let prompts: Vec<Value> = exec_log
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|exec| exec["args"].to_string().contains("adm-claude"))
+        .map(|exec| exec["stdin"].clone())
+        .collect();
+    assert_eq!(prompts, [json!("fix the login page")], "{exec_log}");
+
+    // An update waits the same way, and stops for a newer one.
+    let update =
+        |image: &str| start(json!({"kind":"update","workspaceId":workspace_id,"image":image}));
+    fs::write(&slow, pod_pulling("new-image", 0)).unwrap();
+    let older = update("new-image");
+    shows(&older, &pulling("new-image"));
+    let output = run_released_adm(&fixture, "v9.9.9", proxy, &["status", "slow-claude"]);
+    let status = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        status.contains("In progress: update, waiting for deployment readiness: pulling image"),
+        "{status}"
+    );
+    let newer = update("newer-image");
+    reaches(&older, "superseded");
+    fs::remove_file(&slow).unwrap();
+    reaches(&newer, "completed");
+
+    // The registry has no such image: both fail with its reason, at once.
+    for (attempt, kind) in ["create", "update"].iter().enumerate() {
+        fs::write(&slow, pod_pulling("gone-image", 3)).unwrap();
+        let failed = if attempt == 0 {
+            start(json!({"kind":kind,"spec":workspace_spec("gone")}))
+        } else {
+            update("gone-image")
+        };
+        let failed = reaches(&failed, "failed");
+        assert!(
+            failed["lastError"]
+                .as_str()
+                .unwrap()
+                .contains("image gone-image can't be pulled (3 attempts): gone-image: not found"),
+            "{failed}"
+        );
+        if attempt == 0 {
+            let id = failed["workspaceId"].as_str().unwrap();
+            let (_, workspace) = fixture.admin("GET", &format!("/v1/workspaces/{id}"), None);
+            assert_eq!(waits(workspace["namespace"].as_str().unwrap()), 1);
+        }
+    }
+    drop(fixture);
+    stop_http_stub(authority_port, authority);
 }
 
 /// TASK-268: `adm create NAME --harness none` makes a coding workspace with no
