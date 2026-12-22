@@ -45,7 +45,7 @@ The default CLI state directory is `$XDG_DATA_HOME/adm`, or `$HOME/.local/share/
 
 ## Published builds
 
-`.github/workflows/build.yml` checks the CLI, runner, and terminal on pull requests and on `main`. Markdown-only changes skip that workflow. FUSE repository tests stay on a machine with `/dev/fuse`. Pull requests that change the build smoke the workspace image, then stop. Pushes to `main` that change the build, version tags (`v*`), and manual runs from `main` publish the `linux/amd64` image to `ghcr.io/nwylynko/agentic-dev-machines`:
+`.github/workflows/build.yml` checks pull requests in full, tests on a throwaway cluster included, and publishes nothing from them. `main` publishes: it skips the tests when a green run in the last 7 days already tested exactly the same files, and otherwise runs them before it releases. Markdown-only changes skip the tests. FUSE repository tests stay on a machine with `/dev/fuse`. Pull requests that change the build smoke the workspace image, then stop. Pushes to `main` that change the build, version tags (`v*`), and manual runs from `main` publish the `linux/amd64` image to `ghcr.io/nwylynko/agentic-dev-machines`:
 
 | Git ref  | Image tags                                  |
 | -------- | ------------------------------------------- |

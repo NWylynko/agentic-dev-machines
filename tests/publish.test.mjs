@@ -254,8 +254,8 @@ test("the release job reads the whole history and writes notes from scripts/rele
 test("pull requests, and only pull requests, must add a change note when they touch shipped code", () => {
   const job = workflow.jobs["change-note"];
   assert.ok(job, "a change-note job exists");
-  assert.equal(job.if, "github.event_name == 'pull_request'");
-  assert.equal(job.needs, undefined);
+  assert.equal(job.if, "github.event_name == 'pull_request' && needs.plan.outputs.build == 'true'");
+  assert.equal(job.needs, "plan");
   const checkout = job.steps.find((entry) => entry.uses?.startsWith("actions/checkout@"));
   assert.equal(checkout.with?.["fetch-depth"], 0);
   const run = job.steps.map((entry) => entry.run ?? "").join("\n");
@@ -268,22 +268,24 @@ test("pull requests, and only pull requests, must add a change note when they to
 
 test("main and version builds publish only after verify, the image, the binaries and the cluster tests succeed", () => {
   const release = workflow.jobs.release;
-  const eligible = new Function("github", "startsWith", `return (${release.if});`);
+  const needs = Object.fromEntries(release.needs.map((name) => [name, { result: "success", outputs: {} }]));
+  const evaluate = new Function("github", "startsWith", "needs", "cancelled", `return (${release.if});`);
+  const eligible = (github, startsWith) => evaluate(github, startsWith, needs, () => false);
   const startsWith = (value, prefix) => value.startsWith(prefix);
   // Image and binaries build alongside verify; promote, which tags the tested
   // image digests sha-*, waits for verify; the cluster job installs that build
   // on a real cluster; release, the only job that tags images latest, waits
-  // for all of them.
-  assert.deepEqual(release.needs, ["promote", "binaries", "cluster"]);
-  assert.deepEqual(workflow.jobs.promote.needs, ["verify", "image"]);
-  assert.deepEqual(workflow.jobs.cluster.needs, ["promote", "binaries"]);
+  // for all of them. tests/ci-plan.test.mjs covers what plan may leave out.
+  assert.deepEqual(release.needs, ["plan", "promote", "binaries", "cluster"]);
+  assert.deepEqual(workflow.jobs.promote.needs, ["plan", "verify", "image"]);
+  assert.deepEqual(workflow.jobs.cluster.needs, ["plan", "image", "promote", "binaries"]);
   const promoteScript = workflow.jobs.promote.steps.map((entry) => entry.run ?? "").join("\n");
   assert.doesNotMatch(promoteScript, /tags=.*latest/, "only a cluster-tested build is tagged latest");
   const releaseSteps = release.steps.map((entry) => entry.name);
   assert.ok(
     releaseSteps.indexOf("Tag cluster-tested role images latest") < releaseSteps.indexOf("Publish GitHub release"),
   );
-  assert.equal(workflow.jobs.promote.if, "github.event_name != 'pull_request'");
+  assert.match(workflow.jobs.promote.if, /github\.event_name != 'pull_request' &&/);
   const imageSteps = workflow.jobs.image.steps.map((entry) => entry.name);
   assert.ok(
     imageSteps.indexOf("Inspect and smoke test role images") < imageSteps.indexOf("Push tested role images by digest"),

@@ -1,17 +1,18 @@
 # Verifies the CLI, runner, and terminal while building the linux/amd64
 # management-host distribution and the ADM role images in parallel, then
 # installs that build on a throwaway k3s + Longhorn cluster and runs real
-# workspaces (tests/cluster); only a fully green build tags the images latest
-# and publishes the GitHub release.
-# Markdown-only pushes and pull requests do not run this workflow. FUSE
+# workspaces (tests/cluster). Pull requests do all of this without publishing
+# anything (ADM-191). main publishes: it skips the tests when a green run already
+# tested exactly its tree, and otherwise runs them first (scripts/ci-plan.mjs).
+# Only a tested build tags the images latest and becomes the GitHub release.
+# Markdown-only pushes do not run this workflow; Markdown-only pull requests run
+# only plan and tested, so that tested can be a required check. FUSE
 # repository tests stay local: this runner does not provide a usable /dev/fuse mount.
 
 name: Build
 
 on:
   pull_request:
-    paths-ignore:
-      - "**/*.md"
   push:
     branches: [main]
     tags: ["v[0-9]*"]
@@ -45,7 +46,34 @@ env:
   NODE_VERSION: 24.18.0
 
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tree: ${{ steps.plan.outputs.tree }}
+      build: ${{ steps.plan.outputs.build }}
+      verify: ${{ steps.plan.outputs.verify }}
+      cluster: ${{ steps.plan.outputs.cluster }}
+    steps:
+      # A pull request's commit is its merge with main; the parent is main.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-plan.mjs
+
   verify:
+    needs: plan
+    if: needs.plan.outputs.verify == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -98,8 +126,12 @@ jobs:
 
   # Builds and smoke tests the role images alongside verify. A push build sends
   # the tested images to GHCR untagged, by digest only; promote tags them once
-  # verify has passed, so a failing commit never gets a pullable tag.
+  # verify has passed, so a failing commit never gets a pullable tag. A pull
+  # request pushes to a registry on this runner instead, whose files go to the
+  # cluster job as an artifact: nothing of it reaches GHCR.
   image:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -116,7 +148,10 @@ jobs:
 
       - run: npm ci
 
+      # The host's network, so the builder reaches the pull request's registry.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
 
       # Both bake steps read it, so the pushed images are the tested ones.
       - name: Name the release the images are labelled with
@@ -156,11 +191,17 @@ jobs:
         if: github.event_name != 'pull_request'
         run: echo "IMAGE_REPO=ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
+      - name: Start a registry on this runner for the pull request's images
+        if: github.event_name == 'pull_request' && needs.plan.outputs.cluster == 'true'
+        run: |
+          tests/cluster/registry.sh "$RUNNER_TEMP/registry"
+          echo "IMAGE_REPO=localhost:5000/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
+
       # The builder still holds every layer from the tested build, so this
       # rebuild is all cache hits and only uploads.
       - name: Push tested role images by digest
         id: push
-        if: github.event_name != 'pull_request'
+        if: env.IMAGE_REPO != ''
         uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
         with:
           source: .
@@ -173,7 +214,7 @@ jobs:
       # only the digests.
       - name: Record pushed digests
         id: digests
-        if: github.event_name != 'pull_request'
+        if: env.IMAGE_REPO != ''
         run: |
           set -eu
           cat > "$RUNNER_TEMP/bake-metadata.json" <<'ADM_BAKE_METADATA'
@@ -183,10 +224,36 @@ jobs:
           echo "$digests"
           echo "digests=$digests" >> "$GITHUB_OUTPUT"
 
+      # In that registry the images have the tag this build's binaries name.
+      - name: Pack the pull request's images for the cluster job
+        if: github.event_name == 'pull_request' && needs.plan.outputs.cluster == 'true'
+        env:
+          DIGESTS: ${{ steps.digests.outputs.digests }}
+        run: |
+          set -eu
+          for role in $(jq -r 'keys[]' <<<"$DIGESTS"); do
+            digest=$(jq -er --arg role "$role" '.[$role]' <<<"$DIGESTS")
+            docker buildx imagetools create --tag "$IMAGE_REPO/$role:$ADM_IMAGE_RELEASE" "$IMAGE_REPO/$role@$digest"
+          done
+          docker stop adm-ci-registry
+          sudo tar -C "$RUNNER_TEMP/registry" -cf "$RUNNER_TEMP/images.tar" .
+          ls -lh "$RUNNER_TEMP/images.tar"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'pull_request' && needs.plan.outputs.cluster == 'true'
+        with:
+          name: pull-request-images
+          path: ${{ runner.temp }}/images.tar
+          if-no-files-found: error
+          retention-days: 1
+          # The layers are compressed already.
+          compression-level: 0
+
   # A pull request that touches shipped code must add a change note under
-  # changes/ (TASK-267). Docs-only pull requests do not run this workflow.
+  # changes/ (TASK-267).
   change-note:
-    if: github.event_name == 'pull_request'
+    needs: plan
+    if: github.event_name == 'pull_request' && needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -202,9 +269,12 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: node scripts/release-notes.mjs --check "$BASE" --shipped src/,packages/,image/,deploy/,install.sh
 
+  # verify may be skipped only because its tree was tested already.
   promote:
-    if: github.event_name != 'pull_request'
-    needs: [verify, image]
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' && needs.image.result == 'success' &&
+      (needs.verify.result == 'success' || (needs.verify.result == 'skipped' && needs.plan.outputs.verify == 'false'))
+    needs: [plan, verify, image]
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -246,6 +316,8 @@ jobs:
   # Builds and checks the release binaries alongside verify; release waits on
   # verify through promote before publishing them.
   binaries:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -334,17 +406,23 @@ jobs:
         run: npm run test:release
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' || (matrix.platform == 'linux-amd64' && needs.plan.outputs.cluster == 'true')
         with:
           name: adm-${{ matrix.platform }}
           path: dist/${{ matrix.platform }}
           if-no-files-found: error
+          # 0 is the repository's default.
+          retention-days: ${{ github.event_name == 'pull_request' && 1 || 0 }}
 
   # This build's own release assets and sha- images, installed with install.sh
-  # on a throwaway single-node k3s + Longhorn cluster (tests/cluster/up.sh).
+  # on a throwaway single-node k3s + Longhorn cluster (tests/cluster/up.sh). A
+  # pull request's images come from its image job, and it doesn't wait for verify.
   cluster:
-    if: github.event_name != 'pull_request'
-    needs: [promote, binaries]
+    if: >-
+      !cancelled() && needs.plan.outputs.cluster == 'true' &&
+      needs.image.result == 'success' && needs.binaries.result == 'success' &&
+      (github.event_name == 'pull_request' || needs.promote.result == 'success')
+    needs: [plan, image, promote, binaries]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -364,6 +442,24 @@ jobs:
 
       - name: Serve this build's release assets
         run: python3 -m http.server 8765 --bind 127.0.0.1 --directory dist >/dev/null 2>&1 &
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.event_name == 'pull_request'
+        with:
+          name: pull-request-images
+          path: ${{ runner.temp }}
+
+      # k3s asks this registry before ghcr.io, where these images are not.
+      - name: Serve the pull request's images to the cluster as ghcr.io
+        if: github.event_name == 'pull_request'
+        run: |
+          set -eu
+          mkdir "$RUNNER_TEMP/registry"
+          sudo tar -C "$RUNNER_TEMP/registry" -xf "$RUNNER_TEMP/images.tar"
+          rm "$RUNNER_TEMP/images.tar"
+          tests/cluster/registry.sh "$RUNNER_TEMP/registry"
+          sudo mkdir -p /etc/rancher/k3s
+          printf 'mirrors:\n  ghcr.io:\n    endpoint: ["http://127.0.0.1:5000"]\n' | sudo tee /etc/rancher/k3s/registries.yaml
 
       - name: Bring up k3s, Longhorn and ADM
         env:
@@ -407,9 +503,54 @@ jobs:
         if: failure()
         run: tests/cluster/diagnose.sh
 
+  # The one check to require before a merge: a job that plan left out counts as
+  # passed, any other job that didn't succeed fails it. When everything ran, it
+  # records the tree, and main doesn't test that tree again.
+  tested:
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+    needs: [plan, verify, image, change-note, binaries, cluster]
+    runs-on: ubuntu-24.04
+    permissions: {}
+    env:
+      TREE: ${{ needs.plan.outputs.tree }}
+    steps:
+      - name: Require every planned job
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          jq -e --arg event "$EVENT" '
+            .plan.outputs as $plan
+            | { plan: true, verify: ($plan.verify == "true"), image: ($plan.build == "true"),
+                "change-note": ($event == "pull_request" and $plan.build == "true"),
+                binaries: ($plan.build == "true"), cluster: ($plan.cluster == "true") } as $planned
+            | to_entries | map({ job: .key, result: .value.result, planned: $planned[.key] })
+            | (.[] | "\(.job): \(.result)" | stderr | empty),
+              all(.[]; .result == "success" or (.result == "skipped" and .planned == false))
+          ' <<<"$NEEDS"
+
+      - name: Name the tested tree
+        if: needs.cluster.result == 'success'
+        run: echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > tested-tree
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.cluster.result == 'success'
+        with:
+          name: tested-tree-${{ env.TREE }}
+          path: tested-tree
+          if-no-files-found: error
+          retention-days: 7
+          # A rerun of the same tree records it again.
+          overwrite: true
+
+  # cluster may be skipped only because its tree was tested already.
   release:
-    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
-    needs: [promote, binaries, cluster]
+    if: >-
+      !cancelled() && github.event_name != 'pull_request' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
+      needs.promote.result == 'success' && needs.binaries.result == 'success' &&
+      (needs.cluster.result == 'success' || (needs.cluster.result == 'skipped' && needs.plan.outputs.cluster == 'false'))
+    needs: [plan, promote, binaries, cluster]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
