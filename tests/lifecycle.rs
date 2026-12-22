@@ -11211,3 +11211,161 @@ fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
 
     stop_http_stub(runner_port, runner);
 }
+
+/// ADM-217: after a Claude login refresh, provider-auth's push reaches every
+/// Claude Code workspace, coding agents and bots, all at once. A runner that
+/// fails or hangs holds up nobody else and is named.
+#[test]
+fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
+    fs::write(root.path().join("claude-login"), "authenticated").unwrap();
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+    // Every Pod is this address; the workspace ID in the path tells them apart.
+    let runners = TcpListener::bind("127.0.0.1:0").unwrap();
+    fs::write(
+        root.path().join("runtime-status-port"),
+        runners.local_addr().unwrap().port().to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let operator = |method: &str, path: &str, body: Option<&Value>| {
+        request_with_token(&url, method, path, body, Some("synthetic-lifecycle-token")).unwrap()
+    };
+    let create = |index: u32, name: &str, role: &str, harness: &str| -> String {
+        let mut spec = workspace_spec(name);
+        spec["role"] = json!(role);
+        spec["harness"] = json!(harness);
+        let operation = format!("0b5c2a41-58f4-4a39-9d55-0b7f4a21700{index}");
+        let admitted = operator(
+            "POST",
+            "/v1/operations",
+            Some(&json!({"operationId":operation,"kind":"create","spec":spec})),
+        );
+        assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+        wait_for(|| {
+            operator("GET", &format!("/v1/operations/{operation}"), None)
+                .json::<Value>()
+                .ok()
+                .filter(|receipt| receipt["status"] == "completed")
+        })["workspaceId"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let slow = create(1, "slow-agent", "coding", "claude");
+    let broken = create(2, "broken-agent", "coding", "claude");
+    let bot = create(3, "claude-bot", "bot", "claude");
+    create(4, "pi-agent", "coding", "pi");
+    fs::write(root.path().join("runtime-ip"), "127.0.0.1").unwrap();
+
+    // The first runner asked for answers only once all three were asked.
+    let expected = [slow.clone(), broken.clone(), bot.clone()];
+    let pods = thread::spawn(move || {
+        let mut asked = Vec::new();
+        while asked.len() < 3 {
+            let (mut stream, _) = runners.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                let count = stream.read(&mut chunk).unwrap();
+                request.extend_from_slice(&chunk[..count]);
+            }
+            asked.push((String::from_utf8(request).unwrap(), stream));
+        }
+        for (request, stream) in &mut asked {
+            let id = request
+                .strip_prefix("POST /v1/workspaces/")
+                .and_then(|rest| rest.split_once("/claude-login HTTP/1.1"))
+                .unwrap_or_else(|| panic!("{request}"))
+                .0;
+            assert!(
+                expected.iter().any(|workspace| workspace == id),
+                "{request}"
+            );
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+            let (status, body) = if id == broken {
+                (
+                    "502 Bad Gateway",
+                    r#"{"error":{"message":"adm-claude credentials failed (1)"}}"#,
+                )
+            } else {
+                ("200 OK", r#"{"written":true}"#)
+            };
+            write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+        }
+        drop(asked);
+        runners
+    });
+    // provider-auth asks from the same Pod, without a token.
+    let push = request(&url, "POST", "/v1/claude-login/push", None).unwrap();
+    assert_eq!(push.status(), 200);
+    let push: Value = push.json().unwrap();
+    let runners = pods.join().unwrap();
+    assert_eq!(
+        push["pushed"],
+        json!(["slow-agent", "claude-bot"]),
+        "{push}"
+    );
+    assert_eq!(push["failed"][0]["name"], "broken-agent", "{push}");
+    assert_eq!(push["failed"].as_array().unwrap().len(), 1, "{push}");
+    assert!(
+        service_log(root.path()).contains("Claude login push to broken-agent failed: HTTP 502"),
+        "{}",
+        service_log(root.path())
+    );
+
+    // A turn that failed on the login is no plain `idle` in adm status.
+    thread::spawn(move || {
+        for mut stream in runners.incoming().flatten() {
+            let _ = stream.read(&mut [0; 4096]);
+            let body = r#"{"activity":{"status":"idle","error":"slow-agent's last turn failed on the Claude login"},"claudeCode":true}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    let status = adm_command()
+        .env("HOME", root.path())
+        .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+        .arg("--state-dir")
+        .arg(root.path().join("client-state"))
+        .arg("--kubectl")
+        .arg(root.path().join("kubectl"))
+        .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+        .arg(root.path().join("token"))
+        .args(["status", "slow-agent"])
+        .output()
+        .unwrap();
+    let status = String::from_utf8_lossy(&status.stdout).into_owned()
+        + &String::from_utf8_lossy(&status.stderr);
+    assert!(
+        status.contains(&format!(
+            "Agent error for slow-agent ({slow}): slow-agent's last turn failed on the Claude login"
+        )),
+        "{status}"
+    );
+    stop_http_stub(authority_port, authority);
+    stop_http_stub(runner_port, runner);
+}
