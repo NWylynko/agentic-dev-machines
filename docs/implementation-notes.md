@@ -493,6 +493,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Without `--image`, any custom selection refuses the whole command before the first update (named selection, like a typo). `update-workspace` has no no-NAME bulk mode; the only "bulk" path is an older client's `__update-services --workspace …`, which runs after the controller is replaced, so it skips custom ones with a line instead of failing.
 - Still to verify live: `adm update-workspace lab --image ghcr.io/nwylynko/homelab-workspace:sha-<new>` keeps `~` and the Tailscale login.
 
+## 2026-12-22 — Ctrl-C in the shell-session test (ADM-181)
+
+- Not lost input: in the CI log both the `^C` and the command typed after it reached the shell, and the counter kept ticking. zsh runs each `sleep` of a loop in its own process group, and Ctrl-C signals only that group. If the sleep is just ending, nobody is interrupted and the loop goes on. Plain zsh on a PTY does this without ADM (about 1 in 100 with 20 ms sleeps).
+- The counter now runs in its own `sh`, which is in the same process group as its sleeps.
+
 ## 2026-12-18 — lifecycle ownership loss answers 503 (ADM-199)
 
 - Before: `lease::verify` failing (Lease lost, or not renewed within 15 s − 3 s during an API outage) and a stale store fencing token were plain `anyhow` messages that fell through `runtime_http_error_status` to 400 `INVALID_REQUEST`. The runner reads any 4xx on renew as a lost fence and exits, so every runtime restarted on a short API blip (likely the 2026-12-16 update and 2026-12-17 08:34Z outage restarts).
