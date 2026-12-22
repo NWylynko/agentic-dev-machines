@@ -192,6 +192,8 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - `attach selects a model…` retyped `/model` after 1.5 s, into the selector if its auto-open was merely late. Removed.
 - `attach shows a provider catalog error…` asserted "within 2 s" against a fixture that answers at once, which only measured load. It now asserts the error reaches the screen.
 
+- 2026-12-22 (ADM-224): the fake kubectl in `tests/cli.rs` rewrote `cluster.json` in place, and every call reads that file, the lifecycle's Lease renewal too. A renewal that read a half-written file failed, so the lifecycle gave up its Lease and the CLI waited out its 210 s. Files are now replaced whole, as in `tests/lifecycle.rs`, and `pty-dialogue.py` reads until the command ends, not for 30 s.
+
 ## 2026-11-09 — workspace image on Debian with fnm
 
 - `adm-workspace` is `debian:bookworm-slim` instead of `node:24.18.0-bookworm`. Node is copied from the official node image into `/usr/local` (same layout, so `npm install -g` and Claude Code stay where they were); the image no longer has yarn 1 (use corepack). User `node` (1000) is created explicitly.
