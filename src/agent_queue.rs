@@ -489,14 +489,17 @@ fn tracker_ticket_priority(connector: &str, ticket: &str) -> Result<String> {
         .as_str()
         .context("MCP connector token response has no accessToken")?;
     let item = mcp_tool_call(&url, token, "get_item", json!({"key":ticket}))?;
-    let priority = item["priority"]
-        .as_str()
-        .with_context(|| format!("Tracker's {ticket} has no priority"))?;
+    let priority = item["priority"].as_str().with_context(|| {
+        format!(
+            "get_item's answer for {ticket} has no priority: {}",
+            quoted_start(&item.to_string())
+        )
+    })?;
     Ok(priority.to_owned())
 }
 
 /// One MCP tool call over streamable HTTP: initialize, then `tools/call`;
-/// returns the tool's text result parsed as JSON.
+/// returns the tool's data (`tool_data`).
 fn mcp_tool_call(url: &str, token: &str, tool: &str, arguments: Value) -> Result<Value> {
     let client = reqwest::blocking::Client::builder()
         .timeout(TRACKER_TIMEOUT)
@@ -561,15 +564,33 @@ fn mcp_tool_call(url: &str, token: &str, tool: &str, arguments: Value) -> Result
         session.as_deref(),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":tool,"arguments":arguments}}),
     )?;
-    let result = result.context("MCP tools/call had no result")?;
+    tool_data(tool, &result.context("MCP tools/call had no result")?)
+}
+
+/// The data in a tool's result: `structuredContent` when it has it (Tracker,
+/// whose text is for reading), otherwise its text parsed as JSON.
+fn tool_data(tool: &str, result: &Value) -> Result<Value> {
     let text = result["content"]
         .as_array()
         .into_iter()
         .flatten()
         .find_map(|content| content["text"].as_str())
-        .with_context(|| format!("{tool} returned no text"))?;
+        .unwrap_or_default();
     ensure!(result["isError"] != true, "{tool}: {text}");
-    serde_json::from_str(text).with_context(|| format!("decode {tool}'s answer"))
+    if result["structuredContent"].is_object() {
+        return Ok(result["structuredContent"].clone());
+    }
+    serde_json::from_str(text).map_err(|_| {
+        anyhow::anyhow!(
+            "{tool} answered neither structuredContent nor JSON text: {}",
+            quoted_start(text)
+        )
+    })
+}
+
+/// The start of an answer that could not be used, quoted on one line.
+fn quoted_start(text: &str) -> String {
+    format!("{:?}", text.chars().take(200).collect::<String>())
 }
 
 // --- Admission watcher -------------------------------------------------------
