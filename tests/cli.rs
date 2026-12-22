@@ -424,6 +424,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
         "prompt",
         "abort",
         "history",
+        "loops",
         "browser",
         "manifest",
         "setup",
