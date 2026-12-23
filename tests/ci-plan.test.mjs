@@ -127,7 +127,7 @@ test("the cluster job runs every cluster test file once, without waiting for ver
   for (const name of await readdir("tests/cluster")) {
     if (!name.endsWith(".test.mjs")) continue;
     // The others test the helpers, with no cluster, and run in npm test.
-    if (/"\.local\/bin\/adm"|from "\.\/helpers\.mjs"/.test(await readFile(join("tests/cluster", name), "utf8"))) files.push(`tests/cluster/${name}`);
+    if (/^import .* from "\.\/helpers\.mjs";$/m.test(await readFile(join("tests/cluster", name), "utf8"))) files.push(`tests/cluster/${name}`);
   }
   assert.ok(files.length >= 3, files.join(" "));
   assert.deepEqual(strategy.matrix.include.map((part) => part.tests).sort(), files.sort());

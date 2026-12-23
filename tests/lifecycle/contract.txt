@@ -18,7 +18,7 @@ POST /v1/workspaces/{alpha}/runtime/lease not JSON
 POST /v1/workspaces/{alpha}/runtime/lease
     coding: 400 {"error":{"code":"INVALID_REQUEST","message":"EOF while parsing a value at line 1 column 0"}}
 POST /v1/workspaces/{alpha}/runtime/lease/renew {"holder":"{coding-pod}","fencingToken":1}
-    coding: 200 {"expiresAt":"<time>","fencingToken":1,"holder":"{coding-pod}","idleStopAfterSeconds":7200,"maintenanceId":null,"starting":false,"workspaceId":"{alpha}"}
+    coding: 200 {"expiresAt":"<time>","fencingToken":1,"holder":"{coding-pod}","idleStopAfterSeconds":7200,"maintenanceId":null,"name":"alpha","starting":false,"workspaceId":"{alpha}"}
 POST /v1/workspaces/{alpha}/runtime/lease/renew {"holder":"{coding-pod}"}
     coding: 400 {"error":{"code":"INVALID_REQUEST","message":"lease renewal needs fencingToken"}}
 POST /v1/workspaces/{alpha}/runtime/lease/renew {"holder":"{coding-pod}","fencingToken":999}
@@ -75,6 +75,10 @@ POST /v1/workspaces/{alpha}/resize {}
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"resize needs --cpu, --memory or both"}}
+POST /v1/workspaces/{alpha}/rename {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `name` at line 1 column 2"}}
 PUT /v1/workspaces/{alpha}/herdr {}
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
@@ -855,7 +859,7 @@ POST /v1/runtime/maintenance/extend {"maintenanceId":"{nowhere}"}
 POST /v1/runtime/maintenance/complete {"maintenanceId":"{nowhere}"}
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"workspace runtimes have not all acknowledged the planned maintenance window"}}
 POST /v1/workspaces/{alpha}/runtime/lease/renew {"holder":"{coding-pod}","fencingToken":1}
-    coding: 200 {"expiresAt":"<time>","fencingToken":1,"holder":"{coding-pod}","idleStopAfterSeconds":7200,"maintenanceId":"{nowhere}","starting":false,"workspaceId":"{alpha}"}
+    coding: 200 {"expiresAt":"<time>","fencingToken":1,"holder":"{coding-pod}","idleStopAfterSeconds":7200,"maintenanceId":"{nowhere}","name":"alpha","starting":false,"workspaceId":"{alpha}"}
 POST /v1/runtime/maintenance/cancel {"maintenanceId":"{nowhere}"}
     operator: 200 {"cancelled":true,"maintenanceId":"{nowhere}"}
 
@@ -904,6 +908,18 @@ POST /v1/workspaces/{alpha}/resize {"memory":"2Gi"}
     operator: 200 {"pods":["workspace-pod"],"warnings":[],"workspace":{"agent_enabled":true,"allow_node_local_storage":false,"base":null,"branch":null,"connectors":["linear"],"cpu":"1","created_at":"<time>","creation_operation_id":"<id>","credential_env":[],"cwd":"/repos","herdr_space":null,"id":"{alpha}","image":"test-image","last_error":null,"manager":"{boss}","memory":"2Gi","model":null,"name":"alpha","namespace":"{alpha-namespace}","phase":"ready","repositories":false,"repositories_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest","repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi","workspace_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-workspace:latest"}}
 POST /v1/workspaces/{nowhere}/resize {"cpu":"2"}
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"workspace not found: {nowhere}: Query returned no rows"}}
+POST /v1/workspaces/{alpha}/rename {"name":"Not Valid"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid workspace name: Not Valid"}}
+POST /v1/workspaces/{alpha}/rename {"name":"boss"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"workspace name boss is already in use"}}
+POST /v1/workspaces/{alpha}/rename {"name":"renamed","id":"x"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown field `id`, expected `name` at line 1 column 22"}}
+POST /v1/workspaces/{alpha}/rename {"name":"renamed"}
+    operator: 200 {"agent_enabled":true,"allow_node_local_storage":false,"base":null,"branch":null,"connectors":["linear"],"cpu":"1","created_at":"<time>","creation_operation_id":"<id>","credential_env":[],"cwd":"/repos","herdr_space":null,"id":"{alpha}","image":"test-image","last_error":null,"manager":"{boss}","memory":"2Gi","model":null,"name":"renamed","namespace":"{alpha-namespace}","phase":"ready","repositories":false,"repositories_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest","repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi","workspace_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-workspace:latest"}
+POST /v1/workspaces/{alpha}/rename {"name":"alpha"}
+    operator: 200 {"agent_enabled":true,"allow_node_local_storage":false,"base":null,"branch":null,"connectors":["linear"],"cpu":"1","created_at":"<time>","creation_operation_id":"<id>","credential_env":[],"cwd":"/repos","herdr_space":null,"id":"{alpha}","image":"test-image","last_error":null,"manager":"{boss}","memory":"2Gi","model":null,"name":"alpha","namespace":"{alpha-namespace}","phase":"ready","repositories":false,"repositories_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest","repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi","workspace_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-workspace:latest"}
+POST /v1/workspaces/{nowhere}/rename {"name":"renamed"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"workspace not found: {nowhere}"}}
 
 # Settings
 PUT /v1/settings/default-harness not JSON

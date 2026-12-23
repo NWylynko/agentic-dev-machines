@@ -40,6 +40,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/v1/workspaces", ""),
     ("GET", "/v1/workspaces/{alpha}", ""),
     ("POST", "/v1/workspaces/{alpha}/resize", "{}"),
+    ("POST", "/v1/workspaces/{alpha}/rename", "{}"),
     ("PUT", "/v1/workspaces/{alpha}/herdr", "{}"),
     ("GET", "/v1/settings", ""),
     ("PUT", "/v1/settings/default-harness", "{}"),
@@ -824,6 +825,22 @@ fn the_api_answers_every_caller_as_recorded() {
         "POST",
         "/v1/workspaces/{nowhere}/resize",
         r#"{"cpu":"2"}"#,
+    );
+    // Back to its own name last: the requests after these ask for it.
+    for body in [
+        r#"{"name":"Not Valid"}"#,
+        r#"{"name":"boss"}"#,
+        r#"{"name":"renamed","id":"x"}"#,
+        r#"{"name":"renamed"}"#,
+        r#"{"name":"alpha"}"#,
+    ] {
+        api.ask("operator", "POST", "/v1/workspaces/{alpha}/rename", body);
+    }
+    api.ask(
+        "operator",
+        "POST",
+        "/v1/workspaces/{nowhere}/rename",
+        r#"{"name":"renamed"}"#,
     );
 
     api.section("Settings");
