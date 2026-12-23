@@ -724,6 +724,8 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 
 - Found while measuring the cluster tests: `kubectl rollout restart deploy/adm-lifecycle` waited 31 s before the new Pod started. `adm` ran as PID 1 without a SIGTERM handler, so each lifecycle, failover and node cache Pod lived until the kubelet killed it at the end of its 30 s grace period.
 - The old lifecycle also kept renewing its Lease until then, so the next one could find it fresh, exit, and be restarted by the kubelet with a back-off. Now it clears the holder before it exits.
+- Clearing it first and then exiting wasn't enough: a worker's kubectl that had started already could still apply something after the next lifecycle took over. So the process first execs into `adm __release-lease`, which leaves no thread to start another, then kills its remaining children and clears the holder. The test holds a kubectl in the middle of an update and fails without the kill.
+- A request in flight used to have up to 30 s to finish, though the Service had already dropped the Pod. Now it's cut at once, as in a crash.
 - Every restart gains this: `adm update`, a node drain, and each cluster test that restarts the lifecycle.
 - A handler that writes to a pipe, read by its own thread. Blocking SIGTERM and calling `sigwait` was shorter, but child processes inherit the blocked signal (checked: Rust's `Command` doesn't reset the mask), so kubectl would no longer end on SIGTERM.
 

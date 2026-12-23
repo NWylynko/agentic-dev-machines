@@ -292,6 +292,14 @@ pub enum Action {
         #[arg(long, default_value_t = 7433)]
         port: u16,
     },
+    /// What the lifecycle becomes when Kubernetes stops it: gives up its Lease.
+    #[command(name = "__release-lease", hide = true)]
+    ReleaseLease {
+        #[arg(long)]
+        holder: String,
+        #[arg(long)]
+        epoch: u64,
+    },
     /// Run the in-cluster node failover sweep (the adm-failover Deployment).
     #[command(hide = true)]
     FailoverServe {
@@ -2427,6 +2435,11 @@ fn run(cli: &Cli) -> Result<()> {
         Action::LifecycleServe { host, port } => {
             lifecycle::serve(cli.clone_for_lifecycle(), host, *port)
         }
+        Action::ReleaseLease { holder, epoch } => {
+            lease::release(cli, holder, *epoch)?;
+            eprintln!("adm lifecycle stopped");
+            Ok(())
+        }
         Action::FailoverServe { once } => {
             // A sweep is idempotent, and the other replica or the next Pod repeats it.
             termination::exit_on_sigterm(|| {})?;
@@ -2965,6 +2978,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
                 | Action::Update { .. }
                 | Action::UpdateServices { .. }
                 | Action::LifecycleServe { .. }
+                | Action::ReleaseLease { .. }
                 | Action::FailoverServe { .. }
                 | Action::NodeCacheServe { .. }
                 | Action::LifecycleForward

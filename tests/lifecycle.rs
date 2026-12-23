@@ -1111,40 +1111,61 @@ fn assert_exits_on_sigterm(process: &mut Child) {
 }
 
 /// ADM-243: Kubernetes stops the lifecycle with SIGTERM on every update. It
-/// hands its Lease over, so the next one starts at once.
+/// hands its Lease over, so the next one starts at once and finishes what was
+/// halfway. By then the old one can't write any more: here its kubectl was in
+/// the middle of an update. Killed instead, it leaves the Lease to run out.
 #[test]
-fn a_stopped_lifecycle_releases_its_lease_and_the_next_one_takes_over_at_once() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir().unwrap();
-    let (runner_url, runner_port, runner_server) = start_runner_stub();
-    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    let kubectl = root.path().join("kubectl");
-    fs::write(&kubectl, FAKE_KUBECTL).unwrap();
-    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
-    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+fn a_stopped_lifecycle_stops_writing_then_releases_its_lease_and_the_next_one_goes_on() {
+    let mut fixture = start_maintenance_fixture();
+    let workspace = fixture.ready_workspace(stock_workspace_spec("handover"));
+    let root = fixture.root.path().to_owned();
     let lease = || -> Value {
-        serde_json::from_slice(&fs::read(root.path().join("lease.json")).unwrap()).unwrap()
+        serde_json::from_slice(&fs::read(root.join("lease.json")).unwrap()).unwrap()
     };
-    let (url, port) = lifecycle_url();
-    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
-    let mut service = start_service(root.path(), port);
-    wait_for(|| request(&url, "GET", "/health", None).ok());
-    assert_ne!(lease()["spec"]["holderIdentity"], "");
+    let image = "ghcr.io/example/adm-code:halfway";
+    let applied = || {
+        fs::read_to_string(root.join("live.json"))
+            .unwrap()
+            .contains(image)
+    };
     let token = lease()["metadata"]["annotations"]["adm.dev/fencing-token"].clone();
+    fs::write(root.join("hold-apply"), "yes").unwrap();
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let (status, receipt) = fixture.admin(
+        "POST",
+        "/v1/operations",
+        Some(&json!({"operationId":operation_id,"kind":"update","workspaceId":workspace["id"],"image":image})),
+    );
+    assert_eq!(status, 202, "{receipt}");
+    wait_for(|| root.join("applying-entered").exists().then_some(()));
 
-    assert_exits_on_sigterm(&mut service);
+    assert_exits_on_sigterm(&mut fixture.service);
     assert_eq!(lease()["spec"]["holderIdentity"], "");
+    // The kubectl that was applying is gone: let go, it changes nothing.
+    fs::write(root.join("apply-release"), "yes").unwrap();
+    thread::sleep(Duration::from_millis(500));
+    assert!(!applied(), "a kubectl outlived the lifecycle's Lease");
 
     // Started once: with the Lease still held it would exit.
-    let mut next = start_service(root.path(), port);
-    wait_for(|| request(&url, "GET", "/health", None).ok());
-    assert_ne!(lease()["spec"]["holderIdentity"], "");
+    fixture.service = start_service(&root, fixture.port);
+    wait_for(|| request(&fixture.url, "GET", "/health", None).ok());
+    let next = lease();
+    assert_ne!(next["spec"]["holderIdentity"], "");
     assert_ne!(
-        lease()["metadata"]["annotations"]["adm.dev/fencing-token"],
+        next["metadata"]["annotations"]["adm.dev/fencing-token"],
         token
     );
-    next.crash();
-    stop_http_stub(runner_port, runner_server);
+    wait_for(|| {
+        let (_, receipt) = fixture.admin("GET", &format!("/v1/operations/{operation_id}"), None);
+        (receipt["status"] == "completed").then_some(())
+    });
+    assert!(applied());
+
+    fixture.service.crash();
+    assert_ne!(lease()["spec"]["holderIdentity"], "");
+    let mut refused = start_service(&root, fixture.port);
+    assert!(!wait_for(|| refused.try_wait().unwrap()).success());
+    assert!(service_log(&root).contains("lifecycle Lease is held by another active owner"));
 }
 
 /// ADM-243: the control plane's other `adm` processes end on SIGTERM too.

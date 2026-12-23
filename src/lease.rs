@@ -2,7 +2,8 @@ use crate::Cli;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
-    process::Stdio,
+    os::unix::process::CommandExt,
+    process::{Command, Stdio},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -215,23 +216,70 @@ pub fn acquire(cli: &Cli) -> Result<LeaseFence> {
     Ok(fence)
 }
 
-/// Hands the Lease over when Kubernetes stops this lifecycle (ADM-243): stops
-/// acting as the owner, then clears the holder, so the next lifecycle takes
-/// over at once instead of exiting until the Lease runs out.
-pub fn release(cli: &Cli, fence: &LeaseFence) -> Result<()> {
-    if !fence.owned.swap(false, Ordering::AcqRel) {
-        return Ok(());
-    }
-    let clear = || {
-        let lease = get(cli)?;
-        ensure!(
-            lease["spec"]["holderIdentity"] == fence.holder,
-            "another lifecycle holds the Lease"
-        );
-        replace(cli, lease, "", fence.epoch)
+/// Hands the Lease over when Kubernetes stops this lifecycle (ADM-243), so the
+/// next one takes over at once instead of exiting until the Lease runs out.
+/// Nothing may write once the Lease is free, so this process first becomes
+/// `adm __release-lease`: exec ends every other thread, wherever it is. Returns
+/// only if that failed; then the Lease runs out as after a crash.
+pub fn hand_over(cli: &Cli, fence: &LeaseFence) -> std::io::Error {
+    let program = match std::env::current_exe() {
+        Ok(program) => program,
+        Err(error) => return error,
     };
-    // The write is refused if the renewal loop's last one lands in between.
-    clear().or_else(|_| clear())
+    let mut command = Command::new(program);
+    command.arg("--kubectl").arg(&cli.kubectl);
+    if let Some(kubeconfig) = &cli.kubeconfig {
+        command.arg("--kubeconfig").arg(kubeconfig);
+    }
+    command
+        .arg("--lifecycle-namespace")
+        .arg(&cli.lifecycle_namespace)
+        .args(["__release-lease", "--holder", &fence.holder])
+        .arg("--epoch")
+        .arg(fence.epoch.to_string())
+        .exec()
+}
+
+/// The second half of `hand_over`: ends every kubectl the lifecycle left
+/// running, then clears the Lease's holder.
+pub fn release(cli: &Cli, holder: &str, epoch: u64) -> Result<()> {
+    end_children()?;
+    let lease = get(cli)?;
+    ensure!(
+        lease["spec"]["holderIdentity"] == holder,
+        "another lifecycle holds the Lease"
+    );
+    replace(cli, lease, "", epoch)
+}
+
+/// Kills this process's children and waits until none is left.
+fn end_children() -> Result<()> {
+    loop {
+        let mut children = Vec::new();
+        for entry in std::fs::read_dir("/proc").context("list processes")? {
+            let Ok(pid) = entry?.file_name().to_string_lossy().parse::<libc::pid_t>() else {
+                continue;
+            };
+            // A process that ended since is no child to wait for.
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            // PID (NAME) STATE PPID; NAME may hold spaces and parentheses.
+            let parent = stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.split(' ').nth(1));
+            if parent == Some(std::process::id().to_string().as_str()) {
+                children.push(pid);
+            }
+        }
+        if children.is_empty() {
+            return Ok(());
+        }
+        for pid in children {
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+            }
+        }
+    }
 }
 
 /// This lifecycle can no longer prove it is the owner: its Kubernetes Lease

@@ -599,9 +599,9 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     crate::termination::exit_on_sigterm(move || {
         let owner = stopping.lock().unwrap_or_else(|p| p.into_inner()).take();
         // Work in progress is replayed by the next lifecycle, as after a crash.
-        match owner.map(|(cli, fence)| crate::lease::release(&cli, &fence)) {
-            Some(Err(error)) => eprintln!("adm lifecycle stopped, Lease not released: {error:#}"),
-            _ => eprintln!("adm lifecycle stopped"),
+        if let Some((cli, fence)) = owner {
+            let error = crate::lease::hand_over(&cli, &fence);
+            eprintln!("adm lifecycle stopped, Lease not released: {error}");
         }
     })?;
     let fence = crate::lease::acquire(&cli)?;
