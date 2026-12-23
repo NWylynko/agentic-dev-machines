@@ -16,6 +16,7 @@ import { execFile } from "node:child_process";
 import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { promisify } from "node:util";
+import { isMessageTime } from "./clock.ts";
 import { workspaceCredentialRuntime } from "./credentials.ts";
 import type { SharedProviderCatalog } from "./provider-auth-authority.ts";
 
@@ -68,6 +69,8 @@ function fauxUserText(message: Message | undefined): string {
     : message.content
         .filter((part) => part.type === "text")
         .map((part) => part.text)
+        // A plan is the message without the time a bot's request adds.
+        .filter((text) => !isMessageTime(text))
         .join("");
 }
 
