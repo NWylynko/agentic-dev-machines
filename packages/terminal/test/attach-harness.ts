@@ -320,12 +320,16 @@ export async function startWorkspace(
   const attach = async ({
     diagnostics = false,
     terminalArgs = [] as string[],
+    // Node's options for the terminal alone. In `env`'s NODE_OPTIONS they also
+    // reach every Node program that a shell starting it runs (ADM-237).
+    nodeArgs = [] as string[],
     env = {} as NodeJS.ProcessEnv,
   } = {}) => {
     const args = [
       process.execPath,
       "--import",
       "tsx",
+      ...nodeArgs,
       fileURLToPath(new URL("../src/main.ts", import.meta.url)),
       "--url",
       proxyUrl,

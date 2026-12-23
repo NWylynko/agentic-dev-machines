@@ -695,6 +695,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - The external MCP server turned any failed register, authorize or code request into a refusal, or "already used". A 5xx from the lifecycle is now 503 there too, and the sign-in page says ADM is unavailable.
 - Tests: `every_oauth_change_waits_for_another_write_instead_of_failing` (`src/external_mcp.rs`: SQLite's busy handler commits the other write, so nothing depends on timing), `tests/lifecycle.rs` `a_database_locked_past_the_busy_timeout_answers_503_and_works_once_free`, `packages/external-mcp/test/lifecycle-unavailable.test.mjs`.
 
+## 2026-12-23 — two more test hangs (ADM-237, ADM-236)
+
+- ADM-237: the held-exit test in `attach-harness.test.ts` was stuck, not slow. It passed its hold script in `NODE_OPTIONS`; `script` starts the terminal through `$SHELL`, and in a workspace zsh's `/etc/zsh/zshenv` runs `adm-infisical-token`, a Node program, which then waited on the FIFO at its own exit, so Pi never started. The hook skips when `INFISICAL_TOKEN` is set, which `npm run ci` drops and a direct rerun keeps, so only full CI runs failed. Reproduce outside a workspace with `SHELL=/usr/bin/zsh`, a `ZDOTDIR` whose `.zshenv` sources `image/adm-infisical-env.sh`, and `adm-infisical-token` on `PATH`. The hold script now goes to the terminal alone (`attach({ nodeArgs })`).
+- ADM-236: fake HTTP servers in `tests/doctor.rs`, `tests/setup_connection.rs` and `tests/setup_bootstrap.rs` sat in `accept()` for good when a command sent fewer requests than expected, and `join` waited with them. They go through `FakeHttpServer` (`tests/support/mod.rs`), whose `finish(&output)` works like `FakeHerdr`'s. The Claude login push test in `tests/lifecycle.rs` had the same wait and ends it with a request of its own once the push has answered.
+
 ## 2026-12-23 — tests that hang or race (ADM-228, ADM-230, ADM-232)
 
 - ADM-228: a fake Herdr thread sat in `accept()` for good when `adm create` failed before reaching it, and `join` waited with it (a CI run hung for over 20 minutes). `FakeHerdr` in `tests/cli.rs` now ends that wait: `finish(&output)` connects and says the command has ended, and the failure shows the command's status and output. `verify` has `timeout-minutes: 25`.

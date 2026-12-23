@@ -13426,12 +13426,18 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     fs::write(root.path().join("runtime-ip"), "127.0.0.1").unwrap();
 
     // The first runner asked for answers only once all three were asked.
+    const PUSH_ENDED: &str = "POST /push-ended HTTP/1.1";
     let expected = [slow.clone(), broken.clone(), bot.clone()];
     let pods = thread::spawn(move || {
         let mut asked = Vec::new();
         while asked.len() < 3 {
             let (mut stream, _) = runners.accept().unwrap();
             if let Some(request) = read_fake_server_request(&mut stream) {
+                assert!(
+                    request.first_line != PUSH_ENDED,
+                    "the push asked {} of 3 runners",
+                    asked.len()
+                );
                 asked.push((request.headers, stream));
             }
         }
@@ -13464,7 +13470,13 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     let push = request(&url, "POST", "/v1/claude-login/push", None).unwrap();
     assert_eq!(push.status(), 200);
     let push: Value = push.json().unwrap();
-    let runners = pods.join().unwrap();
+    // Ends the wait for a runner the push never asked (ADM-236).
+    if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", runners_port)) {
+        let _ = write!(stream, "{PUSH_ENDED}\r\n\r\n");
+    }
+    let runners = pods
+        .join()
+        .unwrap_or_else(|_| panic!("the runners' answers: {push}"));
     assert_eq!(
         push["pushed"],
         json!(["slow-agent", "claude-bot"]),
