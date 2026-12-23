@@ -41,10 +41,11 @@ import (
 // ignoredPaths answers whether git ignores a path in one checkout, reading
 // .git/info/exclude and every .gitignore from the checkout's root down.
 type ignoredPaths struct {
-	checkout, gitDir string
-	mu               sync.Mutex
-	patterns         map[string]ignoreFile
-	tracked          trackedPaths
+	// git is Config.gitExecutable: the workspace can change gitDir.
+	checkout, gitDir, git string
+	mu                    sync.Mutex
+	patterns              map[string]ignoreFile
+	tracked               trackedPaths
 }
 
 type ignoreFile struct {
@@ -114,7 +115,8 @@ func (paths *ignoredPaths) isTracked(rel string) bool {
 	paths.mu.Lock()
 	defer paths.mu.Unlock()
 	if paths.tracked.paths == nil || paths.tracked.modified != stat.Mtim.Nano() || paths.tracked.size != stat.Size {
-		listed, err := exec.Command("git", "--git-dir", paths.gitDir, "ls-files", "-z", "--cached").Output()
+		// Only the index is wanted, so git needn't ask a file system monitor.
+		listed, err := exec.Command(paths.git, "--git-dir", paths.gitDir, "-c", "core.fsmonitor=false", "ls-files", "-z", "--cached").Output()
 		if err != nil {
 			// Unknown means durable: keep the path in the ArtifactFS layer.
 			return true

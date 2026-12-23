@@ -16,13 +16,31 @@ import type { ConnectorLifecycle } from "./connectors.ts";
 import { ApiError, type WorkspaceConfig } from "./types.ts";
 
 export type AgentMessageAuthorization = {
+  /** The workspace is stopping (ADM-68). */
+  stopping?: boolean;
   allowed?: boolean;
   agent?: { id?: unknown; name?: unknown };
 };
 
+/**
+ * How a managed agent works (ADM-206, ADM-207): it sees its own CI through, and
+ * the ticket keeps what its deleted workspace would lose. image/adm-claude
+ * gives Claude Code this text and the bot's below, word for word (a test checks).
+ */
+export const MANAGED_AGENT_NOTE = `You work for a bot that manages you. It guides; you own the work.
+
+Pull requests: one you open is yours until its checks pass. After every push, wait for the checks (gh pr checks NUMBER --watch, in the background, since CI can outlast a command; just after a push it may find none yet), read the log of any that fails and fix it. Tell the bot the pull request is ready only once every check has passed. If you cannot fix a failure, tell the bot which check it is and why.
+
+Tickets: when your task names a ticket, the ticket is the source of truth. Read it in full before you start, and record progress and decisions on it as you go. Before you report that you are done, add a How I got here comment to it: what you tried, what you ruled out, what you are unsure of or guessed, and every test you added, changed, skipped or removed. Put a short version in the pull request description; with no ticket, put all of it there. Your workspace may be deleted after you report, and anything written nowhere else goes with it. Never write tokens, passwords or .env values in either.`;
+
+/** The bot's side of MANAGED_AGENT_NOTE. */
+export const GUIDE_AGENTS_BOT_NOTE =
+  "Guide your coding agents and leave the work to them. The agent that opened a pull request watches its checks and fixes what fails, then reports: do not poll its CI or relay logs to it. Step in only when it reports a blocker, stops answering or is gone, and keep a wakeup as the fallback for a report that never comes. When a task has a ticket, name it in the prompt: the ticket is the source of truth. Before you merge, read the agent's How I got here comment there (or the pull request description) for what it guessed and which tests it changed or skipped.";
+
 /** How the bot's system section describes agent messages. */
 export const agentMessagesBotNote =
-  "Messages that start with [agent NAME ID] come from a coding agent you manage, sent with its messageManager tool; they are not from the user. Act on them, and tell the user with sendMessage when they need to know.";
+  "Messages that start with [agent NAME ID] come from a coding agent you manage, sent with its messageManager tool; they are not from the user. Act on them, and tell the user with sendMessage when they need to know.\n" +
+  GUIDE_AGENTS_BOT_NOTE;
 
 export function managerMessageExtension(
   config: WorkspaceConfig,
@@ -32,6 +50,7 @@ export function managerMessageExtension(
   const manager = config.manager!;
   return defineExtension({
     name: "manager-messages",
+    sections: [{ key: "managed-agent", render: () => MANAGED_AGENT_NOTE }],
     tools: [
       defineTool({
         name: "messageManager",
@@ -71,6 +90,7 @@ export function managerMessageExtension(
             },
           );
           const reply = (await response.json().catch(() => ({}))) as {
+            status?: string;
             error?: { message?: string };
           };
           if (!response.ok)
@@ -79,7 +99,15 @@ export function managerMessageExtension(
             );
           return {
             output: [
-              { type: "text", text: `Delivered to manager bot ${manager}.` },
+              {
+                type: "text",
+                // The lifecycle starts a stopped bot and keeps the message
+                // until it is up (ADM-68).
+                text:
+                  reply.status === "waiting"
+                    ? `Manager bot ${manager} was stopped and is starting; your message is kept and delivered once when it is ready.`
+                    : `Delivered to manager bot ${manager}.`,
+              },
             ],
           };
         },

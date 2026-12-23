@@ -6,6 +6,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { unusedFixedPort } from "./fixed-port.mjs";
 import {
+  GUIDE_AGENTS_BOT_NOTE,
+  MANAGED_AGENT_NOTE,
+} from "../src/manager-messages.ts";
+import {
   startRunner,
   startPodRunner,
   startBotLifecycle,
@@ -218,6 +222,25 @@ test(
     const codeMode = await call("listAgents", {}, "list-code", true);
     assert.equal(codeMode.isError, false);
     assert.match(codeMode.text, /project-bee/);
+
+    // An agent waiting for a slot shows its estimated place in line (ADM-203).
+    workspaces.push({
+      id: "gamma",
+      name: "project-cat",
+      role: "coding",
+      phase: "queued",
+      runtime_status: {
+        ready: false,
+        activity: { status: "queued", place: 2, waiting: 5 },
+      },
+    });
+    const queued = JSON.parse(
+      (await call("listAgents", {}, "list-queued")).text,
+    ).agents.find((agent) => agent.id === "gamma");
+    workspaces.pop();
+    assert.equal(queued.status, "queued");
+    assert.equal(queued.estimatedPlaceInLine, 2);
+    assert.equal(queued.waiting, 5);
 
     const target = targetRunner("alpha");
     const remoteInput = await authRequest(
@@ -1346,6 +1369,33 @@ test(
     const sections = JSON.parse(inspected.data.text).at(-1).content;
     assert.match(sections["bot-profile"], /\[agent NAME ID\]/);
     assert.match(sections["bot-profile"], /not from the user/);
+    assert.ok(sections["bot-profile"].includes(GUIDE_AGENTS_BOT_NOTE));
+
+    // Only an agent with a manager is told how to work for one (ADM-206, ADM-207).
+    const agentSections = async (pod) => {
+      const id = pod.workspace.id;
+      await authRequest(pod, `/v1/workspaces/${id}/input`, "POST", {
+        message: "/faux-inspect-system-prompt",
+        requestId: "inspect-agent-sections",
+      });
+      const event = await nextEvent(
+        pod.runner,
+        id,
+        (event) =>
+          event.kind === "assistant" && event.data.text.includes('"sections"'),
+        0,
+        true,
+        20000,
+        pod.token,
+      );
+      return JSON.parse(event.data.text).at(-1).content;
+    };
+    assert.ok(
+      (await agentSections(coder))["managed-agent"].includes(
+        MANAGED_AGENT_NOTE,
+      ),
+    );
+    assert.equal((await agentSections(loner))["managed-agent"], undefined);
 
     // A stopped bot fails the tool loudly.
     await bot.runner.stop();

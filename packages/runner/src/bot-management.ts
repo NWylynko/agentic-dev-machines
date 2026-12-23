@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 
-type RuntimeWorkspace = {
+export type RuntimeWorkspace = {
   id: string;
   name: string;
   role: "coding";
@@ -10,6 +10,10 @@ type RuntimeWorkspace = {
   harness?: string;
   /** The bot this agent reports to with messageManager (TASK-140/161). */
   manager?: string | null;
+  /** Since when it has been stopped, in Unix seconds (ADM-68). */
+  stopped_at?: number | null;
+  /** Prompts delivered once it is ready. */
+  waiting_prompts?: number;
   runtime_status?: {
     podIP?: string;
     ready?: boolean;
@@ -24,6 +28,23 @@ type RuntimeWorkspace = {
     };
   };
 };
+
+/** A prompt an agent that isn't up takes once it is ready (ADM-68). */
+export type WaitingPrompt = {
+  message: string;
+  requestId: string;
+  whenBusy: "steer" | "followUp" | "reject";
+  conversation?: "continue" | "clear";
+};
+
+/** Stopped, or on its way back up: a start operation takes its prompts. */
+export function agentNeedsStart(agent: RuntimeWorkspace | undefined) {
+  return (
+    !!agent?.stopped_at &&
+    agent.phase !== "stopping" &&
+    agent.phase !== "deleting"
+  );
+}
 
 export type BotAgentManagement = {
   list(signal?: AbortSignal): Promise<RuntimeWorkspace[]>;
@@ -73,6 +94,19 @@ export type BotAgentManagement = {
   destroyAgent(
     operationId: string,
     workspaceId: string,
+    signal?: AbortSignal,
+  ): Promise<unknown>;
+  /** ADM-68: scale it to 0, keeping its work. */
+  stopAgent(
+    operationId: string,
+    workspaceId: string,
+    force: boolean,
+    signal?: AbortSignal,
+  ): Promise<unknown>;
+  startAgent(
+    operationId: string,
+    workspaceId: string,
+    prompt: WaitingPrompt | undefined,
     signal?: AbortSignal,
   ): Promise<unknown>;
   operationStatus(operationId: string, signal?: AbortSignal): Promise<unknown>;
@@ -252,6 +286,27 @@ export function botAgentManagementFromEnvironment(config: {
         "/v1/runtime/operations",
         "POST",
         { operationId, kind: "delete", workspaceId },
+        signal,
+      ),
+    stopAgent: (operationId, workspaceId, force, signal) =>
+      request(
+        lifecycleUrl,
+        "/v1/runtime/operations",
+        "POST",
+        { operationId, kind: "stop", workspaceId, force },
+        signal,
+      ),
+    startAgent: (operationId, workspaceId, prompt, signal) =>
+      request(
+        lifecycleUrl,
+        "/v1/runtime/operations",
+        "POST",
+        {
+          operationId,
+          kind: "start",
+          workspaceId,
+          ...(prompt ? { prompt } : {}),
+        },
         signal,
       ),
     adopt: (id, signal) =>

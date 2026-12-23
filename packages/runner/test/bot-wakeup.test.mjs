@@ -161,20 +161,31 @@ test(
     const bot = await startBot(t, "wakeup-restart");
     const text = "Woke after the restart.";
     const armed = await bot.runner.request(bot.path + "/wakeup", "POST", {
-      delaySeconds: 60,
-      at: Date.now() + 2000,
+      delaySeconds: 3600,
       reason: "test",
       prompt: fauxTurn("done", [{ tool: "sendMessage", args: { text } }]),
     });
     assert.equal(armed.status, 200, JSON.stringify(armed.body));
     await bot.runner.stop("SIGKILL");
-    const runner = await startRunner(bot.directory);
-    t.after(() => runner.stop());
-    const restarted = { ...bot, runner };
+    // An hour away, the wakeup can't fire before this runner reports it.
+    const waiting = await startRunner(bot.directory);
+    t.after(() => waiting.stop());
     assert.equal(
-      (await runner.request(bot.path)).body.wakeup?.status,
+      (await waiting.request(bot.path)).body.wakeup?.status,
       "pending",
     );
+    await waiting.stop("SIGKILL");
+    // This runner's clock is an hour ahead, so the wakeup is due.
+    const clock = join(bot.directory, "clock-an-hour-ahead.mjs");
+    await writeFile(
+      clock,
+      "const now = Date.now; Date.now = () => now() + 3_600_000;\n",
+    );
+    const runner = await startRunner(bot.directory, {
+      NODE_OPTIONS: `--import=${clock}`,
+    });
+    t.after(() => runner.stop());
+    const restarted = { ...bot, runner };
     await nextEvent(
       runner,
       bot.id,
@@ -185,6 +196,61 @@ test(
     );
     await new Promise((resolve) => setTimeout(resolve, 1000));
     assert.equal(await published(restarted, text), 1);
+  },
+);
+
+// What adm loops stop sends (ADM-131).
+test(
+  "a loop and a wakeup stopped over HTTP never fire, and the ones left still do",
+  { timeout: 30000 },
+  async (t) => {
+    const bot = await startBot(t, "loops-stop");
+    const say = (text) =>
+      fauxTurn("done", [{ tool: "sendMessage", args: { text } }]);
+    const at = Date.now() + 5000;
+    const loop = async (text, nextAt) =>
+      (
+        await bot.runner.request(bot.path + "/loops", "POST", {
+          prompt: say(text),
+          intervalMs: 3_600_000,
+          nextAt,
+        })
+      ).body;
+    const stopped = await loop("The stopped loop fired.", at);
+    await loop("The other loop fired.", at + 500);
+    const armed = await bot.runner.request(bot.path + "/wakeup", "POST", {
+      delaySeconds: 60,
+      at,
+      reason: "test",
+      prompt: say("The stopped wakeup fired."),
+    });
+    assert.equal(armed.status, 200, JSON.stringify(armed.body));
+
+    for (const [route, body] of [
+      ["/loops", { id: stopped.id, status: "cancelled" }],
+      ["/wakeup", { stop: true }],
+    ]) {
+      const answer = await bot.runner.request(bot.path + route, "POST", body);
+      assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    }
+    const status = (await bot.runner.request(bot.path)).body;
+    assert.equal(status.wakeup, null);
+    assert.deepEqual(
+      status.loops.map((item) => item.status),
+      ["cancelled", "active"],
+    );
+    // Due after both stopped ones.
+    await nextEvent(
+      bot.runner,
+      bot.id,
+      (event) =>
+        event.kind === "message" && event.data.text === "The other loop fired.",
+      0,
+      false,
+      15000,
+    );
+    assert.equal(await published(bot, "The stopped loop fired."), 0);
+    assert.equal(await published(bot, "The stopped wakeup fired."), 0);
   },
 );
 

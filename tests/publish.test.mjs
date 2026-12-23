@@ -6,6 +6,7 @@ import { basename, join, resolve } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import YAML from "yaml";
+import { neededGlibc, oldestGlibc, tooNew } from "../scripts/check-glibc.mjs";
 
 const workflow = YAML.parse(await readFile(new URL("../.github/workflows/build.yml", import.meta.url), "utf8"));
 const execute = promisify(execFile);
@@ -215,6 +216,26 @@ test("every workflow action is pinned to a full commit SHA", async () => {
       }
   }
   assert.ok(count > 0, "the workflows use actions");
+});
+
+test("Linux release binaries ask for no glibc newer than ADM supports, weak versions included", async () => {
+  // `readelf --version-info` of adm linked on ubuntu-24.04 (ADM-222).
+  const linkedOnTheRunner = `Version needs section '.gnu.version_r' contains 2 entries:
+  0x0010:   Name: GCC_3.0  Flags: none  Version: 12
+  0x0040:   Name: GLIBC_2.39  Flags: WEAK  Version: 9
+  0x0050:   Name: GLIBC_2.4  Flags: none  Version: 3
+  0x0060:   Name: GLIBC_2.34  Flags: none  Version: 4
+  0x0070:   Name: GLIBC_2.2.5  Flags: none  Version: 2`;
+  assert.deepEqual(neededGlibc(linkedOnTheRunner), ["2.2", "2.4", "2.34", "2.39"]);
+  assert.deepEqual(tooNew(neededGlibc(linkedOnTheRunner)), ["2.39"]);
+  assert.deepEqual(tooNew(["2.4", oldestGlibc]), []);
+  // The binary that is checked is the one that is packaged.
+  const steps = workflow.jobs.binaries.steps.map((step) => step.run ?? "");
+  const build = steps.findIndex((run) => run.includes("node scripts/check-glibc.mjs target/release/adm\n"));
+  const packaged = steps.findIndex((run) => run.includes("--adm target/release/adm"));
+  assert.ok(build >= 0 && packaged > build);
+  // The installation guide names the same version.
+  assert.ok((await readFile("docs/installation.md", "utf8")).includes(`glibc ${oldestGlibc} or newer`));
 });
 
 test("the release job reads the whole history and writes notes from scripts/release-notes.mjs", () => {

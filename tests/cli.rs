@@ -2,7 +2,7 @@ mod support;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Read, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     os::unix::fs::{PermissionsExt, symlink},
     os::unix::net::UnixListener,
@@ -34,25 +34,6 @@ impl Drop for TestFixture {
             let _ = runner.join();
         }
     }
-}
-
-#[test]
-fn start_rejects_host_agent_execution() {
-    let root = tempfile::tempdir().unwrap();
-    let output = adm_command()
-        .arg("--state-dir")
-        .arg(root.path())
-        .arg("--runner-url")
-        .arg("http://127.0.0.1:9")
-        .arg("start")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("workspace Pods"),
-        "start must direct the operator to workspace-Pod execution"
-    );
-    assert!(!root.path().join("runner/owner.json").exists());
 }
 
 #[test]
@@ -424,6 +405,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
         "prompt",
         "abort",
         "history",
+        "loops",
         "browser",
         "manifest",
         "setup",
@@ -441,6 +423,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
         "stop",
         "doctor",
         "storage",
+        "nodes",
         "images",
         "system-log",
         "herdr",
@@ -586,8 +569,19 @@ fn fixture_with_runner(runner_override: Option<&str>) -> TestFixture {
     let kubectl = root.path().join("kubectl");
     fs::write(root.path().join("offline-token"), "fixture-token\n").unwrap();
     fs::write(&kubectl, r##"#!/usr/bin/env python3
-import json, os, pathlib, subprocess, sys
+import fcntl, json, os, pathlib, subprocess, sys
 path = pathlib.Path(__file__).parent / 'cluster.json'
+# The lifecycle renews its Lease while other calls run, and every call reads
+# cluster.json, so files are replaced whole: a half-written one would fail the
+# renewal, and the lifecycle would give up its Lease (ADM-224).
+def put(path, text):
+    scratch=path.with_name(path.name+'.'+str(os.getpid())+'.tmp')
+    scratch.write_text(text); os.replace(scratch, path)
+def update_state(change):
+    with open(pathlib.Path(__file__).parent / 'cluster.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        state = json.loads(path.read_text()) if path.exists() else {}
+        change(state); put(path, json.dumps(state))
 state = json.loads(path.read_text()) if path.exists() else {}
 args = sys.argv[1:]
 args = [arg for arg in args if not arg.startswith('--request-timeout=')]
@@ -597,6 +591,13 @@ if args[:2] == ['get','pods']:
 # every 5 s) from those of the adm command under test.
 with open(pathlib.Path(__file__).parent / 'kubectl-all-calls', 'a') as calls: calls.write(json.dumps({'caller':os.getppid(),'args':args})+'\n')
 # Nodes with no allocatable: the lifecycle's size check (TASK-310) has nothing to judge by.
+# A test may give nodes, the Pods on them and their metrics (ADM-173).
+for resource, name in [('nodes','nodes.json'),('nodes.metrics.k8s.io','node-metrics.json'),('pods','node-pods.json')]:
+    given = pathlib.Path(__file__).parent / name
+    if args[:2] == ['get',resource] and given.exists() and (resource != 'pods' or '-A' in args):
+        print(given.read_text()); sys.exit(0)
+if args[:2] == ['get','nodes.metrics.k8s.io']:
+    print('error: the server doesn\'t have a resource type "nodes"',file=sys.stderr); sys.exit(1)
 if args[:2] == ['get','nodes']:
     print(json.dumps({'kind':'NodeList','items':[]})); sys.exit(0)
 def wait_for_release(stage):
@@ -613,14 +614,14 @@ if args[:2] == ['get','lease']:
     print(lease.read_text())
 elif args[:2] == ['create','-f']:
     lease=json.load(sys.stdin); lease['metadata']['resourceVersion']='1'
-    (pathlib.Path(__file__).parent / 'lease.json').write_text(json.dumps(lease));print(json.dumps(lease))
+    put(pathlib.Path(__file__).parent / 'lease.json', json.dumps(lease));print(json.dumps(lease))
 elif args[:2] == ['replace','-f']:
     lease=json.load(sys.stdin); leasepath=pathlib.Path(__file__).parent / 'lease.json'
     current=json.loads(leasepath.read_text())
     if lease['metadata'].get('resourceVersion') != current['metadata']['resourceVersion']:
         print('Error from server (Conflict): resourceVersion conflict',file=sys.stderr);sys.exit(1)
     lease['metadata']['resourceVersion']=str(int(current['metadata']['resourceVersion'])+1)
-    leasepath.write_text(json.dumps(lease));print(json.dumps(lease))
+    put(leasepath, json.dumps(lease));print(json.dumps(lease))
 elif args[:2] == ['get','pods'] and '-n' in args:
     ready = (pathlib.Path(__file__).parent / 'ready-pod').exists()
     init_waiting = (pathlib.Path(__file__).parent / 'init-waiting').exists()
@@ -687,9 +688,8 @@ elif args[:2] == ['delete','pv']:
 elif args[0] == 'apply':
     doc=json.load(sys.stdin)
     (pathlib.Path(__file__).parent / 'last-manifest.json').write_text(json.dumps(doc))
-    for item in doc['items']:
-        if item['kind']=='Namespace': state[item['metadata']['name']]=item
-    path.write_text(json.dumps(state)); print('applied')
+    update_state(lambda state: state.update({item['metadata']['name']: item for item in doc['items'] if item['kind']=='Namespace'}))
+    print('applied')
 elif args[:2] == ['get','namespace']:
     if (pathlib.Path(__file__).parent / 'fail-status').exists():
         print('Error from server: connection refused',file=sys.stderr);sys.exit(1)
@@ -697,7 +697,7 @@ elif args[:2] == ['get','namespace']:
     else: print('Error from server (NotFound): namespaces not found',file=sys.stderr);sys.exit(1)
 elif args[:2] == ['delete','namespace']:
     wait_for_release('delete')
-    state.pop(args[2],None);path.write_text(json.dumps(state)); print('deleted')
+    update_state(lambda state: state.pop(args[2],None)); print('deleted')
 elif args[0] == 'wait':
     if '--for=jsonpath=' in ' '.join(args) and pathlib.Path(__file__).parent.joinpath('real-kubectl-parser').exists():
         parser = pathlib.Path(__file__).parent.joinpath('real-kubectl-parser').read_text().strip()
@@ -856,15 +856,7 @@ else: print('unexpected kubectl arguments: '+repr(args),file=sys.stderr);sys.exi
         "fixture-lifecycle-token\n",
     )
     .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
-    fs::write(
-        root.path().join("lifecycle-url"),
-        format!("http://127.0.0.1:{port}"),
-    )
-    .unwrap();
-    let lifecycle = adm_command()
+    let mut lifecycle = adm_command()
         .args(["--state-dir"])
         .arg(root.path().join("lifecycle-state"))
         .args(["--kubectl"])
@@ -899,21 +891,33 @@ else: print('unexpected kubectl arguments: '+repr(args),file=sys.stderr);sys.exi
         .env("GIT_CONFIG_VALUE_0", "https://github.com/")
         // Workspace Pods are at 127.0.0.1; their runtime status is the stub's.
         .env("ADM_RUNTIME_STATUS_PORT", runner_port.to_string())
-        .args(["lifecycle-serve", "--host", "127.0.0.1", "--port"])
-        .arg(port.to_string())
+        // The lifecycle binds its own port and says which. A port picked here
+        // and handed over could be taken by a parallel test first (ADM-187).
+        .args(["lifecycle-serve", "--host", "127.0.0.1", "--port", "0"])
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("start lifecycle service fixture");
-    let url = format!("http://127.0.0.1:{port}/health");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while reqwest::blocking::get(&url).is_err() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "lifecycle fixture failed to start"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
+    let mut log = BufReader::new(lifecycle.stderr.take().unwrap()).lines();
+    let address = log
+        .by_ref()
+        .map(|line| line.unwrap())
+        .inspect(|line| eprintln!("{line}"))
+        .find_map(|line| {
+            line.strip_prefix("adm lifecycle ready on ")
+                .map(str::to_owned)
+        })
+        .expect("the lifecycle fixture exited before it was ready");
+    std::thread::spawn(move || {
+        for line in log.map_while(Result::ok) {
+            eprintln!("{line}");
+        }
+    });
+    fs::write(
+        root.path().join("lifecycle-url"),
+        format!("http://{address}"),
+    )
+    .unwrap();
     TestFixture {
         root,
         lifecycle,
@@ -3714,7 +3718,7 @@ fn retrying_creation_refuses_to_overwrite_a_namespace_with_changed_ownership() {
     let cluster_path = root.path().join("cluster.json");
     let mut cluster: Value = serde_json::from_slice(&fs::read(&cluster_path).unwrap()).unwrap();
     cluster[namespace]["metadata"]["labels"]["adm.dev/workspace-id"] = "someone-else".into();
-    fs::write(&cluster_path, serde_json::to_vec(&cluster).unwrap()).unwrap();
+    replace_file(&cluster_path, &serde_json::to_vec(&cluster).unwrap());
 
     let retry = adm(
         root.path(),
@@ -3746,7 +3750,7 @@ fn destruction_refuses_a_namespace_whose_immutable_ownership_changed() {
     let mut cluster: Value = serde_json::from_slice(&fs::read(&cluster_path).unwrap()).unwrap();
     cluster[workspace["namespace"].as_str().unwrap()]["metadata"]["labels"]["adm.dev/workspace-id"] =
         "someone-else".into();
-    fs::write(cluster_path, serde_json::to_vec(&cluster).unwrap()).unwrap();
+    replace_file(&cluster_path, &serde_json::to_vec(&cluster).unwrap());
     let output = adm(root.path(), &["destroy", "safe", "--wait"]);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("ownership"));
@@ -4092,7 +4096,7 @@ fn browser_refuses_to_enter_a_namespace_whose_immutable_ownership_changed() {
     let mut cluster: Value = serde_json::from_slice(&fs::read(&cluster_path).unwrap()).unwrap();
     cluster[workspace["namespace"].as_str().unwrap()]["metadata"]["labels"]["adm.dev/workspace-id"] =
         "someone-else".into();
-    fs::write(cluster_path, serde_json::to_vec(&cluster).unwrap()).unwrap();
+    replace_file(&cluster_path, &serde_json::to_vec(&cluster).unwrap());
 
     let output = adm(
         root.path(),
@@ -5575,23 +5579,6 @@ fn repository_options_must_match_the_workspace_role() {
 }
 
 #[test]
-fn start_rejects_a_checkout_without_the_runner() {
-    let root = tempfile::tempdir().unwrap();
-    let output = adm_command()
-        .arg("--state-dir")
-        .arg(root.path())
-        .arg("--project-dir")
-        .arg(root.path())
-        .arg("--runner-url")
-        .arg("http://127.0.0.1:9")
-        .arg("start")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("workspace Pods"));
-}
-
-#[test]
 fn missing_replicated_storage_points_at_the_deploy_note() {
     let root = fixture();
     fs::write(root.path().join("missing-storage"), "missing").unwrap();
@@ -6237,6 +6224,17 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
         fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
     }
     age(&module, days_ago(9));
+    // Listing a folder moves its atime, and the sweep, `du` and backups all do
+    // that; it is not a use of the module or crate inside (ADM-194).
+    fn list(dir: &Path) {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                list(&path);
+            }
+        }
+    }
+    list(&cache);
 
     let sweep = |cap: &str| {
         Command::new(env!("CARGO_BIN_EXE_adm"))
@@ -6882,6 +6880,150 @@ fn storage_shows_each_nodes_room_what_uses_it_and_what_can_be_removed() {
     );
 }
 
+/// ADM-173: `adm nodes` shows what each node has, uses now and has given to
+/// workspaces, and warns by the rule `adm create` and `adm resize` warn by.
+#[test]
+fn nodes_shows_each_nodes_headroom_and_warns_when_limits_exceed_it() {
+    let root = fixture();
+    let node = |name: &str, ready: &str| {
+        json!({"metadata":{"name":name},"spec":{},"status":{
+            "conditions":[{"type":"Ready","status":ready}],
+            "capacity":{"cpu":"6","memory":"12Gi"},
+            "allocatable":{"cpu":"5500m","memory":"11Gi"}}})
+    };
+    fs::write(
+        root.path().join("nodes.json"),
+        json!({"items":[node("node-a", "True"), node("node-b", "True"), node("node-c", "False")]})
+            .to_string(),
+    )
+    .unwrap();
+    let container = |requests: [&str; 2], limits: [&str; 2]| {
+        json!({"resources":{
+            "requests":{"cpu":requests[0],"memory":requests[1]},
+            "limits":{"cpu":limits[0],"memory":limits[1]}}})
+    };
+    let pod = |node: &str, phase: &str, labels: Value, containers: Vec<Value>| {
+        json!({"metadata":{"labels":labels},"spec":{"nodeName":node,"containers":containers},
+            "status":{"phase":phase}})
+    };
+    let agent = || container(["500m", "1Gi"], ["2", "4Gi"]);
+    let docker = || container(["50m", "128Mi"], ["2", "4Gi"]);
+    let repos = || container(["10m", "64Mi"], ["2", "512Mi"]);
+    fs::write(
+        root.path().join("node-pods.json"),
+        json!({"items":[
+            // Two coding workspaces on node-a, one with its Docker engine.
+            pod("node-a", "Running", json!({"adm.dev/workspace-id":"one"}), vec![agent(), repos()]),
+            pod("node-a", "Running", json!({"adm.dev/docker-engine-of":"one"}), vec![docker()]),
+            pod("node-a", "Running", json!({"adm.dev/workspace-id":"two"}), vec![agent()]),
+            // A Pod that ended holds nothing.
+            pod("node-a", "Failed", json!({"adm.dev/workspace-id":"two"}), vec![agent()]),
+            // A bot on node-b.
+            pod("node-b", "Running", json!({"adm.dev/workspace-id":"three"}),
+                vec![container(["100m", "128Mi"], ["500m", "1Gi"])]),
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    // metrics-server knows node-a only.
+    fs::write(
+        root.path().join("node-metrics.json"),
+        json!({"items":[{"metadata":{"name":"node-a"},
+            "usage":{"cpu":"1250000000n","memory":"5767168Ki"}}]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::remove_file(root.path().join("kubectl-all-calls")).ok();
+
+    let text = assert_ok_text(adm(root.path(), &["nodes"]));
+    let rows: Vec<Vec<&str>> = text
+        .lines()
+        .take(7)
+        .map(|line| {
+            line.split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect()
+        })
+        .collect();
+    let none = "metrics unavailable";
+    assert_eq!(
+        rows,
+        [
+            vec![
+                "NODE",
+                "WORKSPACES",
+                "CAPACITY",
+                "ALLOCATABLE",
+                "USED",
+                "REQUESTED",
+                "LIMITS"
+            ],
+            vec![
+                "node-a", "2", "memory", "12Gi", "11Gi", "5.5Gi", "2.2Gi", "12.5Gi"
+            ],
+            vec!["cpu", "6", "5.5", "1.3", "1.1", "8"],
+            vec![
+                "node-b", "1", "memory", "12Gi", "11Gi", none, "128Mi", "1Gi"
+            ],
+            vec!["cpu", "6", "5.5", none, "100m", "500m"],
+            vec![
+                "node-c (not ready)",
+                "0",
+                "memory",
+                "12Gi",
+                "11Gi",
+                none,
+                "0Mi",
+                "0Mi"
+            ],
+            vec!["cpu", "6", "5.5", none, "0m", "0m"],
+        ],
+        "{text}"
+    );
+    assert!(
+        text.contains("Warning: node-a is overcommitted: its memory limits add up to 12.5Gi, and it has 11Gi allocatable.")
+            && text.contains("Warning: node-a is overcommitted: its cpu limits add up to 8, and it has 5.5 allocatable."),
+        "{text}"
+    );
+    assert_eq!(text.matches("Warning:").count(), 2, "{text}");
+
+    let report = assert_ok(adm(root.path(), &["nodes", "--json"]));
+    let gib = (1u64 << 30) as f64;
+    let a = &report["nodes"][0];
+    assert_eq!(a["workspaces"], 2);
+    assert_eq!(a["memory"]["used"], json!(5.5 * gib));
+    assert_eq!(a["memory"]["limits"], json!(12.5 * gib));
+    assert_eq!(a["memory"]["overcommitted"], true);
+    assert_eq!(a["cpu"]["limits"], json!(8.0));
+    let b = &report["nodes"][1];
+    assert_eq!(b["memory"]["used"], Value::Null);
+    assert_eq!(b["memory"]["overcommitted"], false);
+    assert_eq!(report["nodes"][2]["problem"], "not ready");
+    assert_eq!(report["metricsError"], Value::Null);
+    assert_eq!(report["warnings"].as_array().unwrap().len(), 2);
+
+    // Without metrics-server the rest still shows, with why.
+    fs::remove_file(root.path().join("node-metrics.json")).unwrap();
+    let text = assert_ok_text(adm(root.path(), &["nodes"]));
+    assert_eq!(text.matches(none).count(), 6, "{text}");
+    assert!(
+        text.contains("Current use is unavailable: ") && text.contains("have a resource type"),
+        "{text}"
+    );
+
+    // It only reads. The lifecycle fixture's own Lease renewals don't count.
+    let lifecycle = root.lifecycle.id();
+    let calls = fs::read_to_string(root.path().join("kubectl-all-calls")).unwrap();
+    let own: Vec<Value> = calls
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["caller"] != lifecycle)
+        .collect();
+    assert!(!own.is_empty(), "{calls}");
+    assert!(own.iter().all(|entry| entry["args"][0] == "get"), "{own:?}");
+}
+
 fn human_bytes(bytes: u64) -> String {
     match bytes {
         b if b >= 1 << 30 => format!("{:.1}Gi", b as f64 / (1u64 << 30) as f64),
@@ -7366,8 +7508,20 @@ fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
         let exec = exec_command(root.path());
         assert!(exec.contains(&"-it".to_owned()), "{exec:?}");
         assert_eq!(exec[exec.len() - 2..], ["adm-claude", "attach"]);
+        // ADM-2: how to leave without quitting Claude.
+        assert!(
+            stderr.contains("Ctrl-b d detaches and leaves it running; Ctrl-C goes to Claude Code"),
+            "{command:?}: {stderr}"
+        );
         let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
         assert_eq!(attached.lines().count(), 1, "{command:?}: {attached}");
+    }
+    for help in [&["--help"][..], &["attach", "--help"]] {
+        let text = String::from_utf8(adm(root.path(), help).stdout).unwrap();
+        assert!(
+            text.contains("Ctrl-b d") && text.contains("Ctrl-C goes to"),
+            "{help:?}: {text}"
+        );
     }
     // Pi's chat options mean nothing to Claude.
     let (status, stderr) = interactive_cli(root.path(), &project, &["attach", "clauded", "--new"]);
@@ -7408,6 +7562,13 @@ fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
         );
     }
     assert!(!root.path().join("last-manifest.json").exists());
+}
+
+/// Replaces a file whole, so the fake kubectl never reads half of it.
+fn replace_file(path: &Path, content: &[u8]) {
+    let scratch = path.with_extension("tmp");
+    fs::write(&scratch, content).unwrap();
+    fs::rename(&scratch, path).unwrap();
 }
 
 /// Runs `adm ARGUMENTS` in a PTY like `interactive_cli`, answering its
@@ -8054,6 +8215,21 @@ fn workspace_pods_reserve_real_resources_and_spread_across_nodes() {
             == "kubernetes.io/hostname"
     );
     assert!(engine_pod["affinity"].get("podAntiAffinity").is_none());
+
+    // A bot's limits default to 500m / 1Gi (ADM-210); given ones win.
+    let resources = size(&manifest_for(&["small-bot", "--role", "bot"]));
+    assert_eq!(
+        resources["default"],
+        json!({"cpu": "500m", "memory": "1Gi"})
+    );
+    assert_eq!(
+        resources["defaultRequest"],
+        json!({"cpu": "100m", "memory": "128Mi"})
+    );
+    let resources = size(&manifest_for(&[
+        "big-bot", "--role", "bot", "--cpu", "3", "--memory", "2Gi",
+    ]));
+    assert_eq!(resources["default"], json!({"cpu": "3", "memory": "2Gi"}));
 
     // A smaller workspace requests exactly its limits.
     let items = manifest_for(&["spread-small", "--cpu", "250m", "--memory", "512Mi"]);
