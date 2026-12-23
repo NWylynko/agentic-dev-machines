@@ -64,9 +64,13 @@ type ClaudeSessionRecord = {
   pid: number;
   sessionId: string;
   cwd: string;
+  /** When this Claude registered, before its first record. */
+  startedAt?: number;
   /** shell: the turn ended, but a background shell runs on, and Claude
-   * starts a turn of its own when it ends (seen live on 2.1.316). */
-  status: "idle" | "busy" | "shell" | "waiting";
+   * starts a turn of its own when it ends (seen live on 2.1.316). Absent
+   * while Claude starts: its first records, about 100 ms, have no status
+   * (2.1.354, ADM-246). */
+  status?: "idle" | "busy" | "shell" | "waiting";
   waitingFor?: string;
 };
 
@@ -300,7 +304,14 @@ export class ClaudeCodeSession {
     );
   }
 
-  async record(pid: number): Promise<ClaudeSessionRecord | undefined> {
+  /** The record of the Claude in `pane`, or undefined before its first one. */
+  async record({
+    pid,
+    createdAt,
+  }: {
+    pid: number;
+    createdAt: number;
+  }): Promise<ClaudeSessionRecord | undefined> {
     const sessions = join(this.configDir, "sessions");
     // null: no record. undefined: Claude rewrites it in place and this read
     // caught half of it, which must not pass for a Claude that hasn't
@@ -319,8 +330,13 @@ export class ClaudeCodeSession {
         return undefined;
       }
     };
+    // A Claude killed with its Pod leaves its record on the volume, and the
+    // next Pod's Claude often gets the same PID: until it writes its own, the
+    // old one says `idle` for a Claude that isn't there (ADM-246).
+    const ofThisClaude = (record: ClaudeSessionRecord | null) =>
+      record && !(record.startedAt! < createdAt) ? record : undefined;
     const record = await read();
-    if (record !== undefined) return record ?? undefined;
+    if (record !== undefined) return ofThisClaude(record);
     const whole = await whenDirectoryShows(
       sessions,
       read,
@@ -332,7 +348,7 @@ export class ClaudeCodeSession {
         ),
       CLAUDE_INPUT_DEADLINE_MS,
     );
-    return whole ?? undefined;
+    return ofThisClaude(whole);
   }
 
   async screen() {
@@ -400,9 +416,9 @@ export class ClaudeCodeSession {
         ).slice(0, 2000),
       };
     }
-    const record = await this.record(pane.pid);
-    if (!record) {
-      // No record yet: Claude is starting, or stuck on a screen nobody
+    const record = await this.record(pane);
+    if (!record || record.status === undefined) {
+      // No record or status yet: Claude is starting, or stuck on a screen nobody
       // answers. Decided when status is read, so no timer runs.
       if (Date.now() - pane.createdAt < CLAUDE_READY_DEADLINE_MS)
         return { status: "unavailable" };
@@ -479,6 +495,7 @@ export class ClaudeCodeSession {
       ? this.deliveredInputs.get(requestId)
       : undefined;
     if (delivered) return delivered;
+    await this.whenStarted();
     // After /clear Claude names its new conversation before it creates the
     // transcript: the prompt is confirmed in that file, from its start.
     const clearedSession =
@@ -749,6 +766,14 @@ export class ClaudeCodeSession {
     );
   }
 
+  /** Waits for a Claude that is starting; one that isn't up is no wait. */
+  private async whenStarted() {
+    const pane = await this.pane();
+    if (!pane || Date.now() - pane.createdAt >= CLAUDE_READY_DEADLINE_MS)
+      return;
+    if ((await this.record(pane))?.status === undefined) await this.whenReady();
+  }
+
   /** Escape to Claude, as a person would: ends the turn or Claude's question. */
   async abort() {
     const before = await this.status();
@@ -783,7 +808,7 @@ export class ClaudeCodeSession {
     await whenDirectoryShows(
       join(this.configDir, "sessions"),
       async () =>
-        (await this.record(pane.pid))?.status === "idle" ? true : undefined,
+        (await this.record(pane))?.status === "idle" ? true : undefined,
       async () => {
         const screen = await this.screen().catch((error) => String(error));
         return new ApiError(
@@ -878,7 +903,7 @@ export class ClaudeCodeSession {
     const sessionId = await whenDirectoryShows(
       join(this.configDir, "sessions"),
       async () => {
-        const record = await this.record(pane.pid);
+        const record = await this.record(pane);
         return record && record.sessionId !== status.sessionId
           ? record.sessionId
           : undefined;
@@ -1131,7 +1156,7 @@ export class ClaudeCodeSession {
   async transcriptFile() {
     const directory = this.transcriptDirectory();
     const pane = await this.pane();
-    const current = pane && (await this.record(pane.pid))?.sessionId;
+    const current = pane && (await this.record(pane))?.sessionId;
     if (current) {
       const file = this.transcriptOf(current);
       const written = await access(file).then(
