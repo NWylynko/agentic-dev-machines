@@ -335,6 +335,16 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Not yet covered: the Claude test only checks Claude runs in tmux, not that it reached the fake API; `/repos` (FUSE sidecar) workspaces; bots; `adm update`. The restart test was not shown failing against the old entrypoint (written after that fix).
 - Next idea (Nick): a prebuilt `adm-testcluster` image (k3s + Longhorn images baked in) for local reproduction; Longhorn's iSCSI/NFS inside a container is the risk.
 
+## 2026-12-22 — cluster tests on pull requests (ADM-191)
+
+- Before: `cluster` ran only after a merge, so a cluster failure broke main instead of going back to the PR. It takes about 30 minutes (27 to 33 on four main builds); the rest of a run takes about 10.
+- The tree, not the commit, says what was tested: a squash merge makes a new commit with the PR's tree. A PR's `GITHUB_SHA` is its merge with main when the run started, so a PR that was tested before another one merged has another tree, and main tests that combination once. Pushes to main that arrive during a run wait, and only the newest of them runs, so several quick merges get one test of the result.
+- Images: ADM reads image digests from the Pods and update-workspace by digest, so `ctr images import` was no substitute for a registry. The PR path pushes with the same bake step as main, to `localhost:5000`, and k3s's `registries.yaml` mirrors `ghcr.io` to it. The lifecycle's own registry lookups still go to the real ghcr.io.
+- main rebuilds instead of releasing the PR's files, because the binaries and images carry the commit in their names and labels. The lockfiles and pinned bases are the same; Debian packages are whatever the rebuild gets.
+- GitHub's merge queue isn't available: its docs limit it to repositories owned by an organization (read 2026-12-22).
+- A skipped job counts as passed for a required check, and a workflow left out by a path filter never reports. That is why Markdown-only PRs still run `plan` and `tested`.
+- `adm-dev` gained jq: `tests/ci-plan.test.mjs` runs the `tested` job's own script, which needs it, and `npm run ci` must pass in that image (ADM-213).
+
 ## 2026-12-03 — adm update applies the whole workspace manifest
 
 - Live: `adm update --workspace toronto-events` (a bot made on sha-cf55502d0ac7, before bots had `~`) crash-looped the new runner: "Local and pod workspaces require an explicit absolute localRoot". The update applied only the workspace Deployment (and pull Secret), so the runtime ConfigMap, the Docker engine (its subid ranges: updated workspaces still had `rootless:1001:64535`) and NetworkPolicies stayed as first created.

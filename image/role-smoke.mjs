@@ -358,7 +358,7 @@ const smokeCachesGoToScratch = async () => {
 const smokeCiTools = async () => {
   const checkout = new URL("..", import.meta.url).pathname;
   await execute("docker", ["run", "--rm", "--network", "none", "--user", "1000:1000", "--mount", `type=bind,src=${checkout},dst=/checkout,readonly`, "--entrypoint", "/bin/sh", image, "-ec", [
-    "for tool in cc chromium curl dtach gawk git mawk python3 tar tmux zsh; do command -v $tool >/dev/null || { echo \"no $tool\" >&2; exit 1; }; done",
+    "for tool in cc chromium curl dtach gawk git jq mawk python3 tar tmux zsh; do command -v $tool >/dev/null || { echo \"no $tool\" >&2; exit 1; }; done",
     'test "$(readlink -f "$(command -v awk)")" = /usr/bin/mawk',
     "cd /checkout",
     'rust=$(sed -n \'s/^channel = "\\(.*\\)"$/\\1/p\' rust-toolchain.toml) && rustc --version | grep -qF "rustc $rust "',
