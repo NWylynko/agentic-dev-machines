@@ -15,6 +15,9 @@ import { startTuiFake } from "../../image/claude-tui-fake-api.mjs";
 const CI_GITHUB_TOKEN = process.env.CLUSTER_GITHUB_TOKEN;
 if (!CI_GITHUB_TOKEN) throw new Error("CLUSTER_GITHUB_TOKEN is required");
 const CI_GITHUB_USER = { login: "adm-ci", id: 424242, name: "ADM CI" };
+// The one repository `adm repos clone` can register; its clone comes from
+// github.com itself, with the same login (ADM-255).
+const CI_REPOSITORY = { full_name: "NWylynko/agentic-dev-machines", default_branch: "main" };
 const CI_CLAUDE_ACCESS = "sk-ant-oat01-adm-ci-cluster";
 
 const anthropic = startTuiFake();
@@ -60,6 +63,7 @@ const server = createServer((request, response) => {
     if (request.headers.authorization !== `Bearer ${CI_GITHUB_TOKEN}`)
       return send(response, 401, { message: "Bad credentials" });
     if (request.url === "/github/user") return send(response, 200, CI_GITHUB_USER);
+    if (request.url === `/github/repos/${CI_REPOSITORY.full_name}`) return send(response, 200, CI_REPOSITORY);
     return send(response, 404, { message: `the CI fake GitHub has no ${request.url}` });
   }
   if (request.url === "/api/oauth/profile") {
