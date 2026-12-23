@@ -1,5 +1,6 @@
 mod agent_queue;
 mod agents_file;
+mod auto_name;
 mod claude_agents;
 mod claude_login;
 mod client_release;
@@ -223,6 +224,16 @@ pub enum Action {
         /// Forward a port published by a Docker container, from the workspace's Docker engine.
         #[arg(long)]
         docker: bool,
+    },
+    /// Give an agent another name. Its ID, files, history and running work stay as they are.
+    Rename {
+        #[arg(value_name = "OLD|ID")]
+        workspace: String,
+        #[arg(value_name = "NEW")]
+        new_name: String,
+        /// Print the workspace record as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Send work without keeping a terminal attached.
     Prompt {
@@ -596,6 +607,7 @@ impl Cli {
             "stop",
             "start",
             "destroy",
+            "rename",
             "reconnect",
             "attach",
             "shell",
@@ -2471,6 +2483,27 @@ fn run(cli: &Cli) -> Result<()> {
             cpu,
             memory,
         } => resize_workspace(cli, workspace, cpu.as_deref(), memory.as_deref()),
+        Action::Rename {
+            workspace,
+            new_name,
+            json,
+        } => {
+            workspaces::validate_name(new_name)?;
+            let workspace = cli.workspace(workspace, false)?;
+            let renamed = cli.request_lifecycle(
+                "POST",
+                &format!("/v1/workspaces/{}/rename", workspace.id),
+                Some(&json!({"name": new_name})),
+            )?;
+            if *json {
+                return print_json(&renamed);
+            }
+            println!(
+                "Renamed {} ({}) to {new_name}",
+                workspace.name, workspace.id
+            );
+            Ok(())
+        }
         Action::Completions { shell } => {
             let mut command = Cli::command();
             match shell {
@@ -2836,11 +2869,18 @@ fn main() {
                 ),
             )?;
             match &cli.command {
-                // Only a terminal create asks for a missing name (TASK-255).
-                Action::Create(options) if options.name.is_empty() => anyhow::ensure!(
-                    attaches_terminal(options),
-                    "adm create needs a workspace name: adm create NAME (it asks for one only in a terminal, without --no-attach)"
-                ),
+                // A create without a name gets one below (ADM-86), another one
+                // each time: a retry by operation ID would ask for something else.
+                // An empty one that was given, as from an unset variable, is refused.
+                Action::Create(options)
+                    if options.name.is_empty()
+                        && !options.given.iter().any(|given| given == "name") =>
+                {
+                    anyhow::ensure!(
+                        options.operation_id.is_none(),
+                        "--operation-id needs a workspace name: adm create NAME --operation-id ID"
+                    )
+                }
                 Action::Create(options) => workspaces::validate_name(&options.name)?,
                 Action::Manifest(options) if options.name.is_empty() => {
                     bail!("adm manifest needs a workspace name: adm manifest NAME")
@@ -2877,10 +2917,17 @@ fn main() {
             };
             // In a terminal, a create asks for what its flags left out (TASK-255).
             let asker = cli.clone_for_lifecycle();
-            if let Action::Create(options) = &mut cli.command
-                && attaches_terminal(options)
-            {
-                create_dialogue::ask_missing(&asker, options)?;
+            if let Action::Create(options) = &mut cli.command {
+                if attaches_terminal(options) {
+                    create_dialogue::ask_missing(&asker, options)?;
+                } else if options.name.is_empty() {
+                    options.name = auto_name::generate(&asker)?;
+                    // Before it starts, so a create that fails can be retried by name.
+                    eprintln!(
+                        "adm: creating workspace {}; adm rename gives it another name",
+                        options.name
+                    );
+                }
             }
             run(&cli)
         })

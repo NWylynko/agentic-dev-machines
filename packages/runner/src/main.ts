@@ -421,6 +421,8 @@ async function lifecycleRuntimeCall(
     starting?: boolean;
     /** coding-agent-idle-stop (ADM-198); null when off or not for this one. */
     idleStopAfterSeconds?: number | null;
+    /** The workspace's name now: adm rename changes it (ADM-86). */
+    name?: string;
     /** The stop an idle-stop call began, if any. */
     operationId?: string | null;
     valid?: boolean;
@@ -792,6 +794,7 @@ function startRuntimeLeaseRenewal() {
       restoreLifecycleAvailability();
       // Not awaited: a slow look at the agent never holds up a renewal.
       const agent = workspaces.get(workspaceId);
+      if (renewed.name) agent?.renamed(renewed.name);
       if (agent?.config.role !== "coding") return;
       void agent.idle.renewed(renewed.idleStopAfterSeconds, async (seconds) => {
         const { operationId } = await lifecycleRuntimeCall(
