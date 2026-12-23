@@ -749,6 +749,8 @@ test("adm stop frees a Claude agent's Pods and a prompt brings it back with its 
   await adm("update-workspace", "ci-stop");
   await kubectl("-n", "adm-system", "rollout", "restart", "deploy/adm-lifecycle");
   await kubectl("-n", "adm-system", "rollout", "status", "deploy/adm-lifecycle", "--timeout=300s");
+  // Its Pod is ready before its provider auth answers (TASK-94).
+  await eventually("provider auth answers", () => adm("mcp", "list"));
   await eventually("the lifecycle back", async () => assert.equal((await record()).phase, "stopped"));
   assert.deepEqual(await pods(), []);
 
