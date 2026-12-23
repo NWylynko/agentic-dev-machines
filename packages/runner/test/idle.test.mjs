@@ -119,6 +119,7 @@ test(
       response.writeHead(engine).end(JSON.stringify(containers));
     });
     let limit = null;
+    let name;
     const asked = [];
     const control = createServer(async (request, response) => {
       let raw = "";
@@ -139,7 +140,7 @@ test(
         await held?.released;
       }
       if (request.url.endsWith("/lease/renew"))
-        answer.idleStopAfterSeconds = limit;
+        Object.assign(answer, { idleStopAfterSeconds: limit, name });
       if (request.url.endsWith("/idle-stop")) {
         asked.push(JSON.parse(raw));
         answer.operationId = "stop-1";
@@ -327,8 +328,12 @@ test(
       }
     };
     limit = 2;
+    name = "renamed-agent";
     const blocked = await until((value) => value.stopsAfterSeconds === 2);
     assert.match(blocked.blockedBy[0], /^not being able to tell/);
+    // The same renewal brings the name adm rename gave it (ADM-86).
+    const shown = await runner.request(path, "GET", undefined, undefined, token);
+    assert.equal(shown.body.name, "renamed-agent");
     assert.deepEqual(asked, []);
     await fakeProc(proc, [[1, 0, "tini", "tini"]]);
     while (!asked.length)

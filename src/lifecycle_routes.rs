@@ -29,6 +29,7 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
         .route("/v1/workspaces", operator(&get, workspaces))
         .route("/v1/workspaces/{id}", operator(&get, workspace))
         .route("/v1/workspaces/{id}/resize", operator(&post, resize))
+        .route("/v1/workspaces/{id}/rename", operator(&post, rename))
         .route("/v1/workspaces/{id}/herdr", operator(&put, bind_herdr))
         .route(
             "/v1/runtime/maintenance/extend",
@@ -234,6 +235,23 @@ fn resize(call: &Call) -> Answer<crate::workspace_size::Resized> {
         request.memory.as_deref(),
     )?;
     Ok((200, resized))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RenameRequest {
+    name: String,
+}
+
+/// ADM-86: another name for a workspace, whose ID stays the same.
+fn rename(call: &Call) -> Answer<Workspace> {
+    call.cli().check_lifecycle_fence()?;
+    let request: RenameRequest = call.body()?;
+    let renamed = call
+        .cli()
+        .store()?
+        .rename_workspace(call.id(), &request.name)?;
+    Ok((200, renamed))
 }
 
 #[derive(Deserialize)]
@@ -672,6 +690,8 @@ struct RenewedLease {
     maintenance_id: Option<String>,
     /// How long the agent may sit idle; none never stops it (ADM-198).
     idle_stop_after_seconds: Option<u64>,
+    /// The workspace's name now, since `adm rename` changes it (ADM-86).
+    name: String,
 }
 
 fn renew_lease(call: &Call) -> Answer<RenewedLease> {
@@ -683,8 +703,8 @@ fn renew_lease(call: &Call) -> Answer<RenewedLease> {
     let expires_at =
         store.renew_runtime_lease(id, &request.holder, fencing_token, RUNTIME_LEASE_SECONDS)?;
     let maintenance_id = store.runtime_maintenance_for_lease(id, &request.holder, fencing_token)?;
-    let idle_stop_after_seconds =
-        crate::workspace_power::idle_stop_limit(&store, &store.find(id)?)?;
+    let workspace = store.find(id)?;
+    let idle_stop_after_seconds = crate::workspace_power::idle_stop_limit(&store, &workspace)?;
     notify_runtime_maintenance_changed();
     crate::workspace_power::notify_power_changed();
     Ok((
@@ -699,6 +719,7 @@ fn renew_lease(call: &Call) -> Answer<RenewedLease> {
             },
             maintenance_id,
             idle_stop_after_seconds,
+            name: workspace.name,
         },
     ))
 }

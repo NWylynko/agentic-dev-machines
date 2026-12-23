@@ -191,11 +191,12 @@ COPY image/adm-gh /usr/local/bin/gh
 COPY image/browser.mjs /opt/adm/browser.mjs
 # The built-in browser for Pi and Claude Code alike.
 COPY image/adm-browser-mcp /usr/local/bin/adm-browser-mcp
-# `artifact-fs add-repo` sets core.fsmonitor in each shared git dir to a hook that
-# execs /usr/local/bin/artifact-fs fsmonitor-hook. The hook only reads ArtifactFS
-# state under /workspace/.adm/repositories, so the same pinned binary at the same
-# path lets git in this container use it instead of failing every command.
-COPY --from=go-build /go/bin/artifact-fs /usr/local/bin/artifact-fs
+# ArtifactFS sets core.fsmonitor in each repository to a hook that execs
+# /usr/local/bin/artifact-fs fsmonitor-hook. The hook only reads ArtifactFS state
+# under /workspace/.adm/repositories, so the pinned binary answers it here too,
+# behind ADM's script, which keeps it to the main checkout (ADM-255).
+COPY image/adm-artifact-fs /usr/local/bin/artifact-fs
+COPY --from=go-build /go/bin/artifact-fs /usr/local/lib/adm/artifact-fs
 # Docker CLI, compose and buildx (static binaries), for the workspace's Docker engine Pod
 # through DOCKER_HOST; same release as the engine image pinned in src/workspaces.rs.
 COPY --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d /usr/local/bin/docker /usr/local/bin/docker
@@ -203,8 +204,8 @@ COPY --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf32
 # Every new zsh and bash exports a fresh INFISICAL_TOKEN from `adm infisical login` (TASK-138).
 COPY image/adm-infisical-token /usr/local/bin/adm-infisical-token
 COPY image/adm-infisical-env.sh /usr/local/share/adm/infisical-env.sh
-RUN chown root:root /usr/local/bin/artifact-fs \
- && chmod 0755 /usr/local/bin/artifact-fs /usr/local/bin/adm-git-credential /usr/local/bin/adm-github-token /usr/local/bin/adm-git-identity /usr/local/bin/gh /usr/local/bin/adm-infisical-token /usr/local/bin/adm-browser-mcp \
+RUN chown root:root /usr/local/bin/artifact-fs /usr/local/lib/adm/artifact-fs \
+ && chmod 0755 /usr/local/bin/artifact-fs /usr/local/lib/adm/artifact-fs /usr/local/bin/adm-git-credential /usr/local/bin/adm-github-token /usr/local/bin/adm-git-identity /usr/local/bin/gh /usr/local/bin/adm-infisical-token /usr/local/bin/adm-browser-mcp \
  && chmod 0644 /usr/local/share/adm/infisical-env.sh \
  && printf '\n# ADM: INFISICAL_TOKEN from the cluster login (TASK-138).\n. /usr/local/share/adm/infisical-env.sh\n' | tee -a /etc/zsh/zshenv >> /etc/bash.bashrc \
  && git config --system --add credential.https://github.com.helper '!/usr/local/bin/adm-git-credential' \
