@@ -16,6 +16,7 @@ mod installation_defaults;
 mod lease;
 mod lifecycle;
 mod lifecycle_http;
+mod lifecycle_routes;
 mod longhorn_storage;
 mod loops;
 mod manager_messages;

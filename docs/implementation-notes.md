@@ -728,3 +728,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - ADM-232: fake servers in `tests/lifecycle.rs` panicked when a connection closed before its request was whole. They share `read_fake_server_request` (`None` then) and `answer_fake_server_request` (ignores a client that has gone). What opened the empty connection in the first place was never seen.
 - The `cluster` job's comment said a pull request's cluster tests don't wait for `verify`. They do, through `needs: promote`, which is skipped only once `verify` has ended.
 - `simultaneous recovery admits exactly one runner owner` spends its time loading the runner's modules in 24 processes, with no waits. On a 2-CPU Pod it took 21 s to over 50 s depending on how busy the node was, so its 30 s limit failed there with no bug involved. The limit is 120 s now, and 60 s (was 15 s) for `restored stale owner metadata cannot displace a live runner`: they only catch a hang. Still 4 rounds of 6; a shared compile cache saved too little to keep.
+
+## 2026-12-23 — typed handlers for the lifecycle's core routes (ADM-166, part 3 of 4)
+
+- `src/lifecycle_routes.rs` has health, operations, workspaces, an update's maintenance window, and what a workspace's Pod asks. Requests and answers are structs. Settings, repositories, image builds, the external MCP and the provider-auth proxy are still in `route()`; part 4 moves them.
+- What axum would do and the old server didn't, turned off: a GET route answers HEAD, captured path parts are percent-decoded, a query is ignored, and `Allow` lists a path's methods (which tells a caller without a token that the path exists).
+- serde fills a struct's fields from a JSON array, in order, so `Call::body` refuses an array first.
+- A create's body stays a `Value` until admission has filled in the defaults; only then is it an `OperationRequest`.
+- Changed answers are the diff of `tests/lifecycle/contract.txt`: a wrong path under a route is a plain 404 for the operator (401 for others) instead of that route's own error, and a body of the wrong shape is 400 with serde's words. Of these only `PUT .../herdr {"spaceId":7}` was a success before: it unbound the space.

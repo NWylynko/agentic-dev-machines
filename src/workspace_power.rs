@@ -16,6 +16,7 @@
 use crate::{
     Cli,
     lifecycle::{OperationReceipt, OperationRequest, UpdateLocks, ensure_operation_current},
+    lifecycle_routes::Authorized,
     token_digest::TokenDigest,
     workspaces::{
         READINESS_STAGE, Workspace, WorkspaceStore, kubectl, lifecycle_receipt, lifecycle_stage,
@@ -610,7 +611,7 @@ pub(crate) fn authorize_lifecycle_call(
     authorization: &str,
     target_id: &str,
     action: &str,
-) -> Option<Result<Value>> {
+) -> Option<Result<Authorized>> {
     let bearer = authorization
         .strip_prefix("Bearer ")
         .filter(|bearer| bearer.starts_with(LIFECYCLE_CALL_BEARER_PREFIX))?;
@@ -618,7 +619,7 @@ pub(crate) fn authorize_lifecycle_call(
         .get(&TokenDigest::of(bearer))
         .is_some_and(|id| id == target_id);
     Some(if known && matches!(action, "lifecycle" | "prompt") {
-        Ok(json!({"allowed":true}))
+        Ok(Authorized::call())
     } else {
         Err(anyhow::anyhow!(
             "runtime caller is not authorized for workspace {target_id}: unknown lifecycle call"
