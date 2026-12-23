@@ -13,16 +13,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { realpathSync, watch } from "node:fs";
-import {
-  access,
-  mkdir,
-  open,
-  readdir,
-  readFile,
-  rename,
-  stat,
-  writeFile,
-} from "node:fs/promises";
+import { access, mkdir, open, readdir, readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -32,6 +23,7 @@ import {
   claudeLoginResumes,
 } from "./claude-login.ts";
 import type { ClaudeRestart } from "./claude-resume.ts";
+import { readStateFile, writeStateFile } from "./claude-state-file.ts";
 import type { WorkspaceConnectors } from "./connectors.ts";
 import { clockNote } from "./clock.ts";
 import { shortReason } from "./drain.ts";
@@ -677,15 +669,11 @@ export class ClaudeCodeSession {
     return taken ? noted.result : undefined;
   }
 
-  private async notedInputs(): Promise<NotedInput[]> {
-    try {
-      return JSON.parse(
-        await readFile(join(this.state, "inputs.json"), "utf8"),
-      );
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
-      throw error;
-    }
+  private async notedInputs() {
+    const noted = await readStateFile<NotedInput[]>(
+      join(this.state, "inputs.json"),
+    );
+    return noted ?? [];
   }
 
   /** Before it is typed: whether Claude took it is in the transcript. */
@@ -696,9 +684,7 @@ export class ClaudeCodeSession {
       ),
       input,
     ].slice(-64);
-    const file = join(this.state, "inputs.json");
-    await writeFile(`${file}.tmp`, JSON.stringify(inputs));
-    await rename(`${file}.tmp`, file);
+    await writeStateFile(join(this.state, "inputs.json"), inputs);
   }
 
   /** Calls `changed` whenever `unfinishedWork` may have a new answer. */

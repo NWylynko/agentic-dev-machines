@@ -15,15 +15,7 @@
 // off too and gets its own, at most CLAUDE_RESUME_LIMIT for one prompt: an
 // agent whose work kills its Pod must not do so for ever.
 import { watch } from "node:fs";
-import {
-  mkdir,
-  readdir,
-  readFile,
-  rename,
-  rm,
-  stat,
-  writeFile,
-} from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type ClaudeCodeSession,
@@ -35,6 +27,7 @@ import {
   whenDirectoryShows,
   withoutPastedContentTags,
 } from "./claude-agent.ts";
+import { readStateFile, writeStateFile } from "./claude-state-file.ts";
 import { CLAUDE_LOGIN_RESUME_PROMPT } from "./claude-login.ts";
 import { coalesced } from "./coalesce.ts";
 
@@ -110,7 +103,9 @@ function endsTurn(entry: TranscriptEntry) {
   if (entry.isApiErrorMessage) return true;
   if (usesTool(entry)) return false;
   // Claude writes a half answer, with no stop reason, when it is interrupted.
-  if (reason === null) return false;
+  // With these two, the tool call or the rest of the answer was still to come.
+  if (reason === null || reason === "tool_use" || reason === "pause_turn")
+    return false;
   if (!LAST_WORDS.includes(reason ?? ""))
     throw unreadable(`an answer with stop reason ${JSON.stringify(reason)}`);
   return true;
@@ -378,6 +373,7 @@ export class ClaudeRestart {
 
   /** What a stop waits for: the turn is about to go on. */
   async unfinishedWork() {
+    if (this.notResumed) return []; // nobody carries it on by itself
     // One that can't be read is not carried on; `resume` says so.
     const cutOff = await this.pending().catch(() => undefined);
     return cutOff && cutOff.resumed < CLAUDE_RESUME_LIMIT
@@ -403,9 +399,7 @@ export class ClaudeRestart {
       if (!entry) return;
       const before = await this.ended();
       if (before.entry === entry && (before.stopped || !stopped)) return;
-      const file = this.endedFile();
-      await writeFile(`${file}.tmp`, JSON.stringify({ entry, stopped }));
-      await rename(`${file}.tmp`, file);
+      await writeStateFile(this.endedFile(), { entry, stopped });
     });
     this.marking = written.catch(() => {});
     return written;
@@ -436,12 +430,7 @@ export class ClaudeRestart {
   }
 
   private async ended(): Promise<TurnEnded> {
-    try {
-      return JSON.parse(await readFile(this.endedFile(), "utf8"));
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
-      throw error;
-    }
+    return (await readStateFile<TurnEnded>(this.endedFile())) ?? {};
   }
 
   log(level: "info" | "error", event: string, fields: Record<string, unknown>) {

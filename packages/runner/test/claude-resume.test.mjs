@@ -24,6 +24,7 @@ import {
   claudeCutOff,
   CLAUDE_RESUME_LIMIT,
   CLAUDE_RESUME_PROMPT,
+  ClaudeRestart,
 } from "../src/claude-resume.ts";
 import { claudePod, until } from "./claude-pod.mjs";
 import { followDrain } from "./drain-stream.mjs";
@@ -484,6 +485,72 @@ test(
   },
 );
 
+test(
+  "state files damaged by a power loss keep no prompt and no stop from working",
+  { skip, timeout: 180000 },
+  async (t) => {
+    const a = await agent(t);
+    await a.claude.admClaude(["start", "--task"], "FIRST JOB");
+    await a.asked("FIRST JOB");
+    await a.idle();
+    await a.input("SECOND JOB");
+    await a.asked("SECOND JOB");
+    await a.idle();
+    const files = ["inputs.json", "turn-ended"].map((name) =>
+      join(a.claude.state, name),
+    );
+    for (const damaged of ["", '[{"requestId":"SEC']) {
+      await a.die();
+      for (const file of files) await writeFile(file, damaged);
+      await a.comeBack();
+      await a.idle();
+      const prompt = `after ${damaged.length} bytes`;
+      const answer = await a.input(prompt);
+      assert.equal(answer.status, 202, JSON.stringify(answer.body));
+      await a.asked(prompt);
+      await a.idle();
+      await writeFile(files[1], damaged);
+      await followDrain(t, `${a.runner.url}/v1/workspaces/agent`, false, {
+        authorization: "Bearer identity-agent",
+      }).drained();
+      for (const file of files) JSON.parse(await readFile(file, "utf8"));
+      for (const file of files)
+        assert.equal(
+          a.runner.errors.split(
+            `"claude_state_file_damaged","file":${JSON.stringify(file)}`,
+          ).length,
+          2,
+          "reported once",
+        );
+    }
+  },
+);
+
+test("a turn the runner may not carry on shows in status and holds up no stop", async (t) => {
+  const state = await mkdtemp(join(tmpdir(), "adm-claude-restart-"));
+  t.after(() => rm(state, { recursive: true }));
+  const transcript = join(state, "conversation.jsonl");
+  const prompt = { type: "user", uuid: "1", message: { content: "job" } };
+  await writeFile(transcript, `${JSON.stringify(prompt)}\n`);
+  const restart = await ClaudeRestart.open({
+    state,
+    config: { id: "agent", name: "agent" },
+    pane: async () => undefined,
+    transcriptDirectory: () => state,
+    transcriptFile: async () => transcript,
+    transcriptTail: async () => [prompt],
+  });
+  assert.deepEqual(await restart.unfinishedWork(), [
+    "the turn its restart cut off, about to carry on",
+  ]);
+  await restart.notAdmitted(new Error("the lease moved to another"));
+  assert.match(
+    await restart.problem(),
+    /was not carried on: Error: the lease moved to another. Prompt it to go on$/,
+  );
+  assert.deepEqual(await restart.unfinishedWork(), []);
+});
+
 test("claudeCutOff reads what a transcript ends with", () => {
   let uuid = 0;
   const user = (content, more) => ({
@@ -546,6 +613,12 @@ test("claudeCutOff reads what a transcript ends with", () => {
     ),
     undefined,
   );
+  // Its words are saved, the tool call they lead to is not.
+  for (const reason of [null, "tool_use", "pause_turn"])
+    assert.equal(
+      during(user("job"), claude(text("Let me look"), reason)),
+      "tool",
+    );
   // The queue: taken as a turn, taken into one, taken back, and lost.
   const queue = (operation, content) => ({
     type: "queue-operation",
