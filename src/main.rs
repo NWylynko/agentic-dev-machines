@@ -40,6 +40,7 @@ mod setup_control_plane;
 mod shell_sessions;
 mod storage_report;
 mod system_log;
+mod termination;
 mod token_digest;
 mod update;
 mod update_check;
@@ -303,6 +304,14 @@ pub enum Action {
         host: String,
         #[arg(long, default_value_t = 7433)]
         port: u16,
+    },
+    /// What the lifecycle becomes when Kubernetes stops it: gives up its Lease.
+    #[command(name = "__release-lease", hide = true)]
+    ReleaseLease {
+        #[arg(long)]
+        holder: String,
+        #[arg(long)]
+        epoch: u64,
     },
     /// Run the in-cluster node failover sweep (the adm-failover Deployment).
     #[command(hide = true)]
@@ -1248,8 +1257,7 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
     };
     // TASK-176: a cache the image put on the replicated work volume.
     let caches = if workspace.phase == "deleted"
-        || workspace.phase == agent_queue::QUEUED
-        || workspace.phase == workspace_power::STOPPED
+        || workspaces::has_no_pods(&workspace)
         || workspace.role != "coding"
     {
         Value::Null
@@ -2441,8 +2449,20 @@ fn run(cli: &Cli) -> Result<()> {
         Action::LifecycleServe { host, port } => {
             lifecycle::serve(cli.clone_for_lifecycle(), host, *port)
         }
-        Action::FailoverServe { once } => failover::serve_failover(cli, *once),
-        Action::NodeCacheServe { root, once } => node_cache::serve(root, *once),
+        Action::ReleaseLease { holder, epoch } => {
+            lease::release(cli, holder, *epoch)?;
+            eprintln!("adm lifecycle stopped");
+            Ok(())
+        }
+        Action::FailoverServe { once } => {
+            // A sweep is idempotent, and the other replica or the next Pod repeats it.
+            termination::exit_on_sigterm(|| {})?;
+            failover::serve_failover(cli, *once)
+        }
+        Action::NodeCacheServe { root, once } => {
+            termination::exit_on_sigterm(|| {})?;
+            node_cache::serve(root, *once)
+        }
         Action::LifecycleForward => setup_connection::serve(cli),
         Action::Stop { name, force, json } => workspace_power::run_stop(cli, name, *force, *json),
         Action::Doctor {
@@ -3007,6 +3027,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
                 | Action::Update { .. }
                 | Action::UpdateServices { .. }
                 | Action::LifecycleServe { .. }
+                | Action::ReleaseLease { .. }
                 | Action::FailoverServe { .. }
                 | Action::NodeCacheServe { .. }
                 | Action::LifecycleForward

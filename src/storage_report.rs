@@ -396,7 +396,9 @@ exit 0"#;
 /// real bytes per copy): the work volume split into repos (the sidecar's
 /// checkout state), agent history (runner, Pi and Claude state) and other
 /// (home, installed tools, deleted blocks not yet trimmed), plus the Docker
-/// engine's scratch disk and the workspace's cache scratch disk.
+/// engine's scratch disk and the workspace's cache scratch disk. Only the
+/// workspace's Pod can split the work volume, so without one (queued or
+/// stopped) `repos`, `agentHistory` and `other` are missing.
 pub fn workspace_disk(cli: &Cli, workspace: &workspaces::Workspace) -> Result<Value> {
     let volumes: Vec<StorageVolume> = storage_volumes(cli)?
         .into_iter()
@@ -408,6 +410,11 @@ pub fn workspace_disk(cli: &Cli, workspace: &workspaces::Workspace) -> Result<Va
     let work = sum(&|v| !v.scratch);
     let docker = sum(&|v| v.scratch && v.claim.starts_with("docker-"));
     let caches = sum(&|v| v.scratch && !v.claim.starts_with("docker-"));
+    let total = work + docker + caches;
+    // kubectl exec would wait a minute for a Pod that isn't coming (ADM-243).
+    if workspaces::has_no_pods(workspace) {
+        return Ok(json!({"totalBytes":total,"docker":docker,"caches":caches}));
+    }
     let output = workspaces::kubectl(
         cli,
         &[
@@ -436,7 +443,7 @@ pub fn workspace_disk(cli: &Cli, workspace: &workspaces::Workspace) -> Result<Va
     let repos = folder(&["repositories", "git", "views"]);
     let history = folder(&["runtime", "pi", "claude"]);
     Ok(json!({
-        "totalBytes": work + docker + caches,
+        "totalBytes": total,
         "repos": repos,
         "agentHistory": history,
         "docker": docker,
@@ -451,6 +458,10 @@ pub fn print_workspace_disk(disk: &Value) {
         return;
     }
     let size = |key: &str| human_bytes(disk[key].as_u64().unwrap_or(0));
+    if disk["repos"].is_null() {
+        println!("Disk {}", size("totalBytes"));
+        return;
+    }
     println!(
         "Disk {}: repos {}, agent history {}, Docker {}, caches {}, other {}",
         size("totalBytes"),

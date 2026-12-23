@@ -131,6 +131,8 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
   );
   await kubectl("-n", "adm-system", "rollout", "restart", "deploy/adm-lifecycle");
   await kubectl("-n", "adm-system", "rollout", "status", "deploy/adm-lifecycle", "--timeout=300s");
+  // Its Pod is ready before its provider auth answers (TASK-94).
+  await eventually("provider auth answers", () => adm("mcp", "list"));
 
   // Two agents take both slots and start as usual.
   for (const name of ["ci-q-run-a", "ci-q-run-b"]) {

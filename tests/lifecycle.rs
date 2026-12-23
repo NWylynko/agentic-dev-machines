@@ -638,6 +638,8 @@ elif args[:2] == ['get','nodes.longhorn.io']:
     else:
         disk=lambda: {'d':{'storageMaximum':100*2**30,'storageAvailable':80*2**30}}
         print(json.dumps({'items':[{'metadata':{'name':'node-'+str(i)},'status':{'diskStatus':disk()}} for i in range(3)]}))
+elif args[:2] == ['get','replicas.longhorn.io']:
+    print(json.dumps({'items':[]}))
 elif args[:2] == ['get','volumes.longhorn.io']:
     volumes=root/'longhorn-volumes.json'
     print(volumes.read_text() if volumes.exists() else json.dumps({'items':[]}))
@@ -1097,6 +1099,103 @@ fn create_retries_recover_only_the_latest_failed_attempt_after_restart() {
     );
     restarted.crash();
     stop_http_stub(runner_port, runner_server);
+}
+
+/// Sends SIGTERM and expects a clean exit, well inside a Pod's 30 s grace
+/// period. PID 1 in a container never sees the default action, so dying of the
+/// signal (no exit code) is not enough (ADM-243).
+fn assert_exits_on_sigterm(process: &mut Child) {
+    unsafe { libc::kill(process.id() as i32, libc::SIGTERM) };
+    let status = wait_for(|| process.try_wait().unwrap());
+    assert_eq!(status.code(), Some(0), "{status}");
+}
+
+/// ADM-243: Kubernetes stops the lifecycle with SIGTERM on every update. It
+/// hands its Lease over, so the next one starts at once and finishes what was
+/// halfway. By then the old one can't write any more: here its kubectl was in
+/// the middle of an update. Killed instead, it leaves the Lease to run out.
+#[test]
+fn a_stopped_lifecycle_stops_writing_then_releases_its_lease_and_the_next_one_goes_on() {
+    let mut fixture = start_maintenance_fixture();
+    let workspace = fixture.ready_workspace(stock_workspace_spec("handover"));
+    let root = fixture.root.path().to_owned();
+    let lease = || -> Value {
+        serde_json::from_slice(&fs::read(root.join("lease.json")).unwrap()).unwrap()
+    };
+    let image = "ghcr.io/example/adm-code:halfway";
+    let applied = || {
+        fs::read_to_string(root.join("live.json"))
+            .unwrap()
+            .contains(image)
+    };
+    let token = lease()["metadata"]["annotations"]["adm.dev/fencing-token"].clone();
+    fs::write(root.join("hold-apply"), "yes").unwrap();
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let (status, receipt) = fixture.admin(
+        "POST",
+        "/v1/operations",
+        Some(&json!({"operationId":operation_id,"kind":"update","workspaceId":workspace["id"],"image":image})),
+    );
+    assert_eq!(status, 202, "{receipt}");
+    wait_for(|| root.join("applying-entered").exists().then_some(()));
+
+    assert_exits_on_sigterm(&mut fixture.service);
+    assert_eq!(lease()["spec"]["holderIdentity"], "");
+    // The kubectl that was applying is gone: let go, it changes nothing.
+    fs::write(root.join("apply-release"), "yes").unwrap();
+    thread::sleep(Duration::from_millis(500));
+    assert!(!applied(), "a kubectl outlived the lifecycle's Lease");
+
+    // Started once: with the Lease still held it would exit.
+    fixture.service = start_service(&root, fixture.port);
+    wait_for(|| request(&fixture.url, "GET", "/health", None).ok());
+    let next = lease();
+    assert_ne!(next["spec"]["holderIdentity"], "");
+    assert_ne!(
+        next["metadata"]["annotations"]["adm.dev/fencing-token"],
+        token
+    );
+    wait_for(|| {
+        let (_, receipt) = fixture.admin("GET", &format!("/v1/operations/{operation_id}"), None);
+        (receipt["status"] == "completed").then_some(())
+    });
+    assert!(applied());
+
+    fixture.service.crash();
+    assert_ne!(lease()["spec"]["holderIdentity"], "");
+    let mut refused = start_service(&root, fixture.port);
+    assert!(!wait_for(|| refused.try_wait().unwrap()).success());
+    assert!(service_log(&root).contains("lifecycle Lease is held by another active owner"));
+}
+
+/// ADM-243: the control plane's other `adm` processes end on SIGTERM too.
+#[test]
+fn the_failover_sweep_and_the_node_cache_end_on_sigterm() {
+    use std::io::{BufRead, BufReader};
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    fs::create_dir(&cache).unwrap();
+    for args in [
+        vec!["failover-serve"],
+        vec!["node-cache-serve", "--root", cache.to_str().unwrap()],
+    ] {
+        let mut process = adm_command()
+            .args(["--state-dir"])
+            .arg(root.path().join("state"))
+            .args(["--kubectl", "/bin/false"])
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Its first line comes once it is serving.
+        let mut line = String::new();
+        BufReader::new(process.stderr.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.contains("every"), "{line}");
+        assert_exits_on_sigterm(&mut process);
+    }
 }
 
 /// TASK-87: a create that Longhorn cannot place says why straight away,
@@ -13394,7 +13493,23 @@ fn stop_scales_an_idle_workspace_to_zero_and_start_brings_it_back() {
     let (list, _) = fixture.cli_ok(&["list"]);
     assert!(list.contains("stopped"), "{list}");
     assert!(!list.contains("Pod is missing"), "{list}");
+    // Nothing runs, so status asks no Pod: kubectl exec would wait a minute for
+    // one (ADM-243).
+    let execs = |fixture: &MaintenanceFixture| {
+        kubectl_invocations(fixture.root.path())
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "exec"))
+            .count()
+    };
+    let before = execs(&fixture);
+    fs::write(
+        fixture.file("longhorn-volumes.json"),
+        json!({"items":[{"metadata":{"name":"v-work"},"status":{"kubernetesStatus":{"namespace":workspace["namespace"],"pvcName":"work"},"actualSize":1u64 << 30}}]}).to_string(),
+    )
+    .unwrap();
     let (status, _) = fixture.cli_ok(&["status", "idle-agent"]);
+    assert_eq!(execs(&fixture), before);
+    assert!(status.contains("Disk 1.0Gi\n"), "{status}");
     assert!(
         status.contains("Stopped") && status.contains("adm start idle-agent"),
         "{status}"
