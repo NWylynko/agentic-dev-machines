@@ -698,6 +698,14 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - The external MCP server turned any failed register, authorize or code request into a refusal, or "already used". A 5xx from the lifecycle is now 503 there too, and the sign-in page says ADM is unavailable.
 - Tests: `every_oauth_change_waits_for_another_write_instead_of_failing` (`src/external_mcp.rs`: SQLite's busy handler commits the other write, so nothing depends on timing), `tests/lifecycle.rs` `a_database_locked_past_the_busy_timeout_answers_503_and_works_once_free`, `packages/external-mcp/test/lifecycle-unavailable.test.mjs`.
 
+## 2026-12-23 — the lifecycle API's answers are recorded, and tokens compared in constant time (ADM-166, part 1 of 4)
+
+- ADM-166 moves the lifecycle's hand-built HTTP server to axum. This part comes first so that the later ones can show what they change: `tests/lifecycle/contract.txt` was recorded from main at 96dc922, before any change to the server.
+- The test talks over a raw socket, since reqwest normalizes `..`, encodes and adds headers. A fake provider auth answers with the request it got, so the file also shows what the lifecycle passes on. IDs, times and ports become placeholders.
+- The operator token was compared with `==`. It is now kept only as its SHA-256 and compared with `subtle`, which hides the length too. The two one-delivery bearers (an agent's message to its bot, the lifecycle's own calls to runners) were map keys as raw strings; their maps are keyed by digest, as the reviewed Pod tokens' cache already was. Pod tokens themselves are never compared: TokenReview decides.
+- Found on the way, unchanged: `POST /v1/runtime/claude/credentials` answers bot Pods too (a Claude bot needs it), though its comment says coding Pods only.
+- Tests: `tests/lifecycle.rs` `contract::the_api_answers_every_caller_as_recorded` (a wrong token of the right length is its `wrong-token`), `src/token_digest.rs`.
+
 ## 2026-12-23 — two more test hangs (ADM-237, ADM-236)
 
 - ADM-237: the held-exit test in `attach-harness.test.ts` was stuck, not slow. It passed its hold script in `NODE_OPTIONS`; `script` starts the terminal through `$SHELL`, and in a workspace zsh's `/etc/zsh/zshenv` runs `adm-infisical-token`, a Node program, which then waited on the FIFO at its own exit, so Pi never started. The hook skips when `INFISICAL_TOKEN` is set, which `npm run ci` drops and a direct rerun keeps, so only full CI runs failed. Reproduce outside a workspace with `SHELL=/usr/bin/zsh`, a `ZDOTDIR` whose `.zshenv` sources `image/adm-infisical-env.sh`, and `adm-infisical-token` on `PATH`. The hold script now goes to the terminal alone (`attach({ nodeArgs })`).

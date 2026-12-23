@@ -16,6 +16,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "subtle",
  "tempfile",
  "toml_edit",
  "uuid",
