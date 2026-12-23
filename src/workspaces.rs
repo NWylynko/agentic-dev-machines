@@ -2570,11 +2570,13 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
 /// A queued agent's Pods wait for Kueue (ADM-184): its Deployments are
 /// applied at 0 replicas until its Workload is admitted.
 fn replicas(w: &Workspace) -> u8 {
-    if w.phase == crate::agent_queue::QUEUED || w.phase == crate::workspace_power::STOPPED {
-        0
-    } else {
-        1
-    }
+    if has_no_pods(w) { 0 } else { 1 }
+}
+
+/// Whether nothing of the workspace runs, on purpose: it waits in the queue or
+/// is stopped.
+pub(crate) fn has_no_pods(w: &Workspace) -> bool {
+    w.phase == crate::agent_queue::QUEUED || w.phase == crate::workspace_power::STOPPED
 }
 
 const IGNORED_PATHS_MOUNT: &str = "/var/lib/adm-ignored";

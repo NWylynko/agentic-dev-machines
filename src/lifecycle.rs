@@ -594,7 +594,21 @@ pub fn stored_request_from_str(encoded: &str) -> Result<OperationRequest> {
 }
 
 pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
-    cli.lifecycle_fence = Some(crate::lease::acquire(&cli)?);
+    // From the start, so a stop during start-up doesn't wait either.
+    let owner = Arc::new(Mutex::new(None::<(crate::Cli, crate::lease::LeaseFence)>));
+    let stopping = owner.clone();
+    crate::termination::exit_on_sigterm(move || {
+        let owner = stopping.lock().unwrap_or_else(|p| p.into_inner()).take();
+        // Work in progress is replayed by the next lifecycle, as after a crash.
+        if let Some((cli, fence)) = owner {
+            let error = crate::lease::hand_over(&cli, &fence);
+            eprintln!("adm lifecycle stopped, Lease not released: {error}");
+        }
+    })?;
+    let fence = crate::lease::acquire(&cli)?;
+    *owner.lock().unwrap_or_else(|p| p.into_inner()) =
+        Some((cli.clone_for_lifecycle(), fence.clone()));
+    cli.lifecycle_fence = Some(fence);
     let token_file = cli
         .lifecycle_token_file
         .as_deref()

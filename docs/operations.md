@@ -631,4 +631,18 @@ ADM_LIVE_CLUSTER=1 ADM_LIFECYCLE_URL=http://127.0.0.1:7433 ADM_LIFECYCLE_TOKEN_F
 
 The suite checks that this image is present on every schedulable node before creating anything. Ordinary `npm test` does not mutate the cluster. Passing the local-path experiment does not prove cross-node storage durability, a sudden-node-failure loss window, live account refresh, or connectivity from client laptops.
 
+CI's cluster tests (`tests/cluster`) run on a machine of their own. After `npm run ci` passes and before opening a pull request, run them on your pushed branch on a GitHub machine:
+
+```sh
+gh workflow run cluster-tests.yml --ref BRANCH
+```
+
+It publishes nothing. The same command runs anywhere else: on a fresh Ubuntu 24.04 machine with Docker, this builds the checked-out commit and runs all of them in about 45 minutes. `CLUSTER_GITHUB_TOKEN` must hold a real GitHub token that can only read public repositories, because tests clone from github.com with it:
+
+```sh
+tests/cluster/run-on-throwaway-machine.sh --throwaway-machine
+```
+
+It installs a cluster as root and doesn't clean up, so delete the machine afterwards. It refuses to run in an ADM workspace or where it finds a cluster. `--help` lists what the machine needs and the exit codes.
+
 On 2026-10-16, an isolated Kubernetes permission check verified the lifecycle role against a Pod using an older cached image: target Pod-bound `adm-runtime` TokenRequest succeeded, TokenReview confirmed the namespace, ServiceAccount, Pod UID, and audience, an unrelated audience was rejected, another ServiceAccount name and TokenRequest from the workspace ServiceAccount were forbidden, Pod exec ran as UID 1000, and a namespace apply retry succeeded. The temporary namespaces, ClusterRole, and binding were removed. This validates those API permissions only; it does not validate the new workspace image, full runtime startup, provider access, or persistence across a real Pod replacement.
