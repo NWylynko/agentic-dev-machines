@@ -362,6 +362,7 @@ adm settings set default-timezone America/Toronto   # clocks of workspaces creat
 | `coding-agent-idle-stop` | a whole number with `s`, `m`, `h` or `d`; `off` or `0` | `2h` | How long a coding agent may be idle before it is stopped (see [Idle agents stop by themselves](#idle-agents-stop-by-themselves)). |
 | `queue-cluster-queue` | a Kueue ClusterQueue name | `coding-agents` | The ClusterQueue coding agents wait in for a slot (see Agent queue). No such ClusterQueue, or no Kueue: agents start straight away. |
 | `queue-slot-resource` | a Kubernetes resource name | `claude-slots` | The Kueue resource each queued agent takes one of, beside its CPU and memory. |
+| `queue-slots-per-node` | a whole number from 1 to 100 | `3` | How many slots each live node has, when the ClusterQueue takes them from ADM's Cohort (see [Slots per live node](#slots-per-live-node)). It changes only the slots: the ClusterQueue's CPU and memory quota must have room for that many agents, and whoever owns the cluster's queue raises it, also when a node is added. |
 | `queue-tracker-connector` | an MCP connector name | `tracker` | The connector a queued agent's `--ticket` priority is read from. `adm settings unset` puts a `queue-*` name back to its default. |
 
 An unknown setting or value fails and changes nothing. The settings are one revisioned document (`GET /v1/settings`, `PUT /v1/settings/KEY` with `baseRevision`): a change made from an older revision than the current one gets 409 `SETTINGS_CONFLICT`; run the command again. `adm settings unset KEY` clears a default model or the timezone. An installation whose lifecycle still has the `ADM_DEFAULT_MODEL` or `ADM_DEFAULT_TIMEZONE` of an older ADM gets them moved into `default-model-pi` and `default-timezone` by the next `adm update` (or `adm setup`), once, unless the setting is already set; the env vars are gone after that. `adm setup` no longer asks for either, and a timezone saved in an older client config is ignored.
@@ -380,13 +381,35 @@ adm status fix-login                                      # Queued: … (estimat
 
 Who waits (ADM-197): a coding agent that a bot created, or that has a `--ticket`. Every other `adm create`, and every bot and harness `none` workspace, starts straight away however full the queue is and holds no slot; `adm status` then says `Agent queue: outside it`. `adm create --ticket KEY --skip-queue` starts an agent with a ticket at once too. Bots have no such option, and the lifecycle refuses it from them: it knows a bot by its Pod's identity, not by what the request says. The choice is kept for later starts.
 
-Each queued agent gets, in its own namespace, a LocalQueue named after its ticket's project (`agents` without a ticket) pointing at the ClusterQueue, and a Kueue Workload `agent` asking for one `claude-slots` (`queue-slot-resource`) plus its `--cpu` and `--memory`. Its Deployments stay at 0 replicas until Kueue admits the Workload, then it starts as usual. The slot is held until the agent is destroyed; a Pod restart or failover never puts a running agent back in line. Destroying a queued agent just removes it from the line.
+Each queued agent gets, in its own namespace, a LocalQueue named after its ticket's project (`agents` without a ticket) pointing at the ClusterQueue, and a Kueue Workload `agent` asking for one `claude-slots` (`queue-slot-resource`) plus its `--cpu` and `--memory`. Its Deployments stay at 0 replicas until Kueue admits the Workload, then it starts as usual. The slot is held until the agent is stopped or destroyed; a Pod restart never puts a running agent back in line, and the death of its node puts it at the front. Destroying a queued agent just removes it from the line.
 
 The place in line is an estimate: ADM orders the ClusterQueue's waiting Workloads by priority, then age, as Kueue does, but Kueue's default `BestEffortFIFO` lets a smaller agent start ahead of one that doesn't fit yet. It doesn't use Kueue's visibility API, so a cluster can leave that out.
 
 Priority is decided once, at create: an urgent ticket beats everything; otherwise the project's weight times the ticket's priority (none 1, low 2, medium 3, high 4). The weight is the value of the WorkloadPriorityClass `project-<key>` (for `ADM-184`, `project-adm`), 1 when there is none. The ticket's priority is read from Tracker's `get_item` through the MCP connector named by `queue-tracker-connector` (default `tracker`, see `adm mcp`); if Tracker can't be read, or there is no `--ticket`, the agent queues on the plain weight. ADM only reads Tracker.
 
-The cluster owns the queue itself (ClusterQueue quotas for CPU, memory and `claude-slots`, the project weights): ADM creates no ClusterQueue or priority class. Keep the ClusterQueue's preemption off (the default) and don't turn on Kueue's `waitForPodsReady`: ADM's Workloads have no Pods Kueue knows about.
+### Slots per live node
+
+A ClusterQueue can have a fixed number of `claude-slots`, or take them from ADM's Kueue Cohort `adm-coding-agents`, which always has `queue-slots-per-node` (default 3) for each node that is Ready and not cordoned (ADM-250):
+
+```yaml
+spec:
+  cohortName: adm-coding-agents
+  resourceGroups:
+  - coveredResources: [cpu, memory, claude-slots]
+    flavors:
+    - name: default-flavor          # must be this flavor: the Cohort's slots are in it
+      resources:
+      - {name: cpu, nominalQuota: "18"}
+      - {name: memory, nominalQuota: 36Gi}
+      - {name: claude-slots, nominalQuota: 0, borrowingLimit: 9}   # borrowingLimit is optional: a cap
+```
+
+- `adm setup` and `adm update` create the Cohort when the cluster has Kueue. Install Kueue, run `adm update`, and only then point the ClusterQueue at it: without the Cohort the queue has 0 slots and starts nobody. The same goes for a rebuilt cluster. To go back, give `claude-slots` a number and remove `cohortName`.
+- `adm-failover` keeps the number right within about 10 s. A lower number stops nobody; it only keeps new agents waiting.
+- When a node has been down for 180 s, its agents that hold a slot go back in line with priority 2,000,000, ahead of urgent tickets (1,000,000). Each takes the next free slot and carries on with its turn by itself. `adm list` shows them `queued`, `adm status NAME` says `Node lost: …`. Bots and agents outside the queue restart on another node at once, as without Kueue.
+- `adm doctor` (Agent slots) shows the number, the nodes it was counted from, and a missing Cohort or a ClusterQueue that isn't in it.
+
+The cluster owns the queue itself (ClusterQueue quotas for CPU, memory and `claude-slots`, the project weights): ADM creates no ClusterQueue or priority class, only its Cohort. Keep the ClusterQueue's preemption off (the default) and don't turn on Kueue's `waitForPodsReady`: ADM's Workloads have no Pods Kueue knows about.
 
 ## Built-in browser
 

@@ -277,12 +277,22 @@ test("adm-failover is a stateless two-replica Deployment on separate nodes with 
       document.metadata.name === "adm-failover",
   );
   assert.deepEqual(
-    role.rules.map((rule) => [rule.apiGroups, rule.resources, rule.verbs]),
+    role.rules.map((rule) => [
+      rule.apiGroups,
+      rule.resources,
+      rule.verbs,
+      ...(rule.resourceNames ? [rule.resourceNames] : []),
+    ]),
     [
       [[""], ["nodes"], ["get", "list"]],
       [[""], ["pods"], ["get", "list", "delete"]],
       [[""], ["namespaces", "persistentvolumes"], ["get", "list"]],
       [["storage.k8s.io"], ["volumeattachments"], ["get", "list", "delete"]],
+      // ADM-250: its one Cohort and each agent's own Deployment by name, and
+      // Workloads read-only. No create, delete or list of those two.
+      [["kueue.x-k8s.io"], ["cohorts"], ["get", "patch"], ["adm-coding-agents"]],
+      [["kueue.x-k8s.io"], ["workloads"], ["list"]],
+      [["apps"], ["deployments"], ["get", "patch"], ["workspace"]],
     ],
   );
   const binding = documents.find(

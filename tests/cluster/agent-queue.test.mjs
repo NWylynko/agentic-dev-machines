@@ -4,7 +4,8 @@
 // once more, then installs Kueue with a 2-slot ClusterQueue and two project
 // weights, and drives real agents through `adm` and kubectl only. Priority
 // comes from the fake Tracker in outside-services.mjs, reached through an
-// installation MCP connector named tracker. Last, it removes the ClusterQueue:
+// installation MCP connector named tracker. Then the queue takes its slots
+// from ADM's Cohort and a made-up node dies (ADM-250). Last, it removes the ClusterQueue:
 // agents start straight away again with Kueue still installed.
 // Run: node --test tests/cluster/agent-queue.test.mjs
 import assert from "node:assert/strict";
@@ -82,7 +83,7 @@ test("Kueue installs with a 2-slot ClusterQueue for coding agents", async () => 
     kubectlApply(`
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ResourceFlavor
-metadata: {name: default}
+metadata: {name: default-flavor}
 ---
 apiVersion: kueue.x-k8s.io/v1beta2
 kind: ClusterQueue
@@ -92,7 +93,7 @@ spec:
   resourceGroups:
   - coveredResources: [cpu, memory, claude-slots]
     flavors:
-    - name: default
+    - name: default-flavor
       resources:
       - {name: cpu, nominalQuota: "100"}
       - {name: memory, nominalQuota: 1000Gi}
@@ -320,6 +321,121 @@ test("an idle agent is stopped and admits the next in line, and starting it agai
   assert.equal(JSON.parse(await starting).phase, "ready");
   assert.equal((await adm("exec", "ci-q-stop-a", "--", "sh", "-c", "cat ~/kept")).trim(), "kept");
   await destroy("ci-q-stop-a", "ci-q-stop-c");
+});
+
+// ADM-250: the slots follow the live nodes, and an agent whose node dies goes to
+// the front of the line and carries on with its turn. The cluster has one
+// machine, so the second node is only a Node object, kept Ready by this test as
+// a kubelet would, and the agent gets a second Pod "on" it: adm-failover goes by
+// the Pods it finds on a dead node.
+test("a dead node takes its slots with it, and its agent goes first for the next free one and carries on", async (t) => {
+  const node = "ci-made-up-node";
+  let ready = { status: "True", since: new Date() };
+  const beat = async () => {
+    const now = new Date().toISOString().replace(/\.\d+Z$/, "Z");
+    const condition = {
+      type: "Ready", status: ready.status, reason: "MadeUp", message: "made up by a test",
+      lastHeartbeatTime: now, lastTransitionTime: ready.since.toISOString().replace(/\.\d+Z$/, "Z"),
+    };
+    await kubectl("patch", "node", node, "--subresource=status", "--type=strategic", "-p", JSON.stringify({ status: { conditions: [condition] } }));
+  };
+  const nodeIs = async (status, secondsAgo) => {
+    ready = { status, since: new Date(Date.now() - secondsAgo * 1000) };
+    await beat();
+  };
+  const slots = async () =>
+    JSON.parse(await kubectl("get", "cohorts.kueue.x-k8s.io", "adm-coding-agents", "-o", "json"))
+      .spec.resourceGroups[0].flavors[0].resources[0].nominalQuota;
+  const slotsBecome = (count) =>
+    eventually(`${count} slots`, async () => assert.equal(String(await slots()), String(count)));
+  const phaseBecomes = (name, phase) =>
+    eventually(`${name} ${phase}`, async () => assert.equal((await agent(name)).phase, phase), 300_000);
+
+  // Kueue came after ADM here, so ADM's Cohort isn't there yet: an update makes it.
+  assert.match(await adm("doctor"), /Kueue Cohort adm-coding-agents is missing/);
+  await adm("__update-services");
+  await adm("settings", "set", "queue-slots-per-node", "1");
+  await slotsBecome(1);
+  // Nothing may be scheduled there. No other node of the test cluster goes away.
+  await kubectlApply(`
+apiVersion: v1
+kind: Node
+metadata: {name: ${node}}
+spec:
+  taints: [{key: ci.adm.dev/made-up, effect: NoSchedule}]
+`);
+  t.after(() => kubectl("delete", "node", node, "--ignore-not-found"));
+  let beating = true;
+  const heart = (async () => {
+    while (beating) {
+      await beat().catch((error) => console.error(`${node}: ${error.message}`));
+      await new Promise((resolve) => setTimeout(resolve, 10_000));
+    }
+  })();
+  t.after(async () => {
+    beating = false;
+    await heart;
+  });
+  await slotsBecome(2);
+  await kubectl("patch", "clusterqueues.kueue.x-k8s.io", "coding-agents", "--type=json", "-p", JSON.stringify([
+    { op: "replace", path: "/spec/resourceGroups/0/flavors/0/resources/2/nominalQuota", value: "0" },
+    { op: "add", path: "/spec/cohortName", value: "adm-coding-agents" },
+  ]));
+  assert.match(await adm("doctor"), /Agent slots:\n {2}2, 1 for each live node/);
+
+  // One agent in the middle of a command, one more, and an urgent one in line.
+  const working = `CALL:Bash {"command":"sleep 3000","description":"a long command"}`;
+  const [lost, other] = ["ci-q-lost", "ci-q-other"];
+  assert.equal(JSON.parse(await adm("create", "--json", lost, "--harness", "claude", "--prompt", working, "--ticket", "LOW-6", ...small)).phase, "ready");
+  await eventually("the agent's command runs", async () => assert.match(await adm("exec", lost, "--", "ps", "-eo", "args"), /sleep 3000/), 300_000);
+  assert.equal(JSON.parse(await adm("create", "--json", other, "--ticket", "LOW-7", ...small)).phase, "ready");
+  assert.equal(JSON.parse(await adm("create", "--json", "ci-q-new", "--ticket", "LOW-3", ...small)).phase, "queued");
+  const { namespace } = await agent(lost);
+  const [pod] = await workspacePod(namespace);
+  await kubectlApply(JSON.stringify({
+    apiVersion: "v1", kind: "Pod",
+    metadata: { name: "on-the-made-up-node", namespace, labels: pod.metadata.labels },
+    spec: {
+      nodeName: node, tolerations: [{ operator: "Exists" }], automountServiceAccountToken: false,
+      containers: [{ name: "none", image: "none.invalid/none", securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] } } }],
+    },
+  }));
+
+  // A blip: its slot is gone at once, but nobody has to stop.
+  await nodeIs("Unknown", 0);
+  await slotsBecome(1);
+  assert.equal((await agent(lost)).phase, "ready");
+  await nodeIs("True", 0);
+  await slotsBecome(2);
+  assert.equal((await workspacePod(namespace)).find(({ metadata }) => metadata.name === pod.metadata.name)?.metadata.uid, pod.metadata.uid);
+
+  await nodeIs("Unknown", 240);
+  await phaseBecomes(lost, "queued");
+  assert.equal(String(await slots()), "1");
+  assert.match(await adm("status", lost), new RegExp(`Node lost: its node ${node} died`));
+  await eventually("only its new Workload is left, without a slot", async () => {
+    const { items } = JSON.parse(await kubectl("-n", namespace, "get", "workloads.kueue.x-k8s.io", "-o", "json"));
+    assert.deepEqual(items.map((workload) => workload.spec.priority), [2_000_000]);
+    assert.notEqual(items[0].status?.conditions?.find((c) => c.type === "Admitted")?.status, "True");
+  });
+  assert.deepEqual(await workspacePod(namespace), []);
+  assert.equal((await agent(other)).phase, "ready");
+  assert.equal((await agent("ci-q-new")).phase, "queued");
+
+  // The next free slot is the lost agent's, although the other one is urgent.
+  await destroy(other);
+  await phaseBecomes(lost, "ready");
+  assert.equal((await agent("ci-q-new")).phase, "queued");
+  await eventually("it carries on by itself", async () => {
+    const { events } = JSON.parse(await adm("history", lost));
+    assert.ok(events.some(({ kind, text }) => kind === "user" && text.startsWith("[ADM] Your workspace restarted")), JSON.stringify(events));
+  }, 300_000);
+
+  await nodeIs("True", 0);
+  await slotsBecome(2);
+  await phaseBecomes("ci-q-new", "ready");
+  await destroy(lost, "ci-q-new");
+  await adm("settings", "unset", "queue-slots-per-node");
 });
 
 test("with Kueue installed but no ClusterQueue for coding agents, agents start straight away again", async () => {

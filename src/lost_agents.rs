@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::mpsc::Sender};
 
-const LOST_LABEL: &str = "adm.dev/node-lost";
+pub(crate) const LOST_LABEL: &str = "adm.dev/node-lost";
 /// Its value is the node's name, which can be too long for a label.
 const LOST_NODE: &str = "adm.dev/lost-node";
 
@@ -49,6 +49,12 @@ pub fn is_leaving(w: &Workspace) -> bool {
     w.lost_node
         .as_ref()
         .is_some_and(|lost| lost.old_workload.is_some())
+}
+
+pub fn ensure_not_leaving(cli: &Cli, workspace_id: &str) -> Result<()> {
+    let w = cli.store()?.find(workspace_id)?;
+    ensure!(!is_leaving(&w), "the node of {} died", w.name);
+    Ok(())
 }
 
 // --- adm-failover ---------------------------------------------------------------
@@ -337,7 +343,9 @@ pub fn back_in_line(cli: &Cli, w: &mut Workspace, operation: &str) -> Result<()>
         .as_ref()
         .and_then(|lost| lost.old_workload.clone());
     lifecycle_stage(cli, operation, &name, "freeing its old agent slot", || {
-        agent_queue::delete_workloads(cli, w, old.as_slice())
+        agent_queue::retried(cli, || {
+            agent_queue::delete_workloads(cli, w, old.as_slice())
+        })
     })?;
     let phase = w.phase.clone();
     (*w, ()) = cli.store()?.step(&w.id, &operation_id, |connection, w| {

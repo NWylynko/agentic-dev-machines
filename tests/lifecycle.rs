@@ -515,7 +515,123 @@ def validate_lease_microtime(doc):
         if not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z',value):
             print('Error from server (BadRequest): Lease '+field+' requires Kubernetes MicroTime with six fractional digits',file=sys.stderr); sys.exit(1)
         datetime.datetime.strptime(value,'%Y-%m-%dT%H:%M:%S.%fZ')
-if args[:2] == ['get','lease']:
+# ADM-250: while `kueue-slots` exists, a small Kueue works in this cluster. It lends the slots in
+# ADM's Cohort (`cohort.json`) to the waiting Workloads by priority, then age, and takes none back.
+def merge(target, patch):
+    for key, value in patch.items():
+        if value is None: target.pop(key,None)
+        elif isinstance(value,dict): merge(target.setdefault(key,{}),value)
+        else: target[key]=value
+def run_queue():
+    """Under the lock: who holds a slot now, in the order they got it."""
+    path=root/'kueue-admitted.json'
+    admitted=json.loads(path.read_text()) if path.exists() else []
+    live=load_live()
+    workloads={key:item for key,item in live.items() if item['kind']=='Workload'}
+    created=json.loads((root/'kueue-created.json').read_text()) if (root/'kueue-created.json').exists() else []
+    admitted=[key for key in admitted if key in workloads]
+    quota=0
+    if (root/'cohort.json').exists():
+        quota=int(json.loads((root/'cohort.json').read_text())['spec']['resourceGroups'][0]['flavors'][0]['resources'][0]['nominalQuota'])
+    waiting=sorted((key for key in workloads if key not in admitted), key=lambda key: (-workloads[key]['spec']['priority'],created.index(key)))
+    admitted+=waiting[:max(0,quota-len(admitted))]
+    if not path.exists() or json.loads(path.read_text())!=admitted:
+        put(path, json.dumps(admitted))
+        with (root/'kueue-most-admitted').open('a') as log: log.write(str(len(admitted))+'\n')
+    for key, item in workloads.items():
+        item['status']={'conditions':[{'type':kind,'status':'True' if key in admitted else 'False'} for kind in ('QuotaReserved','Admitted')]}
+        item['metadata']['creationTimestamp']='2026-01-01T00:01:%02dZ' % created.index(key)
+    return workloads
+def missing(what):
+    if '--ignore-not-found' not in args:
+        print('Error from server (NotFound): '+what+' not found',file=sys.stderr); sys.exit(1)
+def watched(select):
+    """A watch: what is there, then what appears, until the API server ends it."""
+    seen={}
+    for _ in range(40):
+        with locked(): items=select()
+        for key, item in items.items():
+            if seen.get(key)!=item: print(json.dumps({'type':'MODIFIED','object':item}),flush=True)
+        seen=items
+        if os.getppid()==1: break
+        time.sleep(.05)
+def kueue_slots():
+    namespace=args[args.index('-n')+1] if '-n' in args else ''
+    if args[1] in ('cohorts.kueue.x-k8s.io','workloads.kueue.x-k8s.io') and args[0]!='get' and (root/'kueue-webhook-down').exists():
+        with (root/'kueue-webhook-refusals').open('a') as log: log.write(args[1]+'\n')
+        print('Error from server (InternalError): Internal error occurred: failed calling webhook "vworkload.kb.io": no route to host',file=sys.stderr); sys.exit(1)
+    if args[:2]==['get','cohorts.kueue.x-k8s.io']:
+        path=root/'cohort.json'
+        if (root/'cohort-unreadable').exists(): print('error: injected Kueue API failure',file=sys.stderr); sys.exit(1)
+        if path.exists(): text=path.read_text()
+        else: missing('cohorts "'+args[2]+'"'); return True
+        print(text)
+    elif args[:2]==['patch','cohorts.kueue.x-k8s.io']:
+        patch=json.loads(args[args.index('-p')+1])
+        with locked():
+            cohort=json.loads((root/'cohort.json').read_text())
+            version=patch['metadata'].pop('resourceVersion',cohort['metadata']['resourceVersion'])
+            if version!=cohort['metadata']['resourceVersion']:
+                print('Error from server (Conflict): Operation cannot be fulfilled on cohorts "'+args[2]+'": the object has been modified',file=sys.stderr); sys.exit(1)
+            merge(cohort,patch)
+            cohort['metadata']['resourceVersion']=str(int(version)+1)
+            put(root/'cohort.json', json.dumps(cohort))
+            run_queue()
+    elif args[:2]==['get','workloads.kueue.x-k8s.io'] and '--watch' in args:
+        watched(run_queue)
+    elif args[:2]==['get','workloads.kueue.x-k8s.io'] and '--all-namespaces' in args:
+        if (root/'workloads-unreadable').exists(): print('error: injected Kueue API failure',file=sys.stderr); sys.exit(1)
+        with locked(): items=run_queue()
+        print(json.dumps({'kind':'List','items':list(items.values())}))
+    elif args[:2]==['get','workloads.kueue.x-k8s.io']:
+        with locked(): item=run_queue().get('kueue.x-k8s.io.v1beta2.Workload.'+namespace+'.'+args[2])
+        if item: print(json.dumps(item))
+        else: missing('workloads.kueue.x-k8s.io "'+args[2]+'"')
+    elif args[:2]==['delete','workloads.kueue.x-k8s.io']:
+        while (root/'hold-workload-delete').exists(): time.sleep(.01)
+        with locked():
+            live=load_live()
+            for name in args[2:args.index('-n')]: live.pop('kueue.x-k8s.io.v1beta2.Workload.'+namespace+'.'+name,None)
+            put(root/'live.json', json.dumps(live))
+            run_queue()
+    elif args[:2]==['get','workloads.kueue.x-k8s.io,localqueues.kueue.x-k8s.io']:
+        with locked():
+            items=list(run_queue().values())+[item for item in load_live().values() if item['kind']=='LocalQueue']
+        print(json.dumps({'kind':'List','items':items}))
+    else: return False
+    return True
+def live_deployment(namespace, name, change=None):
+    """A Deployment as applied and patched since, under the lock."""
+    live=load_live()
+    deployment=live.get('apps.v1.Deployment.'+namespace+'.'+name)
+    if deployment and change:
+        change(deployment)
+        put(root/'live.json', json.dumps(live))
+        versions=json.loads((root/'deployment-versions.json').read_text()) if (root/'deployment-versions.json').exists() else {}
+        versions[namespace+'/'+name]=versions.get(namespace+'/'+name,1)+1
+        put(root/'deployment-versions.json', json.dumps(versions))
+    return deployment
+def deployment_version(namespace, name):
+    path=root/'deployment-versions.json'
+    return str((json.loads(path.read_text()) if path.exists() else {}).get(namespace+'/'+name,1))
+if (root/'kueue-slots').exists() and len(args)>1 and kueue_slots(): pass
+elif args[:2] == ['get','cohorts.kueue.x-k8s.io']:
+    print('error: the server doesn\'t have a resource type "cohorts"',file=sys.stderr); sys.exit(1)
+elif args[:2] == ['get','deployments.apps'] and '--watch' in args:
+    # Agents whose node died (ADM-250).
+    watched(lambda: {key:item for key,item in load_live().items() if item['kind']=='Deployment' and item['metadata'].get('labels',{}).get('adm.dev/node-lost')=='true'})
+elif args[:2] == ['label','deployment']:
+    with locked(): live_deployment(args[args.index('-n')+1], args[2], lambda item: item['metadata']['labels'].pop(args[-1].rstrip('-'),None))
+elif args[:2] == ['get','node']:
+    nodes=[node for node in json.loads((root/'nodes.json').read_text())['items'] if node['metadata']['name']==args[2]]
+    print(json.dumps(nodes[0])) if nodes else missing('nodes "'+args[2]+'"')
+elif args[:2] == ['get','volumeattachments']:
+    print(json.dumps({'items':[]}))
+elif args[:2] == ['get','pv'] and args[2]=='-o':
+    print(json.dumps({'items':[]}))
+elif args[:2] == ['get','namespaces']:
+    with locked(): print(json.dumps({'items':list(load_state().values())}))
+elif args[:2] == ['get','lease']:
     while (root/'hold-lease-get').exists(): time.sleep(.01)
     count_path=root/'lease-gets'
     with count_path.open('a+') as counter:
@@ -678,7 +794,7 @@ elif args[:2] == ['get','pods']:
             conditions.append({'type':'PodResizeInProgress','status':'True','reason':'Error','message':(root/'hold-resize').read_text()})
             (root/'resize-held').touch()
         ending={'deletionTimestamp':'2026-01-01T00:00:00Z'} if (root/('pod-ending-'+namespace)).exists() else {}
-        items.append({'kind':'Pod','metadata':{**ending,'name':'workspace-pod','namespace':namespace,'uid':pod_uid,'labels':{'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id}},'spec':{'nodeName':node_name,'containers':[{'name':container_name,'image':image,'resources':resources['spec']}]},'status':{'phase':'Running','podIP':runtime_ip,'conditions':conditions,'containerStatuses':[{'name':container_name,'ready':not (root/('pod-not-ready-'+namespace)).exists(),'imageID':image_id,'state':{'running':{}},'resources':resources['status']}]}})
+        items.append({'kind':'Pod','metadata':{**ending,'name':'workspace-pod','namespace':namespace,'uid':pod_uid,'labels':{'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id,'adm.dev/role':resource['metadata']['labels'].get('adm.dev/role','coding')}},'spec':{'nodeName':node_name,'containers':[{'name':container_name,'image':image,'resources':resources['spec']}]},'status':{'phase':'Running','podIP':runtime_ip,'conditions':conditions,'containerStatuses':[{'name':container_name,'ready':not (root/('pod-not-ready-'+namespace)).exists(),'imageID':image_id,'state':{'running':{}},'resources':resources['status']}]}})
     # Other workloads' Pods, on the nodes of nodes.json (TASK-310's committed limits).
     if not selected_namespace and not selected_workspace and (root/'cluster-pods.json').exists():
         items.extend(json.loads((root/'cluster-pods.json').read_text()))
@@ -686,7 +802,8 @@ elif args[:2] == ['get','pods']:
 elif args[:2] == ['get','pod']:
     namespace=args[args.index('-n')+1]
     with locked(): labels=load_state()[namespace]['metadata']['labels']
-    print(json.dumps({'kind':'Pod','metadata':{'name':args[2],'namespace':namespace,'uid':(root/'expected-pod-uid').read_text(),'labels':labels},'spec':{'serviceAccountName':'adm-runtime'},'status':{'phase':'Running','conditions':[{'type':'Ready','status':'True'}]}}))
+    if '--ignore-not-found' in args and load_live()['apps.v1.Deployment.'+namespace+'.workspace']['spec'].get('replicas')==0: sys.exit(0)
+    print(json.dumps({'kind':'Pod','metadata':{'name':args[2],'namespace':namespace,'uid':(root/'expected-pod-uid').read_text() if (root/'expected-pod-uid').exists() else '4b53eaa6-4e4d-42dd-9a02-4702a842155a','labels':labels},'spec':{'serviceAccountName':'adm-runtime'},'status':{'phase':'Running','conditions':[{'type':'Ready','status':'True'}]}}))
 # A client's way to the runner: the fixture's runner stub itself.
 elif args[0] == 'port-forward':
     print('Forwarding from 127.0.0.1:'+(root/'runtime-status-port').read_text().strip()+' -> 7432',flush=True)
@@ -694,10 +811,12 @@ elif args[0] == 'port-forward':
 # adm stop's scale-down (ADM-68).
 elif args[:2] == ['patch','deployment']:
     namespace=args[args.index('-n')+1]
+    patch=json.loads(args[args.index('-p')+1])
     with locked():
-        live=load_live()
-        live['apps.v1.Deployment.'+namespace+'.'+args[2]]['spec'].update(json.loads(args[args.index('-p')+1])['spec'])
-        put(root/'live.json', json.dumps(live))
+        version=patch['metadata'].pop('resourceVersion',None)
+        if version and version!=deployment_version(namespace, args[2]):
+            print('Error from server (Conflict): Operation cannot be fulfilled on deployments.apps "'+args[2]+'": the object has been modified',file=sys.stderr); sys.exit(1)
+        live_deployment(namespace, args[2], lambda item: merge(item,patch))
 elif args[:3] == ['get','limitrange','workspace-size']:
     lr=limit_range(args[args.index('-n')+1])
     if lr: print(json.dumps(lr))
@@ -720,7 +839,7 @@ elif args[:3] == ['get','deployment','workspace']:
     labels={'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id,'adm.dev/role':role}
     applied=load_live().get('apps.v1.Deployment.'+namespace+'.workspace',{'spec':{'template':{'metadata':{}}}})
     annotations=applied['spec']['template']['metadata'].get('annotations',{})
-    print(json.dumps({'kind':'Deployment','metadata':{'name':'workspace','namespace':namespace,'labels':labels},'spec':{'selector':{'matchLabels':labels},'template':{'metadata':{'labels':labels,'annotations':annotations},'spec':{'serviceAccountName':'adm-runtime','volumes':[{'name':'work','persistentVolumeClaim':{'claimName':'work'}}]}}}}))
+    print(json.dumps({'kind':'Deployment','metadata':{'name':'workspace','namespace':namespace,'labels':labels,'resourceVersion':deployment_version(namespace,'workspace')},'spec':{'replicas':applied['spec'].get('replicas',1),'selector':{'matchLabels':labels},'template':{'metadata':{'labels':labels,'annotations':annotations},'spec':{'serviceAccountName':'adm-runtime','volumes':[{'name':'work','persistentVolumeClaim':{'claimName':'work'}}]}}}}))
 # The shared repository bases volume the lifecycle Pod mounts (TASK-113).
 elif args[:3] == ['get','pvc','adm-repository-bases']:
     if (root/'bases-unbound').exists():
@@ -757,6 +876,9 @@ elif args[0] == 'apply':
             print('injected deployment admission failure',file=sys.stderr); sys.exit(1)
     doc=json.load(sys.stdin)
     if doc.get('kind') == 'Namespace' and doc['metadata']['name'] == 'adm-system': sys.exit(0)
+    if (root/'kueue-webhook-down').exists() and any(item['kind']=='Workload' for item in doc.get('items',[])):
+        with (root/'kueue-webhook-refusals').open('a') as log: log.write('apply\n')
+        print('Error from server (InternalError): error when creating "STDIN": Internal error occurred: failed calling webhook "vworkload.kb.io": no route to host',file=sys.stderr); sys.exit(1)
     controller=[item for item in doc.get('items',[]) if item['kind']=='Deployment' and item['metadata']['name']=='adm-lifecycle']
     if controller:
         with locked():
@@ -771,8 +893,14 @@ elif args[0] == 'apply':
             if item['kind']=='Workload' and resource_key(item) not in live:
                 created=json.loads((root/'kueue-created.json').read_text()) if (root/'kueue-created.json').exists() else []
                 put(root/'kueue-created.json', json.dumps(created+[resource_key(item)]))
+            # Labels nobody applied stay, as with a real apply.
+            before=live.get(resource_key(item),{}).get('metadata',{}).get('labels',{})
+            if item['kind']=='Deployment' and 'adm.dev/node-lost' in before: item['metadata']['labels']['adm.dev/node-lost']=before['adm.dev/node-lost']
             live[resource_key(item)]=item
+            if item['kind']=='Deployment':
+                put(root/'live.json', json.dumps(live)); live_deployment(item['metadata']['namespace'], item['metadata']['name'], lambda _: None)
         put(root/'live.json', json.dumps(live))
+        if (root/'kueue-slots').exists(): run_queue()
         if doc.get('kind') == 'Deployment' and doc['metadata'].get('name') == 'workspace':
             put(root/'current-deployment.json', json.dumps(doc))
         for item in doc.get('items',[doc]):
@@ -784,6 +912,10 @@ elif args[0] == 'apply':
         put(state_path, json.dumps(state))
 elif args[:2] == ['create','-f']:
     doc=json.load(sys.stdin)
+    if doc.get('kind')=='Cohort':
+        doc['metadata']['resourceVersion']='1'
+        with locked(): put(root/'cohort.json', json.dumps(doc))
+        sys.exit(0)
     validate_lease_microtime(doc)
     doc['metadata']['resourceVersion']='1'
     with locked():
@@ -862,11 +994,17 @@ elif args[:2] == ['delete','namespace']:
         state=load_state(); state.pop(args[2],None); put(state_path, json.dumps(state))
 elif args[:2] == ['get','nodes']:
     nodes=root/'nodes.json'
+    if os.environ.get('HOLD_AFTER_NODES_READ'):
+        # A replica of adm-failover that is cut off between its read and its write (ADM-250).
+        text=nodes.read_text(); (root/'nodes-read').write_text('yes')
+        while not (root/'nodes-read-release').exists(): time.sleep(.01)
+        print(text); sys.exit(0)
     print(nodes.read_text() if nodes.exists() else json.dumps({'kind':'NodeList','items':[{'metadata':{'name':'test-node'},'status':{'conditions':[{'type':'Ready','status':'True','lastTransitionTime':'2026-01-01T00:00:00Z'}]}}]}))
 elif args[:2] == ['delete','secret']:
     with locked():
         with (root/'deleted-secrets').open('a') as deleted: deleted.write(' '.join(args[2:])+'\n')
 elif args[:2] == ['delete','pod']:
+    if (root/'fail-pod-delete').exists(): print('error: injected API failure',file=sys.stderr); sys.exit(1)
     with locked():
         with (root/'deleted-pods').open('a') as deleted: deleted.write(' '.join(args[2:])+'\n')
 elif args[0] == 'exec':
@@ -4101,7 +4239,10 @@ with (root/'fixture.lock').open('a') as lock:
         with (root/'deleted').open('a') as deleted: deleted.write(kind+' '+(namespace+'/' if namespace else '')+name+'\n')
         scratch=root/('cluster.json.'+str(os.getpid()))
         scratch.write_text(json.dumps(state)); os.replace(scratch, root/'cluster.json')
-    if args==['get','nodes','-o','json']: listing(state['nodes'])
+    if args[:2]==['get','cohorts.kueue.x-k8s.io']:
+        # No Kueue: everything on the node moves at once, as ever (ADM-250).
+        print('error: the server doesn\'t have a resource type "cohorts"',file=sys.stderr); sys.exit(1)
+    elif args==['get','nodes','-o','json']: listing(state['nodes'])
     elif args==['get','pods','--all-namespaces','-o','json']: listing(state['pods'])
     elif args==['get','volumeattachments','-o','json']: listing(state['volumeattachments'])
     elif args==['get','pv','-o','json']: listing(state['pvs'])
@@ -14395,4 +14536,504 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     );
     stop_http_stub(authority_port, authority);
     stop_http_stub(runner_port, runner);
+}
+
+// --- ADM-250: agent slots follow the live nodes ----------------------------------
+
+/// The Cohort as `adm setup` and `adm update` create it.
+fn slots_cohort() -> Value {
+    json!({
+        "apiVersion":"kueue.x-k8s.io/v1beta2","kind":"Cohort",
+        "metadata":{"name":"adm-coding-agents","resourceVersion":"1","labels":{"app.kubernetes.io/managed-by":"adm"},
+            "annotations":{"adm.dev/slots-per-node":"3","adm.dev/slot-resource":"claude-slots"}},
+        "spec":{"resourceGroups":[{"coveredResources":["claude-slots"],"flavors":[{"name":"default-flavor",
+            "resources":[{"name":"claude-slots","nominalQuota":"0"}]}]}]},
+    })
+}
+
+/// A cluster with Kueue, ADM's Cohort and the nodes node-a, node-b and node-c.
+fn start_slots_fixture() -> MaintenanceFixture {
+    let fixture = start_power_fixture();
+    fs::write(fixture.file("kueue-installed"), "").unwrap();
+    fs::write(fixture.file("kueue-slots"), "").unwrap();
+    fs::write(fixture.file("cohort.json"), slots_cohort().to_string()).unwrap();
+    fixture.nodes(&[]);
+    fixture.sweep_ok();
+    assert_eq!(fixture.slots(), "9");
+    fixture
+}
+
+impl MaintenanceFixture {
+    /// Three nodes; those named have been in that Ready status for so long.
+    fn nodes(&self, changed: &[(&str, &str, u64)]) {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let nodes = ["node-a", "node-b", "node-c"].map(|name| {
+            let (status, seconds) = changed
+                .iter()
+                .find(|(changed, _, _)| *changed == name)
+                .map_or(("True", 86_400), |(_, status, seconds)| (*status, *seconds));
+            json!({"metadata":{"name":name},"status":{"conditions":[
+                {"type":"Ready","status":status,"lastTransitionTime":kubernetes_time(now - seconds)}]}})
+        });
+        let scratch = self.file("nodes.json.next");
+        fs::write(
+            &scratch,
+            json!({"kind":"NodeList","items":nodes}).to_string(),
+        )
+        .unwrap();
+        fs::rename(scratch, self.file("nodes.json")).unwrap();
+    }
+
+    /// One sweep of an `adm-failover` replica.
+    fn sweep(&self) -> Command {
+        let mut command = adm_command();
+        command
+            .arg("--kubectl")
+            .arg(self.file("kubectl"))
+            .args([
+                "--lifecycle-namespace",
+                "adm-system",
+                "failover-serve",
+                "--once",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    #[track_caller]
+    fn sweep_ok(&self) -> String {
+        let output = self.sweep().output().unwrap();
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{log}");
+        log
+    }
+
+    fn slots(&self) -> String {
+        let cohort: Value =
+            serde_json::from_slice(&fs::read(self.file("cohort.json")).unwrap()).unwrap();
+        cohort["spec"]["resourceGroups"][0]["flavors"][0]["resources"][0]["nominalQuota"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
+    fn runs_on(&self, workspace: &Value, node: &str) {
+        fs::write(
+            self.file(&format!(
+                "pod-node-{}",
+                workspace["namespace"].as_str().unwrap()
+            )),
+            node,
+        )
+        .unwrap();
+    }
+
+    /// The agent's Workloads that hold a slot.
+    fn holds(&self, workspace: &Value) -> usize {
+        let namespace = workspace["namespace"].as_str().unwrap();
+        serde_json::from_slice::<Vec<String>>(
+            &fs::read(self.file("kueue-admitted.json")).unwrap_or_else(|_| b"[]".to_vec()),
+        )
+        .unwrap()
+        .iter()
+        .filter(|key| key.contains(&format!(".{namespace}.")))
+        .count()
+    }
+
+    fn workloads(&self, workspace: &Value) -> Vec<Value> {
+        let live: Value =
+            serde_json::from_slice(&fs::read(self.file("live.json")).unwrap()).unwrap();
+        live.as_object()
+            .unwrap()
+            .values()
+            .filter(|item| {
+                item["kind"] == "Workload"
+                    && item["metadata"]["namespace"] == workspace["namespace"]
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn create_queued(&self, name: &str) -> Value {
+        let id = uuid::Uuid::new_v4().to_string();
+        let (status, receipt) = self.admin(
+            "POST",
+            "/v1/operations",
+            Some(&json!({"operationId":id,"kind":"create","spec":ticket_spec(name)})),
+        );
+        assert_eq!(status, 202, "{receipt}");
+        self.operation_reaches(&id, "queued");
+        self.record(receipt["workspaceId"].as_str().unwrap())
+    }
+}
+
+fn id_of(workspace: &Value) -> &str {
+    workspace["id"].as_str().unwrap()
+}
+
+/// ADM-250: 9 agents on 3 nodes. A blip changes nothing for them. A dead node
+/// leaves 6 slots, and its agents wait at the front of the line; a slot that
+/// comes free goes to one of them and not to an agent that was waiting before.
+/// The node's return brings all 9 back with no setting touched.
+#[test]
+fn a_dead_nodes_agents_take_the_next_free_slots_and_its_return_brings_9_back() {
+    let fixture = start_slots_fixture();
+    let bot = fixture.leased_bot("boss");
+    fixture.runs_on(&bot, "node-c");
+    let mut agents = Vec::new();
+    for index in 0..9 {
+        let agent = fixture.ready_workspace(ticket_spec(&format!("agent-{index}")));
+        fixture.runs_on(&agent, ["node-a", "node-b", "node-c"][index % 3]);
+        agents.push(agent);
+    }
+    let mut outside = ticket_spec("outside-the-queue");
+    outside["skip_queue"] = json!(true);
+    let outside = fixture.ready_workspace(outside);
+    fixture.runs_on(&outside, "node-c");
+    let newcomer = fixture.create_queued("newcomer");
+
+    // Under 180 s nothing moves; new starts wait for the node.
+    fixture.nodes(&[("node-c", "Unknown", 60)]);
+    fixture.sweep_ok();
+    assert_eq!(fixture.slots(), "6");
+    fixture.nodes(&[]);
+    fixture.sweep_ok();
+    assert_eq!(fixture.slots(), "9");
+    assert_eq!(fixture.lines("deleted-pods"), [] as [&str; 0]);
+    for agent in &agents {
+        assert_eq!(fixture.record(id_of(agent))["phase"], "ready");
+        assert_eq!(fixture.holds(agent), 1);
+    }
+
+    fixture.nodes(&[("node-c", "Unknown", 240)]);
+    let calls = fixture.lines("kubectl-invocations").len();
+    let log = fixture.sweep_ok();
+    assert_eq!(fixture.slots(), "6", "{log}");
+    let (lost, healthy): (Vec<_>, Vec<_>) = agents
+        .iter()
+        .enumerate()
+        .partition(|(index, _)| index % 3 == 2);
+    for (_, agent) in &lost {
+        let record = fixture.phase_reaches(id_of(agent), "queued");
+        assert_eq!(record["lost_node"]["node"], "node-c");
+        assert_eq!(fixture.replicas(agent), (Some(0), Some(0)));
+    }
+    // The slots go down first, then the agent is held, then its Pod goes.
+    let calls = fixture.lines("kubectl-invocations").split_off(calls);
+    let first = |parts: [&str; 2]| {
+        calls
+            .iter()
+            .position(|call| parts.iter().all(|part| call.contains(part)))
+            .unwrap_or_else(|| panic!("no {parts:?} in {calls:#?}"))
+    };
+    let namespace = lost[0].1["namespace"].as_str().unwrap();
+    let held = first([r#""patch", "deployment", "workspace""#, namespace]);
+    assert!(first([r#""patch", "cohorts"#, "nominalQuota"]) < held);
+    assert!(held < first([r#""delete", "pod""#, namespace]));
+    // The bot and the agent outside the queue move as they always did.
+    for moved in [&bot, &outside] {
+        let namespace = moved["namespace"].as_str().unwrap();
+        assert!(
+            fixture
+                .lines("deleted-pods")
+                .iter()
+                .any(|pod| pod.contains(namespace))
+        );
+        assert_eq!(fixture.replicas(moved).0, Some(1));
+        fixture.runs_on(moved, "node-a");
+    }
+    for (_, agent) in &lost {
+        wait_for(|| (fixture.workloads(agent).len() == 1).then_some(()));
+        assert_eq!(fixture.holds(agent), 0);
+        assert_eq!(fixture.workloads(agent)[0]["spec"]["priority"], 2_000_000);
+    }
+    for (_, agent) in &healthy {
+        assert_eq!(fixture.record(id_of(agent))["phase"], "ready");
+    }
+    let name = lost[0].1["name"].as_str().unwrap();
+    let (status, _) = fixture.cli_ok(&["status", name]);
+    assert!(
+        status.contains("Node lost: its node node-c died"),
+        "{status}"
+    );
+    // Nobody asked its runner to finish: its turn must not count as ended.
+    assert_eq!(fixture.lines("drains"), [] as [&str; 0]);
+
+    // One slot comes free: a lost agent has it, the newcomer goes on waiting.
+    let (_, done) = healthy[0];
+    let destroy = fixture.admitted("delete", id_of(done), json!({}));
+    let _ = fs::write(fixture.file("delete-release"), "");
+    fixture.operation_reaches(&destroy, "completed");
+    let back = wait_for(|| {
+        lost.iter()
+            .map(|(_, agent)| fixture.record(id_of(agent)))
+            .find(|agent| agent["phase"] == "ready")
+    });
+    assert_eq!(back["lost_node"], Value::Null, "{back}");
+    assert_eq!(fixture.replicas(&back), (Some(1), Some(1)));
+    fixture.runs_on(&back, "node-a");
+    assert_eq!(fixture.record(id_of(&newcomer))["phase"], "queued");
+
+    fixture.nodes(&[("node-c", "True", 5)]);
+    fixture.sweep_ok();
+    assert_eq!(fixture.slots(), "9");
+    for (_, agent) in &lost {
+        fixture.phase_reaches(id_of(agent), "ready");
+        assert_eq!(fixture.holds(agent), 1);
+    }
+    fixture.phase_reaches(id_of(&newcomer), "ready");
+    assert!(
+        fixture
+            .lines("kueue-most-admitted")
+            .iter()
+            .all(|count| count.parse::<usize>().unwrap() <= 9)
+    );
+}
+
+/// ADM-250: `adm-failover` dies between holding an agent and deleting its Pod,
+/// the lifecycle is down and then dies halfway through putting it back in
+/// line, and Kueue refuses writes for a while. The agent still ends up with
+/// one Workload, first in line, and starts.
+#[test]
+fn a_lost_agent_survives_crashes_of_failover_and_the_lifecycle_halfway() {
+    let mut fixture = start_slots_fixture();
+    let agent = fixture.ready_workspace(ticket_spec("crash-agent"));
+    fixture.runs_on(&agent, "node-c");
+    fixture.service.crash();
+    // All nodes but one are gone, and there is no slot to come back to.
+    let down = [
+        ("node-a", "Unknown", 240),
+        ("node-b", "Unknown", 240),
+        ("node-c", "Unknown", 240),
+    ];
+    fixture.nodes(&down);
+    fs::write(fixture.file("fail-pod-delete"), "").unwrap();
+    let log = fixture.sweep_ok();
+    assert!(log.contains("injected API failure"), "{log}");
+    assert_eq!(fixture.replicas(&agent).0, Some(0));
+    fs::remove_file(fixture.file("fail-pod-delete")).unwrap();
+    fixture.sweep_ok();
+
+    fs::write(fixture.file("kueue-webhook-down"), "").unwrap();
+    fs::write(fixture.file("hold-workload-delete"), "").unwrap();
+    fixture.restart();
+    let record = fixture.phase_reaches(id_of(&agent), "queued");
+    assert_eq!(record["lost_node"]["old_workload"], "agent");
+    wait_for(|| (fixture.lines("kueue-webhook-refusals").len() > 1).then_some(()));
+    fs::remove_file(fixture.file("kueue-webhook-down")).unwrap();
+    // The new Workload is there while the old one still holds its slot.
+    wait_for(|| (fixture.workloads(&agent).len() == 2).then_some(()));
+    fixture.service.crash();
+    fs::remove_file(fixture.file("hold-workload-delete")).unwrap();
+    fixture.restart();
+    let workload = wait_for(|| {
+        let workloads = fixture.workloads(&agent);
+        (workloads.len() == 1).then(|| workloads[0].clone())
+    });
+    assert_eq!(workload["spec"]["priority"], 2_000_000);
+    assert_eq!(fixture.holds(&agent), 0);
+    assert_eq!(fixture.record(id_of(&agent))["phase"], "queued");
+
+    fixture.nodes(&[]);
+    fixture.sweep_ok();
+    fixture.phase_reaches(id_of(&agent), "ready");
+    assert_eq!(fixture.replicas(&agent), (Some(1), Some(1)));
+    // A normal stop and start later queues it like everyone else.
+    let stop = fixture.admitted("stop", id_of(&agent), json!({}));
+    fixture.operation_reaches(&stop, "completed");
+    assert!(fixture.workloads(&agent).is_empty());
+    let start = fixture.admitted("start", id_of(&agent), json!({}));
+    fixture.operation_reaches(&start, "completed");
+    assert_eq!(fixture.workloads(&agent)[0]["metadata"]["name"], "agent");
+    assert_ne!(fixture.workloads(&agent)[0]["spec"]["priority"], 2_000_000);
+}
+
+/// ADM-250: two replicas agree on the number, and one that was cut off between
+/// reading and writing can't put back a number from before.
+#[test]
+fn failover_replicas_agree_on_the_slots_and_a_stale_one_writes_nothing() {
+    let fixture = start_slots_fixture();
+    fixture.nodes(&[("node-c", "Unknown", 100)]);
+    let sweeps = [0, 1].map(|_| fixture.sweep().spawn().unwrap());
+    for sweep in sweeps {
+        assert!(sweep.wait_with_output().unwrap().status.success());
+    }
+    assert_eq!(fixture.slots(), "6");
+
+    // One replica sees node-c back and is cut off; node-c is gone again since.
+    fixture.nodes(&[("node-c", "True", 20)]);
+    let stale = fixture
+        .sweep()
+        .env("HOLD_AFTER_NODES_READ", "1")
+        .spawn()
+        .unwrap();
+    wait_for(|| fixture.file("nodes-read").exists().then_some(()));
+    fixture.nodes(&[("node-c", "Unknown", 10)]);
+    fixture.sweep_ok();
+    fs::write(fixture.file("nodes-read-release"), "").unwrap();
+    let stale = stale.wait_with_output().unwrap();
+    let log = String::from_utf8_lossy(&stale.stderr);
+    assert!(log.contains("the object has been modified"), "{log}");
+    assert_eq!(fixture.slots(), "6");
+
+    // Nothing changed: nothing is written.
+    let version = fs::read(fixture.file("cohort.json")).unwrap();
+    fixture.sweep_ok();
+    assert_eq!(fs::read(fixture.file("cohort.json")).unwrap(), version);
+
+    // A cordoned node takes no new agents.
+    let mut nodes: Value =
+        serde_json::from_slice(&fs::read(fixture.file("nodes.json")).unwrap()).unwrap();
+    nodes["items"][1]["spec"]["unschedulable"] = json!(true);
+    fs::write(fixture.file("nodes.json"), nodes.to_string()).unwrap();
+    fixture.sweep_ok();
+    assert_eq!(fixture.slots(), "3");
+}
+
+/// ADM-250: while Kueue can't be read, a dead node's bots and the lifecycle
+/// move as always; its coding agents stay until it can be, since moving one
+/// that holds a slot would start it beyond the live nodes' number.
+#[test]
+fn kueue_trouble_holds_back_only_a_dead_nodes_coding_agents() {
+    let fixture = start_slots_fixture();
+    let bot = fixture.leased_bot("boss");
+    let agent = fixture.ready_workspace(ticket_spec("patient-agent"));
+    for workspace in [&bot, &agent] {
+        fixture.runs_on(workspace, "node-c");
+    }
+    fs::write(
+        fixture.file("cluster-pods.json"),
+        json!([{"metadata":{"name":"adm-lifecycle-1","namespace":"adm-system","labels":{"app.kubernetes.io/name":"adm-lifecycle"}},"spec":{"nodeName":"node-c"}}]).to_string(),
+    )
+    .unwrap();
+    fixture.nodes(&[("node-c", "Unknown", 240)]);
+    for trouble in ["cohort-unreadable", "workloads-unreadable"] {
+        fs::write(fixture.file(trouble), "").unwrap();
+        let _ = fs::remove_file(fixture.file("deleted-pods"));
+        let log = fixture.sweep_ok();
+        assert!(log.contains("injected Kueue API failure"), "{log}");
+        let deleted = fixture.lines("deleted-pods").join("\n");
+        assert!(deleted.contains("adm-lifecycle-1"), "{deleted}");
+        assert!(deleted.contains(bot["namespace"].as_str().unwrap()));
+        assert!(!deleted.contains(agent["namespace"].as_str().unwrap()));
+        assert_eq!(fixture.replicas(&agent).0, Some(1));
+        fs::remove_file(fixture.file(trouble)).unwrap();
+    }
+    fixture.sweep_ok();
+    fixture.phase_reaches(id_of(&agent), "ready"); // 6 slots, 1 agent
+    assert_eq!(fixture.workloads(&agent)[0]["spec"]["priority"], 2_000_000);
+}
+
+/// ADM-250: a stop that waited for the agent's work has nothing left to wait
+/// for once the node is dead, so it goes through and the agent stays stopped.
+#[test]
+fn a_stop_that_waits_goes_through_when_the_node_dies() {
+    let fixture = start_slots_fixture();
+    let agent = fixture.ready_workspace(ticket_spec("stopping-agent"));
+    fixture.runs_on(&agent, "node-c");
+    fs::write(fixture.file(&format!("busy-{}", id_of(&agent))), "a turn").unwrap();
+    let stop = fixture.admitted("stop", id_of(&agent), json!({}));
+    wait_for(|| (!fixture.lines("drains").is_empty()).then_some(()));
+    fixture.nodes(&[("node-c", "Unknown", 240)]);
+    fixture.sweep_ok();
+    fixture.operation_reaches(&stop, "completed");
+    let record = fixture.record(id_of(&agent));
+    assert_eq!(record["phase"], "stopped");
+    assert_eq!(record["lost_node"], Value::Null);
+    assert!(fixture.workloads(&agent).is_empty());
+}
+
+/// ADM-250: the update creates the Cohort where Kueue is, and only there; the
+/// number per node is a setting that reaches it at once.
+#[test]
+fn update_creates_the_slots_cohort_and_a_setting_changes_the_number_per_node() {
+    let mut fixture = start_maintenance_fixture_on_release(Some("v9.9.8"));
+    let update = |fixture: &mut MaintenanceFixture| {
+        let output = run_adm_update_services(fixture, fixture.port);
+        let log = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{log}");
+        log
+    };
+    update(&mut fixture);
+    assert!(!fixture.file("cohort.json").exists(), "there is no Kueue");
+    fs::write(fixture.file("kueue-installed"), "").unwrap();
+    fs::write(fixture.file("kueue-slots"), "").unwrap();
+    let log = update(&mut fixture);
+    assert!(
+        log.contains("creating Kueue Cohort adm-coding-agents"),
+        "{log}"
+    );
+    assert_eq!(fixture.slots(), "0");
+    fixture.nodes(&[]);
+    fixture.sweep_ok();
+    assert_eq!(fixture.slots(), "9");
+    let log = update(&mut fixture);
+    assert!(!log.contains("creating Kueue Cohort"), "{log}");
+    assert_eq!(fixture.slots(), "9", "an update keeps the slots");
+
+    let set = |value: &str| {
+        run_released_adm(
+            &fixture,
+            "v9.9.8",
+            fixture.port,
+            &["settings", "set", "queue-slots-per-node", value],
+        )
+    };
+    let changed = set("4");
+    assert!(
+        changed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&changed.stderr)
+    );
+    fixture.sweep_ok();
+    assert_eq!(fixture.slots(), "12");
+    for refused in ["0", "101", "2.5", "many"] {
+        let output = set(refused);
+        assert!(!output.status.success());
+        let log = String::from_utf8_lossy(&output.stderr);
+        assert!(log.contains("a whole number from 1 to 100"), "{log}");
+    }
+}
+
+/// ADM-250: the node dies while the agent on it is still being created. Its
+/// create goes back in line and finishes later, under the same operation.
+#[test]
+fn a_create_whose_node_dies_waits_in_line_again_and_finishes() {
+    let fixture = start_slots_fixture();
+    fs::write(fixture.file("slow-pod.json"), "[]").unwrap();
+    let create = uuid::Uuid::new_v4().to_string();
+    let (status, receipt) = fixture.admin(
+        "POST",
+        "/v1/operations",
+        Some(&json!({"operationId":create,"kind":"create","spec":ticket_spec("unborn-agent")})),
+    );
+    assert_eq!(status, 202, "{receipt}");
+    let id = receipt["workspaceId"].as_str().unwrap();
+    let agent = fixture.record(id);
+    wait_for(|| {
+        (fixture.file("live.json").exists() && fixture.replicas(&agent).0 == Some(1)).then_some(())
+    });
+    fixture.runs_on(&agent, "node-c");
+    let all_down = ["node-a", "node-b", "node-c"].map(|node| (node, "Unknown", 240));
+    fixture.nodes(&all_down);
+    fixture.sweep_ok();
+    let record = fixture.phase_reaches(id, "queued");
+    assert_eq!(record["lost_node"]["node"], "node-c");
+    wait_for(|| {
+        let workloads = fixture.workloads(&agent);
+        (workloads.len() == 1 && workloads[0]["spec"]["priority"] == 2_000_000).then_some(())
+    });
+    fixture.operation_reaches(&create, "queued");
+    fs::remove_file(fixture.file("slow-pod.json")).unwrap();
+    fixture.nodes(&[]);
+    fixture.sweep_ok();
+    fixture.operation_reaches(&create, "completed");
+    let record = fixture.record(id);
+    assert_eq!(record["phase"], "ready");
+    assert_eq!(record["lost_node"], Value::Null);
+    assert_eq!(fixture.replicas(&agent), (Some(1), Some(1)));
 }

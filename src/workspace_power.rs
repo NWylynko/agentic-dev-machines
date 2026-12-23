@@ -969,7 +969,12 @@ pub fn stop_persisted(cli: &Cli, workspace_id: &str, force: bool, idle: bool) ->
                     &w.namespace,
                     "--type=merge",
                     "-p",
-                    r#"{"spec":{"replicas":0}}"#,
+                    // Whatever a dead node left on it is dealt with by this.
+                    &json!({
+                        "metadata":{"labels":{crate::lost_agents::LOST_LABEL:null}},
+                        "spec":{"replicas":0},
+                    })
+                    .to_string(),
                 ],
                 None,
             )?;
