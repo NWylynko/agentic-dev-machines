@@ -50,10 +50,8 @@ process.on("exit", () => {
       "held-exit",
     );
     const terminal = await workspace.attach({
-      env: {
-        NODE_OPTIONS: `--import=${hold}`,
-        ADM_TEST_FOLDER: workspace.directory,
-      },
+      nodeArgs: ["--import", hold],
+      env: { ADM_TEST_FOLDER: workspace.directory },
     });
     await terminal.waitScreen("Pi's editor", (text) =>
       text.includes("/new new chat"),

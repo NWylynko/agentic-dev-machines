@@ -2,13 +2,12 @@ mod support;
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{Read, Write},
-    net::TcpListener,
+    io::Write,
     os::unix::fs::PermissionsExt,
     path::Path,
     process::{Output, Stdio},
 };
-use support::adm_command;
+use support::{FakeHttpServer, adm_command};
 
 fn invoke(root: &Path, arguments: &[&str], input: &str) -> Output {
     let mut child = adm_command()
@@ -149,17 +148,12 @@ elif args[:5]==['-n','adm-system','rollout','status','deployment/adm-external-mc
 else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
 "#).unwrap();
     fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
     let token_path = root.path().join("controller-token");
-    let server = std::thread::spawn(move || {
+    let server = FakeHttpServer::start(move |listener| {
         // One list, and three setups that list workspaces and read whether the
         // default timezone is set.
         for _ in 0..7 {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut request = [0u8; 8192];
-            let count = stream.read(&mut request).unwrap();
-            let request = String::from_utf8_lossy(&request[..count]);
+            let (mut stream, request) = listener.accept();
             let token = fs::read_to_string(&token_path).unwrap();
             let settings = request.starts_with("GET /v1/settings ");
             let authorized = (settings || request.starts_with("GET /v1/workspaces "))
@@ -182,6 +176,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
             write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
         }
     });
+    let url = server.url();
     let arguments = ["--kubectl", "bin/kubectl", "--lifecycle-url", &url, "setup"];
     let output = assert_ok(invoke(
         root.path(),
@@ -457,13 +452,13 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         "client-token",
         "setup",
     ];
-    assert_ok(invoke(root.path(), &explicit_arguments, "\n\n\n\n"));
+    let output = assert_ok(invoke(root.path(), &explicit_arguments, "\n\n\n\n"));
     let configured: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
         configured["lifecycle"]["tokenFile"],
         root.path().join("client-token").to_str().unwrap()
     );
-    server.join().unwrap();
+    server.finish(&output);
     assert_eq!(
         fs::read_to_string(root.path().join("controller-token")).unwrap(),
         token
