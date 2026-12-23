@@ -70,6 +70,20 @@ const small = ["--no-attach", "--no-repositories", "--storage-size", "2Gi", "--c
 
 test("a new coding workspace commits as the cluster's GitHub account, and again after its Pod restarts", async () => {
   await adm("create", "ci-git-author", ...small);
+  // ADM-173: adm nodes counts it on this cluster's one node, with real numbers
+  // from the kubelet and from k3s's metrics-server.
+  await eventually("adm nodes shows the CI node with its use", async () => {
+    const { nodes, metricsError } = JSON.parse(await adm("nodes", "--json"));
+    assert.equal(metricsError, null);
+    assert.equal(nodes.length, 1);
+    const [node] = nodes;
+    assert.equal(node.problem, null);
+    assert.ok(node.workspaces >= 1, JSON.stringify(node));
+    for (const resource of [node.memory, node.cpu]) {
+      assert.ok(resource.allocatable > 0 && resource.capacity >= resource.allocatable, JSON.stringify(node));
+      assert.ok(resource.used > 0 && resource.requested > 0 && resource.limits >= resource.requested, JSON.stringify(node));
+    }
+  });
   await eventually("git author on first start", async () => assert.equal(await author("ci-git-author"), CI_AUTHOR));
   await inWorkspace("ci-git-author", "rm /workspace/.adm/gitconfig");
   await restartPod("ci-git-author");
@@ -609,6 +623,27 @@ test("the node cache evicts its least recently used entries past a small cap", a
   await destroyPassed("ci-node-cache-a");
 });
 
+// ADM-183: this cluster has one node, so there is never a free one for the new
+// failover Pod. The second replica can't be placed here and stays Pending.
+test("adm-failover moves to its new release when no other node is free", async () => {
+  const pods = async () =>
+    JSON.parse(await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-failover", "-o", "json")).items;
+  const ready = (pod) =>
+    pod.status.conditions?.some((condition) => condition.type === "Ready" && condition.status === "True");
+  await eventually("a failover Pod runs", async () => assert.ok((await pods()).some(ready)), 180_000);
+  const old = (await pods()).map((pod) => pod.metadata.uid);
+  await kubectl("-n", "adm-system", "rollout", "restart", "deployment/adm-failover");
+  await eventually(
+    "only new failover Pods, one of them running",
+    async () => {
+      const now = await pods();
+      assert.deepEqual(now.filter((pod) => old.includes(pod.metadata.uid)).map((pod) => pod.metadata.name), []);
+      assert.ok(now.some(ready), JSON.stringify(now.map((pod) => pod.status)));
+    },
+    180_000,
+  );
+});
+
 // ADM-196: every PV of the shared repository bases has the same volume handle,
 // so a node has one VolumeAttachment for all of them, naming whichever PV
 // attached first, and Longhorn's attacher keeps a finalizer on that PV while
@@ -669,4 +704,54 @@ test("adm destroy finishes while other workspaces on the node keep its repositor
   } finally {
     await startLifecycle();
   }
+});
+
+// ADM-68: a stop leaves the volume and nothing running; whatever needs the Pod
+// brings the workspace back, with the same files and Claude conversation.
+test("adm stop frees a Claude agent's Pods and a prompt brings it back with its conversation and files", async () => {
+  // With /repos, so it has a repository bases volume that the stop must keep.
+  await adm("create", "ci-stop", "--harness", "claude", "--prompt", "Say hello.", ...small.filter((arg) => arg !== "--no-repositories"));
+  const history = async () => JSON.parse(await adm("history", "ci-stop")).events.map((event) => [event.kind, event.text]);
+  const record = async () => JSON.parse(await adm("list", "--json")).find((w) => w.name === "ci-stop");
+  await eventually("the first turn over", async () => {
+    assert.equal((await record()).activity.status, "idle");
+    assert.ok((await history()).some(([kind]) => kind === "assistant"));
+  }, 300_000);
+  await inWorkspace("ci-stop", "echo kept > ~/stop-proof && echo gone > /var/lib/adm-scratch/stop-proof");
+  const before = await history();
+  const { id, namespace } = await record();
+  const pods = async () => JSON.parse(await kubectl("-n", namespace, "get", "pods", "-o", "json")).items;
+  const bases = (await kubectl("get", "pv", "-o", "name")).split("\n").find((pv) => pv.endsWith(`${namespace}-repository-bases`));
+  assert.ok(bases, "the workspace has a repository bases volume");
+
+  await adm("stop", "ci-stop");
+  assert.deepEqual(await pods(), [], "neither the agent nor its Docker engine runs");
+  assert.equal((await kubectl("get", "pv", "-o", "name")).split("\n").find((pv) => pv.endsWith(`${namespace}-repository-bases`)), bases);
+  assert.deepEqual([(await record()).phase, (await record()).id], ["stopped", id]);
+  assert.match(await adm("status", "ci-stop"), /[Ss]topped/);
+  // Neither looking at it, nor updating it, nor a lifecycle restart starts it.
+  await adm("update-workspace", "ci-stop");
+  await kubectl("-n", "adm-system", "rollout", "restart", "deploy/adm-lifecycle");
+  await kubectl("-n", "adm-system", "rollout", "status", "deploy/adm-lifecycle", "--timeout=300s");
+  await eventually("the lifecycle back", async () => assert.equal((await record()).phase, "stopped"));
+  assert.deepEqual(await pods(), []);
+
+  await adm("prompt", "ci-stop", "Are you back?", "--conversation", "continue");
+  assert.equal((await record()).phase, "ready");
+  const after = await eventually("the prompt answered", async () => {
+    const events = await history();
+    assert.ok(events.length >= before.length + 2, JSON.stringify(events));
+    return events;
+  });
+  assert.deepEqual(after.slice(0, before.length), before);
+  assert.equal(after.filter(([kind, text]) => kind === "user" && text.includes("Are you back?")).length, 1);
+  assert.equal((await inWorkspace("ci-stop", "cat ~/stop-proof; ls /var/lib/adm-scratch/stop-proof 2>/dev/null || true")).trim(), "kept");
+  await eventually("Docker back", () => inWorkspace("ci-stop", "docker info >/dev/null"));
+
+  // A shell command wakes it too, and a stopped workspace can be destroyed.
+  await adm("stop", "ci-stop");
+  assert.equal((await inWorkspace("ci-stop", "cat ~/stop-proof")).trim(), "kept");
+  await adm("stop", "ci-stop", "--force");
+  await adm("destroy", "ci-stop", "--wait");
+  assert.equal(await record(), undefined);
 });

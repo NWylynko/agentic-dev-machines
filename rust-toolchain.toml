@@ -1,0 +1,6 @@
+# The one Rust version for CI, the images and agents. rustup reads this file;
+# RUST_VERSION in image/Dockerfile must match it (tests/ci.test.mjs).
+[toolchain]
+channel = "1.100.1"
+components = ["clippy", "rustfmt"]
+profile = "minimal"

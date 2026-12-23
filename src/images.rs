@@ -84,7 +84,7 @@ fn coding_workspaces(cli: &Cli) -> Result<Vec<CodingWorkspace>> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|w| w["role"] == "coding" && w["phase"] != "deleted")
+        .filter(|w| w["role"] == "coding" && w["phase"] != "deleted" && w["phase"] != "stopped")
         .filter_map(|w| {
             Some(CodingWorkspace {
                 name: w["name"].as_str()?.to_owned(),

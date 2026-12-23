@@ -70,8 +70,9 @@ fn check(cli: &crate::Cli, update: &OperationRequest, release_image: bool) -> Re
     };
     let store = cli.store()?;
     let workspace = store.find(workspace_id)?;
+    let stopped = workspace.phase == crate::workspace_power::STOPPED;
     ensure!(
-        workspace.phase == "ready",
+        workspace.phase == "ready" || stopped,
         "workspace {} is not ready for an image update",
         workspace.name
     );
@@ -82,6 +83,19 @@ fn check(cli: &crate::Cli, update: &OperationRequest, release_image: bool) -> Re
     // A failed update recorded its images without necessarily running them.
     if workspace.last_error.is_some() || store.has_unfinished_update(&workspace.id)? {
         return Ok(not_current("its last operation did not finish".into()));
+    }
+    if stopped {
+        // Nothing runs: current when its next start would run these images.
+        // An update of a stopped workspace only records them, so it is cheap
+        // where this can't tell (a re-pushed tag).
+        let mut updated = workspace.clone();
+        updated.apply_update(update);
+        return Ok(UpdateCheck {
+            current: serde_json::to_value(&updated)? == serde_json::to_value(&workspace)?,
+            same_build: *image == workspace.image,
+            reason: "it is stopped; its next start runs what this records".into(),
+            image: None,
+        });
     }
     let Some(running) = ready_container(cli, &workspace)? else {
         return Ok(not_current("its Pod is not ready".into()));

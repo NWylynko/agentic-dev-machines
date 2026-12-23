@@ -6,6 +6,7 @@ import { basename, join, resolve } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import YAML from "yaml";
+import { neededGlibc, oldestGlibc, tooNew } from "../scripts/check-glibc.mjs";
 
 const workflow = YAML.parse(await readFile(new URL("../.github/workflows/build.yml", import.meta.url), "utf8"));
 const execute = promisify(execFile);
@@ -217,6 +218,26 @@ test("every workflow action is pinned to a full commit SHA", async () => {
   assert.ok(count > 0, "the workflows use actions");
 });
 
+test("Linux release binaries ask for no glibc newer than ADM supports, weak versions included", async () => {
+  // `readelf --version-info` of adm linked on ubuntu-24.04 (ADM-222).
+  const linkedOnTheRunner = `Version needs section '.gnu.version_r' contains 2 entries:
+  0x0010:   Name: GCC_3.0  Flags: none  Version: 12
+  0x0040:   Name: GLIBC_2.39  Flags: WEAK  Version: 9
+  0x0050:   Name: GLIBC_2.4  Flags: none  Version: 3
+  0x0060:   Name: GLIBC_2.34  Flags: none  Version: 4
+  0x0070:   Name: GLIBC_2.2.5  Flags: none  Version: 2`;
+  assert.deepEqual(neededGlibc(linkedOnTheRunner), ["2.2", "2.4", "2.34", "2.39"]);
+  assert.deepEqual(tooNew(neededGlibc(linkedOnTheRunner)), ["2.39"]);
+  assert.deepEqual(tooNew(["2.4", oldestGlibc]), []);
+  // The binary that is checked is the one that is packaged.
+  const steps = workflow.jobs.binaries.steps.map((step) => step.run ?? "");
+  const build = steps.findIndex((run) => run.includes("node scripts/check-glibc.mjs target/release/adm\n"));
+  const packaged = steps.findIndex((run) => run.includes("--adm target/release/adm"));
+  assert.ok(build >= 0 && packaged > build);
+  // The installation guide names the same version.
+  assert.ok((await readFile("docs/installation.md", "utf8")).includes(`glibc ${oldestGlibc} or newer`));
+});
+
 test("the release job reads the whole history and writes notes from scripts/release-notes.mjs", () => {
   const steps = workflow.jobs.release.steps;
   const checkout = steps.find((entry) => entry.uses?.startsWith("actions/checkout@"));
@@ -233,8 +254,8 @@ test("the release job reads the whole history and writes notes from scripts/rele
 test("pull requests, and only pull requests, must add a change note when they touch shipped code", () => {
   const job = workflow.jobs["change-note"];
   assert.ok(job, "a change-note job exists");
-  assert.equal(job.if, "github.event_name == 'pull_request'");
-  assert.equal(job.needs, undefined);
+  assert.equal(job.if, "github.event_name == 'pull_request' && needs.plan.outputs.build == 'true'");
+  assert.equal(job.needs, "plan");
   const checkout = job.steps.find((entry) => entry.uses?.startsWith("actions/checkout@"));
   assert.equal(checkout.with?.["fetch-depth"], 0);
   const run = job.steps.map((entry) => entry.run ?? "").join("\n");
@@ -247,22 +268,24 @@ test("pull requests, and only pull requests, must add a change note when they to
 
 test("main and version builds publish only after verify, the image, the binaries and the cluster tests succeed", () => {
   const release = workflow.jobs.release;
-  const eligible = new Function("github", "startsWith", `return (${release.if});`);
+  const needs = Object.fromEntries(release.needs.map((name) => [name, { result: "success", outputs: {} }]));
+  const evaluate = new Function("github", "startsWith", "needs", "cancelled", `return (${release.if});`);
+  const eligible = (github, startsWith) => evaluate(github, startsWith, needs, () => false);
   const startsWith = (value, prefix) => value.startsWith(prefix);
   // Image and binaries build alongside verify; promote, which tags the tested
   // image digests sha-*, waits for verify; the cluster job installs that build
   // on a real cluster; release, the only job that tags images latest, waits
-  // for all of them.
-  assert.deepEqual(release.needs, ["promote", "binaries", "cluster"]);
-  assert.deepEqual(workflow.jobs.promote.needs, ["verify", "image"]);
-  assert.deepEqual(workflow.jobs.cluster.needs, ["promote", "binaries"]);
+  // for all of them. tests/ci-plan.test.mjs covers what plan may leave out.
+  assert.deepEqual(release.needs, ["plan", "promote", "binaries", "cluster"]);
+  assert.deepEqual(workflow.jobs.promote.needs, ["plan", "verify", "image"]);
+  assert.deepEqual(workflow.jobs.cluster.needs, ["plan", "image", "promote", "binaries"]);
   const promoteScript = workflow.jobs.promote.steps.map((entry) => entry.run ?? "").join("\n");
   assert.doesNotMatch(promoteScript, /tags=.*latest/, "only a cluster-tested build is tagged latest");
   const releaseSteps = release.steps.map((entry) => entry.name);
   assert.ok(
     releaseSteps.indexOf("Tag cluster-tested role images latest") < releaseSteps.indexOf("Publish GitHub release"),
   );
-  assert.equal(workflow.jobs.promote.if, "github.event_name != 'pull_request'");
+  assert.match(workflow.jobs.promote.if, /github\.event_name != 'pull_request' &&/);
   const imageSteps = workflow.jobs.image.steps.map((entry) => entry.name);
   assert.ok(
     imageSteps.indexOf("Inspect and smoke test role images") < imageSteps.indexOf("Push tested role images by digest"),

@@ -21,12 +21,10 @@ chmod 700 /workspace/.adm/zsh /workspace/.adm/zsh/custom /workspace/.adm/zsh/cac
 chmod 600 /workspace/.adm/zsh/.zsh_history
 # The Pod's scratch disk (TASK-87) starts as an empty root-owned filesystem: caches
 # (XDG_CACHE_HOME and friends) and the sidecar's ignored /repos paths need UID 1000's folders.
-# node-cache is a bot's /var/lib/adm-node-cache (TASK-176); shm is /dev/shm (ADM-126).
+# node-cache is a bot's /var/lib/adm-node-cache (TASK-176).
 if [ -d /var/lib/adm-scratch ]; then
   mkdir -p /var/lib/adm-scratch/cache /var/lib/adm-scratch/ignored /var/lib/adm-scratch/node-cache
   chown 1000:1000 /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-scratch/ignored /var/lib/adm-scratch/node-cache
-  mkdir -p /var/lib/adm-scratch/shm
-  chmod 1777 /var/lib/adm-scratch/shm
 fi
 # A coding workspace's /var/lib/adm-node-cache is the node's shared folder
 # (TASK-176), created by the kubelet as root. Only the top folders, never the

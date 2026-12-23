@@ -337,7 +337,7 @@ const smokeCachesGoToScratch = async () => {
   await execute("docker", ["volume", "create", volume]);
   try {
     // TASK-176: so is the node's shared cache folder, which the kubelet creates as root (only its top folders).
-    const { stdout } = await execute("docker", ["run", "--rm", "--network", "none", "--user", "0", "--mount", `type=volume,src=${volume},dst=/var/lib/adm-scratch,volume-nocopy`, "--mount", `type=volume,src=${volume}-node,dst=/var/lib/adm-node-cache,volume-nocopy`, "--entrypoint", "/bin/sh", image, "-ec", "test $(stat -c %u /var/lib/adm-scratch) = 0 && test $(stat -c %u /var/lib/adm-node-cache) = 0 && /usr/local/bin/adm-init-workspace repositories >/dev/null && test $(stat -c %a /var/lib/adm-scratch/shm) = 1777 && stat -c '%n %u:%g' /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-scratch/ignored /var/lib/adm-scratch/node-cache /var/lib/adm-node-cache /var/lib/adm-node-cache/go-build /var/lib/adm-node-cache/cargo/registry"]);
+    const { stdout } = await execute("docker", ["run", "--rm", "--network", "none", "--user", "0", "--mount", `type=volume,src=${volume},dst=/var/lib/adm-scratch,volume-nocopy`, "--mount", `type=volume,src=${volume}-node,dst=/var/lib/adm-node-cache,volume-nocopy`, "--entrypoint", "/bin/sh", image, "-ec", "test $(stat -c %u /var/lib/adm-scratch) = 0 && test $(stat -c %u /var/lib/adm-node-cache) = 0 && /usr/local/bin/adm-init-workspace repositories >/dev/null && stat -c '%n %u:%g' /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-scratch/ignored /var/lib/adm-scratch/node-cache /var/lib/adm-node-cache /var/lib/adm-node-cache/go-build /var/lib/adm-node-cache/cargo/registry"]);
     const expected = ["/var/lib/adm-scratch", "/var/lib/adm-scratch/cache", "/var/lib/adm-scratch/ignored", "/var/lib/adm-scratch/node-cache", "/var/lib/adm-node-cache", "/var/lib/adm-node-cache/go-build", "/var/lib/adm-node-cache/cargo/registry"].map((path) => `${path} 1000:1000\n`).join("");
     if (stdout !== expected) throw new Error(`scratch after adm-init-workspace:\n${stdout}expected:\n${expected}`);
   } finally {
@@ -353,8 +353,24 @@ const smokeCachesGoToScratch = async () => {
   if (stderr.includes("warn")) throw new Error(`npm warns about the image's configuration:\n${stderr}`);
 };
 
+// ADM-213: everything `npm run ci` needs is in the image, at CI's versions. With no network, so
+// rustup and Go can't quietly fetch another toolchain for the checkout's rust-toolchain.toml and go.mod.
+const smokeCiTools = async () => {
+  const checkout = new URL("..", import.meta.url).pathname;
+  await execute("docker", ["run", "--rm", "--network", "none", "--user", "1000:1000", "--mount", `type=bind,src=${checkout},dst=/checkout,readonly`, "--entrypoint", "/bin/sh", image, "-ec", [
+    "for tool in cc chromium curl dtach gawk git jq mawk python3 tar tmux zsh; do command -v $tool >/dev/null || { echo \"no $tool\" >&2; exit 1; }; done",
+    'test "$(readlink -f "$(command -v awk)")" = /usr/bin/mawk',
+    "cd /checkout",
+    'rust=$(sed -n \'s/^channel = "\\(.*\\)"$/\\1/p\' rust-toolchain.toml) && rustc --version | grep -qF "rustc $rust "',
+    "cargo fmt --version >/dev/null && cargo clippy --version >/dev/null",
+    'go=$(sed -n "s/^go //p" packages/repositories/go.mod) && go version | grep -qF "go$go " && test "$(cd packages/repositories && go env GOVERSION)" = "go$go"',
+    "kubectl version --client | grep -q 'Client Version: v1\\.36\\.'",
+  ].join("\n")], { maxBuffer: 1024 * 1024 });
+};
+
 if (role === "adm-dev") {
   await execute("docker", ["run", "--rm", image, "/usr/local/bin/adm-dev-entrypoint", "--check"]);
+  await smokeCiTools();
   await smokeDevToolchainsBuildOnTheVolume();
   await smokeAgentShellEnvironment("/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:");
 } else if (role === "adm-repositories") {

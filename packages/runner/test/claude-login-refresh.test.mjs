@@ -27,6 +27,7 @@ import {
   createProviderAuthAuthority,
 } from "../src/provider-auth-authority.ts";
 import { claudePod, until } from "./claude-pod.mjs";
+import { followDrain } from "./drain-stream.mjs";
 import { startPodLifecycle, startPodRunner } from "./pod-fixture.ts";
 
 const { skip } = await claudeUnderTest({ tmux: true });
@@ -582,5 +583,71 @@ test(
     await world.login();
     await builder.resumed();
     assert.equal(await builder.toolRuns("job"), 1);
+  },
+);
+
+test(
+  "a stop waits for a turn its renewed login resumes, and a start delivers its prompts before one resumes",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const world = await installation(t, { builder: "coding" });
+    const { builder } = world.agents;
+    const drain = (force) =>
+      followDrain(t, `${builder.runner.url}/v1/workspaces/builder`, force, {
+        authorization: "Bearer identity-builder",
+      });
+    world.pushOff = true;
+    /** Stopped with a turn its login ended; the start brings the new login. */
+    const startAfterLoginFailure = async (job) => {
+      await builder.startTool(job);
+      await world.refresh();
+      await builder.finishTool(job);
+      await builder.failed();
+      // No newer login may ever come: a stop must not wait for one.
+      await drain().drained();
+      await builder.runner.stop();
+      await builder.pod.admClaude(["credentials"]);
+      world.lifecycle.starting = true;
+      await builder.restartRunner();
+      assert.match((await builder.failed()).error, /about to resume/);
+    };
+
+    // A prompt that waited for the start wins, even one that clears.
+    await startAfterLoginFailure("first");
+    const prompt = await builder.runner.request("/input", "POST", {
+      message: "WAITED FOR THE START",
+      conversation: "clear",
+    });
+    assert.equal(prompt.status, 202, JSON.stringify(prompt.body));
+    await until(
+      async () =>
+        /WAITED FOR THE START/.test((await builder.history()).at(-1)?.text) &&
+        (await builder.activity()).status === "idle",
+      "the waiting prompt is answered",
+    );
+
+    // Nothing waited: the turn goes on once the start is over, and a stop
+    // waits for all of it.
+    await startAfterLoginFailure("second");
+    const stop = drain();
+    await stop.waitsFor([
+      "the current turn, about to resume on the renewed Claude login",
+    ]);
+    assert.equal(resumePrompts(world), 0);
+    world.lifecycle.starting = false;
+    await stop.waitsFor(["the current turn"]);
+    await stop.drained();
+    await builder.resumed();
+    assert.equal(resumePrompts(world), 1);
+    assert.equal(await builder.toolRuns("second"), 1);
+
+    // --force gives the turn up, for the next start too.
+    await startAfterLoginFailure("third");
+    await drain(true).drained();
+    assert.match((await builder.failed()).error, /It was aborted since/);
+    world.lifecycle.starting = false;
+    await builder.restartRunner();
+    assert.match((await builder.failed()).error, /It was aborted since/);
+    assert.equal(resumePrompts(world), 1);
   },
 );

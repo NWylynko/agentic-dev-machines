@@ -62,6 +62,25 @@ pub enum OperationRequest {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timezone: Option<String>,
     },
+    /// Scales it to 0 once its agent's work is done, or at once with `force`
+    /// (ADM-68, `src/workspace_power.rs`).
+    Stop {
+        #[serde(rename = "operationId")]
+        operation_id: String,
+        #[serde(rename = "workspaceId")]
+        workspace_id: String,
+        #[serde(default)]
+        force: bool,
+    },
+    Start {
+        #[serde(rename = "operationId")]
+        operation_id: String,
+        #[serde(rename = "workspaceId")]
+        workspace_id: String,
+        /// Delivered once it is ready.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<crate::workspace_power::WaitingPrompt>,
+    },
 }
 
 /// Caller-owned creation choices only. Identity, namespace, phase, timestamps,
@@ -325,6 +344,10 @@ impl CreateIntent {
             connectors: self.connectors,
             ticket: self.ticket,
             queue: None,
+            stopped_at: None,
+            stop_operation_id: None,
+            stop_scaling: false,
+            waiting_prompts: 0,
             created_at: crate::workspaces::now(),
             last_error: None,
         })
@@ -336,16 +359,19 @@ impl OperationRequest {
         match self {
             Self::Create { operation_id, .. }
             | Self::Delete { operation_id, .. }
-            | Self::Update { operation_id, .. } => operation_id,
+            | Self::Update { operation_id, .. }
+            | Self::Stop { operation_id, .. }
+            | Self::Start { operation_id, .. } => operation_id,
         }
     }
 
     pub fn workspace_id(&self) -> Option<&str> {
         match self {
             Self::Create { .. } => None,
-            Self::Delete { workspace_id, .. } | Self::Update { workspace_id, .. } => {
-                Some(workspace_id)
-            }
+            Self::Delete { workspace_id, .. }
+            | Self::Update { workspace_id, .. }
+            | Self::Stop { workspace_id, .. }
+            | Self::Start { workspace_id, .. } => Some(workspace_id),
         }
     }
 
@@ -354,6 +380,8 @@ impl OperationRequest {
             Self::Create { .. } => "create",
             Self::Delete { .. } => "delete",
             Self::Update { .. } => "update",
+            Self::Stop { .. } => "stop",
+            Self::Start { .. } => "start",
         }
     }
 }
@@ -412,7 +440,7 @@ fn default_update_maintenance_seconds() -> u64 {
     UPDATE_MAINTENANCE_SECONDS
 }
 
-fn notify_runtime_maintenance_changed() {
+pub(crate) fn notify_runtime_maintenance_changed() {
     let mut generation = RUNTIME_MAINTENANCE_SIGNAL
         .0
         .lock()
@@ -477,7 +505,15 @@ pub fn admit(store: &mut WorkspaceStore, request: &OperationRequest) -> Result<O
         OperationRequest::Create { spec, .. } => {
             ensure!(!spec.name.is_empty(), "create request needs a name");
         }
-        OperationRequest::Delete { workspace_id, .. } => {
+        OperationRequest::Start {
+            prompt: Some(prompt),
+            ..
+        } if prompt.message.trim().is_empty() || prompt.request_id.is_empty() => {
+            anyhow::bail!("a start's prompt needs a message and a requestId")
+        }
+        OperationRequest::Delete { workspace_id, .. }
+        | OperationRequest::Stop { workspace_id, .. }
+        | OperationRequest::Start { workspace_id, .. } => {
             ensure!(
                 uuid::Uuid::parse_str(workspace_id).is_ok(),
                 "workspaceId must be an immutable workspace UUID"
@@ -535,25 +571,9 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
         .local_addr()
         .context("read lifecycle service address")?;
     let (wake, work) = mpsc::channel::<String>();
-    let work = Arc::new(Mutex::new(work));
-    let active_operations = Arc::new(Mutex::new(ActiveOperations::default()));
-    let update_locks = update_locks().clone();
-    for _ in 0..4 {
-        let worker_cli = cli.clone_for_lifecycle();
-        let worker_work = work.clone();
-        let worker_active_operations = active_operations.clone();
-        let worker_wake = wake.clone();
-        let worker_update_locks = update_locks.clone();
-        thread::spawn(move || {
-            lifecycle_worker(
-                worker_cli,
-                worker_work,
-                worker_active_operations,
-                worker_wake,
-                worker_update_locks,
-            )
-        });
-    }
+    let worker_cli = cli.clone_for_lifecycle();
+    let worker_wake = wake.clone();
+    thread::spawn(move || run_operations(worker_cli, work, worker_wake));
     // Replay interrupted work, and failed work that can still succeed, before
     // accepting new requests (TASK-95). One line per operation, so a restart's
     // replays can be checked.
@@ -625,10 +645,10 @@ struct ActiveOperations {
 /// most one update of a workspace runs at a time (TASK-163): a newer update
 /// waits for a superseded one to notice and stop.
 #[derive(Clone, Default)]
-struct UpdateLocks(Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>);
+pub(crate) struct UpdateLocks(Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>);
 
 /// The process's one set: update workers and `adm resize` share it.
-fn update_locks() -> &'static UpdateLocks {
+pub(crate) fn update_locks() -> &'static UpdateLocks {
     static LOCKS: std::sync::OnceLock<UpdateLocks> = std::sync::OnceLock::new();
     LOCKS.get_or_init(UpdateLocks::default)
 }
@@ -642,7 +662,7 @@ fn with_warnings(mut receipt: Value, warnings: Vec<String>) -> Value {
 }
 
 impl UpdateLocks {
-    fn of(&self, workspace_id: &str) -> Arc<Mutex<()>> {
+    pub(crate) fn of(&self, workspace_id: &str) -> Arc<Mutex<()>> {
         let mut locks = self
             .0
             .lock()
@@ -651,7 +671,7 @@ impl UpdateLocks {
     }
 }
 
-/// Stops an update a newer one superseded (TASK-163), before it changes
+/// Stops an operation a newer one superseded (TASK-163), before it changes
 /// anything more. Workers check between steps; one already inside a kubectl
 /// call finishes that call first.
 pub(crate) fn ensure_operation_current(cli: &crate::Cli) -> Result<()> {
@@ -660,29 +680,57 @@ pub(crate) fn ensure_operation_current(cli: &crate::Cli) -> Result<()> {
     };
     let receipt = cli.store()?.lifecycle_operation(operation_id)?;
     if let Some(newer) = receipt.superseded_by {
-        anyhow::bail!("update operation {operation_id} was superseded by update operation {newer}");
+        anyhow::bail!(
+            "{} operation {operation_id} was superseded by operation {newer}",
+            receipt.kind
+        );
     }
     Ok(())
 }
 
-fn lifecycle_worker(
-    cli: crate::Cli,
-    work: Arc<Mutex<mpsc::Receiver<String>>>,
-    active_operations: Arc<Mutex<ActiveOperations>>,
-    wake: mpsc::Sender<String>,
-    update_locks: UpdateLocks,
-) {
-    loop {
-        let operation_id = match work.lock() {
-            Ok(receiver) => match receiver.recv() {
-                Ok(operation_id) => operation_id,
-                Err(_) => return,
-            },
-            Err(_) => return,
-        };
-        let Ok(mut active) = active_operations.lock() else {
-            return;
-        };
+/// At most this many operations work at once. One that only waits for a Pod
+/// doesn't count (ADM-221), so slow image pulls never hold up other operations.
+const WORKERS: usize = 4;
+static BUSY_WORKERS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
+thread_local! {
+    /// Whether this thread's operation counts as one of `BUSY_WORKERS`.
+    static HOLDS_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn take_worker() {
+    let mut busy = BUSY_WORKERS.0.lock().unwrap_or_else(|p| p.into_inner());
+    while *busy >= WORKERS {
+        busy = BUSY_WORKERS.1.wait(busy).unwrap_or_else(|p| p.into_inner());
+    }
+    *busy += 1;
+}
+
+fn free_worker() {
+    *BUSY_WORKERS.0.lock().unwrap_or_else(|p| p.into_inner()) -= 1;
+    BUSY_WORKERS.1.notify_one();
+}
+
+/// Runs a wait of the current operation without holding a worker.
+pub(crate) fn without_worker<T>(wait: impl FnOnce() -> T) -> T {
+    struct Again;
+    impl Drop for Again {
+        fn drop(&mut self) {
+            take_worker();
+        }
+    }
+    let _again = HOLDS_WORKER.get().then(|| {
+        free_worker();
+        Again
+    });
+    wait()
+}
+
+/// Starts each operation that `wake` names, in order, on its own thread once a
+/// worker is free.
+fn run_operations(cli: crate::Cli, work: mpsc::Receiver<String>, wake: mpsc::Sender<String>) {
+    let active_operations = Arc::new(Mutex::new(ActiveOperations::default()));
+    for operation_id in work {
+        let mut active = active_operations.lock().unwrap_or_else(|p| p.into_inner());
         if !active.running.insert(operation_id.clone()) {
             // Woken while it runs (Kueue admitted a queued agent just as its
             // create recorded the wait): run it again once this run ends.
@@ -690,98 +738,142 @@ fn lifecycle_worker(
             continue;
         }
         drop(active);
-        let mut cli = cli.clone_for_lifecycle();
-        cli.lifecycle_operation_id = Some(operation_id.clone());
-        // Held until the outcome is recorded, so a newer update of the same
-        // workspace starts only once this one has finished or stopped.
-        let update_lock = cli
+        // A stop may wait hours for its agent's work, and a start for a stop:
+        // they never hold a worker (ADM-68).
+        let holds_worker = !cli
             .store()
             .and_then(|store| store.lifecycle_operation(&operation_id))
-            .ok()
-            .filter(|receipt| receipt.kind == "update")
-            .map(|receipt| update_locks.of(&receipt.workspace_id));
-        let update_guard = update_lock
-            .as_ref()
-            .map(|lock| lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
-        let outcome = (|| -> Result<()> {
-            cli.check_lifecycle_fence()?;
-            let store = cli.store()?;
-            let receipt = store.lifecycle_operation(&operation_id)?;
-            if receipt.status == "completed" || receipt.status == "superseded" {
-                return Ok(());
-            }
-            store.update_lifecycle_operation(&operation_id, "running", "reconciling", None)?;
-            let (_, encoded) = store
-                .pending_lifecycle_operations()?
-                .into_iter()
-                .find(|(id, _)| id == &operation_id)
-                .context("operation disappeared before worker admission")?;
-            let request = stored_request_from_str(&encoded)?;
-            let workspace = match request {
-                OperationRequest::Create { .. } => {
-                    let existing = cli.store()?.find(&receipt.workspace_id);
-                    match existing {
-                        Ok(workspace) if workspace.phase == "ready" => workspace,
-                        Ok(workspace) => crate::workspaces::create_persisted(&cli, workspace)?,
-                        Err(_) => {
-                            anyhow::bail!("admitted workspace {} is missing", receipt.workspace_id)
-                        }
-                    }
-                }
-                OperationRequest::Delete { workspace_id, .. } => {
-                    let workspace = cli.store()?.find(&workspace_id)?;
-                    if workspace.phase == "deleted" {
-                        workspace
-                    } else {
-                        crate::workspaces::destroy(&cli, &workspace_id)?
-                    }
-                }
-                OperationRequest::Update { workspace_id, .. } => {
-                    crate::workspaces::upgrade_persisted(&cli, &workspace_id)?
-                }
-            };
-            ensure!(
-                workspace.id == receipt.workspace_id,
-                "lifecycle operation workspace identity changed"
-            );
-            cli.check_lifecycle_fence()?;
-            // A create waiting for a Kueue slot stays open (ADM-184): the
-            // admission watcher sends it back here once Kueue admits it.
-            let (status, stage) = if workspace.phase == crate::agent_queue::QUEUED {
-                (crate::agent_queue::QUEUED, "waiting for a slot")
-            } else {
-                ("completed", workspace.phase.as_str())
-            };
-            cli.store()?
-                .update_lifecycle_operation(&operation_id, status, stage, None)?;
-            Ok(())
-        })();
-        if let Err(error) = outcome {
-            let superseded_by = if cli.check_lifecycle_fence().is_ok()
-                && let Ok(mut store) = cli.store()
-            {
-                store
-                    .record_operation_failure(&operation_id, &format!("{error:#}"))
-                    .ok()
-                    .flatten()
-            } else {
-                None
-            };
-            match superseded_by {
-                // Replaced by a newer update (TASK-163): not a failure, and the
-                // workspace's last_error is the newer update's business.
-                Some(newer) => eprintln!(
-                    "adm lifecycle operation {operation_id} stopped: superseded by update operation {newer}"
-                ),
-                None => eprintln!("adm lifecycle operation {operation_id} failed: {error:#}"),
-            }
+            .is_ok_and(|receipt| crate::workspace_power::is_power_operation(&receipt.kind));
+        if holds_worker {
+            take_worker();
         }
-        drop(update_guard);
-        if let Ok(mut active) = active_operations.lock() {
+        let mut cli = cli.clone_for_lifecycle();
+        cli.lifecycle_operation_id = Some(operation_id.clone());
+        let wake = wake.clone();
+        let active_operations = active_operations.clone();
+        thread::spawn(move || {
+            struct Worker;
+            impl Drop for Worker {
+                fn drop(&mut self) {
+                    if HOLDS_WORKER.get() {
+                        free_worker();
+                    }
+                }
+            }
+            HOLDS_WORKER.set(holds_worker);
+            let _worker = Worker;
+            run_operation(&cli, &operation_id);
+            crate::workspace_power::notify_power_changed();
+            let mut active = active_operations.lock().unwrap_or_else(|p| p.into_inner());
             active.running.remove(&operation_id);
             if active.again.remove(&operation_id) {
                 let _ = wake.send(operation_id);
             }
+        });
+    }
+}
+
+fn run_operation(cli: &crate::Cli, operation_id: &str) {
+    // Held until the outcome is recorded, so a newer update of the same
+    // workspace starts only once this one has finished or stopped.
+    let update_lock = cli
+        .store()
+        .and_then(|store| store.lifecycle_operation(operation_id))
+        .ok()
+        .filter(|receipt| receipt.kind == "update")
+        .map(|receipt| update_locks().of(&receipt.workspace_id));
+    let _update_guard = update_lock.as_ref().map(|lock| match lock.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            without_worker(|| lock.lock().unwrap_or_else(|p| p.into_inner()))
+        }
+    });
+    let outcome = (|| -> Result<()> {
+        cli.check_lifecycle_fence()?;
+        let store = cli.store()?;
+        let receipt = store.lifecycle_operation(operation_id)?;
+        if receipt.status == "completed" || receipt.status == "superseded" {
+            return Ok(());
+        }
+        store.update_lifecycle_operation(operation_id, "running", "reconciling", None)?;
+        let (_, encoded) = store
+            .pending_lifecycle_operations()?
+            .into_iter()
+            .find(|(id, _)| id == operation_id)
+            .context("operation disappeared before worker admission")?;
+        let request = stored_request_from_str(&encoded)?;
+        let workspace = match request {
+            OperationRequest::Create { .. } => {
+                let existing = cli.store()?.find(&receipt.workspace_id);
+                match existing {
+                    Ok(workspace) if workspace.phase == "ready" => workspace,
+                    Ok(workspace) => crate::workspaces::create_persisted(cli, workspace)?,
+                    Err(_) => {
+                        anyhow::bail!("admitted workspace {} is missing", receipt.workspace_id)
+                    }
+                }
+            }
+            OperationRequest::Delete { workspace_id, .. } => {
+                let workspace = cli.store()?.find(&workspace_id)?;
+                if workspace.phase == "deleted" {
+                    workspace
+                } else {
+                    crate::workspaces::destroy(cli, &workspace_id)?
+                }
+            }
+            OperationRequest::Update { workspace_id, .. } => {
+                crate::workspaces::upgrade_persisted(cli, &workspace_id)?
+            }
+            OperationRequest::Stop {
+                workspace_id,
+                force,
+                ..
+            } => crate::workspace_power::stop_persisted(cli, &workspace_id, force)?,
+            OperationRequest::Start { workspace_id, .. } => {
+                crate::workspace_power::start_persisted(cli, &workspace_id)?
+            }
+        };
+        ensure!(
+            workspace.id == receipt.workspace_id,
+            "lifecycle operation workspace identity changed"
+        );
+        cli.check_lifecycle_fence()?;
+        // A create waiting for a Kueue slot stays open (ADM-184): the
+        // admission watcher sends it back here once Kueue admits it.
+        let (status, stage) = if workspace.phase == crate::agent_queue::QUEUED {
+            (crate::agent_queue::QUEUED, "waiting for a slot")
+        } else {
+            ("completed", workspace.phase.as_str())
+        };
+        cli.store()?
+            .update_lifecycle_operation(operation_id, status, stage, None)?;
+        Ok(())
+    })();
+    if let Err(error) = outcome {
+        let superseded_by = if cli.check_lifecycle_fence().is_ok()
+            && let Ok(mut store) = cli.store()
+        {
+            store
+                .record_operation_failure(operation_id, &format!("{error:#}"))
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        match superseded_by {
+            // Replaced by a newer operation (TASK-163): not a failure, and the
+            // workspace's last_error is the newer one's business.
+            Some(newer) => {
+                let by = cli
+                    .store()
+                    .and_then(|store| store.lifecycle_operation(&newer))
+                    .map_or_else(|_| "another".to_owned(), |receipt| receipt.kind);
+                eprintln!(
+                    "adm lifecycle operation {operation_id} stopped: superseded by {by} operation {newer}"
+                );
+            }
+            None => eprintln!("adm lifecycle operation {operation_id} failed: {error:#}"),
         }
     }
 }
@@ -907,6 +999,10 @@ fn runtime_http_error_status(error: &anyhow::Error, message: &str) -> (u16, &'st
         (503, "PROVIDER_AUTH_UNAVAILABLE")
     } else if error.is::<KubernetesApiUnavailable>() {
         (503, "KUBERNETES_API_UNAVAILABLE")
+    } else if message.contains("is stopping and takes no new work") {
+        (409, "WORKSPACE_STOPPING")
+    } else if message.contains("choose its conversation") {
+        (409, "CONVERSATION_REQUIRED")
     } else if message.contains("operationId was already used") {
         (409, "OPERATION_CONFLICT")
     } else if message.contains("not authorized for workspace")
@@ -1215,7 +1311,13 @@ fn route(
     if crate::manager_messages::is_agent_message_route(method, path) {
         cli.check_lifecycle_fence()?;
         drop(store);
-        return crate::manager_messages::deliver_agent_message(cli, path, body, authorization);
+        return crate::manager_messages::deliver_agent_message(
+            cli,
+            wake,
+            path,
+            body,
+            authorization,
+        );
     }
     if crate::manager_messages::is_adopt_agent_route(method, path) {
         cli.check_lifecycle_fence()?;
@@ -1225,7 +1327,7 @@ fn route(
     if method == "GET" && path == "/v1/runtime/repos/registry" {
         let caller = authorize_runtime_caller(cli, &store, authorization)?;
         ensure!(
-            matches!(caller.phase.as_str(), "provisioning" | "ready"),
+            crate::workspace_power::has_running_pod(&caller.phase),
             "workspace lifecycle is not active for provider requests"
         );
         ensure!(
@@ -1240,7 +1342,7 @@ fn route(
     if method == "POST" && path.starts_with("/v1/runtime/repos/opened/") {
         let caller = authorize_runtime_caller(cli, &store, authorization)?;
         ensure!(
-            matches!(caller.phase.as_str(), "provisioning" | "ready"),
+            crate::workspace_power::has_running_pod(&caller.phase),
             "workspace lifecycle is not active for provider requests"
         );
         ensure!(
@@ -1258,7 +1360,7 @@ fn route(
     if is_runtime_repos_route(method, path) {
         let caller = authorize_runtime_caller(cli, &store, authorization)?;
         ensure!(
-            matches!(caller.phase.as_str(), "provisioning" | "ready"),
+            crate::workspace_power::has_running_pod(&caller.phase),
             "workspace lifecycle is not active for provider requests"
         );
         ensure!(
@@ -1272,7 +1374,7 @@ fn route(
     if is_runtime_infisical_route(method, path) {
         let caller = authorize_runtime_caller(cli, &store, authorization)?;
         ensure!(
-            matches!(caller.phase.as_str(), "provisioning" | "ready"),
+            crate::workspace_power::has_running_pod(&caller.phase),
             "workspace lifecycle is not active for provider requests"
         );
         ensure!(
@@ -1286,7 +1388,7 @@ fn route(
     if is_claude_credentials_route(method, path) {
         let caller = authorize_runtime_caller(cli, &store, authorization)?;
         ensure!(
-            matches!(caller.phase.as_str(), "provisioning" | "ready"),
+            crate::workspace_power::has_running_pod(&caller.phase),
             "workspace lifecycle is not active for provider requests"
         );
         return proxy_provider_auth(method, path, body);
@@ -1294,7 +1396,7 @@ fn route(
     if method == "GET" && path == "/v1/runtime/agents-file" {
         let caller = authorize_runtime_caller(cli, &store, authorization)?;
         ensure!(
-            matches!(caller.phase.as_str(), "provisioning" | "ready"),
+            crate::workspace_power::has_running_pod(&caller.phase),
             "workspace lifecycle is not active for provider requests"
         );
         ensure!(
@@ -1314,7 +1416,7 @@ fn route(
     {
         let caller = authorize_runtime_caller(cli, &store, authorization)?;
         ensure!(
-            matches!(caller.phase.as_str(), "provisioning" | "ready"),
+            crate::workspace_power::has_running_pod(&caller.phase),
             "workspace lifecycle is not active for provider requests"
         );
         // A workspace created with --mcp sees and gets tokens for only its
@@ -1369,6 +1471,8 @@ fn route(
                     "namespace": workspace.namespace,
                     "harness": workspace.harness.as_deref().unwrap_or("pi"),
                     "manager": workspace.manager,
+                    "stopped_at": workspace.stopped_at,
+                    "waiting_prompts": workspace.waiting_prompts,
                     "runtime_status": workspace.runtime_status,
                 })
             })
@@ -1415,14 +1519,21 @@ fn route(
                     "runtime caller is not authorized to delete this workspace role"
                 );
             }
+            OperationRequest::Stop { workspace_id, .. }
+            | OperationRequest::Start { workspace_id, .. } => {
+                ensure!(
+                    store.find(workspace_id)?.role == "coding",
+                    "runtime caller is not authorized for lifecycle operations on a bot"
+                );
+            }
             OperationRequest::Update { .. } => anyhow::bail!(
                 "runtime callers cannot update workspace images; use `adm update-workspace`"
             ),
         }
-        let operation_id = request.operation_id().to_owned();
         let receipt = admit(&mut store, &request)?;
+        crate::workspace_power::end_superseded_drain(&store, &receipt.workspace_id)?;
         if receipt.status != "completed" {
-            let _ = wake.send(operation_id);
+            let _ = wake.send(receipt.operation_id.clone());
         }
         return Ok((
             202,
@@ -1465,10 +1576,10 @@ fn route(
             crate::connectors::validate_workspace_connectors(&spec.connectors)?;
             crate::connectors::require_known_workspace_connectors(&spec.connectors)?;
         }
-        let operation_id = request.operation_id().to_owned();
         let receipt = admit(&mut store, &request)?;
+        crate::workspace_power::end_superseded_drain(&store, &receipt.workspace_id)?;
         if receipt.status != "completed" {
-            let _ = wake.send(operation_id);
+            let _ = wake.send(receipt.operation_id.clone());
         }
         return Ok((
             202,
@@ -1557,6 +1668,11 @@ fn route(
         cli.check_lifecycle_fence()?;
         if method == "POST" && endpoint == "authorize" {
             let request: RuntimeAuthorizeRequest = serde_json::from_slice(body)?;
+            if let Some(call) =
+                crate::workspace_power::authorize_lifecycle_call(authorization, id, &request.action)
+            {
+                return Ok((200, call?));
+            }
             if let Some(delivery) = crate::manager_messages::authorize_agent_message_delivery(
                 authorization,
                 id,
@@ -1568,8 +1684,18 @@ fn route(
                 request.action != "message",
                 "runtime caller is not authorized for workspace {id}: agent messages arrive only through the lifecycle"
             );
-            authorize_workspace_action(cli, &store, id, &request.action, authorization)?;
-            return Ok((200, serde_json::json!({"allowed":true})));
+            let target =
+                authorize_workspace_action(cli, &store, id, &request.action, authorization)?;
+            let stopping = target.phase == crate::workspace_power::STOPPING;
+            ensure!(
+                !stopping || !matches!(request.action.as_str(), "prompt" | "resume" | "bash"),
+                "workspace {} is stopping and takes no new work; adm start {} cancels a stop that still waits",
+                target.name,
+                target.name
+            );
+            // Ending a goal or loop is how a stop gets done, so the runner
+            // refuses only new ones.
+            return Ok((200, serde_json::json!({"allowed":true,"stopping":stopping})));
         }
         let request: RuntimeLeaseRequest = serde_json::from_slice(body)?;
         ensure!(
@@ -1577,6 +1703,11 @@ fn route(
             "holder must be a Pod UID"
         );
         authorize_runtime(cli, id, &request.holder, authorization)?;
+        // A start still delivers the prompts that waited for it: the runner
+        // resumes no turn of its own before them (ADM-68).
+        let is_starting = |store: &crate::workspaces::WorkspaceStore| -> Result<bool> {
+            Ok(store.find(id)?.phase == crate::workspace_power::STARTING)
+        };
         let lease = match (method, endpoint) {
             ("POST", "lease") => {
                 ensure!(
@@ -1592,7 +1723,8 @@ fn route(
                         claim => claim,
                     };
                 let (fencing_token, expires_at) = claim?;
-                serde_json::json!({"workspaceId":id,"holder":request.holder,"fencingToken":fencing_token,"expiresAt":expires_at})
+                crate::workspace_power::notify_power_changed();
+                serde_json::json!({"workspaceId":id,"holder":request.holder,"fencingToken":fencing_token,"expiresAt":expires_at,"starting":is_starting(&store)?})
             }
             ("POST", "lease/renew") => {
                 let fencing_token = request
@@ -1607,7 +1739,8 @@ fn route(
                 let maintenance_id =
                     store.runtime_maintenance_for_lease(id, &request.holder, fencing_token)?;
                 notify_runtime_maintenance_changed();
-                serde_json::json!({"workspaceId":id,"holder":request.holder,"fencingToken":fencing_token,"expiresAt":expires_at,"maintenanceId":maintenance_id})
+                crate::workspace_power::notify_power_changed();
+                serde_json::json!({"workspaceId":id,"holder":request.holder,"fencingToken":fencing_token,"expiresAt":expires_at,"maintenanceId":maintenance_id,"starting":is_starting(&store)?})
             }
             ("POST", "lease/ack") => {
                 let fencing_token = request
@@ -1848,6 +1981,9 @@ fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Resu
     let disk = disk.unwrap_or_else(|_| Err(anyhow::anyhow!("Longhorn disk read panicked")));
     // A queued agent has no Pod yet: its activity is its place in line.
     crate::agent_queue::show_places_in_line(cli, workspaces);
+    crate::workspace_power::show_power_phases(cli, workspaces)?;
+    // What a running create, update or destroy is doing (ADM-221).
+    let operations = cli.store()?.running_operations()?;
     for workspace in workspaces
         .iter_mut()
         .filter(|workspace| workspace.phase != "deleted")
@@ -1855,6 +1991,9 @@ fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Resu
         let status = workspace
             .runtime_status
             .get_or_insert_with(|| serde_json::json!({}));
+        if let Some((kind, stage)) = operations.get(&workspace.id) {
+            status["operation"] = serde_json::json!({"kind":kind,"stage":stage});
+        }
         match &disk {
             Ok(totals) => {
                 status["diskBytes"] = serde_json::json!(
@@ -2520,7 +2659,7 @@ fn authorize_workspace_action(
     target_id: &str,
     action: &str,
     authorization: &str,
-) -> Result<()> {
+) -> Result<Workspace> {
     ensure!(
         matches!(
             action,
@@ -2559,7 +2698,7 @@ fn authorize_workspace_action(
         source.id == target.id || (source.role == "bot" && target.role == "coding"),
         "runtime caller is not authorized for workspace"
     );
-    Ok(())
+    Ok(target)
 }
 
 fn bash_action_allowed(
