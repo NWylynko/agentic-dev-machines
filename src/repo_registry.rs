@@ -15,13 +15,17 @@
 //! stored once while edits and commits stay in each workspace. A clone links to
 //! its base for good, so a base is deleted only when its repository is no
 //! longer registered and no live workspace has opened it.
+use crate::lifecycle_http::{Answer, Api, Call, operator, operator_as_sent, pod, pod_as_sent};
+use crate::provider_auth_routes::{coding_caller, proxy_provider_auth};
 use crate::workspaces::{WorkspaceStore, now, validate_repository_ref};
 use anyhow::{Context, Result, bail, ensure};
+use axum::{Router, http::Method};
 use rusqlite::{OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 pub const REGISTRY_TABLES: &str = "CREATE TABLE IF NOT EXISTS registered_repositories(repo TEXT PRIMARY KEY COLLATE NOCASE,branch TEXT NOT NULL,added_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS registry_migrations(name TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS repository_base_users(repo TEXT NOT NULL COLLATE NOCASE,workspace_id TEXT NOT NULL,PRIMARY KEY(repo,workspace_id));";
 
@@ -223,59 +227,117 @@ impl WorkspaceStore {
     }
 }
 
-fn repo_body(body: &[u8]) -> Result<(String, Option<String>, bool)> {
-    let request: Value = serde_json::from_slice(body).context("registry request must be JSON")?;
-    let repo = request["repo"].as_str().context("repo is required")?;
+const REGISTERED_ROUTE: &str = "/v1/repos/registry/";
+const OPENED_ROUTE: &str = "/v1/runtime/repos/opened/";
+
+pub(crate) fn routes() -> Router<Arc<Api>> {
+    let (get, post, delete) = (Method::GET, Method::POST, Method::DELETE);
+    Router::new()
+        .route(
+            "/v1/repos/registry",
+            operator(&get, list).merge(operator(&post, register)),
+        )
+        .route(
+            &format!("{REGISTERED_ROUTE}{{*repo}}"),
+            operator_as_sent(&delete, remove),
+        )
+        .route("/v1/runtime/repos/registry", pod(&get, sidecar_registry))
+        .route(
+            &format!("{OPENED_ROUTE}{{*repo}}"),
+            pod_as_sent(&post, record_opened),
+        )
+}
+
+/// The OWNER/REPO the path ends in, once it is one.
+fn repo_in_path<'a>(call: &'a Call, route: &str) -> Result<&'a str> {
+    let repo = call
+        .path_as_sent()
+        .strip_prefix(route)
+        .context("not a repository's route")?;
     validate_repository_ref(repo)?;
-    let branch = request["ref"].as_str().map(str::to_owned);
-    if let Some(branch) = &branch {
-        validate_registry_branch(branch)?;
-    }
-    let create = request["create"].as_bool().unwrap_or(false);
-    ensure!(
-        !(create && branch.is_some()),
-        "a new repository starts on main; it takes no branch"
-    );
-    Ok((repo.to_owned(), branch, create))
+    Ok(repo)
 }
 
-/// Operator routes `/v1/repos/registry...` and the Pod route
-/// `/v1/runtime/repos/registry`'s data. Returns None for other paths.
-pub fn operator_route(
-    store: &mut WorkspaceStore,
-    method: &str,
-    path: &str,
-    body: &[u8],
-) -> Option<Result<(u16, Value)>> {
-    match (method, path) {
-        ("GET", "/v1/repos/registry") => Some(list(store)),
-        ("POST", "/v1/repos/registry") => Some(register(store, body)),
-        ("DELETE", _) => path
-            .strip_prefix("/v1/repos/registry/")
-            .map(|repo| remove(store, repo)),
-        _ => None,
-    }
+#[derive(Serialize)]
+struct RegistryListing {
+    repositories: Vec<ListedRepository>,
 }
 
-fn list(store: &WorkspaceStore) -> Result<(u16, Value)> {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ListedRepository {
+    repo: String,
+    branch: String,
+    added_at: u64,
+    workspaces: Vec<RepositoryUser>,
+    size_bytes: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct RepositoryUser {
+    name: String,
+    id: String,
+}
+
+fn list(call: &Call) -> Answer<RegistryListing> {
+    call.cli().check_lifecycle_fence()?;
+    let store = call.cli().store()?;
     let repositories = store
         .registered_repositories()?
         .into_iter()
         .map(|registered| {
-            let workspaces = store
-                .repository_users(&registered.repo)?
-                .into_iter()
-                .map(|(name, id)| json!({"name":name,"id":id}))
-                .collect::<Vec<_>>();
-            let size = repository_base_bytes(&registered.repo);
-            Ok(json!({"repo":registered.repo,"branch":registered.branch,"addedAt":registered.added_at,"workspaces":workspaces,"sizeBytes":size}))
+            Ok(ListedRepository {
+                workspaces: store
+                    .repository_users(&registered.repo)?
+                    .into_iter()
+                    .map(|(name, id)| RepositoryUser { name, id })
+                    .collect(),
+                size_bytes: repository_base_bytes(&registered.repo),
+                repo: registered.repo,
+                branch: registered.branch,
+                added_at: registered.added_at,
+            })
         })
-        .collect::<Result<Vec<_>>>()?;
-    Ok((200, json!({"repositories":repositories})))
+        .collect::<Result<_>>()?;
+    Ok((200, RegistryListing { repositories }))
 }
 
-fn register(store: &mut WorkspaceStore, body: &[u8]) -> Result<(u16, Value)> {
-    let (mut repo, mut requested, create) = repo_body(body)?;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegisterRequest {
+    repo: String,
+    /// Its default branch when none is named.
+    #[serde(rename = "ref")]
+    branch: Option<String>,
+    /// Creates the repository on GitHub first.
+    #[serde(default)]
+    create: bool,
+}
+
+#[derive(Serialize)]
+struct Registered {
+    repo: String,
+    branch: String,
+    /// False when it already was.
+    registered: bool,
+}
+
+fn register(call: &Call) -> Answer<Registered> {
+    call.cli().check_lifecycle_fence()?;
+    let RegisterRequest {
+        mut repo,
+        branch: mut requested,
+        create,
+    } = call.body()?;
+    validate_repository_ref(&repo)?;
+    if let Some(branch) = &requested {
+        validate_registry_branch(branch)?;
+    }
+    ensure!(
+        !(create && requested.is_some()),
+        "a new repository starts on main; it takes no branch"
+    );
+    let mut store = call.cli().store()?;
     // A retried `adm create --new-repo` finds it registered and carries on.
     if create && store.registered_repository(&repo)?.is_none() {
         repo = create_github_repository(&repo)?;
@@ -295,11 +357,15 @@ fn register(store: &mut WorkspaceStore, body: &[u8]) -> Result<(u16, Value)> {
         prepare_repository_base(&existing.repo, &existing.branch)?;
         return Ok((
             200,
-            json!({"repo":existing.repo,"branch":existing.branch,"registered":false}),
+            Registered {
+                repo: existing.repo,
+                branch: existing.branch,
+                registered: false,
+            },
         ));
     }
-    let (status, checked) = crate::lifecycle::proxy_provider_auth(
-        "POST",
+    let (status, checked) = proxy_provider_auth(
+        &Method::POST,
         "/v1/repos/check",
         &serde_json::to_vec(&json!({"repo":repo,"ref":requested}))?,
     )?;
@@ -321,18 +387,72 @@ fn register(store: &mut WorkspaceStore, body: &[u8]) -> Result<(u16, Value)> {
     let registered = store.register_repository(canonical, branch)?;
     Ok((
         200,
-        json!({"repo":canonical,"branch":branch,"registered":registered}),
+        Registered {
+            repo: canonical.to_owned(),
+            branch: branch.to_owned(),
+            registered,
+        },
     ))
 }
 
-fn remove(store: &mut WorkspaceStore, repo: &str) -> Result<(u16, Value)> {
-    validate_repository_ref(repo)?;
+#[derive(Serialize)]
+struct Removed {
+    repo: String,
+    removed: bool,
+}
+
+fn remove(call: &Call) -> Answer<Removed> {
+    call.cli().check_lifecycle_fence()?;
+    let mut store = call.cli().store()?;
+    let repo = repo_in_path(call, REGISTERED_ROUTE)?;
     let registered = store
         .registered_repository(repo)?
         .with_context(|| format!("{repo} is not registered"))?;
     store.unregister_repository(&registered.repo)?;
-    collect_repository_bases(store)?;
-    Ok((200, json!({"repo":registered.repo,"removed":true})))
+    collect_repository_bases(&store)?;
+    Ok((
+        200,
+        Removed {
+            repo: registered.repo,
+            removed: true,
+        },
+    ))
+}
+
+fn sidecar_registry(call: &Call) -> Answer<Value> {
+    call.cli().check_lifecycle_fence()?;
+    let store = call.cli().store()?;
+    let caller = coding_caller(call, &store, "the GitHub login is")?;
+    Ok((
+        200,
+        sidecar_catalog(&store, caller.repository_bases.is_some())?,
+    ))
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Opened {
+    repo: String,
+    workspace_id: String,
+}
+
+/// The caller's sidecar is about to clone against this repository's base.
+fn record_opened(call: &Call) -> Answer<Opened> {
+    call.cli().check_lifecycle_fence()?;
+    let mut store = call.cli().store()?;
+    let caller = coding_caller(call, &store, "repository bases are")?;
+    let repo = repo_in_path(call, OPENED_ROUTE)?;
+    let registered = store
+        .registered_repository(repo)?
+        .with_context(|| format!("{repo} is not registered"))?;
+    store.record_repository_base_user(&registered.repo, &caller.id)?;
+    Ok((
+        200,
+        Opened {
+            repo: registered.repo,
+            workspace_id: caller.id,
+        },
+    ))
 }
 
 /// The registry in the shape the repositories sidecar mounts. A workspace
@@ -368,26 +488,12 @@ pub fn sidecar_catalog(store: &WorkspaceStore, mounts_bases: bool) -> Result<Val
     Ok(json!({"repositories":repositories}))
 }
 
-/// `POST /v1/runtime/repos/opened/OWNER/REPO`: the caller's sidecar is about
-/// to clone against this repository's base.
-pub fn record_opened(store: &mut WorkspaceStore, workspace_id: &str, path: &str) -> Result<Value> {
-    let repo = path
-        .strip_prefix("/v1/runtime/repos/opened/")
-        .context("not an opened route")?;
-    validate_repository_ref(repo)?;
-    let registered = store
-        .registered_repository(repo)?
-        .with_context(|| format!("{repo} is not registered"))?;
-    store.record_repository_base_user(&registered.repo, workspace_id)?;
-    Ok(json!({"repo":registered.repo,"workspaceId":workspace_id}))
-}
-
 /// Creates the repository on GitHub with the cluster login and pushes one
 /// empty commit to main, so it has a branch to register and check out while
 /// the checkout holds only `.git` (TASK-117). Returns the canonical name.
 fn create_github_repository(repo: &str) -> Result<String> {
-    let (status, created) = crate::lifecycle::proxy_provider_auth(
-        "POST",
+    let (status, created) = proxy_provider_auth(
+        &Method::POST,
         "/v1/repos/create",
         &serde_json::to_vec(&json!({"repo":repo}))?,
     )?;
@@ -456,8 +562,7 @@ fn create_github_repository(repo: &str) -> Result<String> {
 
 /// The cluster GitHub token, or None when not logged in (public repos only).
 fn github_token() -> Result<Option<String>> {
-    let (status, login) =
-        crate::lifecycle::proxy_provider_auth("GET", "/v1/runtime/repos/token", b"")?;
+    let (status, login) = proxy_provider_auth(&Method::GET, "/v1/runtime/repos/token", b"")?;
     match status {
         200 => Ok(Some(
             login["token"]

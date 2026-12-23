@@ -5,19 +5,40 @@
 //! every Claude Code workspace's runner, all at once, to fetch its login again.
 //! Nothing here carries a token.
 
+use crate::lifecycle_http::{Answer, Api, Call, this_pod};
 use anyhow::{Context, Result};
-use serde_json::{Value, json};
-use std::{net::IpAddr, thread, time::Duration};
+use axum::{Router, http::Method};
+use serde::Serialize;
+use serde_json::Value;
+use std::{net::IpAddr, sync::Arc, thread, time::Duration};
 
 /// One fetch in the Pod takes well under a second; its own request allows 30 s.
 const CLAUDE_LOGIN_PUSH_TIMEOUT: Duration = Duration::from_secs(40);
 
-/// Served without a token to the lifecycle Pod's own loopback.
-pub(crate) fn is_claude_login_push(method: &str, path: &str) -> bool {
-    method == "POST" && path == "/v1/claude-login/push"
+/// Called by provider-auth over this Pod's loopback, with no token, when the
+/// login changes (ADM-217).
+pub(crate) fn routes() -> Router<Arc<Api>> {
+    Router::new().route(
+        "/v1/claude-login/push",
+        this_pod(&Method::POST, push_claude_login),
+    )
 }
 
-pub(crate) fn push_claude_login(cli: &crate::Cli) -> Result<(u16, Value)> {
+/// Workspaces by name.
+#[derive(Serialize)]
+struct Pushed {
+    pushed: Vec<String>,
+    failed: Vec<FailedPush>,
+}
+
+#[derive(Serialize)]
+struct FailedPush {
+    name: String,
+    error: String,
+}
+
+fn push_claude_login(call: &Call) -> Answer<Pushed> {
+    let cli = call.cli();
     cli.check_lifecycle_fence()?;
     let workspaces: Vec<_> = cli
         .store()?
@@ -76,15 +97,18 @@ pub(crate) fn push_claude_login(cli: &crate::Cli) -> Result<(u16, Value)> {
             .collect();
         for (name, push) in pushes {
             match push.join().expect("Claude login push thread") {
-                Ok(()) => pushed.push(name),
+                Ok(()) => pushed.push(name.to_owned()),
                 Err(error) => {
                     eprintln!("adm lifecycle: Claude login push to {name} failed: {error}");
-                    failed.push(json!({"name":name,"error":error}));
+                    failed.push(FailedPush {
+                        name: name.to_owned(),
+                        error,
+                    });
                 }
             }
         }
     });
-    Ok((200, json!({"pushed":pushed,"failed":failed})))
+    Ok((200, Pushed { pushed, failed }))
 }
 
 fn push_to_runner(

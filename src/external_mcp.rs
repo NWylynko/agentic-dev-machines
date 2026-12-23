@@ -14,13 +14,16 @@
 //! lifecycle namespace; setup and update serve the external MCP only once it
 //! is set (`setup_control_plane::external_mcp_resources`).
 use crate::Cli;
+use crate::lifecycle_http::{Answer, Api, Call, Refusal, operator, operator_as_sent};
 use crate::workspaces::{WorkspaceStore, ensure_store_fence, now};
 use anyhow::{Context, Result, ensure};
+use axum::{Router, http::Method};
 use base64::Engine;
 use clap::Subcommand;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const EXTERNAL_MCP_TABLES: &str = "CREATE TABLE IF NOT EXISTS external_mcp_clients(client_id TEXT PRIMARY KEY,client_name TEXT NOT NULL,redirect_uris TEXT NOT NULL,created_at INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS external_mcp_approvals(id TEXT PRIMARY KEY,user_code TEXT NOT NULL UNIQUE,client_id TEXT NOT NULL,redirect_uri TEXT NOT NULL,code_challenge TEXT NOT NULL,state TEXT,status TEXT NOT NULL,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL,approved_at INTEGER,code_hash TEXT UNIQUE,code_expires_at INTEGER); CREATE TABLE IF NOT EXISTS external_mcp_grants(id TEXT PRIMARY KEY,client_id TEXT NOT NULL,approval_id TEXT NOT NULL,approved_at INTEGER NOT NULL,last_used_at INTEGER NOT NULL,access_hash TEXT NOT NULL UNIQUE,access_expires_at INTEGER NOT NULL,refresh_hash TEXT NOT NULL UNIQUE,revoked_at INTEGER); CREATE TABLE IF NOT EXISTS external_mcp_spent_refresh_tokens(refresh_hash TEXT PRIMARY KEY,grant_id TEXT NOT NULL);";
@@ -293,125 +296,207 @@ fn pkce_matches(verifier: &str, challenge: &str) -> bool {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest.as_ref()) == challenge
 }
 
-fn valid_hash(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+/// A SHA-256 hex digest: all the lifecycle ever sees of a code or token.
+#[derive(Deserialize)]
+#[serde(try_from = "String")]
+struct Hash(String);
+
+impl TryFrom<String> for Hash {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> std::result::Result<Self, Self::Error> {
+        if value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(Self(value))
+        } else {
+            Err("a hash must be a SHA-256 hex digest")
+        }
+    }
 }
 
-fn string<'a>(body: &'a Value, field: &str) -> Result<&'a str> {
-    body[field]
-        .as_str()
-        .with_context(|| format!("invalid external MCP request: {field} must be a string"))
+fn refuse<T>(status: u16, code: &'static str, message: impl Into<String>) -> Result<T> {
+    Err(Refusal::new(status, code).because(message.into()).into())
 }
 
-fn hash_field<'a>(body: &'a Value, field: &str) -> Result<&'a str> {
-    let value = string(body, field)?;
-    ensure!(
-        valid_hash(value),
-        "invalid external MCP request: {field} must be a SHA-256 hex digest"
-    );
-    Ok(value)
+fn invalid_grant<T>(message: &str) -> Result<T> {
+    refuse(400, "invalid_grant", message)
 }
 
-fn error(status: u16, code: &str, message: impl Into<String>) -> (u16, Value) {
-    (
-        status,
-        json!({"error":{"code":code,"message":message.into()}}),
-    )
+/// Only for the operator token, which the external MCP server has too. Requests
+/// may have fields these don't know: the server is updated after the lifecycle.
+pub(crate) fn routes() -> Router<Arc<Api>> {
+    let (get, post, delete) = (Method::GET, Method::POST, Method::DELETE);
+    let route = |rest: &str| format!("/v1/external-mcp/{rest}");
+    Router::new()
+        .route(
+            &route("clients"),
+            operator(&post, |call| {
+                Ok((200, register_client(&mut fenced(call)?, &call.body()?)?))
+            }),
+        )
+        .route(
+            &route("clients/{id}"),
+            operator(&get, |call| match client(&fenced(call)?, call.id())? {
+                Some(client) => Ok((200, client)),
+                None => refuse(404, "UNKNOWN_CLIENT", "unknown client_id"),
+            }),
+        )
+        .route(
+            &route("approvals"),
+            operator(&post, |call| {
+                Ok((200, create_approval(&mut fenced(call)?, &call.body()?)?))
+            }),
+        )
+        .route(
+            &route("approvals/approve"),
+            operator(&post, |call| {
+                Ok((200, approve(&mut fenced(call)?, &call.body()?)?))
+            }),
+        )
+        .route(
+            &route("approvals/{id}/wait"),
+            operator_as_sent(&get, wait_route),
+        )
+        .route(
+            &route("approvals/{id}/code"),
+            operator(&post, |call| {
+                Ok((
+                    200,
+                    issue_code(&mut fenced(call)?, call.id(), &call.body()?)?,
+                ))
+            }),
+        )
+        .route(&route("token"), operator(&post, token_route))
+        .route(
+            &route("verify"),
+            operator(&post, |call| {
+                Ok((200, verify(&mut fenced(call)?, &call.body()?)?))
+            }),
+        )
+        .route(
+            &route("grants"),
+            operator(&get, |call| Ok((200, grants(&fenced(call)?)?))),
+        )
+        .route(
+            &route("grants/{id}"),
+            operator(&delete, |call| {
+                Ok((200, revoke(&mut fenced(call)?, call.id())?))
+            }),
+        )
 }
 
-fn invalid_grant(message: &str) -> (u16, Value) {
-    error(400, "invalid_grant", message)
+fn fenced(call: &Call) -> Result<WorkspaceStore> {
+    call.cli().check_lifecycle_fence()?;
+    call.cli().store()
 }
 
-/// Routes under `/v1/external-mcp/`; reached only with the operator token.
-pub fn route(cli: &Cli, method: &str, path: &str, body: &[u8]) -> Result<Option<(u16, Value)>> {
-    let Some(rest) = path.strip_prefix("/v1/external-mcp/") else {
-        return Ok(None);
-    };
-    cli.check_lifecycle_fence()?;
-    let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let body: Value = if body.is_empty() {
-        json!({})
-    } else {
-        serde_json::from_slice(body).context("invalid external MCP request: body is not JSON")?
-    };
-    let segments = rest.split('/').collect::<Vec<_>>();
-    let mut store = cli.store()?;
-    let response = match (method, segments.as_slice()) {
-        ("POST", ["clients"]) => register_client(&mut store, &body)?,
-        ("GET", ["clients", id]) => match client(&store, id)? {
-            Some(client) => (200, client),
-            None => error(404, "UNKNOWN_CLIENT", "unknown client_id"),
-        },
-        ("POST", ["approvals"]) => create_approval(&mut store, &body)?,
-        ("POST", ["approvals", "approve"]) => approve(&mut store, &body)?,
-        ("GET", ["approvals", id, "wait"]) => {
-            drop(store);
-            let seconds = query
+/// `?seconds=N`: how long to wait at most.
+fn wait_route(call: &Call) -> Answer<ApprovalStatus> {
+    call.cli().check_lifecycle_fence()?;
+    let seconds = call
+        .path_as_sent()
+        .split_once('?')
+        .and_then(|(_, query)| {
+            query
                 .split('&')
                 .find_map(|pair| pair.strip_prefix("seconds="))
-                .map(str::parse::<u64>)
-                .transpose()
-                .context("invalid external MCP request: seconds must be a number")?
-                .unwrap_or(LONGEST_APPROVAL_WAIT_SECONDS)
-                .min(LONGEST_APPROVAL_WAIT_SECONDS);
-            wait_for_approval(cli, id, Duration::from_secs(seconds))?
-        }
-        ("POST", ["approvals", id, "code"]) => issue_code(&mut store, id, &body)?,
-        ("POST", ["token"]) => match string(&body, "grantType")? {
-            "authorization_code" => redeem_code(&mut store, &body)?,
-            "refresh_token" => refresh(&mut store, &body)?,
-            other => error(
+        })
+        .map(str::parse::<u64>)
+        .transpose()
+        .context("invalid external MCP request: seconds must be a number")?
+        .unwrap_or(LONGEST_APPROVAL_WAIT_SECONDS)
+        .min(LONGEST_APPROVAL_WAIT_SECONDS);
+    let status = wait_for_approval(call.cli(), call.id(), Duration::from_secs(seconds))?;
+    Ok((200, ApprovalStatus { status }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TokenRequest {
+    /// Not an enum: OAuth has an error of its own for one it doesn't know.
+    grant_type: String,
+}
+
+fn token_route(call: &Call) -> Answer<Granted> {
+    let mut store = fenced(call)?;
+    let TokenRequest { grant_type } = call.body()?;
+    let granted = match grant_type.as_str() {
+        "authorization_code" => redeem_code(&mut store, &call.body()?)?,
+        "refresh_token" => refresh(&mut store, &call.body()?)?,
+        other => {
+            return refuse(
                 400,
                 "unsupported_grant_type",
                 format!("unsupported grant type {other}"),
-            ),
-        },
-        ("POST", ["verify"]) => verify(&mut store, &body)?,
-        ("GET", ["grants"]) => (200, grants(&store)?),
-        ("DELETE", ["grants", id]) => revoke(&mut store, id)?,
-        _ => error(
-            404,
-            "NOT_FOUND",
-            format!("no external MCP route {method} {path}"),
-        ),
+            );
+        }
     };
-    Ok(Some(response))
+    Ok((200, granted))
 }
 
-fn register_client(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
-    let name = body["clientName"]
-        .as_str()
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NewClient {
+    client_name: Option<String>,
+    /// As the client sent it: whatever is wrong with it is `invalid_redirect_uri`.
+    #[serde(default)]
+    redirect_uris: Value,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Client {
+    client_id: String,
+    client_name: String,
+    redirect_uris: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RegisteredClient {
+    #[serde(flatten)]
+    client: Client,
+    created_at: u64,
+}
+
+fn register_client(store: &mut WorkspaceStore, request: &NewClient) -> Result<RegisteredClient> {
+    let name = request
+        .client_name
+        .as_deref()
         .unwrap_or("MCP client")
         .trim()
         .to_owned();
     if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
-        return Ok(error(
+        return refuse(
             400,
             "invalid_client_metadata",
             "client_name must be 1 to 100 printable characters",
-        ));
+        );
     }
-    let uris = body["redirectUris"]
+    let uris = request
+        .redirect_uris
         .as_array()
         .filter(|uris| !uris.is_empty() && uris.len() <= 5)
-        .and_then(|uris| uris.iter().map(Value::as_str).collect::<Option<Vec<_>>>());
+        .and_then(|uris| {
+            uris.iter()
+                .map(|uri| uri.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        });
     let Some(uris) = uris else {
-        return Ok(error(
+        return refuse(
             400,
             "invalid_redirect_uri",
             "redirect_uris must list 1 to 5 URIs",
-        ));
+        );
     };
     if let Some(refused) = uris.iter().find(|uri| !allowed_redirect_uri(uri)) {
         eprintln!("adm external MCP refused a client registration redirecting to {refused:?}");
-        return Ok(error(
+        return refuse(
             400,
             "invalid_redirect_uri",
             format!(
                 "redirect URI {refused} is not allowed: only {CLAUDE_REDIRECT_URI} and loopback http://localhost or http://127.0.0.1 callbacks are"
             ),
-        ));
+        );
     }
     let id = random_id();
     let created_at = now();
@@ -425,13 +510,17 @@ fn register_client(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Val
     )?;
     transaction.commit()?;
     eprintln!("adm external MCP registered client {name:?} ({id})");
-    Ok((
-        200,
-        json!({"clientId":id,"clientName":name,"redirectUris":uris,"createdAt":created_at}),
-    ))
+    Ok(RegisteredClient {
+        client: Client {
+            client_id: id,
+            client_name: name,
+            redirect_uris: uris,
+        },
+        created_at,
+    })
 }
 
-fn client(store: &WorkspaceStore, id: &str) -> Result<Option<Value>> {
+fn client(store: &WorkspaceStore, id: &str) -> Result<Option<Client>> {
     store
         .connection
         .query_row(
@@ -441,45 +530,71 @@ fn client(store: &WorkspaceStore, id: &str) -> Result<Option<Value>> {
         )
         .optional()?
         .map(|(name, uris)| {
-            Ok(json!({"clientId":id,"clientName":name,"redirectUris":serde_json::from_str::<Value>(&uris)?}))
+            Ok(Client {
+                client_id: id.to_owned(),
+                client_name: name,
+                redirect_uris: serde_json::from_str(&uris)?,
+            })
         })
         .transpose()
 }
 
-fn create_approval(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
-    let client_id = string(body, "clientId")?;
-    let redirect_uri = string(body, "redirectUri")?;
-    let challenge = string(body, "codeChallenge")?;
-    let state = body["state"].as_str();
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApprovalRequest {
+    client_id: String,
+    redirect_uri: String,
+    code_challenge: String,
+    state: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingApproval {
+    approval_id: String,
+    user_code: String,
+    client_name: String,
+    redirect_host: String,
+    expires_at: u64,
+}
+
+fn create_approval(
+    store: &mut WorkspaceStore,
+    request: &ApprovalRequest,
+) -> Result<PendingApproval> {
+    let ApprovalRequest {
+        client_id,
+        redirect_uri,
+        code_challenge: challenge,
+        state,
+    } = request;
     let Some(client) = client(store, client_id)? else {
-        return Ok(error(400, "invalid_client", "unknown client_id"));
+        return refuse(400, "invalid_client", "unknown client_id");
     };
-    let registered = client["redirectUris"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
+    let registered = client
+        .redirect_uris
+        .iter()
         .any(|uri| redirect_matches(uri, redirect_uri));
     if !registered || !allowed_redirect_uri(redirect_uri) {
-        return Ok(error(
+        return refuse(
             400,
             "invalid_redirect_uri",
             "redirect_uri is not one this client registered",
-        ));
+        );
     }
     if challenge.len() != 43
         || !challenge
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
     {
-        return Ok(error(
+        return refuse(
             400,
             "invalid_request",
             "code_challenge must be an S256 PKCE challenge",
-        ));
+        );
     }
-    if state.is_some_and(|state| state.len() > 1024) {
-        return Ok(error(400, "invalid_request", "state is too long"));
+    if state.as_ref().is_some_and(|state| state.len() > 1024) {
+        return refuse(400, "invalid_request", "state is too long");
     }
     let id = random_id();
     let created_at = now();
@@ -508,17 +623,32 @@ fn create_approval(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Val
     transaction.commit()?;
     eprintln!(
         "adm external MCP approval {id} pending for client {} ({client_id}) redirecting to {}",
-        client["clientName"],
+        Value::from(client.client_name.as_str()),
         redirect_host(redirect_uri)
     );
-    Ok((
-        200,
-        json!({"approvalId":id,"userCode":shown_code(&code),"clientName":client["clientName"],"redirectHost":redirect_host(redirect_uri),"expiresAt":expires_at}),
-    ))
+    Ok(PendingApproval {
+        approval_id: id,
+        user_code: shown_code(&code),
+        client_name: client.client_name,
+        redirect_host: redirect_host(redirect_uri),
+        expires_at,
+    })
 }
 
-fn approve(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
-    let typed = string(body, "code")?;
+#[derive(Deserialize)]
+struct TypedCode {
+    code: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Approved {
+    approval_id: String,
+    client_name: String,
+    redirect_host: String,
+}
+
+fn approve(store: &mut WorkspaceStore, TypedCode { code: typed }: &TypedCode) -> Result<Approved> {
     let code = typed
         .chars()
         .filter(|c| !matches!(c, '-' | ' '))
@@ -536,25 +666,25 @@ fn approve(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
         )
         .optional()?;
     let Some((id, status, expires_at, client_name, redirect_uri)) = found else {
-        return Ok(error(
+        return refuse(
             404,
             "UNKNOWN_APPROVAL_CODE",
             format!("no pending approval has code {typed}; check the code on the sign-in page"),
-        ));
+        );
     };
     if status != "pending" {
-        return Ok(error(
+        return refuse(
             409,
             "APPROVAL_NOT_PENDING",
             format!("code {typed} was already approved"),
-        ));
+        );
     }
     if expires_at <= now() {
-        return Ok(error(
+        return refuse(
             410,
             "APPROVAL_EXPIRED",
             format!("code {typed} expired; connect again from Claude for a new code"),
-        ));
+        );
     }
     transaction.execute(
         "UPDATE external_mcp_approvals SET status='approved',approved_at=?2 WHERE id=?1",
@@ -563,10 +693,11 @@ fn approve(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
     transaction.commit()?;
     notify_approval_changed();
     eprintln!("adm external MCP approval {id} approved for client {client_name:?}");
-    Ok((
-        200,
-        json!({"approvalId":id,"clientName":client_name,"redirectHost":redirect_host(&redirect_uri)}),
-    ))
+    Ok(Approved {
+        approval_id: id,
+        client_name,
+        redirect_host: redirect_host(&redirect_uri),
+    })
 }
 
 /// `pending`, `approved`, `expired`, or `redeemed` once its code was issued.
@@ -586,8 +717,13 @@ fn approval_status(store: &WorkspaceStore, id: &str) -> Result<Option<String>> {
         }))
 }
 
+#[derive(Serialize)]
+struct ApprovalStatus {
+    status: String,
+}
+
 /// Long-poll: answers when the approval leaves `pending`, expires, or after `wait`.
-fn wait_for_approval(cli: &Cli, id: &str, wait: Duration) -> Result<(u16, Value)> {
+fn wait_for_approval(cli: &Cli, id: &str, wait: Duration) -> Result<String> {
     let deadline = Instant::now() + wait;
     loop {
         let generation = *EXTERNAL_MCP_APPROVAL_SIGNAL
@@ -596,7 +732,7 @@ fn wait_for_approval(cli: &Cli, id: &str, wait: Duration) -> Result<(u16, Value)
             .expect("external MCP approval signal lock");
         let store = cli.store()?;
         let Some(status) = approval_status(&store, id)? else {
-            return Ok(error(404, "UNKNOWN_APPROVAL", "unknown approval"));
+            return refuse(404, "UNKNOWN_APPROVAL", "unknown approval");
         };
         let expires_at = store.connection.query_row(
             "SELECT expires_at FROM external_mcp_approvals WHERE id=?1",
@@ -608,12 +744,11 @@ fn wait_for_approval(cli: &Cli, id: &str, wait: Duration) -> Result<(u16, Value)
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(expires_at.saturating_sub(now())));
         if status != "pending" || remaining.is_zero() {
-            let status = if status == "pending" && expires_at <= now() {
+            return Ok(if status == "pending" && expires_at <= now() {
                 "expired".to_owned()
             } else {
                 status
-            };
-            return Ok((200, json!({"status":status})));
+            });
         }
         let guard = EXTERNAL_MCP_APPROVAL_SIGNAL
             .0
@@ -629,8 +764,26 @@ fn wait_for_approval(cli: &Cli, id: &str, wait: Duration) -> Result<(u16, Value)
     }
 }
 
-fn issue_code(store: &mut WorkspaceStore, id: &str, body: &Value) -> Result<(u16, Value)> {
-    let code_hash = hash_field(body, "codeHash")?;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct IssuedCode {
+    code_hash: Hash,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Redirect {
+    redirect_uri: String,
+    state: Option<String>,
+}
+
+fn issue_code(
+    store: &mut WorkspaceStore,
+    id: &str,
+    IssuedCode {
+        code_hash: Hash(code_hash),
+    }: &IssuedCode,
+) -> Result<Redirect> {
     let transaction = store
         .connection
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -650,17 +803,17 @@ fn issue_code(store: &mut WorkspaceStore, id: &str, body: &Value) -> Result<(u16
         )
         .optional()?;
     let Some((status, expires_at, redirect_uri, state)) = found else {
-        return Ok(error(404, "UNKNOWN_APPROVAL", "unknown approval"));
+        return refuse(404, "UNKNOWN_APPROVAL", "unknown approval");
     };
     if expires_at <= now() {
-        return Ok(error(410, "APPROVAL_EXPIRED", "the approval expired"));
+        return refuse(410, "APPROVAL_EXPIRED", "the approval expired");
     }
     if status != "approved" {
-        return Ok(error(
+        return refuse(
             409,
             "APPROVAL_NOT_APPROVED",
             format!("the approval is {status}, not approved"),
-        ));
+        );
     }
     transaction.execute(
         "UPDATE external_mcp_approvals SET status='issued',code_hash=?2,code_expires_at=?3 WHERE id=?1",
@@ -668,16 +821,48 @@ fn issue_code(store: &mut WorkspaceStore, id: &str, body: &Value) -> Result<(u16
     )?;
     transaction.commit()?;
     notify_approval_changed();
-    Ok((200, json!({"redirectUri":redirect_uri,"state":state})))
+    Ok(Redirect {
+        redirect_uri,
+        state,
+    })
 }
 
-fn redeem_code(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
-    let code_hash = hash_field(body, "codeHash")?;
-    let client_id = string(body, "clientId")?;
-    let redirect_uri = string(body, "redirectUri")?;
-    let verifier = string(body, "codeVerifier")?;
-    let access_hash = hash_field(body, "accessHash")?;
-    let refresh_hash = hash_field(body, "refreshHash")?;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Redemption {
+    code_hash: Hash,
+    client_id: String,
+    redirect_uri: String,
+    code_verifier: String,
+    access_hash: Hash,
+    refresh_hash: Hash,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Granted {
+    grant_id: String,
+    expires_in: u64,
+}
+
+impl Granted {
+    fn new(grant_id: String) -> Self {
+        Self {
+            grant_id,
+            expires_in: ACCESS_TOKEN_SECONDS,
+        }
+    }
+}
+
+fn redeem_code(store: &mut WorkspaceStore, request: &Redemption) -> Result<Granted> {
+    let Redemption {
+        code_hash: Hash(code_hash),
+        client_id,
+        redirect_uri,
+        code_verifier: verifier,
+        access_hash: Hash(access_hash),
+        refresh_hash: Hash(refresh_hash),
+    } = request;
     let transaction = store
         .connection
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -709,7 +894,7 @@ fn redeem_code(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)>
         approved_at,
     )) = found
     else {
-        return Ok(invalid_grant("unknown authorization code"));
+        return invalid_grant("unknown authorization code");
     };
     if status == "used" {
         // A replayed code: whatever it was exchanged for is revoked too.
@@ -721,7 +906,7 @@ fn redeem_code(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)>
         eprintln!(
             "adm external MCP authorization code of approval {approval_id} was reused; its grant is revoked"
         );
-        return Ok(invalid_grant("authorization code was already used"));
+        return invalid_grant("authorization code was already used");
     }
     // One attempt per code, whatever its outcome.
     transaction.execute(
@@ -730,9 +915,9 @@ fn redeem_code(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)>
     )?;
     let refusal = if code_expires <= now() {
         Some("authorization code expired")
-    } else if approved_client != client_id {
+    } else if approved_client != *client_id {
         Some("authorization code was issued to another client")
-    } else if approved_redirect != redirect_uri {
+    } else if approved_redirect != *redirect_uri {
         Some("redirect_uri does not match the authorization request")
     } else if !pkce_matches(verifier, &challenge) {
         Some("code_verifier does not match the code challenge")
@@ -744,7 +929,7 @@ fn redeem_code(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)>
         eprintln!(
             "adm external MCP refused a token exchange for approval {approval_id}: {refusal}"
         );
-        return Ok(invalid_grant(refusal));
+        return invalid_grant(refusal);
     }
     let grant_id = random_id();
     let issued = now();
@@ -754,17 +939,25 @@ fn redeem_code(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)>
     )?;
     transaction.commit()?;
     eprintln!("adm external MCP granted {grant_id} to client {client_id}");
-    Ok((
-        200,
-        json!({"grantId":grant_id,"expiresIn":ACCESS_TOKEN_SECONDS}),
-    ))
+    Ok(Granted::new(grant_id))
 }
 
-fn refresh(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
-    let refresh_hash = hash_field(body, "refreshHash")?;
-    let client_id = string(body, "clientId")?;
-    let access_hash = hash_field(body, "accessHash")?;
-    let new_refresh_hash = hash_field(body, "newRefreshHash")?;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Rotation {
+    refresh_hash: Hash,
+    client_id: String,
+    access_hash: Hash,
+    new_refresh_hash: Hash,
+}
+
+fn refresh(store: &mut WorkspaceStore, request: &Rotation) -> Result<Granted> {
+    let Rotation {
+        refresh_hash: Hash(refresh_hash),
+        client_id,
+        access_hash: Hash(access_hash),
+        new_refresh_hash: Hash(new_refresh_hash),
+    } = request;
     let transaction = store
         .connection
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -777,8 +970,8 @@ fn refresh(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
         )
         .optional()?;
     if let Some((grant_id, granted_client)) = current {
-        if granted_client != client_id {
-            return Ok(invalid_grant("refresh token was issued to another client"));
+        if granted_client != *client_id {
+            return invalid_grant("refresh token was issued to another client");
         }
         let issued = now();
         transaction.execute(
@@ -790,10 +983,7 @@ fn refresh(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
             params![grant_id, access_hash, (issued + ACCESS_TOKEN_SECONDS) as i64, new_refresh_hash, issued as i64],
         )?;
         transaction.commit()?;
-        return Ok((
-            200,
-            json!({"grantId":grant_id,"expiresIn":ACCESS_TOKEN_SECONDS}),
-        ));
+        return Ok(Granted::new(grant_id));
     }
     let spent = transaction
         .query_row(
@@ -809,15 +999,33 @@ fn refresh(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
         )?;
         transaction.commit()?;
         eprintln!("adm external MCP grant {grant_id} revoked: a spent refresh token was reused");
-        return Ok(invalid_grant(
+        return invalid_grant(
             "refresh token was already used; the grant is revoked, connect again",
-        ));
+        );
     }
-    Ok(invalid_grant("unknown or revoked refresh token"))
+    invalid_grant("unknown or revoked refresh token")
 }
 
-fn verify(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
-    let access_hash = hash_field(body, "accessHash")?;
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PresentedToken {
+    access_hash: Hash,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Verified {
+    grant_id: String,
+    client_id: String,
+    client_name: String,
+}
+
+fn verify(
+    store: &mut WorkspaceStore,
+    PresentedToken {
+        access_hash: Hash(access_hash),
+    }: &PresentedToken,
+) -> Result<Verified> {
     let found = store
         .connection
         .query_row(
@@ -841,36 +1049,55 @@ fn verify(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
         Some(_) => "",
     };
     if !refusal.is_empty() {
-        return Ok(error(403, "EXTERNAL_MCP_TOKEN_INVALID", refusal));
+        return refuse(403, "EXTERNAL_MCP_TOKEN_INVALID", refusal);
     }
     let (grant_id, client_id, client_name, _, _) = found.expect("checked above");
     store.connection.execute(
         "UPDATE external_mcp_grants SET last_used_at=?2 WHERE id=?1",
         params![grant_id, now() as i64],
     )?;
-    Ok((
-        200,
-        json!({"grantId":grant_id,"clientId":client_id,"clientName":client_name}),
-    ))
+    Ok(Verified {
+        grant_id,
+        client_id,
+        client_name,
+    })
 }
 
-fn grants(store: &WorkspaceStore) -> Result<Value> {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Grant {
+    id: String,
+    client_id: String,
+    client_name: String,
+    approved_at: i64,
+    last_used_at: i64,
+}
+
+fn grants(store: &WorkspaceStore) -> Result<Vec<Grant>> {
     let mut statement = store.connection.prepare(
         "SELECT g.id,g.client_id,c.client_name,g.approved_at,g.last_used_at FROM external_mcp_grants g JOIN external_mcp_clients c ON c.client_id=g.client_id WHERE g.revoked_at IS NULL ORDER BY g.approved_at,g.id",
     )?;
     let rows = statement.query_map([], |row| {
-        Ok(json!({
-            "id":row.get::<_, String>(0)?,
-            "clientId":row.get::<_, String>(1)?,
-            "clientName":row.get::<_, String>(2)?,
-            "approvedAt":row.get::<_, i64>(3)?,
-            "lastUsedAt":row.get::<_, i64>(4)?,
-        }))
+        Ok(Grant {
+            id: row.get(0)?,
+            client_id: row.get(1)?,
+            client_name: row.get(2)?,
+            approved_at: row.get(3)?,
+            last_used_at: row.get(4)?,
+        })
     })?;
-    Ok(Value::Array(rows.collect::<rusqlite::Result<_>>()?))
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn revoke(store: &mut WorkspaceStore, id: &str) -> Result<(u16, Value)> {
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Revoked {
+    id: String,
+    client_name: String,
+    revoked: bool,
+}
+
+fn revoke(store: &mut WorkspaceStore, id: &str) -> Result<Revoked> {
     let transaction = store
         .connection
         .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -883,11 +1110,11 @@ fn revoke(store: &mut WorkspaceStore, id: &str) -> Result<(u16, Value)> {
         )
         .optional()?;
     let Some(name) = name else {
-        return Ok(error(
+        return refuse(
             404,
             "UNKNOWN_GRANT",
             format!("no connected MCP client has ID {id}; list them with adm external-mcp clients"),
-        ));
+        );
     };
     transaction.execute(
         "UPDATE external_mcp_grants SET revoked_at=?2 WHERE id=?1",
@@ -895,7 +1122,11 @@ fn revoke(store: &mut WorkspaceStore, id: &str) -> Result<(u16, Value)> {
     )?;
     transaction.commit()?;
     eprintln!("adm external MCP grant {id} ({name:?}) revoked by the operator");
-    Ok((200, json!({"id":id,"clientName":name,"revoked":true})))
+    Ok(Revoked {
+        id: id.to_owned(),
+        client_name: name,
+        revoked: true,
+    })
 }
 
 #[cfg(test)]
@@ -957,6 +1188,14 @@ mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
+    fn request<T: serde::de::DeserializeOwned>(body: Value) -> T {
+        serde_json::from_value(body).unwrap()
+    }
+
+    fn answer(answer: impl Serialize) -> Result<Value> {
+        Ok(serde_json::to_value(answer)?)
+    }
+
     /// Runs `change` while another connection holds a write, which commits
     /// only when SQLite tells `change` to wait. A transaction that reads
     /// before it asks for the write lock is never told to wait: SQLite fails
@@ -964,8 +1203,8 @@ mod tests {
     fn during_another_write(
         directory: &std::path::Path,
         store: &mut WorkspaceStore,
-        change: impl FnOnce(&mut WorkspaceStore) -> Result<(u16, Value)>,
-    ) -> (u16, Value) {
+        change: impl FnOnce(&mut WorkspaceStore) -> Result<Value>,
+    ) -> Result<Value> {
         let other = rusqlite::Connection::open(directory.join("workspaces.sqlite")).unwrap();
         other
             .execute_batch(
@@ -981,7 +1220,7 @@ mod tests {
                     .is_some_and(|other| other.execute_batch("COMMIT").is_ok())
             }))
             .unwrap();
-        let answer = change(store).expect("the change waits for the other write");
+        let answer = change(store);
         assert!(HELD_WRITE.take().is_none(), "the change never had to wait");
         answer
     }
@@ -990,7 +1229,7 @@ mod tests {
     fn every_oauth_change_waits_for_another_write_instead_of_failing() {
         let directory = tempfile::tempdir().unwrap();
         let mut store = WorkspaceStore::open(directory.path()).unwrap();
-        let mut run = |change: &dyn Fn(&mut WorkspaceStore) -> Result<(u16, Value)>| {
+        let mut run = |change: &dyn Fn(&mut WorkspaceStore) -> Result<Value>| {
             during_another_write(directory.path(), &mut store, change)
         };
         let hash = |digit: &str| digit.repeat(64);
@@ -998,65 +1237,67 @@ mod tests {
         let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
         let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
 
-        let (status, client) = run(&|store| {
-            register_client(
+        let client = run(&|store| {
+            answer(register_client(
                 store,
-                &json!({"clientName":"Claude","redirectUris":[CLAUDE_REDIRECT_URI]}),
-            )
-        });
-        assert_eq!(status, 200, "{client}");
+                &request(json!({"clientName":"Claude","redirectUris":[CLAUDE_REDIRECT_URI]})),
+            )?)
+        })
+        .unwrap();
         let mut connect = |code_hash: &str, access: &str, refresh_hash: &str| -> String {
-            let (status, approval) = run(&|store| {
-                create_approval(
+            let approval = run(&|store| {
+                answer(create_approval(store,
+                    &request(json!({"clientId":client["clientId"],"redirectUri":CLAUDE_REDIRECT_URI,"codeChallenge":challenge})))?)
+            }).unwrap();
+            run(&|store| {
+                answer(approve(
                     store,
-                    &json!({"clientId":client["clientId"],"redirectUri":CLAUDE_REDIRECT_URI,"codeChallenge":challenge}),
-                )
-            });
-            assert_eq!(status, 200, "{approval}");
-            let (status, approved) =
-                run(&|store| approve(store, &json!({"code":approval["userCode"]})));
-            assert_eq!(status, 200, "{approved}");
-            let (status, issued) = run(&|store| {
-                issue_code(
+                    &request(json!({"code":approval["userCode"]})),
+                )?)
+            })
+            .unwrap();
+            run(&|store| {
+                answer(issue_code(
                     store,
                     approval["approvalId"].as_str().unwrap(),
-                    &json!({"codeHash":code_hash}),
-                )
-            });
-            assert_eq!(status, 200, "{issued}");
-            let (status, granted) = run(&|store| {
-                redeem_code(
-                    store,
-                    &json!({"codeHash":code_hash,"clientId":client["clientId"],"redirectUri":CLAUDE_REDIRECT_URI,"codeVerifier":verifier,"accessHash":access,"refreshHash":refresh_hash}),
-                )
-            });
-            assert_eq!(status, 200, "{granted}");
+                    &request(json!({"codeHash":code_hash})),
+                )?)
+            })
+            .unwrap();
+            let granted = run(&|store| {
+                answer(redeem_code(store,
+                    &request(json!({"codeHash":code_hash,"clientId":client["clientId"],"redirectUri":CLAUDE_REDIRECT_URI,"codeVerifier":verifier,"accessHash":access,"refreshHash":refresh_hash})))?)
+            }).unwrap();
             granted["grantId"].as_str().unwrap().to_owned()
         };
         connect(&hash("1"), &hash("2"), &hash("3"));
         let second = connect(&hash("4"), &hash("5"), &hash("6"));
 
         let rotate = |store: &mut WorkspaceStore| {
-            refresh(
+            answer(refresh(
                 store,
-                &json!({"refreshHash":hash("3"),"clientId":client["clientId"],"accessHash":hash("7"),"newRefreshHash":hash("8")}),
-            )
+                &request(
+                    json!({"refreshHash":hash("3"),"clientId":client["clientId"],"accessHash":hash("7"),"newRefreshHash":hash("8")}),
+                ),
+            )?)
         };
-        let (status, rotated) = run(&rotate);
-        assert_eq!(status, 200, "{rotated}");
+        run(&rotate).unwrap();
         // The same token again: the whole grant goes, its new tokens too.
-        let (status, reused) = run(&rotate);
-        assert_eq!(status, 400, "{reused}");
-        assert_eq!(reused["error"]["code"], "invalid_grant");
-
-        let (status, revoked) = run(&|store| revoke(store, &second));
-        assert_eq!(status, 200, "{revoked}");
-        assert_eq!(grants(&store).unwrap(), json!([]));
         assert_eq!(
-            verify(&mut store, &json!({"accessHash":hash("7")}))
-                .unwrap()
-                .0,
-            403
+            run(&rotate).unwrap_err().downcast::<Refusal>().unwrap(),
+            Refusal::new(400, "invalid_grant").because(
+                "refresh token was already used; the grant is revoked, connect again".into()
+            )
+        );
+
+        run(&|store| answer(revoke(store, &second)?)).unwrap();
+        assert!(grants(&store).unwrap().is_empty());
+        let refused = verify(&mut store, &request(json!({"accessHash":hash("7")})))
+            .err()
+            .unwrap();
+        assert_eq!(
+            refused.downcast::<Refusal>().unwrap(),
+            Refusal::new(403, "EXTERNAL_MCP_TOKEN_INVALID").because("the grant was revoked".into())
         );
     }
 }

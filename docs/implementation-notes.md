@@ -770,3 +770,10 @@ The `cluster` job took 35–38 minutes at 0.6–1.1 of 4 CPUs, so nearly all of 
 - serde fills a struct's fields from a JSON array, in order, so `Call::body` refuses an array first.
 - A create's body stays a `Value` until admission has filled in the defaults; only then is it an `OperationRequest`.
 - Changed answers are the diff of `tests/lifecycle/contract.txt`: a wrong path under a route is a plain 404 for the operator (401 for others) instead of that route's own error, and a body of the wrong shape is 400 with serde's words. Of these only a wrong body for `PUT .../herdr` was a success before: `{"spaceId":7}`, or an unknown field such as `{"space":"x"}`, unbound the space.
+
+## 2026-12-23 — typed handlers for the last routes, and no hand-written router (ADM-166, part 4 of 4)
+
+- Settings, the repository registry, image builds, update checks, the external MCP, the Claude login push and everything provider-auth answers. `route()` in `src/lifecycle.rs` and its lists of who may call what (`is_runtime_auth_route` and six more) are gone: each route says it where it is declared.
+- provider-auth's allowlist was a second copy of the routes. The routes replace it. An operation's UUID and a connector's name are still checked before they go into a URL, since `..` there would reach another of provider-auth's routes.
+- Kept as they were although serde could say it: a bad or missing `redirectUris` is OAuth's `invalid_redirect_uri` and an unknown `grantType` `unsupported_grant_type` (both recorded before the change), and an unknown setting or a malformed repository gets its own explanation, whatever was typed.
+- Changed answers are the diff of `tests/lifecycle/contract.txt`: wrong paths and methods are a plain 404 for the operator (some were 400 "unknown provider auth route"), and bodies of the wrong shape have serde's words. Two were a success before and no client sends them: `GET /v1/provider-auth/catalog` as the operator, and `GET /v1/external-mcp/grants?x=1`.

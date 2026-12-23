@@ -27,6 +27,7 @@ mod node_report;
 mod pod_wait;
 mod port_forward;
 mod provider_auth;
+mod provider_auth_routes;
 mod registry_pull;
 mod repo_registry;
 mod repos;

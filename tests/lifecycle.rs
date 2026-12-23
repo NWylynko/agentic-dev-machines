@@ -2525,7 +2525,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             assert_eq!(response.status(), 200, "{}", response.text().unwrap());
         }
         assert_eq!(pod_admin.status(), 401, "Pods cannot administer connectors");
-        assert_eq!(escaped.status(), 400, "{}", escaped.text().unwrap());
+        assert_eq!(escaped.status(), 404, "{}", escaped.text().unwrap());
         for response in agents_file_admin {
             assert_eq!(response.status(), 200, "{}", response.text().unwrap());
         }
