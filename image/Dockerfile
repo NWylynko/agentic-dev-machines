@@ -51,6 +51,23 @@ RUN set -eux; arch="${TARGETARCH:-amd64}"; \
     curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl.sha256"; \
     echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum --check; chmod 0755 /usr/local/bin/kubectl
 
+# provider-auth's gh. Pinned, since the login needs --no-expiring (2.108.0 and later, ADM-238);
+# gh's apt repository only has the newest release.
+FROM debian:bookworm-slim AS gh-build
+ARG TARGETARCH
+ARG GH_VERSION=2.108.0
+ARG GH_SHA256_AMD64=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+ARG GH_SHA256_ARM64=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN set -eux; arch="${TARGETARCH:-amd64}"; case "$arch" in \
+      amd64) sha="$GH_SHA256_AMD64" ;; \
+      arm64) sha="$GH_SHA256_ARM64" ;; \
+      *) echo "no gh build for ${arch}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /tmp/gh.tar.gz "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${arch}.tar.gz"; \
+    echo "$sha  /tmp/gh.tar.gz" | sha256sum --check; \
+    tar -xzf /tmp/gh.tar.gz -C /usr/local/bin --strip-components=2 --no-same-owner "gh_${GH_VERSION}_linux_${arch}/bin/gh"; gh --version
+
 FROM node:${NODE_VERSION}-bookworm AS node-dist
 
 # fnm installs the Node versions a project asks for (.node-version, .nvmrc) onto the work volume.
@@ -240,12 +257,7 @@ FROM node:${NODE_VERSION}-bookworm AS adm-control
 COPY --from=adm-build /src/target/release/adm /usr/local/bin/adm
 COPY --from=kubectl-build /usr/local/bin/kubectl /usr/local/bin/kubectl
 # gh runs `gh auth login --web` for `adm repos login github` (TASK-111).
-RUN install -d -m 0755 /etc/apt/keyrings \
- && wget -qO /etc/apt/keyrings/githubcli-archive-keyring.gpg https://cli.github.com/packages/githubcli-archive-keyring.gpg \
- && chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg \
- && printf 'deb [arch=%s signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\n' "$(dpkg --print-architecture)" > /etc/apt/sources.list.d/github-cli.list \
- && apt-get update && apt-get install -y --no-install-recommends gh \
- && rm -rf /var/lib/apt/lists/*
+COPY --from=gh-build /usr/local/bin/gh /usr/bin/gh
 COPY --from=js-build /out/provider-auth.mjs /opt/adm/provider-auth.mjs
 # The external MCP for Claude (TASK-238): runs this image's adm for approved connectors.
 COPY --from=js-build /out/external-mcp.mjs /opt/adm/external-mcp.mjs
