@@ -215,6 +215,25 @@ pub fn acquire(cli: &Cli) -> Result<LeaseFence> {
     Ok(fence)
 }
 
+/// Hands the Lease over when Kubernetes stops this lifecycle (ADM-243): stops
+/// acting as the owner, then clears the holder, so the next lifecycle takes
+/// over at once instead of exiting until the Lease runs out.
+pub fn release(cli: &Cli, fence: &LeaseFence) -> Result<()> {
+    if !fence.owned.swap(false, Ordering::AcqRel) {
+        return Ok(());
+    }
+    let clear = || {
+        let lease = get(cli)?;
+        ensure!(
+            lease["spec"]["holderIdentity"] == fence.holder,
+            "another lifecycle holds the Lease"
+        );
+        replace(cli, lease, "", fence.epoch)
+    };
+    // The write is refused if the renewal loop's last one lands in between.
+    clear().or_else(|_| clear())
+}
+
 /// This lifecycle can no longer prove it is the owner: its Kubernetes Lease
 /// was lost or went unrenewed, or a newer owner's fencing token is in the
 /// store (ADM-199). That is the lifecycle being unavailable, not a refusal of

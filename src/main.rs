@@ -37,6 +37,7 @@ mod setup_control_plane;
 mod shell_sessions;
 mod storage_report;
 mod system_log;
+mod termination;
 mod token_digest;
 mod update;
 mod update_check;
@@ -2427,8 +2428,15 @@ fn run(cli: &Cli) -> Result<()> {
         Action::LifecycleServe { host, port } => {
             lifecycle::serve(cli.clone_for_lifecycle(), host, *port)
         }
-        Action::FailoverServe { once } => failover::serve_failover(cli, *once),
-        Action::NodeCacheServe { root, once } => node_cache::serve(root, *once),
+        Action::FailoverServe { once } => {
+            // A sweep is idempotent, and the other replica or the next Pod repeats it.
+            termination::exit_on_sigterm(|| {})?;
+            failover::serve_failover(cli, *once)
+        }
+        Action::NodeCacheServe { root, once } => {
+            termination::exit_on_sigterm(|| {})?;
+            node_cache::serve(root, *once)
+        }
         Action::LifecycleForward => setup_connection::serve(cli),
         Action::Stop { name, force, json } => workspace_power::run_stop(cli, name, *force, *json),
         Action::Doctor {

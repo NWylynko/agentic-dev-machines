@@ -1099,6 +1099,82 @@ fn create_retries_recover_only_the_latest_failed_attempt_after_restart() {
     stop_http_stub(runner_port, runner_server);
 }
 
+/// Sends SIGTERM and expects a clean exit, well inside a Pod's 30 s grace
+/// period. PID 1 in a container never sees the default action, so dying of the
+/// signal (no exit code) is not enough (ADM-243).
+fn assert_exits_on_sigterm(process: &mut Child) {
+    unsafe { libc::kill(process.id() as i32, libc::SIGTERM) };
+    let status = wait_for(|| process.try_wait().unwrap());
+    assert_eq!(status.code(), Some(0), "{status}");
+}
+
+/// ADM-243: Kubernetes stops the lifecycle with SIGTERM on every update. It
+/// hands its Lease over, so the next one starts at once.
+#[test]
+fn a_stopped_lifecycle_releases_its_lease_and_the_next_one_takes_over_at_once() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let (runner_url, runner_port, runner_server) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    let kubectl = root.path().join("kubectl");
+    fs::write(&kubectl, FAKE_KUBECTL).unwrap();
+    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    let lease = || -> Value {
+        serde_json::from_slice(&fs::read(root.path().join("lease.json")).unwrap()).unwrap()
+    };
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let mut service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    assert_ne!(lease()["spec"]["holderIdentity"], "");
+    let token = lease()["metadata"]["annotations"]["adm.dev/fencing-token"].clone();
+
+    assert_exits_on_sigterm(&mut service);
+    assert_eq!(lease()["spec"]["holderIdentity"], "");
+
+    // Started once: with the Lease still held it would exit.
+    let mut next = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    assert_ne!(lease()["spec"]["holderIdentity"], "");
+    assert_ne!(
+        lease()["metadata"]["annotations"]["adm.dev/fencing-token"],
+        token
+    );
+    next.crash();
+    stop_http_stub(runner_port, runner_server);
+}
+
+/// ADM-243: the control plane's other `adm` processes end on SIGTERM too.
+#[test]
+fn the_failover_sweep_and_the_node_cache_end_on_sigterm() {
+    use std::io::{BufRead, BufReader};
+    let root = tempfile::tempdir().unwrap();
+    let cache = root.path().join("cache");
+    fs::create_dir(&cache).unwrap();
+    for args in [
+        vec!["failover-serve"],
+        vec!["node-cache-serve", "--root", cache.to_str().unwrap()],
+    ] {
+        let mut process = adm_command()
+            .args(["--state-dir"])
+            .arg(root.path().join("state"))
+            .args(["--kubectl", "/bin/false"])
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Its first line comes once it is serving.
+        let mut line = String::new();
+        BufReader::new(process.stderr.as_mut().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(line.contains("every"), "{line}");
+        assert_exits_on_sigterm(&mut process);
+    }
+}
+
 /// TASK-87: a create that Longhorn cannot place says why straight away,
 /// naming the full node, instead of a 180 s readiness timeout.
 #[test]

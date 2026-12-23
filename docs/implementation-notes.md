@@ -720,6 +720,13 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Cost, release build on Linux x86_64: `adm` 13,224,760 to 13,733,512 bytes (3.8%). The service's memory (RSS) idle 11.5 to 12.0 MB, with 50 open waits 20.8 to 22.1 MB. New crates: axum, axum-core, matchit, mime, httpdate.
 - Tests: `tests/lifecycle/server.rs` (stalled clients, 600 open waits, no file descriptors, body limit) and `src/lifecycle_http.rs`.
 
+## 2026-12-23 — the control plane ends on SIGTERM (ADM-243)
+
+- Found while measuring the cluster tests: `kubectl rollout restart deploy/adm-lifecycle` waited 31 s before the new Pod started. `adm` ran as PID 1 without a SIGTERM handler, so each lifecycle, failover and node cache Pod lived until the kubelet killed it at the end of its 30 s grace period.
+- The old lifecycle also kept renewing its Lease until then, so the next one could find it fresh, exit, and be restarted by the kubelet with a back-off. Now it clears the holder before it exits.
+- Every restart gains this: `adm update`, a node drain, and each cluster test that restarts the lifecycle.
+- A handler that writes to a pipe, read by its own thread. Blocking SIGTERM and calling `sigwait` was shorter, but child processes inherit the blocked signal (checked: Rust's `Command` doesn't reset the mask), so kubectl would no longer end on SIGTERM.
+
 ## 2026-12-23 — two more test hangs (ADM-237, ADM-236)
 
 - ADM-237: the held-exit test in `attach-harness.test.ts` was stuck, not slow. It passed its hold script in `NODE_OPTIONS`; `script` starts the terminal through `$SHELL`, and in a workspace zsh's `/etc/zsh/zshenv` runs `adm-infisical-token`, a Node program, which then waited on the FIFO at its own exit, so Pi never started. The hook skips when `INFISICAL_TOKEN` is set, which `npm run ci` drops and a direct rerun keeps, so only full CI runs failed. Reproduce outside a workspace with `SHELL=/usr/bin/zsh`, a `ZDOTDIR` whose `.zshenv` sources `image/adm-infisical-env.sh`, and `adm-infisical-token` on `PATH`. The hold script now goes to the terminal alone (`attach({ nodeArgs })`).
