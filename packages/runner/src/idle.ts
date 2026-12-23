@@ -197,6 +197,7 @@ export class IdleWatch {
   /** What keeps the agent from being idle right now. */
   private async look() {
     const { workspace } = this;
+    const seen = workspace.workRequests.seen;
     const reasons = await workspace.idleBlockers();
     let touched = workspace.lastWorkAt;
     if (workspace.attached) reasons.push("someone attached to it");
@@ -218,7 +219,12 @@ export class IdleWatch {
       if (containers.length)
         reasons.push(`a running Docker container: ${some(containers)}`);
     }
-    return { reasons, touched };
+    // Last, with nothing awaited after it: a request may also have come, and
+    // even been answered, since its work was looked for above.
+    const { workRequests } = workspace;
+    if (workRequests.open || workRequests.seen !== seen)
+      reasons.push("a request it is taking");
+    return { reasons, touched: Math.max(touched, workspace.lastWorkAt) };
   }
 
   private async check() {

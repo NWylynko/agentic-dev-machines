@@ -1402,7 +1402,33 @@ async function serialized<T>(operation: () => Promise<T>): Promise<T> {
   return result;
 }
 
+/**
+ * Counts a request that may bring work until the returned function is called
+ * (ADM-198). It counts from before its authorization, so the last look before
+ * an idle stop sees every request authorized before that stop was admitted;
+ * the lifecycle has a later one cancel the stop, or refuses it.
+ */
+function countWorkRequest(request: IncomingMessage, pathname: string) {
+  const id = /^\/v1\/workspaces\/([^/]+)\/./.exec(pathname)?.[1];
+  const workspace = id === undefined ? undefined : workspaces.get(id);
+  if (
+    !workspace ||
+    request.method === "GET" ||
+    // The look itself is one of these.
+    runtimeAction(request.method!, pathname) === "lifecycle"
+  )
+    return () => {};
+  const { workRequests } = workspace;
+  workRequests.open++;
+  workRequests.seen++;
+  return () => {
+    workRequests.open--;
+    workspace.lastWorkAt = Date.now();
+  };
+}
+
 const server = createServer(async (request, response) => {
+  let workRequestDone = () => {};
   const requestController = new AbortController();
   const requestSignal = requestController.signal;
   request.once("aborted", () => requestController.abort());
@@ -1491,6 +1517,7 @@ const server = createServer(async (request, response) => {
       await pullClaudeLogin(claude);
       return json(response, 200, { written: true });
     }
+    workRequestDone = countWorkRequest(request, url.pathname);
     const authorization = await authorizeRuntimeRequest(
       request,
       url.pathname,
@@ -2709,6 +2736,8 @@ const server = createServer(async (request, response) => {
         error: { code: failure.code, message: failure.message },
       });
     else response.end();
+  } finally {
+    workRequestDone();
   }
 });
 let stopping = false;

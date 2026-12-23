@@ -101,10 +101,21 @@ test(
     );
     let containers = [];
     let engine = 200;
-    const dockerServer = createServer((request, response) => {
+    // Held answers: `reached` once one waits, until `release()`.
+    const holding = () => {
+      const gate = {};
+      gate.reached = new Promise((resolve) => (gate.arrived = resolve));
+      gate.released = new Promise((resolve) => (gate.release = resolve));
+      return gate;
+    };
+    let holdDocker;
+    let holdCheck;
+    const dockerServer = createServer(async (request, response) => {
       // The runner's own `docker info` (docker-reset.ts) finds no engine.
       if (request.url !== "/containers/json")
         return response.writeHead(404).end("{}");
+      holdDocker?.arrived();
+      await holdDocker?.released;
       response.writeHead(engine).end(JSON.stringify(containers));
     });
     let limit = null;
@@ -120,6 +131,13 @@ test(
         valid: true,
         allowed: true,
       };
+      if (request.url.endsWith("/runtime/check")) {
+        // Only the first: the look has a check of its own.
+        const held = holdCheck;
+        holdCheck = undefined;
+        held?.arrived();
+        await held?.released;
+      }
       if (request.url.endsWith("/lease/renew"))
         answer.idleStopAfterSeconds = limit;
       if (request.url.endsWith("/idle-stop")) {
@@ -220,6 +238,45 @@ test(
     await busy(/^its wakeup "the build"$/);
     await post("/wakeup", { stop: true });
     await idle("with nothing planned");
+
+    // A prompt the lifecycle authorized before the stop, but that isn't
+    // handed over yet: a stop would cut it off after it was accepted.
+    const handover = (holdCheck = holding());
+    const late = post("/input", {
+      requestId: "late",
+      message: `/faux ${JSON.stringify({ calls: [], answer: "late answer" })}`,
+    });
+    await handover.reached;
+    await busy(/^a request it is taking$/);
+    handover.release();
+    await late;
+    await nextEvent(
+      runner,
+      id,
+      (event) =>
+        event.kind === "assistant" && event.data.text.includes("late answer"),
+      0,
+      false,
+      20_000,
+      token,
+    );
+    for (let tries = 0; (await ask()).notIdle && tries < 50; tries++)
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    await idle("after the late prompt");
+    // One that comes and is taken while the look goes on, after its part.
+    holdDocker = holding();
+    const look = ask();
+    await holdDocker.reached;
+    await post("/bash", {
+      requestId: "during",
+      command: "true",
+      excludeFromContext: true,
+    });
+    holdDocker.release();
+    holdDocker = undefined;
+    assert.deepEqual(await look, { notIdle: "a request it is taking" });
+    for (let tries = 0; (await ask()).notIdle && tries < 50; tries++)
+      await new Promise((resolve) => setTimeout(resolve, 50));
 
     // A person.
     const attached = new AbortController();

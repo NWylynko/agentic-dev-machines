@@ -216,6 +216,11 @@ export class Workspace {
   /** Open attach streams, and when work last began: what `idle` looks at. */
   attached = 0;
   lastWorkAt = 0;
+  /**
+   * Requests that may bring work, from before the lifecycle authorizes them
+   * until they are answered: `open` now, `seen` ever.
+   */
+  readonly workRequests = { open: 0, seen: 0 };
   lastError?: string;
   localEnv?: NodeExecutionEnv;
   kubeEnv?: KubernetesExecutionEnv;
