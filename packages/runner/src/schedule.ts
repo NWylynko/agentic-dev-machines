@@ -910,7 +910,7 @@ export function createScheduleExtension(
       defineTool({
         name: "saveLoop",
         description:
-          "Create durable recurring work, or stop it. To create, pass prompt and intervalMs: the prompt is delivered with a stable request id and the next trigger is saved before delivery. To cancel or resume a loop, pass its id with status cancelled or active, and nothing else; calling without id always creates a new loop.",
+          "Create durable recurring work, or stop it. To create, pass prompt and intervalMs: the prompt is delivered with a stable request id and the next trigger is saved before delivery. nextAt is the first trigger, in Unix milliseconds (UTC); without it that is one intervalMs from now. For a clock time, compute it in your shell, where date uses the user's timezone: date -d '21:30' +%s000. To cancel or resume a loop, pass its id with status cancelled or active, and nothing else; calling without id always creates a new loop.",
         parameters: obj({
           prompt: opt(str({ minLength: 1, maxLength: 100000 })),
           intervalMs: opt(

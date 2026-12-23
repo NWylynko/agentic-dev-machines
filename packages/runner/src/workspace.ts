@@ -77,6 +77,7 @@ import { WorkspaceBrowser } from "./browser.ts";
 import { ignoredFilesExtension } from "./ignored-files.ts";
 import { workspaceStorageExtension } from "./workspace-storage.ts";
 import { dockerResetExtension } from "./docker-reset.ts";
+import { clockExtension } from "./clock.ts";
 import { diskFullExtension } from "./disk-full.ts";
 import { managerMessageExtension } from "./manager-messages.ts";
 import { ClaudeCodeSession } from "./claude-agent.ts";
@@ -547,6 +548,7 @@ export class Workspace {
         if (!botAgents)
           throw new Error("Bot agent management transport is not configured");
         registry.install(botExtension(config, assertActive, botAgents));
+        registry.install(clockExtension);
         registry.install(createCodemodeExtension({ sandbox, models: false }));
       }
       const resources =

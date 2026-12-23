@@ -36,6 +36,7 @@ mod setup_control_plane;
 mod shell_sessions;
 mod storage_report;
 mod system_log;
+mod token_digest;
 mod update;
 mod update_check;
 mod workspace_power;

@@ -17,6 +17,7 @@
 //! so a message naming the current manager or a previous one is delivered to
 //! the current manager.
 
+use crate::token_digest::TokenDigest;
 use crate::workspaces::WorkspaceStore;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
@@ -35,11 +36,11 @@ struct AgentMessageDelivery {
 
 /// Deliveries in flight, by bearer. An entry lives only while its forward to
 /// the bot runner is open, and is consumed by the bot's first authorize.
-static AGENT_MESSAGE_DELIVERIES: Mutex<BTreeMap<String, AgentMessageDelivery>> =
+static AGENT_MESSAGE_DELIVERIES: Mutex<BTreeMap<TokenDigest, AgentMessageDelivery>> =
     Mutex::new(BTreeMap::new());
 
 /// Removes a delivery's bearer however its forward ends.
-struct AgentMessageDeliveryBearer(String);
+struct AgentMessageDeliveryBearer(TokenDigest);
 
 impl Drop for AgentMessageDeliveryBearer {
     fn drop(&mut self) {
@@ -175,18 +176,19 @@ pub(crate) fn deliver_agent_message(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
+    let digest = TokenDigest::of(&bearer);
     AGENT_MESSAGE_DELIVERIES
         .lock()
         .expect("agent message deliveries lock")
         .insert(
-            bearer.clone(),
+            digest,
             AgentMessageDelivery {
                 manager_id: manager.id.clone(),
                 agent_id: agent.id.clone(),
                 agent_name: agent.name.clone(),
             },
         );
-    let _bearer = AgentMessageDeliveryBearer(bearer.clone());
+    let _bearer = AgentMessageDeliveryBearer(digest);
     let not_running = |cause: String| {
         anyhow::anyhow!(
             "manager bot {} ({}) is not running: {cause}",
@@ -282,7 +284,7 @@ pub(crate) fn authorize_agent_message_delivery(
     let delivery = AGENT_MESSAGE_DELIVERIES
         .lock()
         .expect("agent message deliveries lock")
-        .remove(bearer);
+        .remove(&TokenDigest::of(bearer));
     Some(match delivery {
         Some(delivery) if action == "message" && delivery.manager_id == target_id => {
             Ok(json!({"allowed":true,"agent":{"id":delivery.agent_id,"name":delivery.agent_name}}))
