@@ -751,23 +751,7 @@ impl Cli {
         name_or_id: &str,
         include_deleted: bool,
     ) -> Result<workspaces::Workspace> {
-        let items: Vec<workspaces::Workspace> =
-            serde_json::from_value(self.request_lifecycle("GET", "/v1/workspaces", None)?)?;
-        if let Some(workspace) = items.iter().find(|workspace| {
-            workspace.id == name_or_id && (include_deleted || workspace.phase != "deleted")
-        }) {
-            return Ok(workspace.clone());
-        }
-        if let Some(workspace) = items
-            .iter()
-            .find(|workspace| workspace.name == name_or_id && workspace.phase != "deleted")
-        {
-            return Ok(workspace.clone());
-        }
-        items
-            .into_iter()
-            .find(|workspace| include_deleted && workspace.name == name_or_id)
-            .with_context(|| format!("workspace not found: {name_or_id}"))
+        find_workspace(&self.workspaces(true)?, name_or_id, include_deleted).cloned()
     }
     pub fn active_workspace(&self, name_or_id: &str) -> Result<workspaces::Workspace> {
         let workspace = self.workspace(name_or_id, false)?;
@@ -1013,8 +997,78 @@ fn workspace_activity(workspace: &workspaces::Workspace) -> Value {
     }
 }
 
-fn workspace_list_value(workspace: &workspaces::Workspace) -> Result<Value> {
+/// The workspace `name_or_id` means: an ID first, then the live one of that
+/// name, then a deleted one.
+fn find_workspace<'a>(
+    items: &'a [workspaces::Workspace],
+    name_or_id: &str,
+    include_deleted: bool,
+) -> Result<&'a workspaces::Workspace> {
+    let live = |workspace: &&workspaces::Workspace| workspace.phase != "deleted";
+    items
+        .iter()
+        .find(|workspace| workspace.id == name_or_id && (include_deleted || live(workspace)))
+        .or_else(|| {
+            items
+                .iter()
+                .find(|workspace| workspace.name == name_or_id && live(workspace))
+        })
+        .or_else(|| {
+            items
+                .iter()
+                .find(|workspace| include_deleted && workspace.name == name_or_id)
+        })
+        .with_context(|| format!("workspace not found: {name_or_id}"))
+}
+
+/// Names the bots behind an agent (ADM-256): `managerName` beside `manager`,
+/// and `createdBy`/`createdByName`, the first manager it had. `all` has the
+/// deleted workspaces too, since a bot that is gone may have created it. By
+/// ID, so another bot with the old one's name is never taken for it.
+fn name_managers(report: &mut Value, all: &[workspaces::Workspace]) {
+    let Some(manager) = report["manager"].as_str().map(str::to_owned) else {
+        return;
+    };
+    let creator = report["previous_managers"][0]
+        .as_str()
+        .unwrap_or(&manager)
+        .to_owned();
+    let name = |id: &str| {
+        all.iter()
+            .find(|workspace| workspace.id == id)
+            .map(|workspace| workspace.name.as_str())
+    };
+    report["managerName"] = json!(name(&manager));
+    report["createdByName"] = json!(name(&creator));
+    report["createdBy"] = json!(creator);
+}
+
+/// `adm-dev`, or `homelab (from old-bot)` for an agent another bot created.
+/// A bot without a record goes by its ID.
+fn manager_text(workspace: &Value) -> String {
+    let bot = |name: &str, id: &str| {
+        workspace[name]
+            .as_str()
+            .or(workspace[id].as_str())
+            .map(str::to_owned)
+    };
+    let Some(manager) = bot("managerName", "manager") else {
+        return "—".to_owned();
+    };
+    match bot("createdByName", "createdBy") {
+        Some(creator) if workspace["createdBy"] != workspace["manager"] => {
+            format!("{manager} (from {creator})")
+        }
+        _ => manager,
+    }
+}
+
+fn workspace_list_value(
+    workspace: &workspaces::Workspace,
+    all: &[workspaces::Workspace],
+) -> Result<Value> {
     let mut value = serde_json::to_value(workspace)?;
+    name_managers(&mut value, all);
     value["activity"] = workspace_activity(workspace);
     Ok(value)
 }
@@ -1037,7 +1091,7 @@ fn workspace_harness(workspace: &Value) -> &'static str {
     }
 }
 
-const WORKSPACE_SUMMARY_HEADERS: [&str; 11] = [
+const WORKSPACE_SUMMARY_HEADERS: [&str; 12] = [
     "NAME",
     "ROLE",
     "HARNESS",
@@ -1045,6 +1099,7 @@ const WORKSPACE_SUMMARY_HEADERS: [&str; 11] = [
     "AGENT CONFIG",
     "RUNTIME",
     "ACTIVITY",
+    "MANAGER",
     "DISK",
     "RELEASE",
     "NODE",
@@ -1062,7 +1117,7 @@ pub(crate) fn workspace_release(workspace_image: &str) -> Option<&str> {
     (!tag.contains('/') && !name.is_empty() && !tag.is_empty()).then_some(tag)
 }
 
-fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 11] {
+fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 12] {
     let phase = workspace["phase"].as_str().unwrap_or("unknown");
     let runtime = workspace.get("runtime_status").unwrap_or(&Value::Null);
     let (runtime_readiness, node) = if phase == "deleted" {
@@ -1111,6 +1166,7 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 11] {
             Some(status) => status.to_owned(),
             None => "unavailable".to_owned(),
         },
+        manager_text(workspace),
         // Real bytes Longhorn stores for the workspace (work + scratch, per copy).
         match workspace["runtime_status"]["diskBytes"].as_u64() {
             _ if phase == "deleted" => "—".to_owned(),
@@ -1127,8 +1183,8 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 11] {
     ]
 }
 
-fn print_workspace_summaries(summaries: &[[String; 11]]) {
-    let widths = std::array::from_fn::<_, 11, _>(|column| {
+fn print_workspace_summaries(summaries: &[[String; 12]]) {
+    let widths = std::array::from_fn::<_, 12, _>(|column| {
         summaries
             .iter()
             .map(|row| row[column].len())
@@ -1169,7 +1225,10 @@ fn print_workspace_list(items: &[Value]) {
     }
 }
 
-fn workspace_list_report(items: &[workspaces::Workspace]) -> Result<Vec<Value>> {
+fn workspace_list_report(
+    items: &[&workspaces::Workspace],
+    all: &[workspaces::Workspace],
+) -> Result<Vec<Value>> {
     items
         .iter()
         .map(|workspace| {
@@ -1179,6 +1238,7 @@ fn workspace_list_report(items: &[workspaces::Workspace]) -> Result<Vec<Value>> 
             if let Some(report) = report.as_object_mut() {
                 report.remove("prompt");
             }
+            name_managers(&mut report, all);
             report["requested_model"] = report["model"].clone();
             report["release"] = json!(workspace_release(&workspace.workspace_image));
             report["activity"] = workspace_activity(workspace);
@@ -1197,16 +1257,17 @@ fn workspace_list_report(items: &[workspaces::Workspace]) -> Result<Vec<Value>> 
 }
 
 fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
-    let workspace = cli.workspace(name, true)?;
+    let known = cli.workspaces(true)?;
+    let workspace = find_workspace(&known, name, true)?;
     let cluster = if workspace.phase == "deleted" {
         Value::Null
     } else {
-        match workspaces::cluster_status(cli, &workspace) {
+        match workspaces::cluster_status(cli, workspace) {
             Ok(value) => value,
             Err(error) => json!({"status":"unavailable","error":format!("{error:#}")}),
         }
     };
-    let activity = workspace_activity(&workspace);
+    let activity = workspace_activity(workspace);
     let agent = if workspace.phase == "deleted" {
         json!({"status":"deleted"})
     } else if workspace.agent_enabled {
@@ -1228,7 +1289,7 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
     let disk = if workspace.phase == "deleted" {
         Value::Null
     } else {
-        storage_report::workspace_disk(cli, &workspace)
+        storage_report::workspace_disk(cli, workspace)
             .unwrap_or_else(|error| json!({"error":format!("{error:#}")}))
     };
     // TASK-176: a cache the image put on the replicated work volume.
@@ -1242,7 +1303,8 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
         node_cache::cache_placement(cli, &workspace.namespace, &workspace.role)
             .unwrap_or_else(|error| json!({"error":format!("{error:#}")}))
     };
-    let mut workspace = serde_json::to_value(&workspace)?;
+    let mut workspace = serde_json::to_value(workspace)?;
+    name_managers(&mut workspace, &known);
     workspace["harness"] = json!(workspace_harness(&workspace));
     Ok(
         json!({"workspace":workspace,"cluster":cluster,"agent":agent,"activity":activity,"providers":providers,"github":github,"disk":disk,"caches":caches}),
@@ -1293,7 +1355,21 @@ fn print_status(status: &Value) {
     let row = workspace_summary(&status["workspace"], &status["activity"]);
     print_workspace_summaries(&[row]);
     if let Some(manager) = status["workspace"]["manager"].as_str() {
-        println!("Manager: {manager} (bot; the agent reports to it with messageManager)");
+        let workspace = &status["workspace"];
+        // The name with the ID after it, or only the ID of a bot with no record.
+        let bot = |name: &str, id: &str| match workspace[name].as_str() {
+            Some(name) => format!("{name} ({id})"),
+            None => id.to_owned(),
+        };
+        println!(
+            "Manager: {}, a bot; the agent reports to it with messageManager",
+            bot("managerName", manager)
+        );
+        if let Some(creator) = workspace["createdBy"].as_str()
+            && creator != manager
+        {
+            println!("Created by: {}", bot("createdByName", creator));
+        }
     }
     let name = status["workspace"]["name"].as_str().unwrap_or("NAME");
     match status["workspace"]["harness"].as_str() {
@@ -1583,6 +1659,10 @@ fn print_inspect(status: &Value) -> Result<()> {
             Value::Number(created) if key == "created_at" => {
                 created_text(created.as_u64().unwrap_or(0), now_millis() / 1000)
             }
+            Value::String(id) if key == "manager" => match workspace["managerName"].as_str() {
+                Some(name) => format!("{name} ({id})"),
+                None => id.clone(),
+            },
             Value::Null => "—".to_owned(),
             Value::String(text) => text.clone(),
             _ => serde_json::to_string(value)?,
@@ -2042,20 +2122,24 @@ fn run(cli: &Cli) -> Result<()> {
             print_json(&workspaces::manifest(&workspace)?)
         }
         Action::List { all, json } => {
-            let items = cli.workspaces(*all).map_err(|error| {
+            let known = cli.workspaces(true).map_err(|error| {
                 if diagnostics::is_lifecycle_transport_error(&error) {
                     diagnostics::explain_unreachable_lifecycle(cli, error)
                 } else {
                     error
                 }
             })?;
-            let reports = items
+            let items = known
                 .iter()
-                .map(workspace_list_value)
-                .collect::<Result<Vec<_>>>()?;
+                .filter(|workspace| *all || workspace.phase != "deleted")
+                .collect::<Vec<_>>();
             if *json {
-                print_json(&workspace_list_report(&items)?)
+                print_json(&workspace_list_report(&items, &known)?)
             } else {
+                let reports = items
+                    .iter()
+                    .map(|workspace| workspace_list_value(workspace, &known))
+                    .collect::<Result<Vec<_>>>()?;
                 print_workspace_list(&reports);
                 diagnostics::print_expired_provider_logins(cli);
                 Ok(())

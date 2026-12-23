@@ -8278,6 +8278,60 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
         json!(other_bot_id),
         "listAgents shows the new manager: {directory}"
     );
+    // ADM-256: adm shows both by name, though the one that created it is
+    // destroyed, and by ID: a new bot with the old one's name is another bot.
+    let mut again = workspace_spec("boss");
+    again["role"] = "bot".into();
+    create("6f1c0a52-58f4-4a39-9d55-0b7f4a1f3b0f", again);
+    let adm = |arguments: &[&str]| -> String {
+        let output = adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .arg("--state-dir")
+            .arg(root.path().join("client-state"))
+            .arg("--kubectl")
+            .arg(root.path().join("kubectl"))
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let rename = "UPDATE workspaces SET name='first-bot',spec=json_set(spec,'$.name','first-bot') WHERE id=?1";
+    rusqlite::Connection::open(root.path().join("state/workspaces.sqlite"))
+        .unwrap()
+        .execute(rename, [&boss_id])
+        .unwrap();
+    let table = adm(&["list"]);
+    let row = |name: &str| {
+        table
+            .lines()
+            .find(|line| line.starts_with(name))
+            .unwrap_or_else(|| panic!("{name}: {table}"))
+    };
+    assert!(
+        row("emails-131").contains("  other-bot (from first-bot)  "),
+        "{table}"
+    );
+    assert!(!row("loner").contains("bot"), "{table}");
+    let status = adm(&["status", "emails-131"]);
+    assert!(
+        status.contains(&format!("Manager: other-bot ({other_bot_id}), a bot;"))
+            && status.contains(&format!("Created by: first-bot ({boss_id})\n")),
+        "{status}"
+    );
+    let shown: Value = serde_json::from_str(&adm(&["status", "emails-131", "--json"])).unwrap();
+    let shown = &shown["workspace"];
+    assert_eq!(
+        json!([
+            shown["manager"],
+            shown["managerName"],
+            shown["createdBy"],
+            shown["createdByName"]
+        ]),
+        json!([other_bot_id, "other-bot", boss_id, "first-bot"])
+    );
     // The agent's Pod still names the manager it started with; the lifecycle
     // delivers to the one that adopted it.
     for (path, request_id) in [

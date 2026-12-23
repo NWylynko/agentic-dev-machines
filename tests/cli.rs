@@ -3192,7 +3192,10 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
     let status = adm(root.path(), &["status", "worker"]);
     let status = String::from_utf8_lossy(&status.stdout);
     assert!(
-        status.contains(&format!("Manager: {}", bot["id"].as_str().unwrap())),
+        status.contains(&format!(
+            "Manager: boss ({}), a bot;",
+            bot["id"].as_str().unwrap()
+        )) && !status.contains("Created by"),
         "{status}"
     );
     let by_id = assert_ok(adm(
@@ -3236,6 +3239,41 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
         &["create", "--json", "solo", "--no-repositories"],
     ));
     assert!(unmanaged.get("manager").is_none(), "{unmanaged}");
+    // ADM-256: the list names each agent's bot, and nothing for a person's
+    // agent or for a bot.
+    let table = assert_ok_text(adm(root.path(), &["list"]));
+    let start = table.lines().next().unwrap().find("MANAGER").unwrap();
+    let manager = |name: &str| {
+        let row = table
+            .lines()
+            .find(|line| line.split_whitespace().next() == Some(name))
+            .unwrap_or_else(|| panic!("{name}: {table}"));
+        row[start..].split("  ").next().unwrap().to_owned()
+    };
+    for (name, expected) in [
+        ("worker", "boss"),
+        ("worker-two", "boss"),
+        ("solo", "—"),
+        ("boss", "—"),
+    ] {
+        assert_eq!(manager(name), expected, "{name}: {table}");
+    }
+    let listed = listed_workspace(root.path(), "worker");
+    assert_eq!(
+        (
+            &listed["manager"],
+            &listed["managerName"],
+            &listed["createdBy"],
+            &listed["createdByName"]
+        ),
+        (&bot["id"], &json!("boss"), &bot["id"], &json!("boss")),
+        "{listed}"
+    );
+    assert!(
+        listed_workspace(root.path(), "solo")
+            .get("managerName")
+            .is_none()
+    );
 
     for (manager, expected) in [
         ("nobody", "workspace not found: nobody"),
@@ -3312,6 +3350,7 @@ fn list_and_status_render_the_same_core_workspace_observation() {
         "AGENT CONFIG",
         "RUNTIME",
         "ACTIVITY",
+        "MANAGER",
         "DISK",
         "RELEASE",
         "NODE",
@@ -3356,13 +3395,14 @@ fn list_and_status_render_the_same_core_workspace_observation() {
     assert_eq!(list_row[4], "enabled");
     assert_eq!(list_row[5], "Ready");
     assert_eq!(list_row[6], "unavailable");
-    assert_eq!(list_row[7], "1.5Gi");
+    assert_eq!(list_row[7], "—", "a person's agent has no manager");
+    assert_eq!(list_row[8], "1.5Gi");
     assert_eq!(
-        list_row[8], "latest",
+        list_row[9], "latest",
         "the tag of the default workspace image"
     );
-    assert_eq!(list_row[9], "node-a");
-    assert_eq!(list_row[10], workspace["id"]);
+    assert_eq!(list_row[10], "node-a");
+    assert_eq!(list_row[11], workspace["id"]);
     let listed = assert_ok(adm(root.path(), &["list", "--json"]));
     assert_eq!(listed[0]["runtime_status"]["diskBytes"], gib + gib / 2);
     assert!(status.contains("workspace Pod has no valid IP address"));
