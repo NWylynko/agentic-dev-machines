@@ -1,0 +1,1028 @@
+# Runtime leases
+POST /v1/runtime/repos/token
+    coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/runtime/repos/token
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace: Query returned no rows"}}
+POST /v1/workspaces/{alpha}/runtime/lease {"holder":"{coding-pod}"}
+    coding: 200 {"expiresAt":"<time>","fencingToken":1,"holder":"{coding-pod}","starting":false,"workspaceId":"{alpha}"}
+POST /v1/workspaces/{boss}/runtime/lease {"holder":"{bot-pod}"}
+    bot: 200 {"expiresAt":"<time>","fencingToken":1,"holder":"{bot-pod}","starting":false,"workspaceId":"{boss}"}
+POST /v1/workspaces/{alpha}/runtime/lease {"holder":"{coding-pod}","fencingToken":1}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"lease acquisition must not include fencingToken"}}
+POST /v1/workspaces/{alpha}/runtime/lease {"holder":"not a Pod"}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"holder must be a Pod UID"}}
+POST /v1/workspaces/{alpha}/runtime/lease {"holder":"{coding-pod}","extra":1}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown field `extra`, expected one of `holder`, `fencingToken`, `maintenanceId`, `expiresAt`, `idleSeconds` at line 1 column 56"}}
+POST /v1/workspaces/{alpha}/runtime/lease not JSON
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"expected ident at line 1 column 2"}}
+POST /v1/workspaces/{alpha}/runtime/lease
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"EOF while parsing a value at line 1 column 0"}}
+POST /v1/workspaces/{alpha}/runtime/lease/renew {"holder":"{coding-pod}","fencingToken":1}
+    coding: 200 {"expiresAt":"<time>","fencingToken":1,"holder":"{coding-pod}","idleStopAfterSeconds":7200,"maintenanceId":null,"starting":false,"workspaceId":"{alpha}"}
+POST /v1/workspaces/{alpha}/runtime/lease/renew {"holder":"{coding-pod}"}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"lease renewal needs fencingToken"}}
+POST /v1/workspaces/{alpha}/runtime/lease/renew {"holder":"{coding-pod}","fencingToken":999}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime lease fencing token is stale"}}
+POST /v1/workspaces/{alpha}/runtime/lease/renew {"holder":"{coding-pod}","fencingToken":"1"}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid type: string \"1\", expected u64 at line 1 column 67"}}
+POST /v1/workspaces/{alpha}/runtime/check {"holder":"{coding-pod}","fencingToken":1}
+    coding: 200 {"valid":true}
+POST /v1/workspaces/{alpha}/runtime/check {"holder":"{coding-pod}"}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"runtime check needs fencingToken"}}
+POST /v1/workspaces/{alpha}/runtime/check {"holder":"{coding-pod}","fencingToken":999}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime lease fencing token is stale"}}
+POST /v1/workspaces/{alpha}/runtime/lease/ack {"holder":"{coding-pod}"}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"maintenance acknowledgement needs fencingToken"}}
+POST /v1/workspaces/{alpha}/runtime/lease/ack {"holder":"{coding-pod}","fencingToken":1}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"maintenance acknowledgement needs maintenanceId"}}
+POST /v1/workspaces/{alpha}/runtime/lease/ack {"holder":"{coding-pod}","fencingToken":1,"maintenanceId":"{nowhere}"}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"maintenance acknowledgement needs expiresAt"}}
+POST /v1/workspaces/{alpha}/runtime/lease/ack {"holder":"{coding-pod}","fencingToken":1,"maintenanceId":"{nowhere}","expiresAt":1}
+    coding: 200 {"acknowledged":false,"reason":"window-ended"}
+POST /v1/workspaces/{alpha}/runtime/idle-stop {"holder":"{coding-pod}","fencingToken":1}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"an idle stop needs idleSeconds"}}
+POST /v1/workspaces/{alpha}/runtime/idle-stop {"holder":"{coding-pod}","fencingToken":1,"idleSeconds":1}
+    coding: 200 {"operationId":null}
+POST /v1/workspaces/{beta}/runtime/lease {"holder":"{coding-pod}"}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+POST /v1/workspaces/{nowhere}/runtime/lease {"holder":"{coding-pod}"}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"workspace not found: {nowhere}: Query returned no rows"}}
+POST /v1/workspaces/{alpha}/runtime/lease {"holder":"{nowhere}"}
+    replaced-pod: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime lease is held by another pod"}}
+GET /v1/runtime/repos/token
+    replaced-pod: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+
+# Every route, asked by every caller
+GET /health
+    nobody, wrong-token, unknown-pod, old-client, operator, coding, bot: 200 {"ownerEpoch":2,"release":"v9.9.9","service":"adm-lifecycle","status":"ok"}
+POST /v1/operations {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid lifecycle operation request: missing field `kind`"}}
+GET /v1/operations/{nowhere}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 404 {"error":{"code":"OPERATION_NOT_FOUND"}}
+GET /v1/workspaces
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 [{"agent_enabled":true,"allow_node_local_storage":false,"base":null,"branch":null,"connectors":["linear"],"cpu":"1","created_at":"<time>","creation_operation_id":"<id>","credential_env":[],"cwd":"/repos","herdr_space":null,"id":"{boss}","image":"test-image","last_error":null,"memory":"1Gi","model":null,"name":"boss","namespace":"{boss-namespace}","phase":"ready","repositories":false,"repositories_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest","repository":null,"role":"bot","runtime_status":{"activity":{"status":"idle"},"connectors":[],"containerReason":null,"diskBytes":0,"error":null,"nodeName":"test-node","podIP":"127.0.0.1","podName":"workspace-pod","podPhase":"Running","ready":true,"selectedModel":null,"wakeup":null},"storage_class":"test-storage","storage_size":"1Gi","workspace_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-workspace:latest"},{"agent_enabled":true,"allow_node_local_storage":false,"base":null,"branch":null,"connectors":["linear"],"cpu":"1","created_at":"<time>","creation_operation_id":"<id>","credential_env":[],"cwd":"/repos","herdr_space":null,"id":"{alpha}","image":"test-image","last_error":null,"manager":"{boss}","memory":"1Gi","model":null,"name":"alpha","namespace":"{alpha-namespace}","phase":"ready","repositories":false,"repositories_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest","repository":null,"role":"coding","runtime_status":{"activity":{"status":"idle"},"connectors":[],"containerReason":null,"diskBytes":0,"error":null,"nodeName":"test-node","podIP":"127.0.0.1","podName":"workspace-pod","podPhase":"Running","ready":true,"selectedModel":null,"wakeup":null},"storage_class":"test-storage","storage_size":"1Gi","workspace_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-workspace:latest"},{"agent_enabled":true,"allow_node_local_storage":false,"base":null,"branch":null,"connectors":["linear"],"cpu":"1","created_at":"<time>","creation_operation_id":"<id>","credential_env":[],"cwd":"/repos","herdr_space":null,"id":"{beta}","image":"test-image","last_error":null,"memory":"1Gi","model":null,"name":"beta","namespace":"{beta-namespace}","phase":"ready","repositories":false,"repositories_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest","repository":null,"role":"coding","runtime_status":{"activity":{"status":"idle"},"connectors":[],"containerReason":null,"diskBytes":0,"error":null,"nodeName":"test-node","podIP":"127.0.0.1","podName":"workspace-pod","podPhase":"Running","ready":true,"selectedModel":null,"wakeup":null},"storage_class":"test-storage","storage_size":"1Gi","workspace_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-workspace:latest"}]
+GET /v1/workspaces/{alpha}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"agent_enabled":true,"allow_node_local_storage":false,"base":null,"branch":null,"connectors":["linear"],"cpu":"1","created_at":"<time>","creation_operation_id":"<id>","credential_env":[],"cwd":"/repos","herdr_space":null,"id":"{alpha}","image":"test-image","last_error":null,"manager":"{boss}","memory":"1Gi","model":null,"name":"alpha","namespace":"{alpha-namespace}","phase":"ready","repositories":false,"repositories_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest","repository":null,"role":"coding","runtime_status":{"activity":{"status":"idle"},"connectors":[],"containerReason":null,"diskBytes":0,"error":null,"nodeName":"test-node","podIP":"127.0.0.1","podName":"workspace-pod","podPhase":"Running","ready":true,"selectedModel":null,"wakeup":null},"storage_class":"test-storage","storage_size":"1Gi","workspace_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-workspace:latest"}
+POST /v1/workspaces/{alpha}/resize {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"resize needs --cpu, --memory or both"}}
+PUT /v1/workspaces/{alpha}/herdr {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"agent_enabled":true,"allow_node_local_storage":false,"base":null,"branch":null,"connectors":["linear"],"cpu":"1","created_at":"<time>","creation_operation_id":"<id>","credential_env":[],"cwd":"/repos","herdr_space":null,"id":"{alpha}","image":"test-image","last_error":null,"manager":"{boss}","memory":"1Gi","model":null,"name":"alpha","namespace":"{alpha-namespace}","phase":"ready","repositories":false,"repositories_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest","repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi","workspace_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-workspace:latest"}
+GET /v1/settings
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"revision":0,"settings":[{"choices":["pi","claude","none"],"default":"pi","description":"the agent of every adm create, bot createAgent and external MCP create that names no --harness; none makes a shell with no agent (bots' createAgent refuses it)","key":"default-harness","value":"pi"},{"choices":[],"default":null,"description":"the model of every Pi agent created without --model, as PROVIDER/MODEL_ID from a logged-in provider; unset, Pi picks its own","key":"default-model-pi","value":null},{"choices":[],"default":null,"description":"the model of every Claude Code agent created without --model: opus, sonnet, haiku or a claude-* model id; unset, Claude picks its own","key":"default-model-claude","value":null},{"choices":["low","medium","high","xhigh","max"],"default":"medium","description":"Claude Code's effort level for every Claude agent created without --effort (a person changes it in the session with /effort)","key":"default-claude-effort","value":"medium"},{"choices":[],"default":"2h","description":"how long a coding agent may sit idle, with nobody attached, before ADM stops it and frees its agent slot; a prompt starts it again. Such as 90m, 2h or 1d; off never stops one","key":"coding-agent-idle-stop","value":"2h"},{"choices":[],"default":"coding-agents","description":"the Kueue ClusterQueue coding agents wait in for a slot; when the cluster has no such ClusterQueue (or no Kueue), agents start straight away","key":"queue-cluster-queue","value":"coding-agents"},{"choices":[],"default":"claude-slots","description":"the Kueue resource each queued coding agent takes one of, beside its CPU and memory","key":"queue-slot-resource","value":"claude-slots"},{"choices":[],"default":"tracker","description":"the MCP connector (adm mcp) ADM reads a queued agent's --ticket priority from; unreachable, the agent queues on its project's weight","key":"queue-tracker-connector","value":"tracker"}],"updatedAt":null}
+PUT /v1/settings/default-harness {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"default-harness always has a value; set it to one of its choices instead"}}
+POST /v1/update-check {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"decode the workspace update to check: invalid type: null, expected internally tagged enum OperationRequest"}}
+POST /v1/image-builds/latest {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `images` at line 1 column 2"}}
+POST /v1/runtime/maintenance/extend {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `maintenanceId` at line 1 column 2"}}
+POST /v1/runtime/maintenance/await {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `maintenanceId` at line 1 column 2"}}
+POST /v1/runtime/maintenance/complete {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `maintenanceId` at line 1 column 2"}}
+POST /v1/runtime/maintenance/cancel {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `maintenanceId` at line 1 column 2"}}
+GET /v1/repos/registry
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"repositories":[]}
+POST /v1/repos/registry {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"repo is required"}}
+DELETE /v1/repos/registry/example/app
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"example/app is not registered"}}
+POST /v1/external-mcp/clients {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"invalid_redirect_uri","message":"redirect_uris must list 1 to 5 URIs"}}
+GET /v1/external-mcp/clients/{nowhere}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 404 {"error":{"code":"UNKNOWN_CLIENT","message":"unknown client_id"}}
+POST /v1/external-mcp/approvals {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: clientId must be a string"}}
+POST /v1/external-mcp/approvals/approve {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: code must be a string"}}
+GET /v1/external-mcp/approvals/{nowhere}/wait?seconds=0
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 404 {"error":{"code":"UNKNOWN_APPROVAL","message":"unknown approval"}}
+POST /v1/external-mcp/approvals/{nowhere}/code {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: codeHash must be a string"}}
+POST /v1/external-mcp/token {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: grantType must be a string"}}
+POST /v1/external-mcp/verify {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: accessHash must be a string"}}
+GET /v1/external-mcp/grants
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 []
+DELETE /v1/external-mcp/grants/{nowhere}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 404 {"error":{"code":"UNKNOWN_GRANT","message":"no connected MCP client has ID {nowhere}; list them with adm external-mcp clients"}}
+GET /v1/provider-auth/providers
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"providers":[{"provider":"openai","status":"authenticated"}]}
+POST /v1/provider-auth/login {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"POST /v1/provider-auth/login","sent":{}}
+POST /v1/provider-auth/logout {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"POST /v1/provider-auth/logout","sent":{}}
+DELETE /v1/provider-auth/login/{nowhere}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"DELETE /v1/provider-auth/login/{nowhere}","sent":null}
+GET /v1/provider-auth/login/{nowhere}/events
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"GET /v1/provider-auth/login/{nowhere}/events","sent":null}
+POST /v1/provider-auth/login/{nowhere}/reply {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"POST /v1/provider-auth/login/{nowhere}/reply","sent":{}}
+GET /v1/repos/status
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"GET /v1/repos/status","sent":null}
+POST /v1/repos/login {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"POST /v1/repos/login","sent":{}}
+POST /v1/repos/logout {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"POST /v1/repos/logout","sent":{}}
+POST /v1/repos/check {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 404 {"error":{"code":"REPOSITORY_NOT_FOUND","message":"no such repository"}}
+POST /v1/repos/create {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"POST /v1/repos/create","sent":{}}
+DELETE /v1/repos/login/{nowhere}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"DELETE /v1/repos/login/{nowhere}","sent":null}
+GET /v1/repos/login/{nowhere}/events
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"GET /v1/repos/login/{nowhere}/events","sent":null}
+GET /v1/connectors
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 [{"access":"default","name":"linear","url":"https://linear.example/mcp"},{"access":"opt-in","name":"notion","url":"https://notion.example/mcp"}]
+POST /v1/connectors {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"POST /v1/connectors","sent":{}}
+DELETE /v1/connectors/linear
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"DELETE /v1/connectors/linear","sent":null}
+POST /v1/connectors/linear/access {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"POST /v1/connectors/linear/access","sent":{}}
+POST /v1/connectors/linear/logout {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"POST /v1/connectors/linear/logout","sent":{}}
+POST /v1/connectors/linear/sign-in {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"POST /v1/connectors/linear/sign-in","sent":{}}
+DELETE /v1/connectors/linear/sign-in
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"DELETE /v1/connectors/linear/sign-in","sent":null}
+POST /v1/connectors/linear/sign-in/complete {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"POST /v1/connectors/linear/sign-in/complete","sent":{}}
+GET /v1/agents-file
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"GET /v1/agents-file","sent":null}
+PUT /v1/agents-file {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"PUT /v1/agents-file","sent":{}}
+GET /v1/infisical/status
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"GET /v1/infisical/status","sent":null}
+POST /v1/infisical/login {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"POST /v1/infisical/login","sent":{}}
+POST /v1/infisical/logout {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"asked":"POST /v1/infisical/logout","sent":{}}
+POST /v1/provider-auth/resolve {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding, bot: 200 {"asked":"POST /v1/provider-auth/resolve","sent":{}}
+POST /v1/provider-auth/catalog {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding, bot: 200 {"asked":"POST /v1/provider-auth/catalog","sent":{}}
+POST /v1/runtime/claude/credentials {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding, bot: 200 {"asked":"POST /v1/runtime/claude/credentials","sent":{}}
+POST /v1/runtime/connectors/catalog {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding, bot: 200 [{"access":"default","name":"linear","url":"https://linear.example/mcp"}]
+POST /v1/runtime/connectors/token {"name":"linear"}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding, bot: 200 {"asked":"POST /v1/runtime/connectors/token","sent":{"name":"linear"}}
+GET /v1/runtime/agents-file
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding: 200 {"asked":"GET /v1/runtime/agents-file","sent":null}
+    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"shared agents file is restricted to coding workspaces"}}
+GET /v1/runtime/infisical/token
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding: 200 {"asked":"GET /v1/runtime/infisical/token","sent":null}
+    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"the Infisical login is restricted to coding workspaces"}}
+GET /v1/runtime/repos/token
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding: 409 {"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"not logged in"}}
+    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"the GitHub login is restricted to coding workspaces"}}
+POST /v1/runtime/repos/rejected {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding: 200 {"asked":"POST /v1/runtime/repos/rejected","sent":{}}
+    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"the GitHub login is restricted to coding workspaces"}}
+GET /v1/runtime/repos/registry
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding: 200 {"repositories":[]}
+    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"the GitHub login is restricted to coding workspaces"}}
+POST /v1/runtime/repos/opened/example/app {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"example/app is not registered"}}
+    bot: 400 {"error":{"code":"INVALID_REQUEST","message":"repository bases are restricted to coding workspaces"}}
+GET /v1/runtime/workspaces
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace directory"}}
+    bot: 200 [{"harness":"pi","id":"{alpha}","idle_stop":false,"manager":"{boss}","name":"alpha","namespace":"{alpha-namespace}","phase":"ready","role":"coding","runtime_status":{"activity":{"status":"idle"},"connectors":[],"containerReason":null,"diskBytes":0,"error":null,"nodeName":"test-node","podIP":"127.0.0.1","podName":"workspace-pod","podPhase":"Running","ready":true,"selectedModel":null,"wakeup":null},"stopped_at":null,"waiting_prompts":0},{"harness":"pi","id":"{beta}","idle_stop":false,"manager":null,"name":"beta","namespace":"{beta-namespace}","phase":"ready","role":"coding","runtime_status":{"activity":{"status":"idle"},"connectors":[],"containerReason":null,"diskBytes":0,"error":null,"nodeName":"test-node","podIP":"127.0.0.1","podName":"workspace-pod","podPhase":"Running","ready":true,"selectedModel":null,"wakeup":null},"stopped_at":null,"waiting_prompts":0}]
+POST /v1/runtime/operations {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for lifecycle operations"}}
+    bot: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid lifecycle operation request: missing field `kind`"}}
+GET /v1/runtime/operations/{nowhere}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for lifecycle operations"}}
+    bot: 404 {"error":{"code":"OPERATION_NOT_FOUND"}}
+POST /v1/workspaces/{boss}/runtime/message {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator, coding, bot: 400 {"error":{"code":"INVALID_REQUEST","message":"agent message needs text"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+POST /v1/workspaces/{alpha}/runtime/adopt {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace {alpha}: only bots adopt agents"}}
+    bot: 200 {"id":"{alpha}","manager":"{boss}","name":"alpha","previousManagers":[]}
+POST /v1/workspaces/{alpha}/runtime/authorize {"action":"read"}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding, bot: 200 {"allowed":true,"stopping":false}
+POST /v1/workspaces/{alpha}/runtime/lease {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator, coding, bot: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+POST /v1/workspaces/{alpha}/runtime/lease/renew {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator, coding, bot: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+POST /v1/workspaces/{alpha}/runtime/lease/ack {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator, coding, bot: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+POST /v1/workspaces/{alpha}/runtime/check {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator, coding, bot: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+POST /v1/workspaces/{alpha}/runtime/idle-stop {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator, coding, bot: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+
+# Near misses
+GET /
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v2/workspaces
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET //health
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /health/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /health?x=1
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /%68ealth
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /HEALTH
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /health {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+HEAD /health
+    nobody, coding: 401 null
+    operator: 404 null
+HEAD /v1/workspaces
+    nobody, coding: 401 null
+    operator: 404 null
+HEAD /v1/runtime/repos/token
+    nobody, coding: 401 null
+    operator: 404 null
+OPTIONS /v1/workspaces
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/operations
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/operations/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"OPERATION_NOT_FOUND"}}
+DELETE /v1/operations/{nowhere}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /v1/operations/ {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /v1/workspaces {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/workspaces/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"WORKSPACE_NOT_FOUND"}}
+GET /v1/workspaces?x=1
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/workspaces/alpha
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"WORKSPACE_NOT_FOUND"}}
+GET /v1/workspaces/{alpha}/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"WORKSPACE_NOT_FOUND"}}
+GET /v1/workspaces/{alpha}?x=1
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"WORKSPACE_NOT_FOUND"}}
+GET /v1/workspaces/{alpha}/resize
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"WORKSPACE_NOT_FOUND"}}
+GET /v1/workspaces/../settings
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"WORKSPACE_NOT_FOUND"}}
+GET /v1/workspaces/%2e%2e
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"WORKSPACE_NOT_FOUND"}}
+DELETE /v1/workspaces/{alpha}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /v1/workspaces/{alpha}/herdr {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /v1/workspaces/{alpha}/resize/ {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/workspaces/{alpha}/runtime/lease
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"WORKSPACE_NOT_FOUND"}}
+PUT /v1/workspaces/{alpha}/runtime/lease {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+POST /v1/workspaces/{alpha}/runtime/lease/ {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+POST /v1/workspaces/{alpha}/runtime/lease?x=1 {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+POST /v1/workspaces/{alpha}/runtime/ {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+POST /v1/workspaces/{alpha}/runtime/nothing {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+POST /v1/workspaces/{alpha}/runtime {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /v1/workspaces//runtime/lease {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    coding, operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+POST /v1/workspaces/a/b/runtime/lease {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    coding, operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+POST /v1/workspaces/a/b/runtime/message {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+GET /v1/workspaces/{alpha}/runtime/adopt
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"WORKSPACE_NOT_FOUND"}}
+POST /v1/settings {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/settings/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/settings/default-harness
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+PUT /v1/settings/ {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown setting ; settings are default-harness, default-model-pi, default-model-claude, default-claude-effort, coding-agent-idle-stop, queue-cluster-queue, queue-slot-resource, queue-tracker-connector"}}
+GET /v1/update-check
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/image-builds/latest
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/runtime/maintenance/extend
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /v1/runtime/maintenance/nothing {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+PUT /v1/repos/registry {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+GET /v1/repos/registry/example/app
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+DELETE /v1/repos/registry
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+DELETE /v1/repos/registry/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"repository must be OWNER/REPO"}}
+DELETE /v1/repos/registry/example
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"repository must be OWNER/REPO"}}
+DELETE /v1/repos/registry/example/app/more
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid repository name: app/more"}}
+GET /v1/external-mcp
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/external-mcp/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND","message":"no external MCP route GET /v1/external-mcp/"}}
+GET /v1/external-mcp/nothing
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND","message":"no external MCP route GET /v1/external-mcp/nothing"}}
+GET /v1/external-mcp/clients
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND","message":"no external MCP route GET /v1/external-mcp/clients"}}
+GET /v1/external-mcp/clients/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"UNKNOWN_CLIENT","message":"unknown client_id"}}
+GET /v1/external-mcp/grants/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND","message":"no external MCP route GET /v1/external-mcp/grants/"}}
+GET /v1/external-mcp/grants?x=1
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 200 []
+GET /v1/external-mcp/approvals/{nowhere}/wait
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"UNKNOWN_APPROVAL","message":"unknown approval"}}
+GET /v1/external-mcp/approvals/{nowhere}/wait?seconds=soon
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: seconds must be a number: invalid digit found in string"}}
+GET /v1/provider-auth
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/provider-auth/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+GET /v1/provider-auth/nothing
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+GET /v1/provider-auth/providers/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+GET /v1/provider-auth/providers?x=1
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+PATCH /v1/provider-auth/logout {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unsupported provider auth method"}}
+GET /v1/provider-auth/catalog
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 200 {"asked":"GET /v1/provider-auth/catalog","sent":null}
+GET /v1/provider-auth/login/nothing
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+GET /v1/provider-auth/login/{nowhere}/nothing
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+GET /v1/repos
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/repos/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+GET /v1/repos/nothing
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+GET /v1/repos/login/nothing/events
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+PUT /v1/connectors {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+GET /v1/connectors/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+GET /v1/connectors/linear
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+DELETE /v1/connectors/Linear
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+POST /v1/connectors/linear/nothing {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+DELETE /v1/agents-file
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+GET /v1/agents-file/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/infisical/nothing
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+PUT /v1/infisical/status {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+GET /v1/claude-login/push
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /v1/claude-login/push/ {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/runtime
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/runtime/nothing
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/runtime/claude/credentials
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/runtime/connectors/catalog
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /v1/runtime/connectors/nothing {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+PUT /v1/runtime/agents-file {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /v1/runtime/infisical/token {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/runtime/infisical/nothing
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /v1/runtime/repos/token {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/runtime/repos/token/
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/runtime/repos/token?x=1
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/runtime/repos/nothing
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /v1/runtime/repos/opened/ {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"repository must be OWNER/REPO"}}
+    operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+POST /v1/runtime/repos/opened/example {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"repository must be OWNER/REPO"}}
+    operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+GET /v1/runtime/repos/opened/example/app
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /v1/runtime/workspaces {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/runtime/operations
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/runtime/operations/nothing
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+POST /v1/runtime/operations/{nowhere} {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/runtime/operations/{nowhere}/../provider-auth/logout
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+
+# Other tokens, schemes and releases
+GET /v1/operations/{nowhere}
+    longer-token: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/runtime/repos/token
+    longer-token: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+GET /nothing
+    longer-token: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/operations/{nowhere}
+    shorter-token: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/runtime/repos/token
+    shorter-token: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+GET /nothing
+    shorter-token: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/operations/{nowhere}
+    empty-token: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/runtime/repos/token
+    empty-token: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /nothing
+    empty-token: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/operations/{nowhere}
+    lowercase-scheme: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/runtime/repos/token
+    lowercase-scheme: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /nothing
+    lowercase-scheme: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/operations/{nowhere}
+    basic-scheme: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/runtime/repos/token
+    basic-scheme: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /nothing
+    basic-scheme: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/operations/{nowhere}
+    unreleased-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm (an older or unreleased build), but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+GET /v1/runtime/repos/token
+    unreleased-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm (an older or unreleased build), but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+GET /nothing
+    unreleased-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm (an older or unreleased build), but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+GET /v1/operations/{nowhere}
+    updating-client: 404 {"error":{"code":"OPERATION_NOT_FOUND"}}
+GET /v1/runtime/repos/token
+    updating-client: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+GET /nothing
+    updating-client: 404 {"error":{"code":"NOT_FOUND"}}
+
+# Claude login push: this Pod's loopback needs no token
+POST /v1/claude-login/push
+    nobody: 200 {"failed":[],"pushed":[]}
+POST /v1/claude-login/push
+    wrong-token: 200 {"failed":[],"pushed":[]}
+POST /v1/claude-login/push
+    operator: 200 {"failed":[],"pushed":[]}
+POST /v1/claude-login/push
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+POST /v1/claude-login/push
+    coding: 200 {"failed":[],"pushed":[]}
+
+# What provider auth answers
+POST /v1/connectors/broken/logout {}
+    operator: 503 {"error":{"code":"PROVIDER_AUTH_UNAVAILABLE","message":"provider authentication authority is unavailable"}}
+POST /v1/connectors/silent/logout {}
+    operator: 200 null
+POST /v1/connectors/garbled/logout {}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"decode provider authentication response: expected ident at line 1 column 2"}}
+POST /v1/connectors/pending/logout {}
+    operator: 424 {}
+
+# Runtime actions
+POST /v1/workspaces/{alpha}/runtime/authorize {"action":"status"}
+    coding: 200 {"allowed":true,"stopping":false}
+POST /v1/workspaces/{alpha}/runtime/authorize {"action":"bash"}
+    coding: 200 {"allowed":true,"stopping":false}
+POST /v1/workspaces/{alpha}/runtime/authorize {"action":"resources"}
+    coding: 200 {"allowed":true,"stopping":false}
+POST /v1/workspaces/{alpha}/runtime/authorize {"action":"message"}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace {alpha}: agent messages arrive only through the lifecycle"}}
+POST /v1/workspaces/{alpha}/runtime/authorize {"action":"nothing"}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown runtime action"}}
+POST /v1/workspaces/{beta}/runtime/authorize {"action":"read"}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+POST /v1/workspaces/{beta}/runtime/authorize {"action":"bash"}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"bash execution is restricted to the owning coding workspace"}}
+POST /v1/workspaces/{boss}/runtime/authorize {"action":"prompt"}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+POST /v1/workspaces/{nowhere}/runtime/authorize {"action":"read"}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"workspace not found: {nowhere}: Query returned no rows"}}
+POST /v1/workspaces/{alpha}/runtime/authorize {"action":"prompt"}
+    bot: 200 {"allowed":true,"stopping":false}
+POST /v1/workspaces/{alpha}/runtime/authorize {"action":"status"}
+    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime status is restricted to its own workspace"}}
+POST /v1/workspaces/{alpha}/runtime/authorize {"action":"resources"}
+    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"project resources are restricted to the owning coding workspace"}}
+POST /v1/workspaces/{alpha}/runtime/authorize {"action":"bash"}
+    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"bash execution is restricted to the owning coding workspace"}}
+POST /v1/workspaces/{boss}/runtime/authorize {"action":"status"}
+    bot: 200 {"allowed":true,"stopping":false}
+POST /v1/workspaces/{alpha}/runtime/authorize {}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `action` at line 1 column 2"}}
+POST /v1/workspaces/{alpha}/runtime/authorize {"action":"read","extra":1}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown field `extra`, expected `action` at line 1 column 24"}}
+POST /v1/workspaces/{alpha}/runtime/authorize {"action":1}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid type: integer `1`, expected a string at line 1 column 11"}}
+
+# Agent messages, adoption and a Pod's connectors
+POST /v1/workspaces/{boss}/runtime/message {"text":"done","requestId":"r1"}
+    coding: 200 {"status":"delivered"}
+POST /v1/workspaces/{boss}/runtime/message {"text":" ","requestId":"r1"}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"agent message needs text"}}
+POST /v1/workspaces/{boss}/runtime/message {"text":"done"}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"agent message needs a requestId of 1-128 characters"}}
+POST /v1/workspaces/{boss}/runtime/message not JSON
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"agent message must be JSON: expected ident at line 1 column 2"}}
+POST /v1/workspaces/{nowhere}/runtime/message {"text":"done","requestId":"r1"}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace {nowhere}: it is not this agent's manager"}}
+POST /v1/workspaces/{boss}/runtime/message {"text":"done","requestId":"r1"}
+    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace {boss}: it is not this agent's manager"}}
+POST /v1/workspaces/{beta}/runtime/adopt {}
+    bot: 409 {"error":{"code":"AGENT_HAS_NO_MANAGER","message":"agent beta ({beta}) was created without a manager bot, so it has no messageManager tool to report with: only an agent whose manager bot was deleted can be adopted"}}
+POST /v1/workspaces/{nowhere}/runtime/adopt {}
+    bot: 404 {"error":{"code":"WORKSPACE_NOT_FOUND","message":"no workspace has ID {nowhere}"}}
+POST /v1/runtime/connectors/token {"name":"notion"}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"MCP connector notion is not one of this workspace's connectors (linear; adm create --mcp or --with-mcp)"}}
+POST /v1/runtime/connectors/token {}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"MCP connector token request needs a name"}}
+POST /v1/runtime/connectors/token not JSON
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"MCP connector token request is not JSON: expected ident at line 1 column 2"}}
+
+# Controller maintenance
+POST /v1/runtime/maintenance/extend not JSON
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"expected ident at line 1 column 2"}}
+POST /v1/runtime/maintenance/extend {"maintenanceId":"not an ID"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"maintenanceId must be a UUID"}}
+POST /v1/runtime/maintenance/extend {"maintenanceId":"{nowhere}","durationSeconds":301}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"controller update maintenance cannot exceed 300 seconds"}}
+POST /v1/runtime/maintenance/extend {"maintenanceId":"{nowhere}","durationSeconds":1}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"maintenance duration must be between 240 and 300 seconds"}}
+POST /v1/runtime/maintenance/extend {"maintenanceId":"{nowhere}","extra":1}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown field `extra`, expected `maintenanceId` or `durationSeconds` at line 1 column 63"}}
+POST /v1/runtime/maintenance/await {"maintenanceId":"{nowhere}"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"controller maintenance window is missing, expired, or belongs to another update"}}
+POST /v1/runtime/maintenance/complete {"maintenanceId":"{nowhere}"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"Query returned no rows"}}
+POST /v1/runtime/maintenance/cancel {"maintenanceId":"{nowhere}"}
+    operator: 200 {"cancelled":false,"maintenanceId":"{nowhere}"}
+POST /v1/runtime/maintenance/extend {"maintenanceId":"{nowhere}"}
+    operator: 200 {"expiresAt":"<time>","maintenanceId":"{nowhere}","workspaceIds":["{alpha}","{boss}"]}
+POST /v1/runtime/maintenance/complete {"maintenanceId":"{nowhere}"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"workspace runtimes have not all acknowledged the planned maintenance window"}}
+POST /v1/workspaces/{alpha}/runtime/lease/renew {"holder":"{coding-pod}","fencingToken":1}
+    coding: 200 {"expiresAt":"<time>","fencingToken":1,"holder":"{coding-pod}","idleStopAfterSeconds":7200,"maintenanceId":"{nowhere}","starting":false,"workspaceId":"{alpha}"}
+POST /v1/runtime/maintenance/cancel {"maintenanceId":"{nowhere}"}
+    operator: 200 {"cancelled":true,"maintenanceId":"{nowhere}"}
+
+# Workspaces and operations
+POST /v1/operations not JSON
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"expected ident at line 1 column 2"}}
+POST /v1/operations []
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid lifecycle operation request: missing field `kind`"}}
+POST /v1/operations {"operationId":"{nowhere}","kind":"nothing"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid lifecycle operation request: unknown variant `nothing`, expected one of `create`, `delete`, `update`, `stop`, `start`"}}
+POST /v1/operations {"operationId":"{nowhere}","kind":"create"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid lifecycle operation request: spec is not an object"}}
+POST /v1/operations {"operationId":"{nowhere}","kind":"delete","workspaceId":"{coding-pod}"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"workspace not found: {coding-pod}: Query returned no rows"}}
+POST /v1/operations {"operationId":"not an ID","kind":"delete","workspaceId":"{beta}"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"operationId must be a UUID"}}
+POST /v1/operations {"kind":"create","operationId":"{nowhere}","spec":{"agent_enabled":true,"catalog":{"repositories":[]},"cpu":"1","cwd":"/repos","herdr_space":null,"image":"test-image","memory":"1Gi","model":null,"name":"Bad Name","repositories":false,"repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid workspace name: Bad Name"}}
+POST /v1/operations {"kind":"create","operationId":"{nowhere}","spec":{"agent_enabled":true,"catalog":{"repositories":[]},"cpu":"1","cwd":"/repos","herdr_space":null,"image":"test-image","memory":"1Gi","model":null,"name":"gamma","nothing":1,"repositories":false,"repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid lifecycle operation request: unknown field `nothing` in spec"}}
+POST /v1/operations {"kind":"create","operationId":"{nowhere}","spec":{"agent_enabled":true,"catalog":{"repositories":[]},"connectors":["unknown"],"cpu":"1","cwd":"/repos","herdr_space":null,"image":"test-image","memory":"1Gi","model":null,"name":"gamma","repositories":false,"repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown MCP connector unknown in --mcp; this installation's connectors are: linear, notion (adm mcp list)"}}
+POST /v1/operations {"kind":"create","operationId":"{nowhere}","spec":{"agent_enabled":true,"catalog":{"repositories":[]},"cpu":"1","cwd":"/repos","herdr_space":null,"image":"test-image","manager":"alpha","memory":"1Gi","model":null,"name":"gamma","repositories":false,"repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"--manager must name a bot; alpha is a coding workspace"}}
+POST /v1/operations {"kind":"create","operationId":"{nowhere}","spec":{"agent_enabled":true,"catalog":{"repositories":[]},"cpu":"1","cwd":"/repos","harness":"nothing","herdr_space":null,"image":"test-image","memory":"1Gi","model":null,"name":"gamma","repositories":false,"repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"harness must be pi, claude or none, not nothing"}}
+POST /v1/operations {"kind":"create","operationId":"{nowhere}","spec":{"agent_enabled":true,"catalog":{"repositories":[]},"cpu":"1","cwd":"/repos","effort":"high","herdr_space":null,"image":"test-image","memory":"1Gi","model":null,"name":"gamma","repositories":false,"repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"harness pi takes no effort level; --effort is for harness claude"}}
+PUT /v1/workspaces/{alpha}/herdr {"spaceId":"space-1"}
+    operator: 200 {"agent_enabled":true,"allow_node_local_storage":false,"base":null,"branch":null,"connectors":["linear"],"cpu":"1","created_at":"<time>","creation_operation_id":"<id>","credential_env":[],"cwd":"/repos","herdr_space":"space-1","id":"{alpha}","image":"test-image","last_error":null,"manager":"{boss}","memory":"1Gi","model":null,"name":"alpha","namespace":"{alpha-namespace}","phase":"ready","repositories":false,"repositories_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest","repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi","workspace_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-workspace:latest"}
+PUT /v1/workspaces/{alpha}/herdr {"spaceId":7}
+    operator: 200 {"agent_enabled":true,"allow_node_local_storage":false,"base":null,"branch":null,"connectors":["linear"],"cpu":"1","created_at":"<time>","creation_operation_id":"<id>","credential_env":[],"cwd":"/repos","herdr_space":null,"id":"{alpha}","image":"test-image","last_error":null,"manager":"{boss}","memory":"1Gi","model":null,"name":"alpha","namespace":"{alpha-namespace}","phase":"ready","repositories":false,"repositories_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest","repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi","workspace_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-workspace:latest"}
+PUT /v1/workspaces/{alpha}/herdr not JSON
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"expected ident at line 1 column 2"}}
+PUT /v1/workspaces/{nowhere}/herdr {"spaceId":null}
+    operator: 404 {"error":{"code":"WORKSPACE_NOT_FOUND","message":"workspace not found: {nowhere}: Query returned no rows"}}
+POST /v1/workspaces/{alpha}/resize []
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"resize request must be an object"}}
+POST /v1/workspaces/{alpha}/resize {"disk":"1Gi"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"resize request has unknown field `disk`"}}
+POST /v1/workspaces/{alpha}/resize {"cpu":"lots"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"cpu lots is not a Kubernetes quantity (for example 2 or 500m)"}}
+POST /v1/workspaces/{alpha}/resize {"cpu":2}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"resize needs --cpu, --memory or both"}}
+POST /v1/workspaces/{alpha}/resize {"memory":"2Gi"}
+    operator: 200 {"pods":["workspace-pod"],"warnings":[],"workspace":{"agent_enabled":true,"allow_node_local_storage":false,"base":null,"branch":null,"connectors":["linear"],"cpu":"1","created_at":"<time>","creation_operation_id":"<id>","credential_env":[],"cwd":"/repos","herdr_space":null,"id":"{alpha}","image":"test-image","last_error":null,"manager":"{boss}","memory":"2Gi","model":null,"name":"alpha","namespace":"{alpha-namespace}","phase":"ready","repositories":false,"repositories_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest","repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi","workspace_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-workspace:latest"}}
+POST /v1/workspaces/{nowhere}/resize {"cpu":"2"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"workspace not found: {nowhere}: Query returned no rows"}}
+
+# Settings
+PUT /v1/settings/default-harness not JSON
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid settings request: expected ident at line 1 column 2"}}
+PUT /v1/settings/default-harness {"value":"claude"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"a settings change must name the baseRevision it read"}}
+PUT /v1/settings/default-harness {"value":"nothing","baseRevision":0}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"default-harness must be one of pi, claude, none, not \"nothing\""}}
+PUT /v1/settings/default-harness {"value":1,"baseRevision":0}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"a setting's value must be a string, or null to unset it"}}
+PUT /v1/settings/default-harness {"value":null,"baseRevision":0}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"default-harness always has a value; set it to one of its choices instead"}}
+PUT /v1/settings/default-harness {"value":"pi","baseRevision":7}
+    operator: 409 {"error":{"code":"SETTINGS_CONFLICT","message":"installation settings changed since revision 7 (now revision 0); read them again and retry"}}
+PUT /v1/settings/default-harness {"value":"pi","baseRevision":0}
+    operator: 200 {"revision":1,"settings":[{"choices":["pi","claude","none"],"default":"pi","description":"the agent of every adm create, bot createAgent and external MCP create that names no --harness; none makes a shell with no agent (bots' createAgent refuses it)","key":"default-harness","value":"pi"},{"choices":[],"default":null,"description":"the model of every Pi agent created without --model, as PROVIDER/MODEL_ID from a logged-in provider; unset, Pi picks its own","key":"default-model-pi","value":null},{"choices":[],"default":null,"description":"the model of every Claude Code agent created without --model: opus, sonnet, haiku or a claude-* model id; unset, Claude picks its own","key":"default-model-claude","value":null},{"choices":["low","medium","high","xhigh","max"],"default":"medium","description":"Claude Code's effort level for every Claude agent created without --effort (a person changes it in the session with /effort)","key":"default-claude-effort","value":"medium"},{"choices":[],"default":"2h","description":"how long a coding agent may sit idle, with nobody attached, before ADM stops it and frees its agent slot; a prompt starts it again. Such as 90m, 2h or 1d; off never stops one","key":"coding-agent-idle-stop","value":"2h"},{"choices":[],"default":"coding-agents","description":"the Kueue ClusterQueue coding agents wait in for a slot; when the cluster has no such ClusterQueue (or no Kueue), agents start straight away","key":"queue-cluster-queue","value":"coding-agents"},{"choices":[],"default":"claude-slots","description":"the Kueue resource each queued coding agent takes one of, beside its CPU and memory","key":"queue-slot-resource","value":"claude-slots"},{"choices":[],"default":"tracker","description":"the MCP connector (adm mcp) ADM reads a queued agent's --ticket priority from; unreachable, the agent queues on its project's weight","key":"queue-tracker-connector","value":"tracker"}],"updatedAt":"<time>"}
+PUT /v1/settings/bad%20key {"value":"pi","baseRevision":1}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown setting bad%20key; settings are default-harness, default-model-pi, default-model-claude, default-claude-effort, coding-agent-idle-stop, queue-cluster-queue, queue-slot-resource, queue-tracker-connector"}}
+PUT /v1/settings/a/b {"value":"pi","baseRevision":1}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown setting a/b; settings are default-harness, default-model-pi, default-model-claude, default-claude-effort, coding-agent-idle-stop, queue-cluster-queue, queue-slot-resource, queue-tracker-connector"}}
+
+# Images, update checks and repositories
+POST /v1/image-builds/latest not JSON
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"expected ident at line 1 column 2"}}
+POST /v1/image-builds/latest {"images":[]}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"no image to look up"}}
+POST /v1/image-builds/latest {"images":["example.com/a:1","example.com/b:1"]}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"images must share one repository"}}
+POST /v1/update-check not JSON
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"expected ident at line 1 column 2"}}
+POST /v1/update-check {"update":{"operationId":"{nowhere}","kind":"delete","workspaceId":"{alpha}"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"only an update can be checked"}}
+POST /v1/repos/registry not JSON
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"registry request must be JSON: expected ident at line 1 column 2"}}
+POST /v1/repos/registry {"repo":"example"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"repository must be OWNER/REPO"}}
+POST /v1/repos/registry {"repo":"example/app"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"no such repository"}}
+
+# External MCP
+POST /v1/external-mcp/clients not JSON
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: body is not JSON: expected ident at line 1 column 2"}}
+POST /v1/external-mcp/clients {"clientName":"A client","redirectUris":["https://elsewhere.example/"]}
+    operator: 400 {"error":{"code":"invalid_redirect_uri","message":"redirect URI https://elsewhere.example/ is not allowed: only https://claude.ai/api/mcp/auth_callback and loopback http://localhost or http://127.0.0.1 callbacks are"}}
+POST /v1/external-mcp/clients {"clientName":"A client","redirectUris":["http://localhost:1/callback"]}
+    operator: 200 {"clientId":"<id>","clientName":"A client","createdAt":"<time>","redirectUris":["http://localhost:1/callback"]}
+GET /v1/external-mcp/clients/{client}
+    operator: 200 {"clientId":"{client}","clientName":"A client","redirectUris":["http://localhost:1/callback"]}
+POST /v1/external-mcp/approvals {"clientId":"{client}","codeChallenge":"short","redirectUri":"http://localhost:1/callback","state":"s"}
+    operator: 400 {"error":{"code":"invalid_request","message":"code_challenge must be an S256 PKCE challenge"}}
+POST /v1/external-mcp/approvals {"clientId":"{client}","codeChallenge":"E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM","redirectUri":"http://localhost:1/callback","state":"s"}
+    operator: 200 {"approvalId":"{approval}","clientName":"A client","expiresAt":"<time>","redirectHost":"localhost:1","userCode":"{user-code}"}
+GET /v1/external-mcp/approvals/{approval}/wait?seconds=0
+    operator: 200 {"status":"pending"}
+POST /v1/external-mcp/approvals/{approval}/code {"codeHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+    operator: 409 {"error":{"code":"APPROVAL_NOT_APPROVED","message":"the approval is pending, not approved"}}
+POST /v1/external-mcp/approvals/approve {"code":"0000-0000"}
+    operator: 404 {"error":{"code":"UNKNOWN_APPROVAL_CODE","message":"no pending approval has code 0000-0000; check the code on the sign-in page"}}
+POST /v1/external-mcp/approvals/approve {"code":"{user-code}"}
+    operator: 200 {"approvalId":"{approval}","clientName":"A client","redirectHost":"localhost:1"}
+POST /v1/external-mcp/approvals/approve {"code":"{user-code}"}
+    operator: 409 {"error":{"code":"APPROVAL_NOT_PENDING","message":"code {user-code} was already approved"}}
+GET /v1/external-mcp/approvals/{approval}/wait?seconds=0
+    operator: 200 {"status":"approved"}
+POST /v1/external-mcp/approvals/{approval}/code {"codeHash":"short"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: codeHash must be a SHA-256 hex digest"}}
+POST /v1/external-mcp/approvals/{approval}/code {"codeHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+    operator: 200 {"redirectUri":"http://localhost:1/callback","state":"s"}
+POST /v1/external-mcp/token {"grantType":"password"}
+    operator: 400 {"error":{"code":"unsupported_grant_type","message":"unsupported grant type password"}}
+POST /v1/external-mcp/token {"accessHash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","clientId":"{client}","codeHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","codeVerifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk","grantType":"authorization_code","redirectUri":"http://localhost:1/callback","refreshHash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+    operator: 200 {"expiresIn":3600,"grantId":"<id>"}
+POST /v1/external-mcp/verify {"accessHash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+    operator: 200 {"clientId":"{client}","clientName":"A client","grantId":"{grant}"}
+GET /v1/external-mcp/grants
+    operator: 200 [{"approvedAt":"<time>","clientId":"{client}","clientName":"A client","id":"{grant}","lastUsedAt":"<time>"}]
+POST /v1/external-mcp/token {"accessHash":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","clientId":"{client}","grantType":"refresh_token","newRefreshHash":"eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","refreshHash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+    operator: 200 {"expiresIn":3600,"grantId":"{grant}"}
+POST /v1/external-mcp/verify {"accessHash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+    operator: 403 {"error":{"code":"EXTERNAL_MCP_TOKEN_INVALID","message":"unknown access token"}}
+DELETE /v1/external-mcp/grants/{grant}
+    operator: 200 {"clientName":"A client","id":"{grant}","revoked":true}
+DELETE /v1/external-mcp/grants/{grant}
+    operator: 404 {"error":{"code":"UNKNOWN_GRANT","message":"no connected MCP client has ID {grant}; list them with adm external-mcp clients"}}
+POST /v1/external-mcp/verify {"accessHash":"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"}
+    operator: 403 {"error":{"code":"EXTERNAL_MCP_TOKEN_INVALID","message":"the grant was revoked"}}
+POST /v1/external-mcp/token {"accessHash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","clientId":"{client}","codeHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","codeVerifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk","grantType":"authorization_code","redirectUri":"http://localhost:1/callback","refreshHash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
+    operator: 400 {"error":{"code":"invalid_grant","message":"authorization code was already used"}}
+
+# A bot's operations
+POST /v1/runtime/operations not JSON
+    bot: 400 {"error":{"code":"INVALID_REQUEST","message":"expected ident at line 1 column 2"}}
+POST /v1/runtime/operations {"kind":"create","operationId":"{nowhere}","spec":{"agent_enabled":true,"catalog":{"repositories":[]},"cpu":"1","cwd":"/repos","herdr_space":null,"memory":"1Gi","model":null,"name":"gamma","repositories":false,"repository":null,"role":"bot","storage_class":"test-storage","storage_size":"1Gi"}}
+    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized to create this workspace role"}}
+POST /v1/runtime/operations {"kind":"create","operationId":"{nowhere}","spec":{"agent_enabled":true,"catalog":{"repositories":[]},"cpu":"1","cwd":"/repos","herdr_space":null,"memory":"1Gi","model":null,"name":"gamma","repositories":false,"repository":null,"role":"coding","skip_queue":true,"storage_class":"test-storage","storage_size":"1Gi"}}
+    bot: 400 {"error":{"code":"INVALID_REQUEST","message":"a bot's agents always wait in the agent queue; only adm create has --skip-queue"}}
+POST /v1/runtime/operations {"kind":"create","operationId":"{nowhere}","spec":{"agent_enabled":true,"catalog":{"repositories":[]},"cpu":"1","cwd":"/repos","harness":"none","herdr_space":null,"memory":"1Gi","model":null,"name":"gamma","repositories":false,"repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi"}}
+    bot: 400 {"error":{"code":"INVALID_REQUEST","message":"createAgent makes agents, and harness none runs no agent: pass harness pi or claude"}}
+POST /v1/runtime/operations {"kind":"create","operationId":"{nowhere}","spec":{"agent_enabled":true,"catalog":{"repositories":[]},"cpu":"1","cwd":"/repos","harness":"claude","herdr_space":null,"memory":"1Gi","model":null,"name":"gamma","repositories":false,"repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi"}}
+    bot: 400 {"error":{"code":"INVALID_REQUEST","message":"a Claude Code agent (harness claude) needs its task as prompt (1-100000 characters)"}}
+POST /v1/runtime/operations {"operationId":"{nowhere}","kind":"delete","workspaceId":"{boss}"}
+    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized to delete this workspace role"}}
+POST /v1/runtime/operations {"operationId":"{nowhere}","kind":"stop","workspaceId":"{boss}"}
+    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for lifecycle operations on a bot"}}
+POST /v1/runtime/operations {"operationId":"{nowhere}","kind":"stop","workspaceId":"{alpha}","idle":true}
+    bot: 400 {"error":{"code":"INVALID_REQUEST","message":"only the lifecycle stops an agent for being idle"}}
+
+# Operations that go ahead
+POST /v1/operations {"operationId":"{nowhere}","kind":"delete","workspaceId":"{beta}"}
+    operator: 202 {"acceptedAt":"<time>","fencingToken":2,"kind":"delete","lastError":null,"operationId":"{nowhere}","stage":"accepted","status":"accepted","timings":{},"updatedAt":"<time>","workspaceId":"{beta}"}
+GET /v1/operations/{nowhere}
+    operator: 200 {"acceptedAt":"<time>","fencingToken":2,"kind":"delete","lastError":null,"operationId":"{nowhere}","stage":"deleted","status":"completed","timings":"<timings>","updatedAt":"<time>","workspaceId":"{beta}"}
+POST /v1/operations {"operationId":"{nowhere}","kind":"delete","workspaceId":"{beta}"}
+    operator: 202 {"acceptedAt":"<time>","fencingToken":2,"kind":"delete","lastError":null,"operationId":"{nowhere}","stage":"deleted","status":"completed","timings":"<timings>","updatedAt":"<time>","workspaceId":"{beta}"}
+POST /v1/operations {"operationId":"{nowhere}","kind":"delete","workspaceId":"{alpha}"}
+    operator: 409 {"error":{"code":"OPERATION_CONFLICT","message":"operationId was already used for a different request"}}
+GET /v1/runtime/operations/{nowhere}
+    bot: 200 {"acceptedAt":"<time>","fencingToken":2,"kind":"delete","lastError":null,"operationId":"{nowhere}","stage":"deleted","status":"completed","timings":"<timings>","updatedAt":"<time>","workspaceId":"{beta}"}
+GET /v1/workspaces/{beta}
+    operator: 200 {"agent_enabled":true,"allow_node_local_storage":false,"base":null,"branch":null,"connectors":["linear"],"cpu":"1","created_at":"<time>","creation_operation_id":"<id>","credential_env":[],"cwd":"/repos","deletion_operation_id":"{nowhere}","herdr_space":null,"id":"{beta}","image":"test-image","last_error":null,"memory":"1Gi","model":null,"name":"beta","namespace":"{beta-namespace}","phase":"deleted","repositories":false,"repositories_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest","repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi","workspace_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-workspace:latest"}
+POST /v1/workspaces/{beta}/runtime/authorize {"action":"read"}
+    bot: 410 {"error":{"code":"WORKSPACE_UNAVAILABLE","message":"workspace lifecycle is deleting"}}
