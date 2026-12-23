@@ -9,7 +9,9 @@
 //! integrations: a Pod restart or failover never queues a running agent again,
 //! and the slot is held until the workspace is destroyed (its namespace goes,
 //! with the Workload). With no Kueue, or no such ClusterQueue, agents start
-//! straight away as before. Bots and workspaces with no agent never queue.
+//! straight away as before. Bots and workspaces with no agent never queue, nor
+//! does a workspace a person makes for themselves (ADM-197): only an agent
+//! with a manager bot or a ticket waits, unless `--skip-queue` was given.
 //!
 //! Priority is set on the Workload directly: an urgent ticket beats
 //! everything, otherwise the project's weight (WorkloadPriorityClass
@@ -150,9 +152,28 @@ pub fn setting_value(key: &str, value: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
-/// Bots manage, workspaces with no agent are a shell: neither takes a slot.
+/// The queue paces agents working tickets (ADM-197): a coding agent with a
+/// manager bot (the lifecycle sets it on every create a bot sends) or a
+/// ticket. Bots, workspaces with no agent, a person's own workspace and one
+/// made with `--skip-queue` take no slot, also when they start after a stop.
 pub fn takes_a_slot(w: &Workspace) -> bool {
-    w.role == "coding" && w.agent_enabled
+    w.role == "coding"
+        && w.agent_enabled
+        && !w.skip_queue
+        && (w.manager.is_some() || w.ticket.is_some())
+}
+
+/// Why a coding agent is outside the queue, for `adm status`.
+fn outside_queue(workspace: &Value) -> Option<&'static str> {
+    if workspace["role"] != "coding" || workspace["agent_enabled"] != true {
+        None
+    } else if workspace["skip_queue"] == true {
+        Some("created with --skip-queue")
+    } else if workspace["manager"].is_null() && workspace["ticket"].is_null() {
+        Some("created with no ticket and no manager bot")
+    } else {
+        None
+    }
 }
 
 /// A kubectl error that means the object, or Kueue's API itself, isn't there.
@@ -475,12 +496,13 @@ pub fn describe_place(activity: &Value) -> String {
 pub fn status_lines(workspace: &Value, activity: &Value) -> Vec<String> {
     let queue = &workspace["queue"];
     if queue.is_null() {
-        return workspace["ticket"]
+        let ticket = workspace["ticket"]
             .as_str()
-            .map(|ticket| vec![format!("Ticket: {ticket}")])
-            .into_iter()
-            .flatten()
-            .collect();
+            .map(|ticket| format!("Ticket: {ticket}"));
+        let outside = outside_queue(workspace).map(|why| {
+            format!("Agent queue: outside it, holds no slot and never waits for one ({why})")
+        });
+        return ticket.into_iter().chain(outside).collect();
     }
     let ticket = workspace["ticket"].as_str().unwrap_or("none");
     let mut lines = Vec::new();

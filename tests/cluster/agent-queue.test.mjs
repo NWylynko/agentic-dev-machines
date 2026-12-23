@@ -8,7 +8,7 @@
 // agents start straight away again with Kueue still installed.
 // Run: node --test tests/cluster/agent-queue.test.mjs
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -181,6 +181,32 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
   await assert.rejects(adm("create", "ci-q-huge", "--ticket", "LOW-4", ...withMemory("100000Gi")), /more than any node can hold/);
   assert.equal(await agent("ci-q-huge"), undefined);
 
+  // ADM-197: only agents a bot created or that have a ticket wait. A person's
+  // own starts at once although the queue is full, and so does --skip-queue.
+  for (const [name, args, reason] of [
+    ["ci-q-mine", [], /outside it.*no ticket and no manager bot/],
+    ["ci-q-skip", ["--ticket", "LOW-9", "--skip-queue"], /outside it.*--skip-queue/],
+  ]) {
+    const created = JSON.parse(await adm("create", name, ...args, ...small));
+    assert.equal(created.phase, "ready", JSON.stringify(created));
+    await assert.rejects(kubectl("-n", created.namespace, "get", "workloads.kueue.x-k8s.io", "agent"), /NotFound/);
+    assert.match(await adm("status", name), reason);
+    await destroy(name);
+  }
+  await adm("create", "ci-q-bot", "--role", "bot", ...small.filter((arg) => arg !== "--no-repositories"));
+  const call = JSON.stringify({
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "createAgent", arguments: { name: "ci-q-from-bot", harness: "pi" } },
+  });
+  const reply = JSON.parse(
+    (await adm("exec", "ci-q-bot", "--", "sh", "-c", 'printf "%s\\n" "$1" | node /opt/adm/bot-mcp.mjs', "sh", call)).trim().split("\n").at(-1),
+  );
+  assert.equal(reply.result.isError, false, reply.result.content[0].text);
+  await eventually("the bot's agent waits without a ticket", async () =>
+    assert.equal((await agent("ci-q-from-bot"))?.phase, "queued"),
+  );
+  await destroy("ci-q-from-bot", "ci-q-bot");
+
   // Destroying one running agent frees a slot: the urgent one starts. Kueue
   // moves the line only if the Workload's LocalQueue still exists when the
   // Workload is deleted, so adm must delete the Workload before the
@@ -253,15 +279,36 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
 });
 
 // ADM-68: a stopped agent holds no slot, and starting it queues like a create.
-test("stopping an agent admits the next in line, and starting it again waits for a slot", async () => {
-  for (const name of ["ci-q-stop-a", "ci-q-stop-b"])
-    assert.equal(JSON.parse(await adm("create", name, ...small)).phase, "ready");
-  assert.equal(JSON.parse(await adm("create", "ci-q-stop-c", ...small)).phase, "queued");
-  await adm("stop", "ci-q-stop-a");
+// ADM-198: an idle one is stopped by itself; one with a process running in the
+// background is not.
+test("an idle agent is stopped and admits the next in line, and starting it again waits for a slot", async (t) => {
+  const ticketed = async (name) => JSON.parse(await adm("create", name, "--ticket", "LOW-5", ...small)).phase;
+  assert.equal(await ticketed("ci-q-stop-a"), "ready");
+  assert.equal(await ticketed("ci-q-stop-b"), "ready");
+  // Ends when b is destroyed, and with the test should it fail before that:
+  // left alone it would keep this file running for its whole 15 minutes.
+  // Its own process group, so that adm's kubectl ends too.
+  const busy = spawn(admBin, ["exec", "ci-q-stop-b", "--", "sleep", "900"], { detached: true, stdio: "ignore" });
+  t.after(() => {
+    if (busy.exitCode === null && busy.signalCode === null) process.kill(-busy.pid);
+  });
+  assert.equal(await ticketed("ci-q-stop-c"), "queued");
   const { namespace } = await agent("ci-q-stop-a");
+  await adm("exec", "ci-q-stop-a", "--", "sh", "-c", "echo kept > ~/kept");
+  await eventually("the background process is seen", async () =>
+    assert.match(await adm("status", "ci-q-stop-b"), /doesn't count as idle because of a process running in the background: sleep 900/),
+  );
+  await adm("settings", "set", "coding-agent-idle-stop", "20s");
+  try {
+    await eventually("the idle agent stopped", async () => assert.equal((await agent("ci-q-stop-a")).phase, "stopped"));
+  } finally {
+    // Before c, once started, has been idle that long as well.
+    await adm("settings", "set", "coding-agent-idle-stop", "off");
+  }
   await assert.rejects(kubectl("-n", namespace, "get", "workloads.kueue.x-k8s.io", "agent"), /NotFound/);
+  assert.match(await adm("list"), /ci-q-stop-a .*stopped \(idle\)/);
   await eventually("the waiting agent took the slot", async () => assert.equal((await agent("ci-q-stop-c")).phase, "ready"));
-  assert.equal((await agent("ci-q-stop-a")).phase, "stopped");
+  assert.equal((await agent("ci-q-stop-b")).phase, "ready");
 
   const starting = adm("start", "ci-q-stop-a");
   starting.catch(() => {}); // awaited below; a failed check first must not crash the run
@@ -269,6 +316,7 @@ test("stopping an agent admits the next in line, and starting it again waits for
   assert.deepEqual(await workspacePod(namespace), []);
   await destroy("ci-q-stop-b");
   assert.equal(JSON.parse(await starting).phase, "ready");
+  assert.equal((await adm("exec", "ci-q-stop-a", "--", "sh", "-c", "cat ~/kept")).trim(), "kept");
   await destroy("ci-q-stop-a", "ci-q-stop-c");
 });
 

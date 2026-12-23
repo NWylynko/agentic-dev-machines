@@ -427,7 +427,9 @@ jobs:
       (github.event_name == 'pull_request' || needs.promote.result == 'success')
     needs: [plan, image, promote, binaries]
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # A green run takes 33 to 40 minutes (December 2026), and a slow runner
+    # must not cut one off. ADM-243 is to shorten the job.
+    timeout-minutes: 60
     permissions:
       contents: read
       packages: read
