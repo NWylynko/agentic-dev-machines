@@ -37,25 +37,6 @@ impl Drop for TestFixture {
 }
 
 #[test]
-fn start_rejects_host_agent_execution() {
-    let root = tempfile::tempdir().unwrap();
-    let output = adm_command()
-        .arg("--state-dir")
-        .arg(root.path())
-        .arg("--runner-url")
-        .arg("http://127.0.0.1:9")
-        .arg("start")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("workspace Pods"),
-        "start must direct the operator to workspace-Pod execution"
-    );
-    assert!(!root.path().join("runner/owner.json").exists());
-}
-
-#[test]
 fn prompt_omits_absent_request_id_and_preserves_explicit_id_deduplication() {
     let output = without_host_adm_environment(&mut Command::new("node"))
         .arg("tests/bot-prompt.test.mjs")
@@ -5595,23 +5576,6 @@ fn repository_options_must_match_the_workspace_role() {
         fixture.path(),
         &["manifest", "punctuation", "--repo", "_owner/project."],
     ));
-}
-
-#[test]
-fn start_rejects_a_checkout_without_the_runner() {
-    let root = tempfile::tempdir().unwrap();
-    let output = adm_command()
-        .arg("--state-dir")
-        .arg(root.path())
-        .arg("--project-dir")
-        .arg(root.path())
-        .arg("--runner-url")
-        .arg("http://127.0.0.1:9")
-        .arg("start")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("workspace Pods"));
 }
 
 #[test]

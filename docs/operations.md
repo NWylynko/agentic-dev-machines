@@ -37,7 +37,27 @@ adm status my-project
 adm my-project          # open its agent (Pi or Claude Code); same as adm attach my-project
 ```
 
-`adm start`, `adm serve`, and `adm stop` do not start a host-side agent runtime. Workspace Pods start and supervise their own agents independently of the management host, CLI, SSH, and terminal connections.
+Workspace Pods start and supervise their own agents independently of the management host, CLI, SSH, and terminal connections. `adm serve` starts no host-side agent runtime.
+
+### Stop and start a workspace
+
+```sh
+adm stop my-project           # waits for its current work, then shuts it down
+adm stop my-project --force   # aborts the work and shuts it down now
+adm start my-project          # brings it back and waits until it is ready
+```
+
+A stopped workspace uses no CPU or memory and holds no agent slot. **Kept:** its volume (`~`, `/repos` checkouts with uncommitted changes, Git state, installed tools), its settings and the agent's conversations, goals and loops. **Lost:** running processes, shells and dev servers; caches; files Git ignores in `/repos` (`node_modules`, build output, `.env`); and all Docker state (images, containers, volumes, databases in them). There is no pause that saves memory.
+
+`adm stop` first waits until the agent's work is over: its turn, a shell command run in the chat, its active goals, and for Claude Code its own open question. A loop's running iteration counts; a loop or wakeup waiting for its time does not, and none starts while the stop waits (a loop still runs for an active goal the stop waits for). A Claude Code background shell does not count. Meanwhile the workspace shows `stopping`, takes no new prompts, goals or loops, and both `adm stop` and `adm status` say what it waits for. Ctrl-C leaves the stop pending; running `adm stop` again follows the same one, `--force` ends the wait, and `adm start` cancels the stop until it begins to shut the workspace down (after that, it starts again once it has stopped). A pending stop survives a lifecycle restart.
+
+Whatever needs the workspace starts it and prints `starting NAME…`: `adm NAME`, `attach`, `shell`, `shells`, `exec`, `port`, `prompt`, `abort`, `history`, `browser` and `reconnect`. `adm list`, `adm status` and `adm inspect` don't. A coding agent that takes a queue slot queues again when it starts: `adm start` shows its place in line, and the agent starts by itself when a slot is free, also after Ctrl-C.
+
+`adm prompt` on a stopped workspace waits until it is ready (showing `queued` and its place while it waits for a slot) and then sends the prompt once. Ctrl-C before that leaves the workspace starting but doesn't send the prompt. `adm destroy` works at any point.
+
+A bot has `stopAgent` (with `force`) and `startAgent`. Its `promptAgent` starts a stopped agent and returns at once: the lifecycle keeps the prompt and delivers it once when the agent is ready, in the order the prompts came, also after waiting for a slot or a lifecycle restart (`adm status` counts the prompts that wait; destroying the agent drops them). For a stopped Claude Code agent it must choose `conversation` (`continue` or `clear`), since the prompt cache is usually cold by then and nobody would be there to answer that refusal later. Its other actions start it and wait, but fail with "waits in the queue" instead of hanging when no slot is free. `monitorAgent` on a stopped agent only says since when it is stopped, unless called with `wake: true`. An agent's report to its stopped manager bot starts the bot the same way.
+
+`adm update` skips stopped workspaces. `adm update-workspace NAME` on one records the new images and leaves it stopped; its next start uses them. A workspace last updated before stopping existed can't say when its work ends: run `adm update-workspace` on it first, or stop it with `--force`.
 
 Kubernetes credentials stay on each client. `adm create` records the selected `KUBECONFIG` path list for each coding workspace so coding tools keep using the selected cluster after Pod replacement. Use `--kubeconfig PATHS` or `KUBECONFIG` to select a file or the normal colon-separated merge list; relative entries are made absolute. If neither is set, ADM uses `$HOME/.kube/config`. Kubeconfig contents never enter a workspace Pod. `adm reconnect NAME --kubeconfig PATHS` verifies namespace ownership and updates the coding-tool connection while preserving the workspace ID, files, and history.
 
@@ -45,7 +65,7 @@ The default CLI state directory is `$XDG_DATA_HOME/adm`, or `$HOME/.local/share/
 
 ## Published builds
 
-`.github/workflows/build.yml` checks pull requests in full, tests on a throwaway cluster included, and publishes nothing from them. `main` publishes: it skips the tests when a green run in the last 7 days already tested exactly the same files, and otherwise runs them before it releases. Markdown-only changes skip the tests. FUSE repository tests stay on a machine with `/dev/fuse`.. Pushes to `main` that change the build, version tags (`v*`), and manual runs from `main` publish the `linux/amd64` image to `ghcr.io/nwylynko/agentic-dev-machines`:
+`.github/workflows/build.yml` checks pull requests in full, tests on a throwaway cluster included, and publishes nothing from them. `main` publishes: it skips the tests when a green run in the last 7 days already tested exactly the same files, and otherwise runs them before it releases. Markdown-only changes skip the tests. FUSE repository tests stay on a machine with `/dev/fuse`. Pushes to `main` that change the build, version tags (`v*`), and manual runs from `main` publish the `linux/amd64` image to `ghcr.io/nwylynko/agentic-dev-machines`:
 
 | Git ref  | Image tags                                  |
 | -------- | ------------------------------------------- |

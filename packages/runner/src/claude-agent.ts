@@ -20,7 +20,9 @@ import {
   abortClaudeLoginFailure,
   claudeLoginFailure,
   claudeLoginFailureText,
+  claudeLoginResumes,
 } from "./claude-login.ts";
+import { shortReason } from "./drain.ts";
 import { diskFullNote } from "./disk-full.ts";
 import { dockerResetNote } from "./docker-reset.ts";
 import {
@@ -554,6 +556,92 @@ export class ClaudeCodeSession {
     return result;
   }
 
+  /** Calls `changed` whenever `unfinishedWork` may have a new answer. */
+  async whenSessionChanges(changed: () => void) {
+    const sessions = join(this.configDir, "sessions");
+    await mkdir(sessions, { recursive: true });
+    const watcher = watch(sessions, changed);
+    // The caller's own recheck interval still notices a change.
+    watcher.on("error", (error) => {
+      process.stderr.write(
+        `${JSON.stringify({ level: "error", event: "claude_session_watch_failed", workspace: this.config.id, error: String(error) })}\n`,
+      );
+    });
+    this.loginResumeEvents.on("change", changed);
+    return () => {
+      this.loginResumeEvents.off("change", changed);
+      watcher.close();
+    };
+  }
+
+  /**
+   * What a stop waits for (ADM-68). A background shell is no turn: like any
+   * running process, it is lost on a stop. A turn its login ended counts only
+   * once the newer login is here (ADM-217): one may never come, and a start
+   * resumes the turn too.
+   */
+  async unfinishedWork(): Promise<string[]> {
+    const status = await this.status();
+    if (status.status === "waiting") {
+      const question = (
+        status.pendingQuestions?.[0] as { question?: unknown } | undefined
+      )?.question;
+      return [
+        `an answer to Claude's question${typeof question === "string" ? ` "${shortReason(question)}"` : ""} (adm ${this.config.name})`,
+      ];
+    }
+    if (status.status === "running" && !status.backgroundShell)
+      return ["the current turn"];
+    if (status.status === "unavailable" && (await this.pane()))
+      return ["Claude Code to finish starting"];
+    // A Claude that is not up resumes nothing.
+    const loginFailure =
+      status.status === "idle" || status.backgroundShell
+        ? await claudeLoginFailure(this)
+        : undefined;
+    if (loginFailure && claudeLoginResumes(this, loginFailure))
+      return ["the current turn, about to resume on the renewed Claude login"];
+    return [];
+  }
+
+  /**
+   * Resolves once Claude takes prompts, for a start (ADM-68): adm-claude boot
+   * runs after the runner has its lease, so Claude comes up after the Pod is
+   * ready. Fails at once with this Pod's boot failure.
+   */
+  async whenReady() {
+    const sessions = join(this.configDir, "sessions");
+    await mkdir(sessions, { recursive: true });
+    return whenDirectoryShows(
+      [sessions, this.state],
+      async () => {
+        const status = await this.status();
+        if (["idle", "running", "waiting"].includes(status.status))
+          return status;
+        const failure = await stat(join(this.state, "boot-failed.json")).catch(
+          () => undefined,
+        );
+        if (failure && failure.mtimeMs > performance.timeOrigin)
+          throw new ApiError(
+            409,
+            "CLAUDE_CODE_NOT_READY",
+            (await this.bootFailure()) ?? "adm-claude boot failed",
+          );
+        return undefined;
+      },
+      async () => {
+        const status = await this.status();
+        return new ApiError(
+          409,
+          "CLAUDE_CODE_NOT_READY",
+          status.error ??
+            `Claude Code did not start within ${CLAUDE_READY_DEADLINE_MS / 1000} s`,
+        );
+      },
+      CLAUDE_READY_DEADLINE_MS,
+    );
+  }
+
   /** Escape to Claude, as a person would: ends the turn or Claude's question. */
   async abort() {
     const before = await this.status();
@@ -817,12 +905,7 @@ export class ClaudeCodeSession {
     const loginFailure = await claudeLoginFailure(this);
     if (loginFailure) {
       // About to be resumed: the turn goes on.
-      if (
-        loginFailure.newerLogin &&
-        !loginFailure.aborted &&
-        this.loginResumeError === undefined
-      )
-        return undefined;
+      if (claudeLoginResumes(this, loginFailure)) return undefined;
       return {
         status: "failed",
         seq: events.length,

@@ -241,6 +241,12 @@ test("adm-failover is a stateless two-replica Deployment on separate nodes with 
   );
   assert.ok(deployment, "control plane needs an adm-failover Deployment");
   assert.equal(deployment.spec.replicas, 2);
+  // An old Pod keeps a new one off its node, so a rollout that waits for
+  // either can stall when no other node is free (ADM-183).
+  assert.deepEqual(deployment.spec.strategy, {
+    type: "RollingUpdate",
+    rollingUpdate: { maxSurge: 0, maxUnavailable: 2 },
+  });
   const pod = deployment.spec.template.spec;
   assert.equal(pod.serviceAccountName, "adm-failover");
   assert.ok(

@@ -21,6 +21,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { startTuiFake } from "../../../image/claude-tui-fake-api.mjs";
+import { followDrain } from "./drain-stream.mjs";
 import { startRunner } from "./http-fixture.mjs";
 import {
   claudeSessionRecords,
@@ -1144,5 +1145,92 @@ test(
       c.activityUntil((a) => a.status === "idle"),
       "the held turn ends on its own",
     );
+  },
+);
+
+// ADM-68: adm stop waits for a Claude agent's work through the same /drain,
+// and adm start waits on /agent-ready until Claude takes a prompt.
+test(
+  "a stop waits for Claude's turn and question but no background shell, and a start waits until Claude is ready",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    const url = `${c.runner.url}/v1/workspaces/${id}`;
+    const post = (path, body = {}) =>
+      c.runner.request(`/v1/workspaces/${id}${path}`, "POST", body);
+    const ready = post("/agent-ready");
+    await c.admClaude(["start"]);
+    assert.equal((await c.within(ready, "Claude is ready")).status, 200);
+    assert.equal((await c.activity()).status, "idle");
+    await c.within(followDrain(t, url).drained(), "an idle Claude drains");
+
+    // A turn.
+    assert.equal(
+      (await post("/input", { message: "HOLD the line" })).status,
+      202,
+    );
+    const turn = followDrain(t, url);
+    await c.within(turn.waitsFor(["the current turn"]), "the turn is named");
+    c.api.release();
+    await c.within(turn.drained(), "drained after the turn");
+
+    // A turn that is over but left a background shell running.
+    const fifo = join(c.state, "release-fifo");
+    await run("mkfifo", [fifo]);
+    const command = JSON.stringify({
+      command: `cat ${fifo} >/dev/null`,
+      run_in_background: true,
+      description: "wait for the fifo",
+    });
+    assert.equal(
+      (await post("/input", { message: `go CALL:Bash ${command}` })).status,
+      202,
+    );
+    await c.within(
+      (async () => {
+        const status = () => c.runner.request(`/v1/workspaces/${id}`);
+        while (!(await status()).body.backgroundShell)
+          await new Promise((resolve) => setTimeout(resolve, 50));
+      })(),
+      "a background shell is left",
+    );
+    await c.within(followDrain(t, url).drained(), "the shell is no turn");
+    await writeFile(fifo, "done\n");
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "idle after the shell",
+    );
+
+    // Claude's own question: only a person or --force ends it.
+    assert.equal((await post("/input", { message: "ASK me" })).status, 202);
+    const question = followDrain(t, url);
+    await c.within(
+      (async () => {
+        const waiting = await c.activityUntil((a) => a.pendingQuestions);
+        const text = waiting.pendingQuestions[0].question;
+        await question.waitsFor([
+          `an answer to Claude's question "${text}" (adm claude-131)`,
+        ]);
+      })(),
+      "the question is named",
+    );
+    await c.within(followDrain(t, url, true).drained(), "force drains");
+    await c.within(question.drained(), "the waiting stop sees it end");
+    assert.equal((await c.activity()).status, "idle");
+  },
+);
+
+test(
+  "a start hears why Claude did not come up",
+  { skip, timeout: 60000 },
+  async (t) => {
+    const c = await claudeWorkspace(t, { readyDeadlineMs: 1000 });
+    const refused = await c.runner.request(
+      `/v1/workspaces/${id}/agent-ready`,
+      "POST",
+      {},
+    );
+    assert.equal(refused.status, 409, JSON.stringify(refused.body));
+    assert.equal(refused.body.error.code, "CLAUDE_CODE_NOT_READY");
   },
 );
