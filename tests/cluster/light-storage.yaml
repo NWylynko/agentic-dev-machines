@@ -1,0 +1,77 @@
+# Storage for the light test cluster (ADM-243), in Longhorn's place. A real CSI
+# driver under Longhorn's name: volumes are provisioned, attached, mounted and
+# deleted through Kubernetes as always, but each is a folder on the node. ADM
+# reads Longhorn's own objects for free disk and settings, so those exist too.
+# Not here: Longhorn's replicas, block devices, filesystems, NFS shares and
+# size limits. Those tests run on real Longhorn.
+apiVersion: v1
+kind: Namespace
+metadata: {name: longhorn-system}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: longhorn-default-setting, namespace: longhorn-system}
+data: {default-setting.yaml: ""}
+---
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata: {name: driver.longhorn.io}
+spec: {attachRequired: true, podInfoOnMount: true, fsGroupPolicy: File, volumeLifecycleModes: [Persistent]}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: light-storage, namespace: longhorn-system}
+---
+# A throwaway cluster: the four sidecars share one broad role.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: light-storage}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin}
+subjects: [{kind: ServiceAccount, name: light-storage, namespace: longhorn-system}]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: light-storage, namespace: longhorn-system}
+spec:
+  selector: {matchLabels: {app: light-storage}}
+  template:
+    metadata: {labels: {app: light-storage}}
+    spec:
+      serviceAccountName: light-storage
+      containers:
+        - name: driver
+          image: registry.k8s.io/sig-storage/hostpathplugin:v1.17.0
+          args:
+            - --drivername=driver.longhorn.io
+            - --endpoint=unix:///csi/csi.sock
+            - --nodeid=$(NODE)
+            - --enable-attach=true
+            - --enable-topology=false
+            - --v=2
+          env: [{name: NODE, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}]
+          securityContext: {privileged: true}
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+            - {name: data, mountPath: /csi-data-dir}
+            - {name: pods, mountPath: /var/lib/kubelet/pods, mountPropagation: Bidirectional}
+            - {name: plugins, mountPath: /var/lib/kubelet/plugins, mountPropagation: Bidirectional}
+        - name: registrar
+          image: docker.io/longhornio/csi-node-driver-registrar:v2.18.0
+          args: [--csi-address=/csi/csi.sock, --kubelet-registration-path=/var/lib/kubelet/plugins/light-storage/csi.sock]
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+            - {name: registry, mountPath: /registration}
+        - name: provisioner
+          image: docker.io/longhornio/csi-provisioner:v6.3.0
+          args: [--csi-address=/csi/csi.sock]
+          volumeMounts: [{name: socket, mountPath: /csi}]
+        - name: attacher
+          image: docker.io/longhornio/csi-attacher:v4.13.0
+          args: [--csi-address=/csi/csi.sock]
+          volumeMounts: [{name: socket, mountPath: /csi}]
+      volumes:
+        - {name: socket, hostPath: {path: /var/lib/kubelet/plugins/light-storage, type: DirectoryOrCreate}}
+        - {name: registry, hostPath: {path: /var/lib/kubelet/plugins_registry, type: Directory}}
+        - {name: pods, hostPath: {path: /var/lib/kubelet/pods, type: DirectoryOrCreate}}
+        - {name: plugins, hostPath: {path: /var/lib/kubelet/plugins, type: Directory}}
+        - {name: data, hostPath: {path: /var/lib/light-storage, type: DirectoryOrCreate}}

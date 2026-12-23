@@ -53,6 +53,26 @@ function machine(t) {
   return { home, calls, run };
 }
 
+// ADM-243: a file that is missing here would be left out of a full pass.
+test("it runs every cluster test file, the queue tests last", () => {
+  const listed = readFileSync(script, "utf8")
+    .match(/^test_files=\(\n([^)]*)\)$/m)[1]
+    .trim()
+    .split(/\s+/);
+  // The other test files here need no cluster and run in npm test.
+  const files = readdirSync(new URL(".", import.meta.url))
+    .filter((name) => name.endsWith(".test.mjs"))
+    .filter((name) =>
+      /^import .* from "\.\/helpers\.mjs";$/m.test(
+        readFileSync(new URL(name, import.meta.url), "utf8"),
+      ),
+    )
+    .map((name) => `tests/cluster/${name}`);
+  assert.ok(files.length >= 3, files.join(" "));
+  assert.deepEqual([...listed].sort(), files.sort());
+  assert.equal(listed.at(-1), "tests/cluster/agent-queue.test.mjs");
+});
+
 test("without the explicit flag it only explains itself", (t) => {
   const { home, calls, run } = machine(t);
   for (const args of [[], ["--built", "/tmp"], ["--help"]]) {

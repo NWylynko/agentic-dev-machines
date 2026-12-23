@@ -8,11 +8,12 @@ cd "$(dirname "$0")/../.." || exit 2
 github_token=${CLUSTER_GITHUB_TOKEN:-}
 unset CLUSTER_GITHUB_TOKEN
 # The test files of a run, in order, on one cluster. The queue tests go last:
-# they install Kueue and leave it there, and cluster.test.mjs is written for a
+# they install Kueue and leave it there, and the others are written for a
 # cluster without it. A failure ends the run: failed tests keep their
 # workspaces, which take the next file's CPU.
 test_files=(
   tests/cluster/cluster.test.mjs
+  tests/cluster/storage.test.mjs
   tests/cluster/agent-queue.test.mjs
 )
 work=$HOME/adm-cluster-tests
@@ -197,6 +198,8 @@ bring_up_built_cluster() {
 # One test file, one command, one result (Déjà vu is to record each, ADM-245).
 run_test_file() {
   node --test --test-concurrency=1 "$1"
+  # storage.test.mjs ends with the lifecycle starting, which the next file needs.
+  kubectl -n adm-system rollout status deploy/adm-lifecycle --timeout=300s
 }
 
 phase tools install_tools
