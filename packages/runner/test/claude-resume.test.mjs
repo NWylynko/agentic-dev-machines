@@ -102,14 +102,19 @@ async function agent(t, { role = "coding" } = {}) {
     assert.equal(status, 200, JSON.stringify(body));
     return body.activity;
   };
+  const withLog = async (error) => {
+    console.log("The runner's log:", holder.runner.errors);
+    console.log(
+      "adm-claude's log:",
+      await readFile(join(state, "claude.log"), "utf8").catch(String),
+    );
+    throw error;
+  };
   const activityIs = (test, what) =>
     until(async () => {
       const value = await activity();
       return test(value) ? value : undefined;
-    }, what).catch((error) => {
-      console.log("The runner's log:", holder.runner.errors);
-      throw error;
-    });
+    }, what).catch(withLog);
   const input = (message, body = {}) =>
     holder.runner.request("/input", "POST", {
       message,
@@ -139,7 +144,10 @@ async function agent(t, { role = "coding" } = {}) {
       }, "Claude idle"),
     /** The model was asked something that has `text`. */
     asked: (text) =>
-      until(() => turns().some((raw) => raw.includes(text)), `asked ${text}`),
+      until(
+        () => turns().some((raw) => raw.includes(text)),
+        `asked ${text}`,
+      ).catch(withLog),
     history: async () =>
       (await holder.runner.request("/history?last=50")).body.events,
     /** Claude has it in its transcript, which it writes after it asks. */
@@ -181,15 +189,27 @@ async function agent(t, { role = "coding" } = {}) {
   };
 }
 
+/** Claude's transcripts, none before it has saved anything. */
+async function transcripts(state) {
+  const projects = join(state, "config", "projects");
+  const files = [];
+  for (const project of await readdir(projects).catch(() => []))
+    for (const name of await readdir(join(projects, project)))
+      if (name.endsWith(".jsonl")) files.push(join(projects, project, name));
+  return files;
+}
+
+/** Whether Claude has saved something with `text`. */
+const inTranscript = async (state, text) => {
+  for (const file of await transcripts(state))
+    if ((await readFile(file, "utf8")).includes(text)) return true;
+  return false;
+};
+
 /** Rewrites what the dead Claude left. */
 async function changeTranscripts(state, change) {
-  const projects = join(state, "config", "projects");
-  for (const project of await readdir(projects))
-    for (const name of await readdir(join(projects, project))) {
-      if (!name.endsWith(".jsonl")) continue;
-      const file = join(projects, project, name);
-      await writeFile(file, change(await readFile(file, "utf8")));
-    }
+  for (const file of await transcripts(state))
+    await writeFile(file, change(await readFile(file, "utf8")));
 }
 
 /** Everything in the conversation happened two hours ago. */
@@ -255,6 +275,12 @@ test(
       `TOOL:echo started >> ${ran}; sleep 300`,
     );
     await until(() => readFile(ran, "utf8").catch(() => ""), "command started");
+    // The fake model answers at once, so the command can start before Claude
+    // has saved anything (ADM-266). Killed then, the task itself starts over.
+    await until(
+      () => inTranscript(a.claude.state, '"type":"tool_use"'),
+      "the command saved",
+    );
     await a.die();
     await a.comeBack();
     await a.asked(RESTARTED);
