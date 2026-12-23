@@ -588,6 +588,27 @@ test("the node cache evicts its least recently used entries past a small cap", a
   await destroyPassed("ci-node-cache-a");
 });
 
+// ADM-183: this cluster has one node, so there is never a free one for the new
+// failover Pod. The second replica can't be placed here and stays Pending.
+test("adm-failover moves to its new release when no other node is free", async () => {
+  const pods = async () =>
+    JSON.parse(await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-failover", "-o", "json")).items;
+  const ready = (pod) =>
+    pod.status.conditions?.some((condition) => condition.type === "Ready" && condition.status === "True");
+  await eventually("a failover Pod runs", async () => assert.ok((await pods()).some(ready)), 180_000);
+  const old = (await pods()).map((pod) => pod.metadata.uid);
+  await kubectl("-n", "adm-system", "rollout", "restart", "deployment/adm-failover");
+  await eventually(
+    "only new failover Pods, one of them running",
+    async () => {
+      const now = await pods();
+      assert.deepEqual(now.filter((pod) => old.includes(pod.metadata.uid)).map((pod) => pod.metadata.name), []);
+      assert.ok(now.some(ready), JSON.stringify(now.map((pod) => pod.status)));
+    },
+    180_000,
+  );
+});
+
 // ADM-196: every PV of the shared repository bases has the same volume handle,
 // so a node has one VolumeAttachment for all of them, naming whichever PV
 // attached first, and Longhorn's attacher keeps a finalizer on that PV while
