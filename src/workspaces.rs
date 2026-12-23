@@ -1780,7 +1780,6 @@ impl WorkspaceStore {
         transaction.commit()?;
         Ok(workspace)
     }
-    /// TASK-310: a ready workspace's new size, once `adm resize` applied it.
     /// `adm rename` (ADM-86). Only the name changes: everything durable goes by
     /// the ID. Refused while an operation is at work, because its worker saves
     /// the whole record it read before and would put the old name back.
@@ -1845,6 +1844,7 @@ impl WorkspaceStore {
         Ok(workspace)
     }
 
+    /// TASK-310: a ready workspace's new size, once `adm resize` applied it.
     pub fn set_workspace_size(
         &mut self,
         workspace_id: &str,
