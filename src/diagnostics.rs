@@ -130,11 +130,7 @@ pub fn doctor(cli: &Cli, storage_class: &str, json_output: bool) -> Result<()> {
     };
     let external_mcp = external_mcp_report(cli, &lifecycle);
     let failover = failover_report(cli, nodes.as_array().map(Vec::len));
-    let cluster_queue = lifecycle_reachable
-        .then(|| crate::settings::client_value(cli, crate::agent_queue::QUEUE_CLUSTER_QUEUE))
-        .and_then(Result::ok)
-        .flatten();
-    let agent_slots = crate::agent_slots::report(cli, cluster_queue.as_deref());
+    let agent_slots = crate::agent_slots::report(cli);
     let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"workspaces":health,"lifecycle":lifecycle,"externalMcp":external_mcp,"failover":failover,"agentSlots":agent_slots,"providers":providers,"github":github,"infisical":infisical,"state":cli.state_path()});
     if json_output {
         print_json(&report)

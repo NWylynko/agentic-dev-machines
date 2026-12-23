@@ -15,7 +15,7 @@
 
 use crate::{
     Cli,
-    agent_queue::{QUEUE_SLOT_RESOURCE, QUEUE_SLOTS_PER_NODE, absent},
+    agent_queue::{QUEUE_CLUSTER_QUEUE, QUEUE_SLOT_RESOURCE, QUEUE_SLOTS_PER_NODE, absent},
     workspaces::kubectl,
 };
 use anyhow::{Context, Result, bail};
@@ -240,19 +240,20 @@ pub fn follow_nodes(cli: &Cli, cohort: &Value, nodes: &Value) -> Result<()> {
 
 /// `adm doctor`: the slots, and what keeps agents from getting them. Null when
 /// the cluster has no Kueue, or no queue for coding agents.
-pub fn report(cli: &Cli, cluster_queue: Option<&str>) -> Value {
+pub fn report(cli: &Cli) -> Value {
     let inspect = || -> Result<Value> {
         let cohort = read(cli)?;
         if matches!(cohort, Cohort::NoKueue) {
             return Ok(Value::Null);
         }
-        let queue_name = cluster_queue.context("the lifecycle service is unreachable")?;
+        let queue_name = crate::settings::client_value(cli, QUEUE_CLUSTER_QUEUE)?
+            .with_context(|| format!("setting {QUEUE_CLUSTER_QUEUE} has no value"))?;
         let queue: Value = match kubectl(
             cli,
             &[
                 "get",
                 "clusterqueues.kueue.x-k8s.io",
-                queue_name,
+                &queue_name,
                 "--ignore-not-found",
                 "-o",
                 "json",
