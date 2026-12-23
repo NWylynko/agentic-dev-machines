@@ -1043,6 +1043,96 @@ test(
   },
 );
 
+// ADM-246: the records seen with Claude 2.1.354 when a Pod is replaced. The
+// old Pod's Claude was killed and left its last one, `idle`, on the volume;
+// the new Pod's Claude has the same PID, and its own first records have no
+// status for about 100 ms. agent-ready believed the first and the prompt sent
+// next was refused on the second.
+test(
+  "a Claude that is starting is neither ready nor given a prompt until its own record says idle",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    await c.admClaude(["start", "--task"], "warm up");
+    await c.within(
+      c.api.waitFor((line) => line.text === "warm up"),
+      "the task",
+    );
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "idle after the task",
+    );
+    const { file, record } = await sessionRecordOf(c);
+    assert.equal(record.status, "idle");
+    assert.ok(record.startedAt > 0, JSON.stringify(record));
+    const post = (action, body) => {
+      const answer = { done: false };
+      answer.result = c.runner
+        .request(`/v1/workspaces/${id}/${action}`, "POST", body)
+        .finally(() => (answer.done = true));
+      return answer;
+    };
+    const write = (value) => writeFile(file, JSON.stringify(value));
+    // Long enough for the runner to read a record and answer wrongly.
+    const answersWrongly = () =>
+      new Promise((resolve) => setTimeout(resolve, 1000));
+
+    await write({ ...record, startedAt: record.startedAt - 60_000 });
+    const ready = post("agent-ready", {});
+    const early = post("input", { message: "sent before Claude is up" });
+    await answersWrongly();
+    assert.deepEqual(
+      [ready.done, early.done],
+      [false, false],
+      "the last Claude's record is not this one's",
+    );
+
+    const { status: _status, ...starting } = record;
+    await write(starting);
+    const late = post("input", { message: "sent while Claude starts" });
+    await answersWrongly();
+    assert.deepEqual(
+      [ready.done, early.done, late.done],
+      [false, false, false],
+      "a record without a status is a Claude that is still starting",
+    );
+
+    await write(record);
+    assert.equal((await c.within(ready.result, "agent-ready")).status, 200);
+    for (const [name, sent] of Object.entries({ early, late })) {
+      const { status, body } = await c.within(sent.result, `${name} prompt`);
+      assert.equal(status, 202, `${name}: ${JSON.stringify(body)}`);
+    }
+    for (const text of ["sent before Claude is up", "sent while Claude starts"])
+      await c.within(
+        c.api.waitFor((line) => line.text.includes(text)),
+        `the model gets "${text}"`,
+      );
+  },
+);
+
+test(
+  "a session record with a status ADM does not know is an error, not a start",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    await c.admClaude(["start"]);
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "idle",
+    );
+    const { file, record } = await sessionRecordOf(c);
+    await writeFile(file, JSON.stringify({ ...record, status: "dreaming" }));
+    const { status, body } = await c.runner.request(
+      `/v1/workspaces/${id}/input`,
+      "POST",
+      { message: "hello" },
+    );
+    assert.equal(status, 409, JSON.stringify(body));
+    assert.match(body.error.message, /status "dreaming", which this ADM/);
+  },
+);
+
 // ADM-225: claude --continue first names a conversation it never writes, and
 // the resumed one about 50 ms later. Until then a prompt must still meet the
 // real conversation, or a cold one would be reloaded without asking.
