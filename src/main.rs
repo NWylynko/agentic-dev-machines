@@ -137,7 +137,7 @@ pub enum Action {
     List {
         #[arg(long)]
         all: bool,
-        /// Print complete workspace records as JSON.
+        /// Print workspace records as JSON, without each agent's first task (adm status NAME --json has it).
         #[arg(long)]
         json: bool,
     },
@@ -164,9 +164,17 @@ pub enum Action {
         /// Wait for the lifecycle owner to finish removing the workspace.
         #[arg(long)]
         wait: bool,
+        /// Print the operation receipt, or with --wait the workspace record, as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Rebind a Kubernetes coding workspace to the selected client kubeconfig without replacing it.
-    Reconnect { name: String },
+    Reconnect {
+        name: String,
+        /// Print the workspace's connection as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Open an agent in its own harness (Pi or Claude Code), like adm NAME.
     ///
     /// Leaving: in Claude Code, Ctrl-b d detaches and leaves it running. Ctrl-C goes to Claude Code, and twice quits it. In Pi, Ctrl-C detaches and the agent keeps running.
@@ -220,6 +228,10 @@ pub enum Action {
     Prompt {
         name: String,
         message: String,
+        /// Switch a Pi agent to this model first, as PROVIDER/MODEL_ID from a logged-in provider;
+        /// it stays on it. Refused while the agent is working.
+        #[arg(long, value_name = "PROVIDER/MODEL_ID")]
+        model: Option<String>,
         #[arg(long)]
         request_id: Option<String>,
         /// Wait for the turn this prompt starts to end, then print the agent's final reply
@@ -239,14 +251,20 @@ pub enum Action {
         /// Shorthand for `--conversation clear`.
         #[arg(long, conflicts_with = "conversation")]
         clear: bool,
+        /// Print the runner's answer; with --wait, that includes the turn, as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Stop current work; optionally include background loops.
     Abort {
         name: String,
         #[arg(long)]
         background: bool,
+        /// Print the agent's state after the abort as JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// Inspect a session's persisted history.
+    /// Print a session's persisted history, as JSON.
     History {
         name: String,
         #[arg(long, default_value_t = 0)]
@@ -258,7 +276,12 @@ pub enum Action {
     /// recorded for it. A coding agent the cluster queues waits for a slot again;
     /// it starts by itself when one is free, also if you stop waiting here.
     /// Cancels a stop that still waits for the agent's work.
-    Start { name: String },
+    Start {
+        name: String,
+        /// Print the workspace record as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Explain workspace runtime ownership (no host runner).
     Serve,
     /// Run the in-cluster lifecycle owner.
@@ -303,6 +326,9 @@ pub enum Action {
         /// Abort the agent's current work and stop now.
         #[arg(long)]
         force: bool,
+        /// Print the workspace record as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Check prerequisites, cluster access, storage, and lifecycle health.
     Doctor {
@@ -434,7 +460,7 @@ pub enum Action {
         #[arg(long)]
         show: bool,
     },
-    /// Show and change installation settings (default-harness); no arguments lists them, and edits one in a terminal.
+    /// Show and change installation settings (default harness, models, timezone); no arguments lists them, and edits one in a terminal.
     Settings {
         #[command(subcommand)]
         action: Option<settings::SettingsAction>,
@@ -505,6 +531,38 @@ fn default_project_dir() -> PathBuf {
     compiled
 }
 
+/// `adm --version`: the release this client was installed from, the same name
+/// the lifecycle's release has (`adm doctor`), beside the crate's version.
+fn version_text() -> &'static str {
+    let project_dir = std::env::var_os("ADM_PROJECT_DIR")
+        .filter(|path| !path.is_empty())
+        .map_or_else(default_project_dir, PathBuf::from);
+    let release = client_release::installed_release(&project_dir)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| "unreleased build".to_owned());
+    // clap keeps the version for the whole run.
+    Box::leak(format!("{} ({release})", env!("CARGO_PKG_VERSION")).into_boxed_str())
+}
+
+/// The global connection options work on every command, and only `adm --help`
+/// lists them: repeated in each command's help they drown its own (ADM-82).
+/// Before `build()`, which copies a global option only to the commands that
+/// don't have it yet, each command gets its own hidden copy.
+fn hide_connection_options(command: &mut clap::Command) {
+    let global = command
+        .get_arguments()
+        .filter(|argument| argument.is_global_set())
+        .map(|argument| argument.clone().hide(true))
+        .collect::<Vec<_>>();
+    for subcommand in command.get_subcommands_mut() {
+        *subcommand = std::mem::take(subcommand)
+            .args(global.clone())
+            .after_help("Connection options, for every command: adm --help");
+        hide_connection_options(subcommand);
+    }
+}
+
 impl Cli {
     fn clone_for_lifecycle(&self) -> Self {
         Self {
@@ -550,7 +608,8 @@ impl Cli {
             "loops",
             "browser",
         ];
-        let mut command = Self::command();
+        let mut command = Self::command().version(version_text());
+        hide_connection_options(&mut command);
         command.build();
         // Every visible subcommand outside WORKSPACE lands under management, so a
         // new command can never be missing from the top-level help.
@@ -739,7 +798,7 @@ impl Cli {
         body: Option<&Value>,
     ) -> Result<Value> {
         if self.lifecycle_token_secret && self.lifecycle_token_file.is_none() {
-            let token = lifecycle::kubernetes_token(self)?;
+            let token = lifecycle::client_token(self)?;
             return lifecycle::request_with_token(
                 &self.lifecycle_url,
                 Some(&token),
@@ -763,7 +822,7 @@ impl Cli {
         body: Option<&Value>,
     ) -> Result<Value> {
         if self.lifecycle_token_secret && self.lifecycle_token_file.is_none() {
-            let token = lifecycle::kubernetes_token(self)?;
+            let token = lifecycle::client_token(self)?;
             return lifecycle::request_with_token_wait(
                 &self.lifecycle_url,
                 Some(&token),
@@ -905,10 +964,13 @@ fn format_wait(duration: Duration) -> String {
 }
 
 /// Prints the final reply of a waited-for turn, or fails with why there is none.
-fn finish_prompt_wait(name: &str, turn: &Value, timeout: Duration) -> Result<()> {
+/// With `--json` the answer is already printed, and only the failure is left.
+fn finish_prompt_wait(name: &str, turn: &Value, timeout: Duration, json: bool) -> Result<()> {
     match turn["status"].as_str() {
         Some("completed") => {
-            println!("{}", turn["reply"].as_str().unwrap_or_default());
+            if !json {
+                println!("{}", turn["reply"].as_str().unwrap_or_default());
+            }
             Ok(())
         }
         Some("failed") => anyhow::bail!(
@@ -1113,6 +1175,11 @@ fn workspace_list_report(items: &[workspaces::Workspace]) -> Result<Vec<Value>> 
         .iter()
         .map(|workspace| {
             let mut report = serde_json::to_value(workspace)?;
+            // A Claude agent's whole first task, thousands of tokens each, is
+            // no part of a list (ADM-82).
+            if let Some(report) = report.as_object_mut() {
+                report.remove("prompt");
+            }
             report["requested_model"] = report["model"].clone();
             report["release"] = json!(workspace_release(&workspace.workspace_image));
             report["activity"] = workspace_activity(workspace);
@@ -1313,6 +1380,23 @@ fn now_millis() -> u64 {
         .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }
 
+/// When a workspace was created and how long ago that is: `2026-10-14
+/// 21:17Z (3 days ago)`.
+fn created_text(created: u64, now: u64) -> String {
+    let age = now.saturating_sub(created);
+    let (count, unit) = match age {
+        0..60 => return format!("{} (just now)", external_mcp::utc(created)),
+        60..3600 => (age / 60, "minute"),
+        3600..86_400 => (age / 3600, "hour"),
+        _ => (age / 86_400, "day"),
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!(
+        "{} ({count} {unit}{plural} ago)",
+        external_mcp::utc(created)
+    )
+}
+
 /// The agent's own next check-in (scheduleWakeup, ADM-192): when it is due,
 /// how overdue a pending one is, and why a failed one failed.
 fn wakeup_line(wakeup: &Value, now_ms: u64) -> Option<String> {
@@ -1497,6 +1581,9 @@ fn print_inspect(status: &Value) -> Result<()> {
             Value::Object(_) if key == "model" && model_text(value).is_some() => {
                 model_text(value).expect("checked")
             }
+            Value::Number(created) if key == "created_at" => {
+                created_text(created.as_u64().unwrap_or(0), now_millis() / 1000)
+            }
             Value::Null => "—".to_owned(),
             Value::String(text) => text.clone(),
             _ => serde_json::to_string(value)?,
@@ -1675,6 +1762,44 @@ fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Wo
     cli.wait_for_lifecycle_workspace(operation_id, workspace_id, "create", &workspace.name)
 }
 
+/// What `adm create` prints when it opens no terminal: one line, or the
+/// record with --json (ADM-82).
+fn print_created(workspace: &workspaces::Workspace, json: bool) -> Result<()> {
+    if json {
+        return print_json(workspace);
+    }
+    let (name, id) = (&workspace.name, &workspace.id);
+    if workspace.phase == agent_queue::QUEUED {
+        println!(
+            "Created {name} ({id}): queued for a coding-agent slot; it starts by itself when Kueue admits it. adm status {name} shows its place in line"
+        );
+    } else {
+        println!("Created {name} ({id}): {}", workspace.phase);
+    }
+    Ok(())
+}
+
+fn print_destroyed(workspace: &workspaces::Workspace, json: bool) -> Result<()> {
+    if json {
+        return print_json(workspace);
+    }
+    println!("Destroyed {} ({})", workspace.name, workspace.id);
+    Ok(())
+}
+
+/// Starts a command in the directory the workspace's agent and shell start
+/// in (ADM-82). The container's own is never /repos (see `workingDir` in
+/// `workspaces.rs`), and a /repos that is down must not stop `adm exec`.
+fn in_working_directory(workspace: &workspaces::Workspace) -> [&str; 5] {
+    [
+        "sh",
+        "-c",
+        r#"cd -- "$1" || echo "adm: $1 is not available; running in $PWD" >&2; shift; exec "$@""#,
+        "adm-exec",
+        workspaces::agent_working_directory(workspace),
+    ]
+}
+
 /// The lifecycle's size warnings (TASK-310), on stderr.
 fn print_warnings(answer: &Value) {
     for warning in answer["warnings"].as_array().into_iter().flatten() {
@@ -1731,7 +1856,10 @@ fn resize_workspace(cli: &Cli, name: &str, cpu: Option<&str>, memory: Option<&st
 
 /// Whether a create opens a terminal: not with --no-attach or without a TTY.
 fn attaches_terminal(options: &CreateOptions) -> bool {
-    !options.no_attach && std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
+    !options.no_attach
+        && !options.json
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
 }
 
 /// `adm NAME` and `adm attach NAME` (TASK-255): open the workspace's agent in
@@ -1844,24 +1972,20 @@ fn run(cli: &Cli) -> Result<()> {
             let workspace = create_workspace(cli, options)?;
             // Waiting for a slot (ADM-184): nothing to attach to yet.
             if workspace.phase == agent_queue::QUEUED {
-                eprintln!(
-                    "adm: {} is queued for a coding-agent slot; it starts by itself when Kueue admits it. adm status {} shows its place in line.",
-                    workspace.name, workspace.name
-                );
-                return print_json(&workspace);
+                return print_created(&workspace, options.json);
             }
             // A Claude Code agent (named or from default-harness) was started
             // by the lifecycle; a terminal attaches to it, never to Pi.
             if is_claude(&workspace) {
                 if !attaches_terminal(options) {
-                    return print_json(&workspace);
+                    return print_created(&workspace, options.json);
                 }
                 return attach_claude(cli, &workspace);
             }
             // No agent (TASK-268): a terminal gets the workspace's shell.
             if has_no_agent(&workspace) {
                 if !attaches_terminal(options) {
-                    return print_json(&workspace);
+                    return print_created(&workspace, options.json);
                 }
                 return open_no_agent_shell(cli, &workspace);
             }
@@ -1890,11 +2014,8 @@ fn run(cli: &Cli) -> Result<()> {
                 );
                 return Ok(());
             }
-            let attach = !options.no_attach
-                && std::io::stdin().is_terminal()
-                && std::io::stdout().is_terminal();
-            if !attach {
-                return print_json(&workspace);
+            if !attaches_terminal(options) {
+                return print_created(&workspace, options.json);
             }
             eprintln!(
                 "adm: workspace {} is ready; attaching to its durable agent",
@@ -1962,10 +2083,11 @@ fn run(cli: &Cli) -> Result<()> {
             name,
             operation_id,
             wait,
+            json,
         } => {
             let workspace = cli.workspace(name, true)?;
             if workspace.phase == "deleted" && workspace.deletion_operation_id.is_none() {
-                return print_json(&workspace);
+                return print_destroyed(&workspace, *json);
             }
             if let Some(existing_operation) = workspace.deletion_operation_id.as_deref()
                 && let Some(requested) = operation_id.as_deref()
@@ -1993,7 +2115,7 @@ fn run(cli: &Cli) -> Result<()> {
                 Some(&serde_json::to_value(
                     lifecycle::OperationRequest::Delete {
                         operation_id,
-                        workspace_id: workspace.id,
+                        workspace_id: workspace.id.clone(),
                     },
                 )?),
             )?;
@@ -2010,12 +2132,20 @@ fn run(cli: &Cli) -> Result<()> {
                     "destroy",
                     &workspace.name,
                 )?;
-                print_json(&workspace)
-            } else {
+                print_destroyed(&workspace, *json)
+            } else if *json {
                 print_json(&receipt)
+            } else if receipt["status"] == "completed" {
+                print_destroyed(&workspace, false)
+            } else {
+                println!(
+                    "Destroying {} ({}): accepted, not finished yet; adm destroy {} --wait waits until it is gone",
+                    workspace.name, workspace.id, workspace.id
+                );
+                Ok(())
             }
         }
-        Action::Reconnect { name } => {
+        Action::Reconnect { name, json } => {
             let workspace = cli.active_workspace(name)?;
             anyhow::ensure!(
                 workspace.role == "coding",
@@ -2024,14 +2154,20 @@ fn run(cli: &Cli) -> Result<()> {
             let workspace = workspace_power::awake(cli, workspace)?;
             workspaces::verify_ownership(cli, &workspace)
                 .context("verify workspace namespace ownership using the selected kubeconfig")?;
-            print_json(&cli.request(
+            let kubeconfig = cli.kubeconfig_reference()?;
+            let answer = cli.request(
                 "PUT",
                 &format!("/v1/workspaces/{}/kubernetes-connection", workspace.id),
-                Some(&json!({
-                    "kubectl": cli.kubectl,
-                    "kubeconfig": cli.kubeconfig_reference()?
-                })),
-            )?)
+                Some(&json!({"kubectl": cli.kubectl, "kubeconfig": kubeconfig})),
+            )?;
+            if *json {
+                return print_json(&answer);
+            }
+            println!(
+                "Reconnected {} ({}) with {kubeconfig}",
+                workspace.name, workspace.id
+            );
+            Ok(())
         }
         Action::Attach {
             name,
@@ -2119,6 +2255,7 @@ fn run(cli: &Cli) -> Result<()> {
                     workspaces::workspace_container_name(&workspace.role),
                     "--",
                 ])
+                .args(in_working_directory(&workspace))
                 .args(command)
                 .status()
                 .context("run command in development container")?;
@@ -2161,14 +2298,29 @@ fn run(cli: &Cli) -> Result<()> {
         Action::Prompt {
             name,
             message,
+            model,
             request_id,
             wait,
             timeout,
             conversation,
             clear,
+            json,
         } => {
             let workspace = cli.active_workspace(name)?;
             require_agent(&workspace)?;
+            // Checked before a stopped workspace is started for it.
+            let model = model
+                .as_deref()
+                .map(|model| {
+                    anyhow::ensure!(
+                        !is_claude(&workspace),
+                        "{} runs Claude Code, which changes its own model: use /model in it (adm {})",
+                        workspace.name,
+                        workspace.name
+                    );
+                    models::fit_to_harness("pi", &models::typed_model(model))
+                })
+                .transpose()?;
             if workspace_power::needs_start(&workspace) {
                 eprintln!(
                     "adm: the prompt is sent once {} is ready; Ctrl-C before that starts it without sending the prompt",
@@ -2188,9 +2340,30 @@ fn run(cli: &Cli) -> Result<()> {
             if let Some(conversation) = conversation {
                 body["conversation"] = json!(conversation.as_input_field());
             }
+            if let Some(model) = &model {
+                cli.request(
+                    "PUT",
+                    &format!("/v1/workspaces/{}/model", workspace.id),
+                    Some(&json!({"provider":model["provider"],"modelId":model["id"]})),
+                )
+                .with_context(|| format!("the prompt was not sent to {}", workspace.name))?;
+            }
             let path = format!("/v1/workspaces/{}/input", workspace.id);
             if !wait {
-                return print_json(&cli.request("POST", &path, Some(&body))?);
+                let answer = cli.request("POST", &path, Some(&body))?;
+                if *json {
+                    return print_json(&answer);
+                }
+                println!(
+                    "Sent to {}{}",
+                    workspace.name,
+                    if answer["queued"] == true {
+                        "; it is working, and takes this next"
+                    } else {
+                        ""
+                    }
+                );
+                return Ok(());
             }
             let timeout = timeout.unwrap_or(DEFAULT_PROMPT_WAIT);
             body["waitMs"] = json!(timeout.as_millis() as u64);
@@ -2204,17 +2377,38 @@ fn run(cli: &Cli) -> Result<()> {
                 Some(&body),
                 timeout + Duration::from_secs(60),
             )?;
-            finish_prompt_wait(&workspace.name, &answer["turn"], timeout)
+            if *json {
+                print_json(&answer)?;
+            }
+            finish_prompt_wait(&workspace.name, &answer["turn"], timeout, *json)
         }
-        Action::Abort { name, background } => {
+        Action::Abort {
+            name,
+            background,
+            json,
+        } => {
             let workspace = cli.active_workspace(name)?;
             require_agent(&workspace)?;
             let workspace = workspace_power::awake(cli, workspace)?;
-            print_json(&cli.request(
+            let was_idle = workspace_activity(&workspace)["status"] == "idle";
+            let answer = cli.request(
                 "POST",
                 &format!("/v1/workspaces/{}/abort", workspace.id),
                 Some(&json!({"background":background})),
-            )?)
+            )?;
+            if *json {
+                return print_json(&answer);
+            }
+            println!(
+                "Aborted {}{}",
+                workspace.name,
+                if was_idle {
+                    " (nothing was running)"
+                } else {
+                    ""
+                }
+            );
+            Ok(())
         }
         Action::History { name, after } => {
             let workspace = cli.workspace(name, true)?;
@@ -2226,7 +2420,7 @@ fn run(cli: &Cli) -> Result<()> {
                 None,
             )?)
         }
-        Action::Start { name } => workspace_power::run_start(cli, name),
+        Action::Start { name, json } => workspace_power::run_start(cli, name, *json),
         Action::Serve => anyhow::bail!(
             "the host does not run agent harnesses; workspace Pods own runtime execution"
         ),
@@ -2236,7 +2430,7 @@ fn run(cli: &Cli) -> Result<()> {
         Action::FailoverServe { once } => failover::serve_failover(cli, *once),
         Action::NodeCacheServe { root, once } => node_cache::serve(root, *once),
         Action::LifecycleForward => setup_connection::serve(cli),
-        Action::Stop { name, force } => workspace_power::run_stop(cli, name, *force),
+        Action::Stop { name, force, json } => workspace_power::run_stop(cli, name, *force, *json),
         Action::Doctor {
             storage_class,
             json,
@@ -2861,14 +3055,10 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
             {
                 options.storage_class = storage_class;
             }
-            if options.timezone.is_none() {
-                // storage_class has already moved out of config. A create
-                // without a timezone gets the installation's at admission
-                // (TASK-241); only a manifest, rendered here, uses this machine's.
-                options.timezone = config.timezone.clone();
-                if renders_manifest {
-                    options.timezone = options.timezone.take().or_else(setup::local_timezone);
-                }
+            // A create without a timezone gets the installation's at admission
+            // (TASK-241); only a manifest, rendered here, uses this machine's.
+            if options.timezone.is_none() && renders_manifest {
+                options.timezone = setup::local_timezone();
             }
             if let Some(timezone) = &options.timezone {
                 setup::validate_timezone(timezone)?;

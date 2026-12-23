@@ -60,6 +60,8 @@ const server = createServer((request, response) => {
     if (request.headers.authorization !== `Bearer ${CI_GITHUB_TOKEN}`)
       return send(response, 401, { message: "Bad credentials" });
     if (request.url === "/github/user") return send(response, 200, CI_GITHUB_USER);
+    // What adm repos status asks to see whether the login still works (ADM-239).
+    if (request.url === "/github/rate_limit") return send(response, 200, { resources: {} });
     return send(response, 404, { message: `the CI fake GitHub has no ${request.url}` });
   }
   if (request.url === "/api/oauth/profile") {

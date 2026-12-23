@@ -12,6 +12,8 @@ import { chmod, lstat, mkdtemp, open, readFile, rename, rm, unlink } from "node:
 import { dirname, join } from "node:path";
 
 const LOGIN_TIMEOUT_MS = 15 * 60_000;
+/** `adm status` waits for this answer, so an unreachable GitHub must not hold it. */
+const STATUS_TIMEOUT_MS = 5_000;
 const NOT_LOGGED_IN =
   "GitHub is not connected to this installation: run adm repos login github";
 
@@ -245,6 +247,49 @@ export async function createGithubAuthority({
     }
   }
 
+  // Whether GitHub accepts the stored token right now (ADM-239): having one
+  // proves nothing. GET /rate_limit takes any kind of token, needs no scope
+  // and is not counted. Only a 401 is a rejection; anything else that isn't a
+  // success says nothing about the login, so it is "unknown", with the reason.
+  async function loginStatus() {
+    if (!stored) return { status: "not_logged_in" };
+    const { token, account, loggedInAt } = stored;
+    const api = process.env.ADM_GITHUB_API_URL ?? "https://api.github.com";
+    const unknown = (error: string) => {
+      log("warn", "github_login_unknown", { account, cause: error });
+      return { status: "unknown", account, loggedInAt, error };
+    };
+    let answer: Response;
+    try {
+      answer = await fetch(`${api}/rate_limit`, {
+        headers: {
+          accept: "application/vnd.github+json",
+          "user-agent": "adm-lifecycle",
+          authorization: `Bearer ${token}`,
+        },
+        signal: AbortSignal.timeout(STATUS_TIMEOUT_MS),
+      });
+      await answer.body?.cancel();
+    } catch (error) {
+      const cause = error instanceof Error && error.cause instanceof Error ? `: ${error.cause.message}` : "";
+      return unknown(`could not ask GitHub: ${error instanceof Error ? error.message : error}${cause}`);
+    }
+    if (answer.status === 401) {
+      logRejected();
+      return { status: "rejected", account, loggedInAt };
+    }
+    if (!answer.ok) return unknown(`GitHub answered ${answer.status}`);
+    return { status: "connected", account, loggedInAt };
+  }
+
+  // Records that GitHub refused the token, never the token.
+  function logRejected() {
+    log("warn", "github_token_rejected", {
+      account: stored?.account ?? null,
+      hint: "run adm repos login github",
+    });
+  }
+
   // Can the cluster reach OWNER/REPO (and BRANCH)? Uses the cluster login when
   // there is one, otherwise only public repositories answer. Returns the
   // canonical name and the branch to register (TASK-112).
@@ -350,20 +395,14 @@ export async function createGithubAuthority({
         return send(response, 200, { token: stored.token, account: stored.account });
       }
       if (request.method === "POST" && path === "/v1/runtime/repos/rejected") {
-        // A workspace's git reported GitHub refusing the token. Record that,
-        // never the token, so `adm system-log` shows a revoked login.
-        log("warn", "github_token_rejected", {
-          account: stored?.account ?? null,
-          hint: "run adm repos login github",
-        });
+        // A workspace's git reported GitHub refusing the token, so
+        // `adm system-log` shows a revoked login. `adm repos status` asks
+        // GitHub itself: the workspace may have used a token of its own.
+        logRejected();
         return send(response, 200, {});
       }
       if (request.method === "GET" && path === "/v1/repos/status")
-        return send(response, 200, {
-          github: stored
-            ? { status: "connected", account: stored.account, loggedInAt: stored.loggedInAt }
-            : { status: "not_logged_in" },
-        });
+        return send(response, 200, { github: await loginStatus() });
       if (request.method === "POST" && path === "/v1/repos/create") {
         const value = await body(request);
         return send(response, 200, await createRepository(value.repo));

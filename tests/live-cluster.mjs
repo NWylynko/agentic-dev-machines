@@ -359,6 +359,7 @@ test(
     const children = new Set();
     const createArgs = [
       "create",
+      "--json",
       workspace,
       "--image",
       image,
@@ -538,7 +539,7 @@ test(
     assert.equal(status.cluster.pods[0].spec.nodeName, oldNode);
 
     const deleted = json(
-      (await adm(binary, state, kubectl, ["destroy", created.id])).stdout,
+      (await adm(binary, state, kubectl, ["destroy", created.id, "--json"])).stdout,
       "adm destroy",
     );
     assert.equal(deleted.phase, "deleted");
@@ -562,7 +563,7 @@ test(
     assert.equal(reusedPod.spec.automountServiceAccountToken, false);
 
     const destroyedAgain = json(
-      (await adm(binary, state, kubectl, ["destroy", reused.id])).stdout,
+      (await adm(binary, state, kubectl, ["destroy", reused.id, "--json"])).stdout,
       "adm destroy reused label",
     );
     assert.equal(destroyedAgain.phase, "deleted");
