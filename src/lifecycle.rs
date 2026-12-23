@@ -8,8 +8,8 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    io::{BufRead, BufReader, Read, Write},
-    net::{IpAddr, TcpListener, TcpStream},
+    io::Read,
+    net::IpAddr,
     sync::{Arc, Condvar, Mutex, mpsc},
     thread,
     time::{Duration, Instant},
@@ -602,7 +602,7 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     let token = token.trim();
     ensure!(!token.is_empty(), "lifecycle bearer token file is empty");
     let token = TokenDigest::of(token);
-    let listener = TcpListener::bind((bind, port)).context("bind lifecycle service")?;
+    let listener = std::net::TcpListener::bind((bind, port)).context("bind lifecycle service")?;
     // Port 0 lets the system pick one; the ready line below says which.
     let address = listener
         .local_addr()
@@ -647,27 +647,17 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
             eprintln!("adm repository bases startup preparation failed: {error:#}");
         }
     });
-    let release: Arc<Option<String>> =
-        Arc::new(crate::client_release::lifecycle_release_from_env());
+    let release = crate::client_release::lifecycle_release_from_env();
     eprintln!("adm lifecycle ready on {address}");
-    for incoming in listener.incoming() {
-        let mut stream = incoming?;
-        let request_cli = cli.clone_for_lifecycle();
-        let request_wake = wake.clone();
-        let request_release = release.clone();
-        thread::spawn(move || {
-            if let Err(error) = handle_http(
-                &request_cli,
-                &request_wake,
-                &token,
-                request_release.as_deref(),
-                &mut stream,
-            ) {
-                eprintln!("adm lifecycle request failed: {error:#}");
-            }
-        });
-    }
-    Ok(())
+    crate::lifecycle_http::serve(
+        listener,
+        crate::lifecycle_http::Api {
+            cli,
+            wake,
+            operator: token,
+            release,
+        },
+    )
 }
 
 /// Operations a worker is running, and those woken again meanwhile.
@@ -915,122 +905,6 @@ fn run_operation(cli: &crate::Cli, operation_id: &str) {
     }
 }
 
-fn handle_http(
-    cli: &crate::Cli,
-    wake: &mpsc::Sender<String>,
-    token: &TokenDigest,
-    release: Option<&str>,
-    stream: &mut TcpStream,
-) -> Result<()> {
-    let mut reader = BufReader::new(stream.try_clone()?);
-    let mut first_line = String::new();
-    reader.read_line(&mut first_line)?;
-    let mut parts = first_line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let path = parts.next().unwrap_or("");
-    let mut content_length = 0usize;
-    let mut authorization = String::new();
-    let mut client_release = None;
-    let mut release_update = false;
-    loop {
-        let mut line = String::new();
-        reader.read_line(&mut line)?;
-        if line == "\r\n" || line.is_empty() {
-            break;
-        }
-        let lower = line.to_ascii_lowercase();
-        if let Some(value) = lower.strip_prefix("content-length:") {
-            content_length = value.trim().parse()?;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            let name = name.trim().to_ascii_lowercase();
-            if name == crate::client_release::RELEASE_HEADER {
-                client_release = Some(value.trim().to_owned());
-            }
-            if name == crate::client_release::RELEASE_UPDATE_HEADER {
-                release_update = true;
-            }
-        }
-        if lower.starts_with("authorization:") {
-            authorization = line
-                .split_once(':')
-                .map_or("", |(_, value)| value.trim())
-                .to_owned();
-        }
-    }
-    ensure!(content_length <= 1024 * 1024, "request body exceeds 1 MiB");
-    let mut bytes = vec![0; content_length];
-    reader.read_exact(&mut bytes)?;
-    let public_health = method == "GET" && path == "/health";
-    let runtime_route = is_runtime_auth_route(method, path) && authorization.starts_with("Bearer ");
-    // provider-auth, in this Pod (ADM-217).
-    let claude_login_push = crate::claude_login::is_claude_login_push(method, path)
-        && stream.peer_addr()?.ip().is_loopback();
-    let operator = authorization
-        .strip_prefix("Bearer ")
-        .is_some_and(|bearer| token.is_of(bearer));
-    let other_release = (operator && !public_health)
-        .then(|| {
-            crate::client_release::reject_other_client_release(
-                release,
-                client_release.as_deref(),
-                release_update,
-            )
-        })
-        .flatten();
-    let response = if let Some(message) = other_release {
-        Ok((
-            426,
-            serde_json::json!({"error":{"code":"CLIENT_RELEASE_MISMATCH","message":message}}),
-        ))
-    } else if public_health || operator || runtime_route || claude_login_push {
-        route(cli, wake, method, path, &bytes, &authorization)
-    } else {
-        Ok((
-            401,
-            serde_json::json!({"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}),
-        ))
-    };
-    let (status, body) = match response {
-        // The external MCP's readiness compares its own release with this
-        // (ADM-182); public like the rest of /health.
-        Ok((status, mut body)) if public_health => {
-            body["release"] = serde_json::json!(release);
-            (status, body)
-        }
-        Ok((status, body)) => (status, body),
-        Err(error) => {
-            let message = format!("{error:#}");
-            let (status, code) = runtime_http_error_status(&error, &message);
-            (
-                status,
-                serde_json::json!({"error":{"code":code,"message":message}}),
-            )
-        }
-    };
-    let body = serde_json::to_vec(&body)?;
-    let reason = match status {
-        200 => "OK",
-        202 => "Accepted",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        409 => "Conflict",
-        410 => "Gone",
-        426 => "Upgrade Required",
-        403 => "Forbidden",
-        503 => "Service Unavailable",
-        _ => "Internal Server Error",
-    };
-    write!(
-        stream,
-        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-        body.len()
-    )?;
-    stream.write_all(&body)?;
-    Ok(())
-}
-
 /// The lifecycle can't answer right now, whatever the request: it lost its
 /// ownership, or another write held its database past the busy timeout
 /// (ADM-229). Callers read a 4xx as final, and a runner as a lost fence.
@@ -1042,7 +916,10 @@ fn lifecycle_unavailable(error: &anyhow::Error) -> bool {
             == Some(rusqlite::ErrorCode::DatabaseBusy)
 }
 
-fn runtime_http_error_status(error: &anyhow::Error, message: &str) -> (u16, &'static str) {
+pub(crate) fn runtime_http_error_status(
+    error: &anyhow::Error,
+    message: &str,
+) -> (u16, &'static str) {
     if lifecycle_unavailable(error) {
         (503, "LIFECYCLE_UNAVAILABLE")
     } else if error.is::<ProviderAuthUnavailable>() {
@@ -1083,7 +960,7 @@ fn runtime_http_error_status(error: &anyhow::Error, message: &str) -> (u16, &'st
     }
 }
 
-fn is_runtime_auth_route(method: &str, path: &str) -> bool {
+pub(crate) fn is_runtime_auth_route(method: &str, path: &str) -> bool {
     (method == "GET" && path == "/v1/runtime/workspaces")
         || (method == "POST" && path == "/v1/runtime/operations")
         || (method == "POST"
@@ -1268,7 +1145,7 @@ fn request_with_token_timeout(
     Ok(value)
 }
 
-fn route(
+pub(crate) fn route(
     cli: &crate::Cli,
     wake: &mpsc::Sender<String>,
     method: &str,
@@ -2947,7 +2824,7 @@ mod provider_auth_wait_tests {
     use clap::Parser;
     use std::{
         io::{Read, Write},
-        net::TcpListener,
+        net::{TcpListener, TcpStream},
         sync::mpsc,
         thread,
     };
@@ -3023,42 +2900,6 @@ mod provider_auth_wait_tests {
             "POST",
             "/v1/runtime/operations/00000000-0000-4000-8000-000000000001"
         ));
-    }
-
-    #[test]
-    fn arbitrary_pod_bearers_cannot_reach_provider_admin_routes_over_lifecycle_http() {
-        let cli = crate::Cli::try_parse_from(["adm", "login"]).unwrap();
-        let (wake, _receiver) = mpsc::channel();
-        for path in [
-            "/v1/provider-auth/logout",
-            "/v1/runtime/operations/00000000-0000-4000-8000-000000000001/../provider-auth/logout",
-        ] {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let client = thread::spawn(move || {
-                let mut socket = TcpStream::connect(address).unwrap();
-                write!(socket, "POST {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer arbitrary-pod-token\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
-                let mut response = String::new();
-                socket.read_to_string(&mut response).unwrap();
-                response
-            });
-            let (mut stream, _) = listener.accept().unwrap();
-            handle_http(
-                &cli,
-                &wake,
-                &TokenDigest::of("lifecycle-admin-secret"),
-                None,
-                &mut stream,
-            )
-            .unwrap();
-            drop(stream);
-            assert!(
-                client
-                    .join()
-                    .unwrap()
-                    .starts_with("HTTP/1.1 401 Unauthorized")
-            );
-        }
     }
 
     /// The activity `collect_runtime_status` reports for one workspace whose

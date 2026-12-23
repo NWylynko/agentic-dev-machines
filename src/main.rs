@@ -16,6 +16,7 @@ mod infisical;
 mod installation_defaults;
 mod lease;
 mod lifecycle;
+mod lifecycle_http;
 mod longhorn_storage;
 mod loops;
 mod manager_messages;

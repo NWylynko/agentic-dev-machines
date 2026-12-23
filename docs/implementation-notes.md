@@ -709,6 +709,17 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - Found on the way, unchanged: `POST /v1/runtime/claude/credentials` answers bot Pods too (a Claude bot needs it), though its comment says coding Pods only.
 - Tests: `tests/lifecycle.rs` `contract::the_api_answers_every_caller_as_recorded` (a wrong token of the right length is its `wrong-token`), `src/token_digest.rs`.
 
+## 2026-12-23 — the lifecycle API is served by axum on hyper (ADM-166, part 2 of 4)
+
+- Replaces the hand-written HTTP parser over `TcpListener`, which had no read timeout and no limit on a header line. `route()` runs behind the new server unchanged; its typed handlers are parts 3 and 4. `tests/lifecycle/contract.txt` did not change.
+- hyper's connection builder directly, not `axum::serve`, which can't set a header timeout. hyper has no body timeout, so `receive` reads the whole body under its own, before axum sees the request.
+- Answers that did change, all agreed on the ticket: 413 over 1 MiB (the connection used to close), hyper's empty 400 for malformed HTTP (was 401), 401 for two `Authorization` headers (the last one won), 500 after a panic (the connection closed). Chunked bodies work; they read as empty before.
+- Threads: a request used to get its own, without a limit. `spawn_blocking` defaults to 512, shared with every open wait. With 512 and 600 open waits, renewals queue. The limit is 8192.
+- A failed `accept` used to end the service with an error. Now it retries every second and logs each try; clients wait in the backlog.
+- `half_close(true)`: without it hyper drops a request whose client has closed its sending side.
+- Cost, release build on Linux x86_64: `adm` 13,224,760 to 13,733,512 bytes (3.8%). The service's memory (RSS) idle 11.5 to 12.0 MB, with 50 open waits 20.8 to 22.1 MB. New crates: axum, axum-core, matchit, mime, httpdate.
+- Tests: `tests/lifecycle/server.rs` (stalled clients, 600 open waits, no file descriptors, body limit) and `src/lifecycle_http.rs`.
+
 ## 2026-12-23 — two more test hangs (ADM-237, ADM-236)
 
 - ADM-237: the held-exit test in `attach-harness.test.ts` was stuck, not slow. It passed its hold script in `NODE_OPTIONS`; `script` starts the terminal through `$SHELL`, and in a workspace zsh's `/etc/zsh/zshenv` runs `adm-infisical-token`, a Node program, which then waited on the FIFO at its own exit, so Pi never started. The hook skips when `INFISICAL_TOKEN` is set, which `npm run ci` drops and a direct rerun keeps, so only full CI runs failed. Reproduce outside a workspace with `SHELL=/usr/bin/zsh`, a `ZDOTDIR` whose `.zshenv` sources `image/adm-infisical-env.sh`, and `adm-infisical-token` on `PATH`. The hold script now goes to the terminal alone (`attach({ nodeArgs })`).
