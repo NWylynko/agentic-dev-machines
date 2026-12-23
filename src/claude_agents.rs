@@ -90,6 +90,7 @@ pub(crate) fn require_no_agent_options(
     for (given, option) in [
         (spec.model.is_some(), "--model"),
         (spec.connectors.is_some(), "--mcp"),
+        (spec.with_connectors.is_some(), "--with-mcp"),
         (spec.manager.is_some(), "--manager"),
         (spec.prompt.is_some(), "--prompt"),
     ] {
