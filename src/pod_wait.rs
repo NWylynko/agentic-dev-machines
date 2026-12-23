@@ -87,7 +87,7 @@ fn timed_out(error: &anyhow::Error) -> bool {
 
 /// The Kubernetes API did not answer. It says nothing about the Pod; the
 /// lifecycle's own Lease ends the wait if this lasts.
-fn unreachable(error: &anyhow::Error) -> bool {
+pub(crate) fn unreachable(error: &anyhow::Error) -> bool {
     let text = format!("{error:#}");
     [
         "Unable to connect to the server",

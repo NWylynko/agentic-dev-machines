@@ -87,6 +87,11 @@ rules:
   - apiGroups: ["kueue.x-k8s.io"]
     resources: ["localqueues", "workloads"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Writes the slot settings on ADM's own Cohort (ADM-250, src/agent_slots.rs).
+  - apiGroups: ["kueue.x-k8s.io"]
+    resources: ["cohorts"]
+    resourceNames: ["adm-coding-agents"]
+    verbs: ["get", "patch"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
@@ -341,7 +346,8 @@ spec:
 ---
 # Node failover (TASK-82, TASK-91): force deletes ADM workspace Pods and the
 # lifecycle Pod on a node NotReady for 180 s and deletes their
-# VolumeAttachments there, so RWO volumes attach on a healthy node. Outside the
+# VolumeAttachments there, so RWO volumes attach on a healthy node. With Kueue
+# it also keeps 3 agent slots per live node (ADM-250). Outside the
 # lifecycle so it survives the lifecycle's node; two replicas on different
 # nodes, no volume and no lock (every action is idempotent).
 apiVersion: v1
@@ -369,6 +375,22 @@ rules:
   - apiGroups: ["storage.k8s.io"]
     resources: ["volumeattachments"]
     verbs: ["get", "list", "delete"]
+  # Agent slots follow the live nodes (ADM-250). It changes one Cohort, ADM's
+  # own, which adm setup creates: create can't be limited to a name.
+  - apiGroups: ["kueue.x-k8s.io"]
+    resources: ["cohorts"]
+    resourceNames: ["adm-coding-agents"]
+    verbs: ["get", "patch"]
+  # Which agents hold a slot. Read-only.
+  - apiGroups: ["kueue.x-k8s.io"]
+    resources: ["workloads"]
+    verbs: ["list"]
+  # Scales a dead node's agent to 0 and marks it, in one patch. Every
+  # workspace's Deployment has this name; no list, and no other Deployment.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames: ["workspace"]
+    verbs: ["get", "patch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

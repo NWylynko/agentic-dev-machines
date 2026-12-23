@@ -3,7 +3,12 @@
 //! the lifecycle because recovery must not depend on the thing being recovered:
 //! two replicas on different nodes, no PVC and no lock. Every action is
 //! idempotent (`--ignore-not-found`), so both replicas sweeping at once converge.
+//!
+//! With Kueue it also keeps the number of agent slots in step with the live
+//! nodes (`src/agent_slots.rs`), and a dead node's agents that hold a slot wait
+//! in line for another one instead of restarting at once (`src/lost_agents.rs`).
 
+use crate::agent_slots::Cohort;
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::{
@@ -43,6 +48,29 @@ fn items(list: &Value) -> impl Iterator<Item = &Value> {
     list["items"].as_array().into_iter().flatten()
 }
 
+/// How long the node has been down, once that is long enough to act on.
+fn down_seconds(node: &Value) -> Option<u64> {
+    let ready = node["status"]["conditions"]
+        .as_array()?
+        .iter()
+        .find(|condition| condition["type"] == "Ready")?;
+    let since = kubernetes_time_unix(ready["lastTransitionTime"].as_str()?)?;
+    let down = crate::workspaces::now().saturating_sub(since);
+    (ready["status"] != "True" && down >= NODE_DOWN_MOVE_SECONDS).then_some(down)
+}
+
+/// The workspace whose own Pod or Docker engine this is.
+fn workspace_of(pod: &Value) -> Option<&str> {
+    let labels = &pod["metadata"]["labels"];
+    (labels["app.kubernetes.io/managed-by"] == "adm")
+        .then(|| {
+            labels["adm.dev/workspace-id"]
+                .as_str()
+                .or(labels["adm.dev/docker-engine-of"].as_str())
+        })
+        .flatten()
+}
+
 /// Kubernetes leaves a Pod on an unreachable node Terminating until the node
 /// returns, so its Recreate Deployment never starts a replacement, and the
 /// Pod's RWO volume stays attached to the dead node. Force deleting the Pod
@@ -51,25 +79,27 @@ fn items(list: &Value) -> impl Iterator<Item = &Value> {
 /// lease (revoked by the lifecycle once the old Pod is gone) keeps a returning
 /// old runtime from owning the workspace again.
 fn sweep_down_nodes(cli: &crate::Cli) -> Result<()> {
-    let now = crate::workspaces::now();
+    // Before the nodes: see `follow_nodes`.
+    let cohort = crate::agent_slots::read(cli);
     let nodes = kubectl_json(cli, &["get", "nodes", "-o", "json"])?;
+    // Whether a dead node's agents wait in line again. Not known, or the slots
+    // not lowered yet: they stay where they are until a sweep that knows, or
+    // the slots they free would go to agents beyond the live nodes' number.
+    let requeue = cohort.and_then(|cohort| match cohort {
+        Cohort::Present(cohort) => {
+            crate::agent_slots::follow_nodes(cli, &cohort, &nodes).map(|()| true)
+        }
+        Cohort::NoKueue | Cohort::Missing => Ok(false),
+    });
+    if let Err(error) = &requeue {
+        eprintln!("adm failover: agent slots not updated, trying again: {error:#}");
+    }
     let down_seconds: HashMap<String, u64> = items(&nodes)
         .filter_map(|node| {
-            let ready = node["status"]["conditions"]
-                .as_array()?
-                .iter()
-                .find(|condition| condition["type"] == "Ready")?;
-            let since = kubernetes_time_unix(ready["lastTransitionTime"].as_str()?)?;
-            let down = now.saturating_sub(since);
-            (ready["status"] != "True" && down >= NODE_DOWN_MOVE_SECONDS).then(|| {
-                (
-                    node["metadata"]["name"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_owned(),
-                    down,
-                )
-            })
+            Some((
+                node["metadata"]["name"].as_str()?.to_owned(),
+                down_seconds(node)?,
+            ))
         })
         .collect();
     if down_seconds.is_empty() {
@@ -82,6 +112,7 @@ fn sweep_down_nodes(cli: &crate::Cli) -> Result<()> {
     }
     let lifecycle_namespace = cli.lifecycle_namespace.as_str();
     let pods = kubectl_json(cli, &["get", "pods", "--all-namespaces", "-o", "json"])?;
+    let held = hold_agents(cli, &pods, &down_seconds, requeue);
     for pod in items(&pods) {
         let (Some(node), Some(namespace), Some(name)) = (
             pod["spec"]["nodeName"].as_str(),
@@ -93,6 +124,9 @@ fn sweep_down_nodes(cli: &crate::Cli) -> Result<()> {
         let Some(seconds) = down_seconds.get(node) else {
             continue;
         };
+        if held.contains(namespace) {
+            continue;
+        }
         let labels = &pod["metadata"]["labels"];
         let owner = if labels["app.kubernetes.io/managed-by"] == "adm" {
             match (
@@ -171,6 +205,7 @@ fn sweep_down_nodes(cli: &crate::Cli) -> Result<()> {
             ))
         })
         .collect();
+    owners.retain(|namespace, _| !held.contains(*namespace));
     owners.insert(lifecycle_namespace, "adm-lifecycle".to_owned());
     let volumes = kubectl_json(cli, &["get", "pv", "-o", "json"])?;
     let volume_owners: HashMap<&str, &String> = items(&volumes)
@@ -208,6 +243,62 @@ fn sweep_down_nodes(cli: &crate::Cli) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Gives up the dead node for each agent there that holds a slot. Returns the
+/// namespaces whose Pods and volumes must stay for now, since deleting them
+/// first would restart the agent without a slot; the next sweep tries again.
+fn hold_agents(
+    cli: &crate::Cli,
+    pods: &Value,
+    down: &HashMap<String, u64>,
+    requeue: Result<bool>,
+) -> HashSet<String> {
+    let mut held = HashSet::new();
+    if matches!(requeue, Ok(false)) {
+        return held;
+    }
+    let holders = crate::lost_agents::slot_holders(cli);
+    if let Err(error) = &holders {
+        eprintln!("adm failover: can't tell which agents hold a slot, trying again: {error:#}");
+    }
+    for pod in items(pods) {
+        let labels = &pod["metadata"]["labels"];
+        let (Some(namespace), Some(node)) = (
+            pod["metadata"]["namespace"].as_str(),
+            pod["spec"]["nodeName"].as_str(),
+        ) else {
+            continue;
+        };
+        if !down.contains_key(node)
+            || workspace_of(pod).is_none()
+            || labels["adm.dev/role"] == "bot"
+        {
+            continue;
+        }
+        match &holders {
+            // Bots never hold one. Which coding agents do isn't known.
+            Err(_) => {
+                held.insert(namespace.to_owned());
+            }
+            Ok(holders) if holders.contains(namespace) => {
+                if requeue.is_err() {
+                    held.insert(namespace.to_owned());
+                } else if labels["adm.dev/workspace-id"].is_string()
+                    && let Err(error) = crate::lost_agents::give_up_node(cli, pod, |node| {
+                        down_seconds(node).is_some()
+                    })
+                {
+                    eprintln!(
+                        "adm failover: {namespace} stays on node {node} for now, trying again: {error:#}"
+                    );
+                    held.insert(namespace.to_owned());
+                }
+            }
+            Ok(_) => {}
+        }
+    }
+    held
 }
 
 /// Parses a Kubernetes `metav1.Time` (`2026-10-22T15:35:17Z`) as Unix seconds.

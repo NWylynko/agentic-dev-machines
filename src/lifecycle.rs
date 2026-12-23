@@ -372,6 +372,7 @@ impl CreateIntent {
             ticket: self.ticket,
             skip_queue: self.skip_queue,
             queue: None,
+            lost_node: None,
             stopped_at: None,
             stop_operation_id: None,
             stop_scaling: false,
@@ -637,6 +638,8 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     }
     // Starts queued coding agents once Kueue admits them (ADM-184).
     crate::agent_queue::spawn_admission_watcher(cli.clone_for_lifecycle(), wake.clone());
+    // Puts a dead node's agents back in line (ADM-250).
+    crate::lost_agents::spawn_lost_agent_watcher(cli.clone_for_lifecycle(), wake.clone());
     // After the first store open above, which creates the database.
     let bases_cli = cli.clone_for_lifecycle();
     thread::spawn(move || {
@@ -788,18 +791,21 @@ fn run_operations(cli: crate::Cli, work: mpsc::Receiver<String>, wake: mpsc::Sen
             }
             HOLDS_WORKER.set(holds_worker);
             let _worker = Worker;
-            run_operation(&cli, &operation_id);
+            let run_again = run_operation(&cli, &operation_id);
             crate::workspace_power::notify_power_changed();
             let mut active = active_operations.lock().unwrap_or_else(|p| p.into_inner());
             active.running.remove(&operation_id);
-            if active.again.remove(&operation_id) {
+            if active.again.remove(&operation_id) || run_again {
                 let _ = wake.send(operation_id);
             }
         });
     }
 }
 
-fn run_operation(cli: &crate::Cli, operation_id: &str) {
+/// Returns whether to run it again: Kueue admitted the agent after the
+/// operation looked and before it was recorded as `queued`, so the admission
+/// watcher found nothing to wake.
+fn run_operation(cli: &crate::Cli, operation_id: &str) -> bool {
     // Held until the outcome is recorded, so a newer update of the same
     // workspace starts only once this one has finished or stopped.
     let update_lock = cli
@@ -815,12 +821,12 @@ fn run_operation(cli: &crate::Cli, operation_id: &str) {
             without_worker(|| lock.lock().unwrap_or_else(|p| p.into_inner()))
         }
     });
-    let outcome = (|| -> Result<()> {
+    let outcome = (|| -> Result<bool> {
         cli.check_lifecycle_fence()?;
         let store = cli.store()?;
         let receipt = store.lifecycle_operation(operation_id)?;
         if receipt.status == "completed" || receipt.status == "superseded" {
-            return Ok(());
+            return Ok(false);
         }
         store.update_lifecycle_operation(operation_id, "running", "reconciling", None)?;
         let (_, encoded) = store
@@ -875,34 +881,51 @@ fn run_operation(cli: &crate::Cli, operation_id: &str) {
         };
         cli.store()?
             .update_lifecycle_operation(operation_id, status, stage, None)?;
-        Ok(())
+        Ok(status == crate::agent_queue::QUEUED
+            && crate::agent_queue::admitted(cli, &workspace).unwrap_or_else(|error| {
+                eprintln!("adm lifecycle: {}: {error:#}", workspace.name);
+                false
+            }))
     })();
-    if let Err(error) = outcome {
-        let superseded_by = if cli.check_lifecycle_fence().is_ok()
-            && let Ok(mut store) = cli.store()
-        {
-            store
-                .record_operation_failure(operation_id, &format!("{error:#}"))
-                .ok()
-                .flatten()
-        } else {
-            None
-        };
-        match superseded_by {
-            // Replaced by a newer operation (TASK-163): not a failure, and the
-            // workspace's last_error is the newer one's business.
-            Some(newer) => {
-                let by = cli
-                    .store()
-                    .and_then(|store| store.lifecycle_operation(&newer))
-                    .map_or_else(|_| "another".to_owned(), |receipt| receipt.kind);
-                eprintln!(
-                    "adm lifecycle operation {operation_id} stopped: superseded by {by} operation {newer}"
-                );
-            }
-            None => eprintln!("adm lifecycle operation {operation_id} failed: {error:#}"),
-        }
+    let error = match outcome {
+        Ok(run_again) => return run_again,
+        Err(error) => error,
+    };
+    // Its workspace's node died: it is woken again to start over (ADM-250).
+    if crate::lost_agents::interrupted(cli, operation_id).unwrap_or(false)
+        && let Ok(store) = cli.store()
+        && store
+            .update_lifecycle_operation(operation_id, "accepted", "accepted", None)
+            .is_ok()
+    {
+        eprintln!("adm lifecycle operation {operation_id} starts over: {error:#}");
+        return false;
     }
+    let superseded_by = if cli.check_lifecycle_fence().is_ok()
+        && let Ok(mut store) = cli.store()
+    {
+        store
+            .record_operation_failure(operation_id, &format!("{error:#}"))
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    match superseded_by {
+        // Replaced by a newer operation (TASK-163): not a failure, and the
+        // workspace's last_error is the newer one's business.
+        Some(newer) => {
+            let by = cli
+                .store()
+                .and_then(|store| store.lifecycle_operation(&newer))
+                .map_or_else(|_| "another".to_owned(), |receipt| receipt.kind);
+            eprintln!(
+                "adm lifecycle operation {operation_id} stopped: superseded by {by} operation {newer}"
+            );
+        }
+        None => eprintln!("adm lifecycle operation {operation_id} failed: {error:#}"),
+    }
+    false
 }
 
 /// The lifecycle can't answer right now, whatever the request: it lost its

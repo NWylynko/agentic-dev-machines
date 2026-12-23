@@ -162,6 +162,9 @@ pub struct Workspace {
     /// (`src/agent_queue.rs`); none when it started straight away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queue: Option<crate::agent_queue::QueueTicket>,
+    /// The node it was on when that died, until it is ready again (ADM-250).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_node: Option<crate::lost_agents::LostNode>,
     /// Since when it has been stopped; kept until a start has it ready again
     /// (ADM-68, `src/workspace_power.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -587,6 +590,7 @@ impl CreateOptions {
             ticket: self.ticket.clone(),
             skip_queue: self.skip_queue,
             queue: None,
+            lost_node: None,
             stopped_at: None,
             stop_operation_id: None,
             stop_scaling: false,
@@ -698,6 +702,19 @@ pub(crate) fn reaccept_operation(
     connection.execute(
         "UPDATE workspaces SET spec=json_set(spec,'$.last_error',json('null')),fencing_token=?2 WHERE id=?1 AND fencing_token<=?2",
         params![workspace_id, fence],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn insert_operation(
+    connection: &Connection,
+    fence: i64,
+    request: &crate::lifecycle::OperationRequest,
+    workspace_id: &str,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO lifecycle_operations(operation_id,kind,request,workspace_id,status,accepted_at,updated_at,stage,last_error,timings,fencing_token) VALUES(?1,?2,?3,?4,'accepted',?5,?5,'accepted',NULL,'{}',?6)",
+        params![request.operation_id(), request.kind(), serde_json::to_string(request)?, workspace_id, now() as i64, fence],
     )?;
     Ok(())
 }
@@ -1004,9 +1021,11 @@ impl WorkspaceStore {
                 "update",
             )?;
         }
-        transaction.execute(
-            "INSERT INTO lifecycle_operations(operation_id,kind,request,workspace_id,status,accepted_at,updated_at,stage,last_error,timings,fencing_token) VALUES(?1,?2,?3,?4,'accepted',?5,?5,'accepted',NULL,'{}',?6)",
-            params![operation_id, request.kind(), encoded, workspace_id, now, self.fencing_token as i64],
+        insert_operation(
+            &transaction,
+            self.fencing_token as i64,
+            request,
+            &workspace_id,
         )?;
         let receipt = lifecycle_receipt(&transaction, operation_id)?;
         transaction.commit()?;
@@ -2843,9 +2862,11 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
         })?;
         if w.queue.is_some() {
             store.save(&w)?;
+            crate::agent_queue::notify_queued();
         }
     }
     let provision = (|| -> Result<bool> {
+        crate::lost_agents::back_in_line(cli, &mut w, "create")?;
         if w.queue.is_some() && !crate::agent_queue::admitted(cli, &w)? {
             // Applied at 0 replicas with its Workload; started below only if
             // Kueue has a slot for it now.
@@ -2854,11 +2875,14 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
             crate::registry_pull::add_registry_pull_secret(&w, &mut manifest)?;
             let admitted =
                 lifecycle_stage(cli, "create", &w.name, "asking Kueue for a slot", || {
-                    kubectl(
-                        cli,
-                        &["apply", "-f", "-"],
-                        Some(&serde_json::to_vec(&manifest)?),
-                    )?;
+                    crate::agent_queue::retried(cli, || {
+                        kubectl(
+                            cli,
+                            &["apply", "-f", "-"],
+                            Some(&serde_json::to_vec(&manifest)?),
+                        )
+                        .map(|_| ())
+                    })?;
                     crate::agent_queue::first_decision(cli, &w)
                 })?;
             w.phase = "provisioning".into();
@@ -2910,6 +2934,7 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
             })?;
         }
         w.phase = "ready".into();
+        w.lost_node = None;
         store.admit_if_provisioning(&w, || Ok(()))?;
         Ok(false)
     })();

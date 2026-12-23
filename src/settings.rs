@@ -82,6 +82,12 @@ const SETTINGS: &[Setting] = &[
         default: Some("claude-slots"),
     },
     Setting {
+        key: crate::agent_queue::QUEUE_SLOTS_PER_NODE,
+        description: "how many coding agents may run for each live node, when the ClusterQueue is in ADM's Cohort; the ClusterQueue's CPU and memory quota must have room for that many",
+        choices: &[],
+        default: Some("3"),
+    },
+    Setting {
         key: crate::agent_queue::QUEUE_TRACKER_CONNECTOR,
         description: "the MCP connector (adm mcp) ADM reads a queued agent's --ticket priority from; unreachable, the agent queues on its project's weight",
         choices: &[],
@@ -297,6 +303,13 @@ pub fn operator_route(
                 match &value {
                     Some(value) => eprintln!("adm lifecycle: setting {key} is now {value}"),
                     None => eprintln!("adm lifecycle: setting {key} is now unset"),
+                }
+                if matches!(
+                    key,
+                    crate::agent_queue::QUEUE_SLOTS_PER_NODE
+                        | crate::agent_queue::QUEUE_SLOT_RESOURCE
+                ) {
+                    crate::agent_slots::settings_changed(cli)?;
                 }
                 Ok((200, store.installation_settings()?.to_json()?))
             }

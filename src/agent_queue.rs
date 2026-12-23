@@ -39,16 +39,20 @@ use std::time::{Duration, Instant};
 pub const QUEUE_CLUSTER_QUEUE: &str = "queue-cluster-queue";
 pub const QUEUE_SLOT_RESOURCE: &str = "queue-slot-resource";
 pub const QUEUE_TRACKER_CONNECTOR: &str = "queue-tracker-connector";
+/// How many slots each live node has (ADM-250, `src/agent_slots.rs`).
+pub const QUEUE_SLOTS_PER_NODE: &str = "queue-slots-per-node";
 /// The `adm settings` keys this module checks (`setting_value`).
-pub const SETTINGS: [&str; 3] = [
+pub const SETTINGS: [&str; 4] = [
     QUEUE_CLUSTER_QUEUE,
     QUEUE_SLOT_RESOURCE,
     QUEUE_TRACKER_CONNECTOR,
+    QUEUE_SLOTS_PER_NODE,
 ];
 /// The phase of a workspace waiting for Kueue, and its create operation's status.
 pub const QUEUED: &str = "queued";
-/// Name of the Kueue Workload in each queued workspace's namespace.
-pub const WORKLOAD_NAME: &str = "agent";
+/// Name of the Kueue Workload in each queued workspace's namespace, until the
+/// agent loses its node (`QueueTicket::workload`).
+const WORKLOAD_NAME: &str = "agent";
 /// The Workload's pod template image. Nothing runs it: it only describes the
 /// request, and Kueue refuses changes to an admitted Workload's pod sets, so
 /// it must not follow the workspace image (`adm update-workspace` re-applies
@@ -56,6 +60,8 @@ pub const WORKLOAD_NAME: &str = "agent";
 const WORKLOAD_IMAGE: &str = "registry.k8s.io/pause:3.10";
 /// An urgent ticket's priority: above any weight × ticket priority.
 pub const URGENT_PRIORITY: i32 = 1_000_000;
+/// An agent whose node died goes ahead of urgent ones too (ADM-250).
+pub const LOST_NODE_PRIORITY: i32 = 2_000_000;
 /// A project's weight is this WorkloadPriorityClass's value.
 pub const PROJECT_WEIGHT_CLASS_PREFIX: &str = "project-";
 const KUEUE_API: &str = "kueue.x-k8s.io";
@@ -86,6 +92,29 @@ pub struct QueueTicket {
     pub cpu: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory: Option<String>,
+    /// The Workload's name when it isn't `agent`: one that lost its node asks
+    /// with a new Workload while the old one still exists (ADM-250).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<String>,
+}
+
+impl QueueTicket {
+    pub fn workload_name(&self) -> &str {
+        self.workload.as_deref().unwrap_or(WORKLOAD_NAME)
+    }
+
+    /// The same place to wait, with a Workload of its own at `priority`.
+    pub fn first_in_line(self, w: &Workspace, priority: i32, priority_from: String) -> Self {
+        let unique = uuid::Uuid::new_v4().simple().to_string();
+        Self {
+            priority,
+            priority_from,
+            cpu: Some(w.cpu.clone()),
+            memory: Some(w.memory.clone()),
+            workload: Some(format!("{WORKLOAD_NAME}-{}", &unique[..8])),
+            ..self
+        }
+    }
 }
 
 /// A coding agent's Tracker ticket key, e.g. `ADM-184`.
@@ -146,6 +175,7 @@ pub fn setting_value(key: &str, value: &str) -> Result<String> {
                 "{key} must be a Kubernetes resource name such as claude-slots or example.com/claude-slots, not {value:?}"
             )
         }
+        QUEUE_SLOTS_PER_NODE => return crate::agent_slots::slots_per_node_setting(value),
         QUEUE_TRACKER_CONNECTOR => crate::connectors::validate_connector_name(value)?,
         _ => bail!("{key} is not a queue setting"),
     }
@@ -177,7 +207,7 @@ fn outside_queue(workspace: &Value) -> Option<&'static str> {
 }
 
 /// A kubectl error that means the object, or Kueue's API itself, isn't there.
-fn absent(error: &anyhow::Error) -> bool {
+pub(crate) fn absent(error: &anyhow::Error) -> bool {
     let text = format!("{error:#}");
     text.contains("(NotFound)") || text.contains("the server doesn't have a resource type")
 }
@@ -285,6 +315,7 @@ pub fn plan(cli: &Cli, w: &Workspace) -> Result<Option<QueueTicket>> {
         priority_from,
         cpu: Some(w.cpu.clone()),
         memory: Some(w.memory.clone()),
+        workload: None,
     }))
 }
 
@@ -296,19 +327,25 @@ pub fn manifest_items(w: &Workspace, queue: &QueueTicket) -> Vec<Value> {
             "metadata":{"name":queue.local_queue,"namespace":w.namespace,"labels":labels},
             "spec":{"clusterQueue":queue.cluster_queue}}),
         json!({"apiVersion":format!("{KUEUE_API}/v1beta2"),"kind":"Workload",
-            "metadata":{"name":WORKLOAD_NAME,"namespace":w.namespace,"labels":labels},
+            "metadata":{"name":queue.workload_name(),"namespace":w.namespace,"labels":labels},
             "spec":{"queueName":queue.local_queue,"priority":queue.priority,"podSets":[{"name":"main","count":1,"template":{"spec":{
                 "containers":[{"name":"workspace","image":WORKLOAD_IMAGE,"resources":{"requests":{
                     "cpu":queue.cpu.as_deref().unwrap_or(&w.cpu),"memory":queue.memory.as_deref().unwrap_or(&w.memory),(queue.slot_resource.as_str()):"1"}}}]}}}]}}),
     ]
 }
 
-fn condition(workload: &Value, kind: &str) -> Option<bool> {
+pub(crate) fn condition(workload: &Value, kind: &str) -> Option<bool> {
     workload["status"]["conditions"]
         .as_array()?
         .iter()
         .find(|condition| condition["type"] == kind)
         .map(|condition| condition["status"] == "True")
+}
+
+fn workload_name(w: &Workspace) -> &str {
+    w.queue
+        .as_ref()
+        .map_or(WORKLOAD_NAME, QueueTicket::workload_name)
 }
 
 fn workload(cli: &Cli, w: &Workspace) -> Result<Option<Value>> {
@@ -317,7 +354,7 @@ fn workload(cli: &Cli, w: &Workspace) -> Result<Option<Value>> {
         &[
             "get",
             &format!("workloads.{KUEUE_API}"),
-            WORKLOAD_NAME,
+            workload_name(w),
             "-n",
             &w.namespace,
             "-o",
@@ -344,7 +381,7 @@ pub fn first_decision(cli: &Cli, w: &Workspace) -> Result<bool> {
         cli,
         &[
             "wait",
-            &format!("workloads.{KUEUE_API}/{WORKLOAD_NAME}"),
+            &format!("workloads.{KUEUE_API}/{}", workload_name(w)),
             "-n",
             &w.namespace,
             "--for=jsonpath={.status.conditions[?(@.type==\"QuotaReserved\")].type}=QuotaReserved",
@@ -435,7 +472,9 @@ fn places_in_line<'a>(objects: &'a [Value], cluster_queue: &str) -> Vec<PlaceInL
     let waiting = line.len();
     line.iter()
         .enumerate()
-        .filter(|(_, workload)| workload["metadata"]["name"] == WORKLOAD_NAME)
+        .filter(|(_, workload)| {
+            workload["metadata"]["labels"]["app.kubernetes.io/managed-by"] == "adm"
+        })
         .filter_map(|(index, workload)| {
             Some(PlaceInLine {
                 namespace: workload["metadata"]["namespace"].as_str()?,
@@ -520,6 +559,7 @@ pub fn status_lines(workspace: &Value, activity: &Value) -> Vec<String> {
             queue["clusterQueue"].as_str().unwrap_or("?")
         ));
     }
+    lines.extend(crate::lost_agents::status_line(workspace));
     lines.push(format!(
         "Queue: ticket {ticket}, LocalQueue {}, priority {} ({})",
         queue["localQueue"].as_str().unwrap_or("?"),
@@ -673,7 +713,7 @@ fn quoted_start(text: &str) -> String {
 /// logged and the destroy goes on. A Workload still pending holds no quota,
 /// so deleting it frees nothing.
 pub fn release_slot(cli: &Cli, w: &Workspace) {
-    match delete_workload(cli, w) {
+    match free_slot(cli, w) {
         Ok(()) => {}
         // The destroy goes on: a half-destroyed workspace would be worse
         // than a line that waits for Kueue's next change.
@@ -686,21 +726,29 @@ pub fn release_slot(cli: &Cli, w: &Workspace) {
 
 /// Deletes the agent's Workload, which frees its slot. A stop fails when this
 /// does: a stopped agent must hold none (ADM-68).
-pub fn delete_workload(cli: &Cli, w: &Workspace) -> Result<()> {
-    match kubectl(
-        cli,
-        &[
-            "delete",
-            &format!("workloads.{KUEUE_API}"),
-            WORKLOAD_NAME,
-            "-n",
-            &w.namespace,
-            "--ignore-not-found=true",
-            "--wait=true",
-            "--timeout=120s",
-        ],
-        None,
-    ) {
+pub fn free_slot(cli: &Cli, w: &Workspace) -> Result<()> {
+    let mut names = vec![workload_name(w).to_owned()];
+    // One that lost its node may still have the Workload it had there.
+    names.extend(
+        w.lost_node
+            .as_ref()
+            .and_then(|lost| lost.old_workload.clone()),
+    );
+    retried(cli, || delete_workloads(cli, w, &names))
+}
+
+pub fn delete_workloads(cli: &Cli, w: &Workspace, names: &[String]) -> Result<()> {
+    let kind = format!("workloads.{KUEUE_API}");
+    let mut arguments = vec!["delete", &kind];
+    arguments.extend(names.iter().map(String::as_str));
+    arguments.extend([
+        "-n",
+        &w.namespace,
+        "--ignore-not-found=true",
+        "--wait=true",
+        "--timeout=120s",
+    ]);
+    match kubectl(cli, &arguments, None) {
         Ok(_) => Ok(()),
         // Kueue itself was removed: there is no line to move.
         Err(error) if absent(&error) => {
@@ -723,6 +771,36 @@ pub fn notify_queued() {
     QUEUE_SIGNAL.1.notify_all();
 }
 
+/// How long a write is tried again while Kueue or the Kubernetes API is away.
+const LONGEST_RETRY: Duration = Duration::from_secs(5 * 60);
+
+/// Runs a write to Kueue until it goes through. Kueue checks every write to a
+/// Workload in a webhook, and for about a minute after a node dies, some of
+/// those calls still go to the replica that was on it and fail (ADM-250).
+/// Every other error is final.
+pub(crate) fn retried(cli: &Cli, write: impl Fn() -> Result<()>) -> Result<()> {
+    let started = Instant::now();
+    loop {
+        let error = match write() {
+            Err(error)
+                if (format!("{error:#}").contains("failed calling webhook")
+                    || crate::pod_wait::unreachable(&error))
+                    && started.elapsed() < LONGEST_RETRY =>
+            {
+                error
+            }
+            outcome => return outcome,
+        };
+        eprintln!("adm lifecycle: Kueue took no write, trying again: {error:#}");
+        crate::lifecycle::ensure_operation_current(cli)?;
+        if let Some(operation) = &cli.lifecycle_operation_id {
+            cli.store()?
+                .show_lifecycle_stage(operation, "waiting for Kueue to answer")?;
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+}
+
 fn queued_workspaces(cli: &Cli) -> Result<Vec<Workspace>> {
     Ok(cli
         .store()?
@@ -732,16 +810,14 @@ fn queued_workspaces(cli: &Cli) -> Result<Vec<Workspace>> {
         .collect())
 }
 
-/// Starts the lifecycle's one watcher: while any workspace is queued it
-/// watches ADM's Kueue Workloads and sends the create operation of each one
-/// Kueue admits to the workers. Idle (no kubectl) while nothing is queued.
-pub fn spawn_admission_watcher(cli: Cli, wake: Sender<String>) {
+/// Runs `watch` on a thread for as long as the lifecycle lives.
+pub(crate) fn keep_watching(what: &'static str, watch: impl Fn() -> Result<()> + Send + 'static) {
     thread::spawn(move || {
         let mut backoff = Duration::from_secs(1);
         loop {
             let started = Instant::now();
-            if let Err(error) = watch_while_queued(&cli, &wake) {
-                eprintln!("adm lifecycle: watching Kueue admissions failed: {error:#}");
+            if let Err(error) = watch() {
+                eprintln!("adm lifecycle: watching {what} failed: {error:#}");
                 // A watch that fails at once (Kueue removed under queued
                 // agents, RBAC) is retried with backoff, not in a hot loop.
                 backoff = if started.elapsed() > Duration::from_secs(60) {
@@ -756,11 +832,13 @@ pub fn spawn_admission_watcher(cli: Cli, wake: Sender<String>) {
     });
 }
 
-fn watch_while_queued(cli: &Cli, wake: &Sender<String>) -> Result<()> {
+/// Waits, with no kubectl running, until there is a workspace like this.
+/// `notify_queued` has it look again.
+pub(crate) fn wait_for_workspace(cli: &Cli, wanted: impl Fn(&Workspace) -> bool) -> Result<()> {
     loop {
         let generation = *QUEUE_SIGNAL.0.lock().unwrap_or_else(|p| p.into_inner());
-        if !queued_workspaces(cli)?.is_empty() {
-            break;
+        if cli.store()?.list(false)?.iter().any(&wanted) {
+            return Ok(());
         }
         let guard = QUEUE_SIGNAL.0.lock().unwrap_or_else(|p| p.into_inner());
         if *guard == generation {
@@ -772,17 +850,23 @@ fn watch_while_queued(cli: &Cli, wake: &Sender<String>) -> Result<()> {
             );
         }
     }
+}
+
+/// Calls `on_event` with each watch event of `resource` in every namespace,
+/// until it says to stop (`false`) or the API server ends the watch. What is
+/// there already comes first, so nothing from before the watch is missed.
+pub(crate) fn watch(
+    cli: &Cli,
+    resource: &[&str],
+    on_event: impl Fn(&Value) -> Result<bool>,
+) -> Result<()> {
     cli.check_lifecycle_fence()?;
-    // --watch lists every Workload first, so one admitted before the watch
-    // began is seen too.
     let mut child = cli
         .kubectl_command()?
+        .arg("get")
+        .args(resource)
         .args([
-            "get",
-            &format!("workloads.{KUEUE_API}"),
             "--all-namespaces",
-            "-l",
-            "app.kubernetes.io/managed-by=adm",
             "--watch",
             "--output-watch-events",
             "-o",
@@ -793,38 +877,61 @@ fn watch_while_queued(cli: &Cli, wake: &Sender<String>) -> Result<()> {
         // Its errors go to the lifecycle log.
         .stderr(Stdio::inherit())
         .spawn()
-        .context("start kubectl to watch Kueue Workloads")?;
+        .with_context(|| format!("start kubectl to watch {}", resource[0]))?;
     let stdout = child.stdout.take().expect("piped stdout");
-    let outcome = (|| -> Result<()> {
+    let outcome = (|| -> Result<bool> {
         for event in serde_json::Deserializer::from_reader(stdout).into_iter::<Value>() {
-            let event = event.context("decode a Kueue Workload watch event")?;
-            let object = &event["object"];
-            if event["type"] != "DELETED" && condition(object, "Admitted") == Some(true) {
-                let id = object["metadata"]["labels"]["adm.dev/workspace-id"]
-                    .as_str()
-                    .unwrap_or("");
-                if let Some(w) = queued_workspaces(cli)?.into_iter().find(|w| w.id == id) {
-                    // Its create, or the starts since it was stopped (ADM-68).
-                    for operation in cli.store()?.queued_operations(&w.id)? {
-                        eprintln!(
-                            "adm lifecycle: Kueue admitted {} ({}); starting it (operation {operation})",
-                            w.name, w.id
-                        );
-                        let _ = wake.send(operation);
-                    }
-                }
-            }
-            if queued_workspaces(cli)?.is_empty() {
-                return Ok(());
+            if !on_event(&event.context("decode a watch event")?)? {
+                return Ok(false);
             }
         }
-        Ok(())
+        Ok(true)
     })();
     let _ = child.kill();
     let status = child.wait()?;
-    outcome?;
-    if !status.success() && !queued_workspaces(cli)?.is_empty() {
-        bail!("kubectl watch of Kueue Workloads ended with {status}");
+    if outcome? && !status.success() {
+        bail!("kubectl watch of {} ended with {status}", resource[0]);
     }
     Ok(())
+}
+
+/// Starts the lifecycle's one admission watcher: while any workspace is queued
+/// it watches ADM's Kueue Workloads and sends the create operation of each one
+/// Kueue admits to the workers. Idle (no kubectl) while nothing is queued.
+pub fn spawn_admission_watcher(cli: Cli, wake: Sender<String>) {
+    keep_watching("Kueue admissions", move || {
+        wait_for_workspace(&cli, |w| w.phase == QUEUED)?;
+        watch(
+            &cli,
+            &[
+                &format!("workloads.{KUEUE_API}"),
+                "-l",
+                "app.kubernetes.io/managed-by=adm",
+            ],
+            |event| {
+                let object = &event["object"];
+                if event["type"] != "DELETED" && condition(object, "Admitted") == Some(true) {
+                    let id = object["metadata"]["labels"]["adm.dev/workspace-id"]
+                        .as_str()
+                        .unwrap_or("");
+                    // Not the Workload an agent still has from its dead node:
+                    // its start is under way already (ADM-250).
+                    if let Some(w) = queued_workspaces(&cli)?
+                        .into_iter()
+                        .find(|w| w.id == id && !crate::lost_agents::is_leaving(w))
+                    {
+                        // Its create, or the starts since it was stopped (ADM-68).
+                        for operation in cli.store()?.queued_operations(&w.id)? {
+                            eprintln!(
+                                "adm lifecycle: Kueue admitted {} ({}); starting it (operation {operation})",
+                                w.name, w.id
+                            );
+                            let _ = wake.send(operation);
+                        }
+                    }
+                }
+                Ok(!queued_workspaces(&cli)?.is_empty())
+            },
+        )
+    });
 }
