@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
 };
-use support::{adm_command, without_host_adm_environment};
+use support::{COMMAND_ENDED, adm_command, join_fake_server, without_host_adm_environment};
 use tempfile::TempDir;
 
 struct TestFixture {
@@ -292,7 +292,7 @@ fn start_runner_stub(upstreams: PathBuf) -> (String, u16, std::thread::JoinHandl
                 )
             } else if first_line.starts_with("GET /v1/connectors ") {
                 // Two installation MCP connectors (TASK-230).
-                ("200 OK", r#"[{"name":"a","url":"https://a.example/mcp"},{"name":"b","url":"https://b.example/mcp"}]"#.to_owned())
+                ("200 OK", r#"[{"name":"a","access":"default","url":"https://a.example/mcp"},{"name":"b","access":"default","url":"https://b.example/mcp"}]"#.to_owned())
             } else if first_line.starts_with("GET /v1/runtime/repos/token ") {
                 // Not logged in: shared bases clone public repositories.
                 (
@@ -517,9 +517,6 @@ struct FakeHerdr<T> {
     server: std::thread::JoinHandle<T>,
 }
 
-/// What `finish` sends to the socket: the command is over, stop accepting.
-const HERDR_COMMAND_ENDED: &str = "the command under test has ended";
-
 /// The connections a fake Herdr's script takes, each with its first request.
 struct HerdrListener(UnixListener);
 
@@ -531,7 +528,7 @@ impl HerdrListener {
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
         assert!(
-            line.trim_end() != HERDR_COMMAND_ENDED,
+            line.trim_end() != COMMAND_ENDED,
             "the command never sent the request the fake Herdr waits for"
         );
         let request = serde_json::from_str(&line)
@@ -553,21 +550,9 @@ impl<T: Send + 'static> FakeHerdr<T> {
     fn finish(self, output: &Output) -> T {
         // Refused when the script is done and its listener is gone.
         if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&self.socket) {
-            let _ = writeln!(stream, "{HERDR_COMMAND_ENDED}");
+            let _ = writeln!(stream, "{COMMAND_ENDED}");
         }
-        self.server.join().unwrap_or_else(|panic| {
-            let reason = panic
-                .downcast_ref::<String>()
-                .map(String::as_str)
-                .or_else(|| panic.downcast_ref::<&str>().copied())
-                .unwrap_or("it panicked");
-            panic!(
-                "fake Herdr: {reason}\nthe command ended with {}\nstdout={}\nstderr={}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            )
-        })
+        join_fake_server("fake Herdr", self.server, output)
     }
 }
 
@@ -3701,6 +3686,8 @@ fn overlapping_create_retries_report_the_in_progress_operation() {
         "release",
         // Report-only since TASK-240: pi, claude+pi or claude.
         "harness",
+        // The admitted list; the create asked for none by name (ADM-218).
+        "connectors",
     ] {
         spec.as_object_mut().unwrap().remove(field);
     }

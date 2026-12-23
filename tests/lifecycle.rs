@@ -153,7 +153,10 @@ fn serve_github_login(listener: TcpListener, login: Option<Value>) {
                     Ok(count) => request.extend_from_slice(&chunk[..count]),
                 }
             }
-            let (status, body) = if !request.starts_with(b"GET /v1/runtime/repos/token ") {
+            let (status, body) = if request.starts_with(b"GET /v1/connectors ") {
+                // No MCP connectors: every create reads the default ones (ADM-218).
+                ("200 OK", "[]".to_owned())
+            } else if !request.starts_with(b"GET /v1/runtime/repos/token ") {
                 (
                     "404 Not Found",
                     r#"{"error":{"code":"NOT_FOUND"}}"#.to_owned(),
@@ -1254,6 +1257,8 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
                 recording = headers.starts_with("GET /record ");
                 let (status, body) = if recording {
                     ("200 OK", "{}")
+                } else if headers.starts_with("GET /v1/connectors ") {
+                    ("200 OK", r#"[{"name":"linear","access":"default"}]"#)
                 } else {
                     assert!(
                         headers.starts_with("GET /v1/runtime/repos/token "),
@@ -1269,6 +1274,8 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             }
             let body = if headers.starts_with("POST /v1/provider-auth/catalog ") {
                 r#"{"synthetic":{"auth":{"source":"OAuth","type":"oauth"},"models":["allowed"],"allModels":["allowed"]}}"#
+            } else if headers.starts_with("POST /v1/runtime/connectors/catalog ") {
+                "[]"
             } else {
                 r#"{"auth":{"apiKey":"synthetic-shared-access"},"source":"OAuth"}"#
             };
@@ -4266,8 +4273,12 @@ fn authenticated_runtime_requests_and_health_start_a_constant_number_of_kubectl_
                     "409 Conflict",
                     r#"{"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"not logged in"}}"#,
                 )
+            } else if first_line.starts_with("GET /v1/connectors ")
+                || first_line.starts_with("POST /v1/runtime/connectors/catalog ")
+            {
+                ("200 OK", "[]")
             } else {
-                ("200 OK", r#"{"revision":1,"connectors":[]}"#)
+                ("200 OK", r#"{"revision":1}"#)
             };
             answer_fake_server_request(&mut stream, status, body);
         }
@@ -6871,7 +6882,9 @@ fn start_public_github_authority() -> (String, u16, thread::JoinHandle<()>) {
             if first_line.starts_with("GET /shutdown ") {
                 break;
             }
-            let (status, body) = if first_line.starts_with("POST /v1/repos/check ") {
+            let (status, body) = if first_line.starts_with("GET /v1/connectors ") {
+                ("200 OK", "[]".to_owned())
+            } else if first_line.starts_with("POST /v1/repos/check ") {
                 let checked: Value = serde_json::from_slice(&sent).unwrap();
                 (
                     "200 OK",
@@ -7593,7 +7606,9 @@ fn start_github_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
             if first_line.starts_with("GET /shutdown ") {
                 break;
             }
-            let (status, body) = if first_line.starts_with("GET /v1/runtime/repos/token ") {
+            let (status, body) = if first_line.starts_with("GET /v1/connectors ") {
+                ("200 OK", json!([]))
+            } else if first_line.starts_with("GET /v1/runtime/repos/token ") {
                 if logged_out.exists() {
                     (
                         "409 Conflict",
@@ -8289,6 +8304,8 @@ fn start_claude_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
                         {"provider":"xai","name":"xAI","authTypes":["api_key"],"authenticated":null,"status":xai.trim()}
                     ]),
                 )
+            } else if first_line.starts_with("GET /v1/connectors ") {
+                ("200 OK", json!([]))
             } else if first_line.starts_with("GET /v1/runtime/repos/token ") {
                 (
                     "409 Conflict",
@@ -9734,10 +9751,11 @@ fn workspace_pods_cannot_reach_the_external_mcp_routes() {
 }
 
 /// Provider auth with installation MCP connectors (TASK-230): the operator
-/// list and the runtime catalog read `connectors.json` (an array of names), a
-/// token request answers `token-for-NAME` and is logged to `token-requests`.
-/// Connector `tracker` is served here too, at `/tracker/mcp`: its `get_item`
-/// answers the ticket's result from `tracker-answers.json`.
+/// list and the runtime catalog read `connectors.json` (an array of names; one
+/// that starts with `opt-in:` is opt-in, ADM-218), a token request answers
+/// `token-for-NAME` and is logged to `token-requests`. Connector `tracker` is
+/// served here too, at `/tracker/mcp`: its `get_item` answers the ticket's
+/// result from `tracker-answers.json`.
 fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()>) {
     use std::io::Write;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -9763,12 +9781,16 @@ fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()
                 names
                     .iter()
                     .map(|name| {
+                        let (access, name) = match name.strip_prefix("opt-in:") {
+                            Some(name) => ("opt-in", name),
+                            None => ("default", name.as_str()),
+                        };
                         let url = if name == "tracker" {
                             format!("http://127.0.0.1:{port}/tracker/mcp")
                         } else {
                             format!("https://{name}.example/mcp")
                         };
-                        json!({"name":name,"url":url,"revision":1,"signedIn":true,"addedAt":1})
+                        json!({"name":name,"access":access,"url":url,"revision":1,"signedIn":true,"addedAt":1})
                     })
                     .collect(),
             );
@@ -9818,11 +9840,31 @@ fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()
     (format!("http://127.0.0.1:{port}"), port, server)
 }
 
+/// Prints Pi's connector section and Claude's connector note, as JSON. Arguments:
+/// lifecycle URL, Pod token file, the mcp.json the running Claude loaded.
+const TOLD_ABOUT_CONNECTORS: &str = r#"
+import { readFile } from "node:fs/promises";
+import { WorkspaceConnectors } from "./packages/runner/src/connectors.ts";
+const [url, tokenFile, mcpConfig] = process.argv.slice(1);
+let section;
+const registry = { install: (extension) => { section = extension.sections[0]; } };
+const pi = new WorkspaceConnectors({ url, tokenFile }, registry, async () => {});
+await pi.reconcile();
+const { mcpServers } = JSON.parse(await readFile(mcpConfig, "utf8"));
+const loaded = new Map(
+  Object.entries(mcpServers).filter(([, server]) => server.url).map(([name, server]) => [name, server.url]),
+);
+const claude = new WorkspaceConnectors({ url, tokenFile }, undefined, async () => {});
+const note = await claude.claudeNote(loaded, "only-a");
+console.log(JSON.stringify({ pi: section.render() ?? null, claude: note ?? null }));
+await pi.close();
+"#;
+
 // TASK-230: `adm create --mcp a` gives the workspace only connector a. The
 // lifecycle enforces it from the calling Pod's identity: the runtime catalog
 // lists only a, a token for any other connector is 403 (coding and bot Pods
 // alike), and Claude Code's `adm-claude-mcp config` writes only a plus the
-// built-in browser. Without --mcp a workspace sees every connector.
+// built-in browser. Without --mcp a workspace gets the default ones (ADM-218).
 #[test]
 fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
     use std::os::unix::fs::PermissionsExt;
@@ -9876,10 +9918,7 @@ fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
     let only_a = created(&["create", "only-a", "--no-repositories", "--mcp", "a"]);
     assert_eq!(only_a["connectors"], json!(["a"]), "{only_a}");
     let both = created(&["create", "both", "--no-repositories"]);
-    assert!(
-        both.get("connectors").is_none(),
-        "omitted --mcp means every connector: {both}"
-    );
+    assert_eq!(both["connectors"], json!(["a", "b"]), "{both}");
     let bot = created(&[
         "create",
         "only-b-bot",
@@ -9908,13 +9947,13 @@ fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
         String::from_utf8_lossy(&listed.stdout)
     );
 
-    // adm inspect shows the list; a workspace without --mcp shows all.
+    // adm inspect shows the list.
     let inspect = adm(&["inspect", "only-a"]);
     let inspect = String::from_utf8_lossy(&inspect.stdout);
     assert!(inspect.contains("MCP connectors: a\n"), "{inspect}");
     let inspect = adm(&["inspect", "both"]);
     let inspect = String::from_utf8_lossy(&inspect.stdout);
-    assert!(inspect.contains("MCP connectors: all\n"), "{inspect}");
+    assert!(inspect.contains("MCP connectors: a, b\n"), "{inspect}");
 
     // Each Pod's identity, once its runner holds the workspace lease.
     let coding_uid = "5c4d3e2f-1a0b-4c9d-8e7f-6a5b4c3d2e1f";
@@ -10053,14 +10092,337 @@ fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
     names.sort();
     assert_eq!(names, ["a", "browser"], "{servers}");
 
-    // A listed connector later removed with adm mcp remove drops out.
+    // What the real runner code tells Pi (its prompt section) and Claude (its
+    // note, ADM-177) about connectors, against this lifecycle.
+    let told = || -> Value {
+        let output = Command::new("node")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                "--import",
+                "tsx",
+                "--input-type=module",
+                "-e",
+                TOLD_ABOUT_CONNECTORS,
+            ])
+            .arg(&url)
+            .arg(&pod_token_file)
+            .arg(&mcp_config)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let before = told();
+    for harness in ["pi", "claude"] {
+        let text = before[harness].as_str().unwrap();
+        assert!(text.contains("\n- a: "), "{harness}: {text}");
+        assert!(!text.contains("\n- b: "), "{harness}: {text}");
+    }
+
+    // A listed connector later removed with adm mcp remove drops out, and a
+    // running Claude that loaded it is told. The one it never had stays unsaid.
     fs::write(root.path().join("connectors.json"), r#"["b"]"#).unwrap();
     assert!(catalog(&only_a_token).is_empty());
+    let after = told();
+    assert_eq!(after["pi"], Value::Null, "{after}");
+    let claude = after["claude"].as_str().unwrap();
+    assert!(
+        claude.contains("- a: removed from this installation"),
+        "{claude}"
+    );
+    assert!(!claude.contains("\n- b: "), "{claude}");
 
     assert!(
         !service_log(root.path()).contains("token-for-"),
         "the lifecycle never logs a connector access token"
     );
+    stop_http_stub(runner_port, runner);
+    stop_http_stub(authority_port, authority);
+}
+
+/// ADM-218: a create that names no connectors gets the ones that are default
+/// at that moment, stored on the workspace; `--with-mcp` adds opt-in ones and
+/// `--mcp` still means exactly those. A workspace created before that has no
+/// list and keeps every connector. The same for bots' createAgent.
+#[test]
+fn new_workspaces_get_the_default_connectors_and_existing_ones_lose_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let connectors = |names: Value| {
+        // Whole-file replacement: the authority reads it on every request.
+        let next = root.path().join("connectors.next");
+        fs::write(&next, names.to_string()).unwrap();
+        fs::rename(next, root.path().join("connectors.json")).unwrap();
+    };
+    connectors(json!([]));
+    let (authority_url, authority_port, authority) = start_connector_authority(root.path());
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+    let (runner_url, runner_port, runner) = start_runner_stub();
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    fs::set_permissions(
+        root.path().join("kubectl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+    let adm = |arguments: &[&str]| {
+        adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let create = |name: &str, options: &[&str]| -> Value {
+        let mut arguments = vec!["create", name, "--no-repositories"];
+        arguments.extend_from_slice(options);
+        let output = adm(&arguments);
+        assert!(
+            output.status.success(),
+            "adm {arguments:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let inspect = |name: &str| String::from_utf8(adm(&["inspect", name]).stdout).unwrap();
+    let database = rusqlite::Connection::open(root.path().join("state/workspaces.sqlite")).unwrap();
+    database
+        .busy_timeout(std::time::Duration::from_secs(10))
+        .unwrap();
+
+    // No connectors at all: the create works, and its empty list is none, not all.
+    let first = create("no-connectors", &[]);
+    assert_eq!(first["connectors"], json!([]), "{first}");
+    assert!(inspect("no-connectors").contains("MCP connectors: none\n"));
+
+    // Two workspaces from before cloudflare became opt-in: one created by an
+    // older release (no list stored) and one with the list of its day.
+    connectors(json!(["notify", "cloudflare"]));
+    let legacy = create("legacy", &[]);
+    assert_eq!(
+        database
+            .execute(
+                "UPDATE workspaces SET spec=json_remove(spec,'$.connectors') WHERE id=?1",
+                [legacy["id"].as_str().unwrap()],
+            )
+            .unwrap(),
+        1
+    );
+    let pinned = create("pinned", &[]);
+    connectors(json!(["notify", "opt-in:cloudflare"]));
+    assert!(inspect("legacy").contains("MCP connectors: all\n"));
+
+    let plain = create("plain", &[]);
+    assert_eq!(plain["connectors"], json!(["notify"]), "{plain}");
+    let with = create("with", &["--with-mcp", "cloudflare"]);
+    assert_eq!(with["connectors"], json!(["notify", "cloudflare"]));
+    // Naming one that is a default already is fine.
+    let with_default = create("with-default", &["--with-mcp", "notify"]);
+    assert_eq!(with_default["connectors"], json!(["notify"]));
+    let exactly = create("exactly", &["--mcp", "cloudflare"]);
+    assert_eq!(exactly["connectors"], json!(["cloudflare"]));
+    let bot = create("plain-bot", &["--role", "bot", "--image", "test-image"]);
+    assert_eq!(bot["connectors"], json!(["notify"]), "{bot}");
+    for (options, message) in [
+        (&["--with-mcp", "nope"][..], "unknown MCP connector nope"),
+        (
+            &["--mcp", "notify", "--with-mcp", "cloudflare"],
+            "cannot be used with",
+        ),
+    ] {
+        let mut arguments = vec!["create", "refused", "--no-repositories"];
+        arguments.extend_from_slice(options);
+        let refused = adm(&arguments);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            !refused.status.success() && stderr.contains(message),
+            "{stderr}"
+        );
+    }
+
+    // Only opt-in ones: a plain create gets none.
+    connectors(json!(["opt-in:notify", "opt-in:cloudflare"]));
+    let none = create("none-default", &[]);
+    assert_eq!(none["connectors"], json!([]), "{none}");
+
+    // What each Pod sees and may use.
+    let pod_uid = "5c4d3e2f-1a0b-4c9d-8e7f-6a5b4c3d2e1f";
+    fs::write(root.path().join("expected-pod-uid"), pod_uid).unwrap();
+    fs::write(root.path().join("expected-namespace"), "adm-none").unwrap();
+    let bot_uid = "7a2b3c4d-1e2f-4a5b-8c6d-9e0f1a2b3c4d";
+    fs::write(
+        root.path().join("expected-bot-namespace"),
+        bot["namespace"].as_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(root.path().join("expected-bot-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-bot-token-uid"), bot_uid).unwrap();
+    let hold_lease = |workspace: &Value, holder: &str, token: &str| {
+        let path = format!(
+            "/v1/workspaces/{}/runtime/lease",
+            workspace["id"].as_str().unwrap()
+        );
+        let lease = request_with_token(
+            &url,
+            "POST",
+            &path,
+            Some(&json!({"holder":holder})),
+            Some(token),
+        )
+        .unwrap();
+        assert_eq!(lease.status(), 200, "{}", lease.text().unwrap());
+    };
+    hold_lease(&bot, bot_uid, "bot-token");
+    for (workspace, sees) in [
+        (&first, &[][..]),
+        (&legacy, &["notify", "cloudflare"]),
+        (&pinned, &["notify", "cloudflare"]),
+        (&plain, &["notify"]),
+        (&with, &["notify", "cloudflare"]),
+        (&exactly, &["cloudflare"]),
+        (&none, &[]),
+        (&bot, &["notify"]),
+    ] {
+        let name = workspace["name"].as_str().unwrap();
+        let token = if workspace["role"] == "bot" {
+            "bot-token".to_owned()
+        } else {
+            let namespace = workspace["namespace"].as_str().unwrap();
+            let token = format!("target-token:{namespace}:{pod_uid}");
+            hold_lease(workspace, pod_uid, &token);
+            token
+        };
+        let post = |path: &str, body: Value| {
+            request_with_token(&url, "POST", path, Some(&body), Some(&token)).unwrap()
+        };
+        let catalog: Vec<Value> = post("/v1/runtime/connectors/catalog", json!({}))
+            .json()
+            .unwrap();
+        let catalog: Vec<_> = catalog
+            .iter()
+            .map(|entry| entry["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(catalog, sees, "{name}");
+        for connector in ["notify", "cloudflare"] {
+            let answer = post("/v1/runtime/connectors/token", json!({"name":connector}));
+            let expected = if sees.contains(&connector) { 200 } else { 403 };
+            assert_eq!(answer.status(), expected, "{name} asks for {connector}");
+        }
+    }
+
+    // A bot's createAgent follows the same rule.
+    connectors(json!(["notify", "opt-in:cloudflare"]));
+    let operation = |path: &str, token: &str, operation_id: &str, spec: &Value| {
+        let response = request_with_token(
+            &url,
+            "POST",
+            path,
+            Some(&json!({"operationId":operation_id,"kind":"create","spec":spec})),
+            Some(token),
+        )
+        .unwrap();
+        (
+            response.status().as_u16(),
+            response.json::<Value>().unwrap(),
+        )
+    };
+    let operator = "synthetic-lifecycle-token";
+    let read = |path: String| -> Value {
+        request_with_token(&url, "GET", &path, None, Some(operator))
+            .unwrap()
+            .json()
+            .unwrap()
+    };
+    let stored = |receipt: &Value| -> Value {
+        let id = receipt["workspaceId"].as_str().unwrap();
+        read(format!("/v1/workspaces/{id}"))["connectors"].clone()
+    };
+    for (name, field, asked, gets) in [
+        ("agent-plain", None, json!(null), json!(["notify"])),
+        (
+            "agent-with",
+            Some("with_connectors"),
+            json!(["cloudflare"]),
+            json!(["notify", "cloudflare"]),
+        ),
+        (
+            "agent-exactly",
+            Some("connectors"),
+            json!(["cloudflare"]),
+            json!(["cloudflare"]),
+        ),
+        ("agent-none", Some("connectors"), json!([]), json!([])),
+    ] {
+        let mut spec = workspace_spec(name);
+        if let Some(field) = field {
+            spec[field] = asked;
+        }
+        let (status, receipt) = operation(
+            "/v1/runtime/operations",
+            "bot-token",
+            &uuid::Uuid::new_v4().to_string(),
+            &spec,
+        );
+        assert_eq!(status, 202, "{name}: {receipt}");
+        assert_eq!(stored(&receipt), gets, "{name}");
+    }
+
+    // Sending a create again after the defaults changed is the same create:
+    // with its operation ID, and as a new operation for an unfinished one.
+    let spec = workspace_spec("replayed");
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let (status, receipt) = operation("/v1/operations", operator, &operation_id, &spec);
+    assert_eq!(status, 202, "{receipt}");
+    wait_for(|| {
+        let receipt = read(format!("/v1/operations/{operation_id}"));
+        (receipt["status"] == "completed").then_some(())
+    });
+    connectors(json!(["notify", "cloudflare", "tracker"]));
+    let (status, again) = operation("/v1/operations", operator, &operation_id, &spec);
+    assert_eq!(status, 202, "{again}");
+    assert_eq!(again["workspaceId"], receipt["workspaceId"]);
+    assert_eq!(stored(&again), json!(["notify"]));
+    database
+        .execute(
+            "UPDATE workspaces SET phase='failed',spec=json_set(spec,'$.phase','failed') WHERE id=?1",
+            [receipt["workspaceId"].as_str().unwrap()],
+        )
+        .unwrap();
+    // Asking for something else is still refused, and creates nothing.
+    let mut other = spec.clone();
+    other["connectors"] = json!(["tracker"]);
+    let retry_id = uuid::Uuid::new_v4().to_string();
+    let (status, refused) = operation("/v1/operations", operator, &retry_id, &other);
+    assert_eq!(status, 400, "{refused}");
+    assert!(
+        refused.to_string().contains("different options"),
+        "{refused}"
+    );
+    let (status, retried) = operation("/v1/operations", operator, &retry_id, &spec);
+    assert_eq!(status, 202, "{retried}");
+    assert_eq!(retried["workspaceId"], receipt["workspaceId"]);
+    assert_eq!(stored(&retried), json!(["notify"]));
+
     stop_http_stub(runner_port, runner);
     stop_http_stub(authority_port, authority);
 }
@@ -13064,12 +13426,18 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     fs::write(root.path().join("runtime-ip"), "127.0.0.1").unwrap();
 
     // The first runner asked for answers only once all three were asked.
+    const PUSH_ENDED: &str = "POST /push-ended HTTP/1.1";
     let expected = [slow.clone(), broken.clone(), bot.clone()];
     let pods = thread::spawn(move || {
         let mut asked = Vec::new();
         while asked.len() < 3 {
             let (mut stream, _) = runners.accept().unwrap();
             if let Some(request) = read_fake_server_request(&mut stream) {
+                assert!(
+                    request.first_line != PUSH_ENDED,
+                    "the push asked {} of 3 runners",
+                    asked.len()
+                );
                 asked.push((request.headers, stream));
             }
         }
@@ -13102,7 +13470,13 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     let push = request(&url, "POST", "/v1/claude-login/push", None).unwrap();
     assert_eq!(push.status(), 200);
     let push: Value = push.json().unwrap();
-    let runners = pods.join().unwrap();
+    // Ends the wait for a runner the push never asked (ADM-236).
+    if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", runners_port)) {
+        let _ = write!(stream, "{PUSH_ENDED}\r\n\r\n");
+    }
+    let runners = pods
+        .join()
+        .unwrap_or_else(|_| panic!("the runners' answers: {push}"));
     assert_eq!(
         push["pushed"],
         json!(["slow-agent", "claude-bot"]),

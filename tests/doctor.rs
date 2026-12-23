@@ -6,7 +6,7 @@ use std::{
     net::TcpListener,
     os::unix::fs::PermissionsExt,
 };
-use support::adm_command;
+use support::{FakeHttpServer, adm_command};
 
 #[test]
 fn disconnected_lifecycle_guides_the_operator_through_control_plane_setup() {
@@ -82,16 +82,13 @@ else: sys.exit(2)
 #[test]
 fn lifecycle_authentication_failure_explains_the_required_client_token() {
     let root = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = [0u8; 4096];
-        let received = stream.read(&mut request).unwrap();
-        assert!(String::from_utf8_lossy(&request[..received]).starts_with("GET /v1/workspaces "));
+    let server = FakeHttpServer::start(|listener| {
+        let (mut stream, request) = listener.accept();
+        assert!(request.starts_with("GET /v1/workspaces "), "{request}");
         let body = r#"{"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}"#;
         write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
+    let url = server.url();
     let output = adm_command()
         .env("XDG_CONFIG_HOME", root.path().join("config"))
         .args(["--state-dir"])
@@ -99,7 +96,7 @@ fn lifecycle_authentication_failure_explains_the_required_client_token() {
         .args(["--lifecycle-url", &url, "list"])
         .output()
         .unwrap();
-    server.join().unwrap();
+    server.finish(&output);
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("401"), "{error}");
@@ -109,6 +106,23 @@ fn lifecycle_authentication_failure_explains_the_required_client_token() {
     );
     assert!(error.contains("ADM_LIFECYCLE_TOKEN_FILE"), "{error}");
     assert!(error.contains("same token"), "{error}");
+}
+
+/// ADM-236: the test waited forever for a request that never came.
+#[test]
+fn a_command_that_never_reaches_its_fake_server_fails_the_test_with_its_output() {
+    let root = tempfile::tempdir().unwrap();
+    let server = FakeHttpServer::start(|listener| drop(listener.accept()));
+    let output = adm_command()
+        .env("XDG_CONFIG_HOME", root.path().join("config"))
+        .args(["list", "--no-such-option"])
+        .output()
+        .unwrap();
+    let failure = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| server.finish(&output)))
+        .unwrap_err();
+    let failure = failure.downcast_ref::<String>().unwrap();
+    assert!(failure.contains("never sent the request"), "{failure}");
+    assert!(failure.contains("--no-such-option"), "{failure}");
 }
 
 #[test]
@@ -214,17 +228,11 @@ else: sys.exit(2)
         } else if config_path.exists() {
             fs::remove_file(&config_path).unwrap();
         }
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let server = std::thread::spawn(move || {
+        let server = FakeHttpServer::start(move |listener| {
             // Two doctor runs of four requests: health, providers, Infisical and
             // the workspaces whose caches it checks (TASK-176).
             for _ in 0..8 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut request = [0u8; 4096];
-                let received = stream.read(&mut request).unwrap();
-                assert!(received > 0, "doctor must send a lifecycle health request");
-                let headers = String::from_utf8_lossy(&request[..received]);
+                let (mut stream, headers) = listener.accept();
                 if headers.starts_with("GET /v1/provider-auth/providers ") {
                     let body = "[]";
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
@@ -254,6 +262,7 @@ else: sys.exit(2)
                 write!(stream,"HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();
             }
         });
+        let url = server.url();
         let invoke = |json_output: bool| {
             let mut command = adm_command();
             command
@@ -338,13 +347,13 @@ else: sys.exit(2)
             !root.path().join("state/workspaces.sqlite").exists(),
             "diagnostics must not allocate a workspace store"
         );
-        let human = invoke(false);
+        let output = invoke(false);
         assert!(
-            human.status.success(),
+            output.status.success(),
             "{}",
-            String::from_utf8_lossy(&human.stderr)
+            String::from_utf8_lossy(&output.stderr)
         );
-        let human = String::from_utf8(human.stdout).unwrap();
+        let human = String::from_utf8_lossy(&output.stdout);
         for label in [
             "Tools:",
             "node:",
@@ -406,7 +415,7 @@ else: sys.exit(2)
                 .all(|call| call.starts_with("get ") || call.starts_with("-n adm-system get ")),
             "{kubectl_calls}"
         );
-        server.join().unwrap();
+        server.finish(&output);
     }
 }
 

@@ -1,12 +1,7 @@
 mod support;
 use serde_json::{Value, json};
-use std::{
-    fs,
-    io::{Read, Write},
-    net::TcpListener,
-    os::unix::fs::PermissionsExt,
-};
-use support::adm_command;
+use std::{fs, io::Write, os::unix::fs::PermissionsExt};
+use support::{FakeHttpServer, adm_command};
 
 fn executable(path: &std::path::Path, script: &str) {
     fs::write(path, script).unwrap();
@@ -89,18 +84,15 @@ sys.stderr.write('service/adm-lifecycle was not found\n')
 fn doctor_uses_one_ephemeral_authenticated_forward_and_reaps_it_on_exit() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir_all(root.path().join("config/adm")).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = [0; 8192];
-        let count = stream.read(&mut request).unwrap();
-        let request = String::from_utf8_lossy(&request[..count]).to_ascii_lowercase();
+    let server = FakeHttpServer::start(|listener| {
+        let (mut stream, request) = listener.accept();
+        let request = request.to_ascii_lowercase();
         assert!(request.starts_with("get /health "));
         assert!(request.contains("authorization: bearer cluster-token"));
         let body = r#"{"status":"ok"}"#;
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
+    let port = server.port;
     let pid_path = root.path().join("forward.pid");
     let args_path = root.path().join("forward.args");
     let kubectl = root.path().join("kubectl");
@@ -177,25 +169,22 @@ else:
         !std::path::Path::new("/proc").join(pid).exists(),
         "owned kubectl must be reaped at command exit"
     );
-    server.join().unwrap();
+    server.finish(&output);
 }
 
 #[test]
 fn connect_saves_only_client_selectors_without_installing_cluster_resources() {
     let root = tempfile::tempdir().unwrap();
     fs::create_dir_all(root.path().join("bin")).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut request = [0; 8192];
-        let count = stream.read(&mut request).unwrap();
-        let request = String::from_utf8_lossy(&request[..count]).to_ascii_lowercase();
+    let server = FakeHttpServer::start(|listener| {
+        let (mut stream, request) = listener.accept();
+        let request = request.to_ascii_lowercase();
         assert!(request.starts_with("get /v1/workspaces "));
         assert!(request.contains("authorization: bearer cluster-token"));
         let body = "[]";
         write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
     });
+    let port = server.port;
     let pid_path = root.path().join("forward.pid");
     let kubectl = root.path().join("bin/kubectl");
     executable(
@@ -255,5 +244,5 @@ else:
     let pid = fs::read_to_string(pid_path).unwrap();
     #[cfg(target_os = "linux")]
     assert!(!std::path::Path::new("/proc").join(pid).exists());
-    server.join().unwrap();
+    server.finish(&output);
 }

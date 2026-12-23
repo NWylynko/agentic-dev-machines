@@ -275,6 +275,20 @@ test("a workspace Claude creates gets the installation's timezone and default mo
   const explicit = JSON.parse(chosen.value.stdout);
   assert.equal(explicit.timezone, "Europe/Berlin");
   assert.deepEqual(explicit.model, { provider: "openai", id: "gpt-6" });
+
+  // The same connector rule as any create (ADM-218): the default ones, and an
+  // opt-in one only when asked for.
+  assert.deepEqual(workspace.connectors, ["notify"]);
+  const withOptIn = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await adm(["create","with-cloudflare","--with-mcp","cloudflare"])',
+  );
+  assert.equal(withOptIn.value.exitCode, 0, withOptIn.value.stderr);
+  assert.deepEqual(JSON.parse(withOptIn.value.stdout).connectors, [
+    "notify",
+    "cloudflare",
+  ]);
 });
 
 // TASK-255: the installation's default-harness reaches the in-Pod adm like any

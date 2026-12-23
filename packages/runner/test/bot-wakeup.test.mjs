@@ -34,7 +34,8 @@ async function startBot(t, name, extra = {}) {
   // model null: no --model either, as in a Pod (ADM-192).
   const runner = await startRunner(
     directory,
-    {},
+    // Never the tmux server of an agent running this test.
+    { TMUX_TMPDIR: directory },
     { defaultModel: extra.model !== null },
   );
   t.after(() => runner.stop());
