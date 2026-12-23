@@ -946,6 +946,21 @@ fn external_mcp(api: &mut Contract) {
     let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
     let callback = "http://localhost:1/callback";
     api.ask("operator", "POST", &route("clients"), "not JSON");
+    // The external MCP passes a client's own `redirect_uris` on as they are.
+    for redirects in ["null", "7", "[]", "[7]", r#"["", null]"#] {
+        api.ask(
+            "operator",
+            "POST",
+            &route("clients"),
+            &format!(r#"{{"clientName":"A client","redirectUris":{redirects}}}"#),
+        );
+    }
+    for body in [
+        r#"{"clientName":"A client"}"#,
+        r#"{"clientName":" ","redirectUris":["http://localhost:1/callback"]}"#,
+    ] {
+        api.ask("operator", "POST", &route("clients"), body);
+    }
     api.ask(
         "operator",
         "POST",
@@ -1000,6 +1015,12 @@ fn external_mcp(api: &mut Contract) {
     api.ask("operator", "POST", &code, r#"{"codeHash":"short"}"#);
     api.ask("operator", "POST", &code, &code_hash);
     let token = route("token");
+    api.ask(
+        "operator",
+        "POST",
+        &token,
+        r#"{"grantType":"refresh_token"}"#,
+    );
     let redeem = json!({
         "grantType":"authorization_code","codeHash":hash("a"),"clientId":"{client}",
         "redirectUri":callback,"codeVerifier":verifier,"accessHash":hash("b"),"refreshHash":hash("c")

@@ -946,6 +946,20 @@ POST /v1/repos/registry {"repo":"example/app"}
 # External MCP
 POST /v1/external-mcp/clients not JSON
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: body is not JSON: expected ident at line 1 column 2"}}
+POST /v1/external-mcp/clients {"clientName":"A client","redirectUris":null}
+    operator: 400 {"error":{"code":"invalid_redirect_uri","message":"redirect_uris must list 1 to 5 URIs"}}
+POST /v1/external-mcp/clients {"clientName":"A client","redirectUris":7}
+    operator: 400 {"error":{"code":"invalid_redirect_uri","message":"redirect_uris must list 1 to 5 URIs"}}
+POST /v1/external-mcp/clients {"clientName":"A client","redirectUris":[]}
+    operator: 400 {"error":{"code":"invalid_redirect_uri","message":"redirect_uris must list 1 to 5 URIs"}}
+POST /v1/external-mcp/clients {"clientName":"A client","redirectUris":[7]}
+    operator: 400 {"error":{"code":"invalid_redirect_uri","message":"redirect_uris must list 1 to 5 URIs"}}
+POST /v1/external-mcp/clients {"clientName":"A client","redirectUris":["", null]}
+    operator: 400 {"error":{"code":"invalid_redirect_uri","message":"redirect_uris must list 1 to 5 URIs"}}
+POST /v1/external-mcp/clients {"clientName":"A client"}
+    operator: 400 {"error":{"code":"invalid_redirect_uri","message":"redirect_uris must list 1 to 5 URIs"}}
+POST /v1/external-mcp/clients {"clientName":" ","redirectUris":["http://localhost:1/callback"]}
+    operator: 400 {"error":{"code":"invalid_client_metadata","message":"client_name must be 1 to 100 printable characters"}}
 POST /v1/external-mcp/clients {"clientName":"A client","redirectUris":["https://elsewhere.example/"]}
     operator: 400 {"error":{"code":"invalid_redirect_uri","message":"redirect URI https://elsewhere.example/ is not allowed: only https://claude.ai/api/mcp/auth_callback and loopback http://localhost or http://127.0.0.1 callbacks are"}}
 POST /v1/external-mcp/clients {"clientName":"A client","redirectUris":["http://localhost:1/callback"]}
@@ -972,6 +986,8 @@ POST /v1/external-mcp/approvals/{approval}/code {"codeHash":"short"}
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: codeHash must be a SHA-256 hex digest"}}
 POST /v1/external-mcp/approvals/{approval}/code {"codeHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
     operator: 200 {"redirectUri":"http://localhost:1/callback","state":"s"}
+POST /v1/external-mcp/token {"grantType":"refresh_token"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: refreshHash must be a string"}}
 POST /v1/external-mcp/token {"grantType":"password"}
     operator: 400 {"error":{"code":"unsupported_grant_type","message":"unsupported grant type password"}}
 POST /v1/external-mcp/token {"accessHash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","clientId":"{client}","codeHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","codeVerifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk","grantType":"authorization_code","redirectUri":"http://localhost:1/callback","refreshHash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
