@@ -3,8 +3,9 @@
 // connector grant: `config FILE` writes Claude's MCP config from the
 // token-free runtime catalog, and each server's `headersHelper` runs
 // `adm-claude-mcp headers`, which asks the lifecycle for a current access
-// token. Claude runs the helper on every connection and again after a 401/403,
-// so a removed or signed-out connector fails on its next use.
+// token. Claude runs the helper on every connection and again after a 401/403.
+// So a connector removed or signed out while Claude is connected works until
+// its server refuses the last token; Claude is told through /notes (ADM-177).
 (async () => {
   const fs = process.getBuiltinModule("node:fs");
   const fail = (message) => {
@@ -57,8 +58,8 @@
   } else if (action === "config" && file) {
     const catalog = await request("catalog", {});
     if (!Array.isArray(catalog)) fail("the lifecycle returned an invalid catalog");
-    // Every connector, signed in or not: one signed in later works on Claude's
-    // next connection without rewriting the config.
+    // Every connector, signed in or not: one signed in later works once
+    // Claude reconnects it (/mcp reconnect NAME), with the same config.
     // Plus the workspace's built-in browser, the same one Pi gets
     // (adm-browser-mcp). Its output goes beside this config on the volume:
     // Claude's cwd may be the read-only /repos catalog.

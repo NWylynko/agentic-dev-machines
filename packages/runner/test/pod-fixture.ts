@@ -25,6 +25,10 @@ export async function startPodLifecycle({
   const connectorRequests: { sourceId: string; path: string }[] = [];
   const agentsFileRequests: { sourceId: string; path: string }[] = [];
   let failAgentsFile = false;
+  /** Every connector request answers 503. */
+  let failConnectors = false;
+  /** Connector requests get no answer until it resolves: a slow lifecycle. */
+  let holdConnectors: Promise<void> | undefined;
   /** Pods' Claude login requests wait for it: a login that arrives late. */
   let holdClaudeLogin: Promise<void> | undefined;
   /** Refuses the lease checks runners make before each admission. */
@@ -82,6 +86,11 @@ export async function startPodLifecycle({
       requestUrl.startsWith("/v1/runtime/connectors/")
     ) {
       connectorRequests.push({ sourceId, path: requestUrl });
+      await holdConnectors;
+      if (failConnectors)
+        return response
+          .writeHead(503, headers)
+          .end(JSON.stringify({ error: { message: "connectors are down" } }));
       const upstream = await fetch(authorityUrl + requestUrl, {
         method: "POST",
         headers,
@@ -139,6 +148,12 @@ export async function startPodLifecycle({
     },
     set failAgentsFile(value: boolean) {
       failAgentsFile = value;
+    },
+    set failConnectors(value: boolean) {
+      failConnectors = value;
+    },
+    set holdConnectors(value: Promise<void> | undefined) {
+      holdConnectors = value;
     },
     set holdClaudeLogin(value: Promise<void> | undefined) {
       holdClaudeLogin = value;
