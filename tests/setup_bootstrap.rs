@@ -143,6 +143,18 @@ elif args[:2]==['get','events']:
 elif args[:5]==['-n','adm-system','rollout','status','deployment/adm-lifecycle']:
  if (root/'fail-rollout').exists(): print('ImagePullBackOff: fixture registry denied',file=sys.stderr);sys.exit(1)
  print('successfully rolled out')
+elif args[:4]==['-n','adm-system','port-forward','service/adm-lifecycle']:
+ # A real forward: gone as soon as adm stops this process.
+ import socket,threading
+ def pipe(source,target):
+  while data:=source.recv(65536): target.sendall(data)
+  target.shutdown(socket.SHUT_WR)
+ listener=socket.create_server(('127.0.0.1',0))
+ print('Forwarding from 127.0.0.1:%d -> 7433'%listener.getsockname()[1],flush=True)
+ while True:
+  client=listener.accept()[0]
+  server=socket.create_connection(('127.0.0.1',int((root/'lifecycle-port').read_text())))
+  for pair in ((client,server),(server,client)): threading.Thread(target=pipe,args=pair,daemon=True).start()
 elif args[:5]==['-n','adm-system','rollout','status','deployment/adm-external-mcp']:
  print('successfully rolled out')
 else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
@@ -150,9 +162,9 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
     let token_path = root.path().join("controller-token");
     let server = FakeHttpServer::start(move |listener| {
-        // One list, and three setups that list workspaces and read whether the
+        // One list, and four setups that list workspaces and read whether the
         // default timezone is set.
-        for _ in 0..7 {
+        for _ in 0..9 {
             let (mut stream, request) = listener.accept();
             let token = fs::read_to_string(&token_path).unwrap();
             let settings = request.starts_with("GET /v1/settings ");
@@ -452,13 +464,31 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         "client-token",
         "setup",
     ];
-    let output = assert_ok(invoke(root.path(), &explicit_arguments, "\n\n\n\n"));
+    assert_ok(invoke(root.path(), &explicit_arguments, "\n\n\n\n"));
     let configured: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
         configured["lifecycle"]["tokenFile"],
         root.path().join("client-token").to_str().unwrap()
     );
+    // Without a URL, as on a new client, setup reaches the lifecycle through
+    // its own port-forward, which has to last for every request it makes.
+    fs::write(root.path().join("lifecycle-port"), server.port.to_string()).unwrap();
+    let explicit_config = fs::read(&config_path).unwrap();
+    fs::remove_file(&config_path).unwrap();
+    let output = invoke(
+        root.path(),
+        &["--kubectl", "bin/kubectl", "setup"],
+        "\n\n\n\n",
+    );
     server.finish(&output);
+    let output = assert_ok(output);
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("adm settings set default-timezone "),
+        "{output:?}"
+    );
+    let configured: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
+    assert_eq!(configured["lifecycle"]["forward"], true);
+    fs::write(&config_path, explicit_config).unwrap();
     assert_eq!(
         fs::read_to_string(root.path().join("controller-token")).unwrap(),
         token

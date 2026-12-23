@@ -236,9 +236,15 @@ pub fn run(cli: &Cli) -> Result<()> {
                     .as_deref()
                     .expect("configured storage class"),
             )?;
-            if !connection.lifecycle_url_explicit {
-                let connected = crate::setup_connection::connect(&connection)?;
-                connection.lifecycle_url = connected.url;
+            // Kept until every request below is done: dropping it closes the
+            // port-forward.
+            let forward = if connection.lifecycle_url_explicit {
+                None
+            } else {
+                Some(crate::setup_connection::connect(&connection)?)
+            };
+            if let Some(forward) = &forward {
+                connection.lifecycle_url = forward.url.clone();
                 connection.lifecycle_forward = true;
                 connection.lifecycle_token_secret = connection.lifecycle_token_file.is_none();
                 connection
@@ -256,6 +262,7 @@ pub fn run(cli: &Cli) -> Result<()> {
                 crate::installation_defaults::DEFAULT_TIMEZONE,
             )?
             .is_none();
+            drop(forward);
             config.lifecycle = Some(LifecycleConfig {
                 url: (!connection.lifecycle_forward).then_some(connection.lifecycle_url),
                 forward: connection.lifecycle_forward,
