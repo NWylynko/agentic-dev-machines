@@ -669,6 +669,9 @@ test("adm destroy finishes while other workspaces on the node keep its repositor
   const startLifecycle = async () => {
     await kubectl("scale", ...lifecycle, "--replicas=1");
     await kubectl("rollout", "status", ...lifecycle, "--timeout=300s");
+    // The Pod is ready without its provider auth (TASK-94), which answers a
+    // little later; the next test's Claude create needs it.
+    await eventually("provider auth answers", () => adm("mcp", "list"));
   };
   await adm("create", "ci-bases-a", ...withRepositories);
   const namespace = await namespaceOf("ci-bases-a");
