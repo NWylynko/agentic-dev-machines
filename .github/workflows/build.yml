@@ -71,60 +71,41 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/ci-plan.mjs
 
+  # The same command in the same image as a coding agent's workspace on ADM: only
+  # `npm run ci` (scripts/ci.mjs), and no tools installed here (ADM-214).
   verify:
     needs: plan
     if: needs.plan.outputs.verify == 'true'
     runs-on: ubuntu-24.04
+    # A published adm-dev, by digest, so nothing pushed to GHCR changes what runs
+    # here. A pull request that changes image/ runs in this image too; its own is
+    # smoke tested by the image job. To move it, see "CI's image" in AGENTS.md.
+    container:
+      image: ghcr.io/nwylynko/agentic-dev-machines/adm-dev:sha-96dc92218347@sha256:1ac4d108e33cf832d19ca8a8e509b7957470d6e9c8dae41c644f018881164939
+      # An init that reaps orphans, as in a workspace.
+      options: --init
     # It takes 10 to 13 minutes; a test that hangs ends here (ADM-228).
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      # What npm ci, go and govulncheck download, where the image keeps it.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: packages/repositories/go.mod
-          cache-dependency-path: packages/repositories/go.sum
-
-      # The version and components in rust-toolchain.toml.
-      - run: rustup toolchain install
+          path: /var/lib/adm-node-cache
+          key: verify-adm-dev-${{ hashFiles('package-lock.json', 'packages/repositories/go.sum') }}
+          restore-keys: verify-adm-dev-
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: adm-dev
 
-      - name: Install test dependencies
-        run: |
-          set -eu
-          curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-          sudo apt-get update
-          sudo apt-get install -y dtach mawk tmux zsh /tmp/chrome.deb
-          test -x /usr/bin/google-chrome-stable
-          # The runner's first Chromium launch reads it from a cold disk: 9 s to
-          # 40 s measured (2026-12-03), then 0.5 s. The browser tests' first MCP
-          # call starts Chromium inside a 30 s limit and failed when the launch
-          # ran long, so pay that once here. Workspace Pods start it in ~0.8 s.
-          time chromium --headless --no-sandbox --user-data-dir="$(mktemp -d)" --dump-dom about:blank >/dev/null
-          zsh --version
+      # GitHub runs a container job's actions as root. A workspace's user is node
+      # (1000), who owns the checkout, the caches and /workspace.
+      - run: install -d /workspace && chown -R node:node . /workspace /var/lib/adm-node-cache /var/lib/adm-scratch
 
-      # From here on, the same steps in the same order as `npm run ci`
-      # (scripts/ci.mjs); tests/ci.test.mjs fails if the two differ.
-      - run: npm ci
-      - run: npm run test:pi-patch
-      - run: CGO_ENABLED=0 go build -C packages/repositories -trimpath -ldflags='-s -w' -o /tmp/adm-repositories .
-      # Both fail on a known vulnerability, so a new advisory can fail a commit
-      # that passed before. govulncheck counts only code that is reachable.
-      - run: npm run audit:go
-      - run: npm run audit:rust
-      - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test
-      - run: npm run check
-      - run: npm test
-      - run: npm run test:install
-      - run: npm run test:publish
+      - run: npm run ci
+        shell: setpriv --reuid=node --regid=node --init-groups env HOME=/home/node bash -e {0}
 
   # Builds and smoke tests the role images alongside verify. A push build sends
   # the tested images to GHCR untagged, by digest only; promote tags them once

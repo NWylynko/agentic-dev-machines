@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Runs every check of CI's `verify` job, in the same order, and stops at the
-// first failure: `npm run ci` (ADM-213). tests/ci.test.mjs fails when these
-// steps and the workflow's differ, so change both together.
+// Runs every check a commit has to pass before it is built into a release, and
+// stops at the first failure: `npm run ci` (ADM-213). CI's `verify` job runs
+// this same command in the adm-dev image (ADM-214).
 //
 // It installs no system tools: the adm-dev image has them all. It downloads
 // what the lockfiles and the scripts themselves pin.
@@ -15,6 +15,8 @@ export const steps = [
   "npm ci",
   "npm run test:pi-patch",
   "CGO_ENABLED=0 go build -C packages/repositories -trimpath -ldflags='-s -w' -o /tmp/adm-repositories .",
+  // Both fail on a known vulnerability, so a new advisory can fail a commit
+  // that passed before. govulncheck counts only code that is reachable.
   "npm run audit:go",
   "npm run audit:rust",
   "cargo fmt --check",
@@ -28,9 +30,10 @@ export const steps = [
 
 // Kept from the caller: how to find tools, reach the network and draw. All
 // else is dropped, so a workspace's ADM_* variables, NODE_PATH, Infisical hook
-// (BASH_ENV), agent session and tokens never reach a test.
+// (BASH_ENV), agent session and tokens never reach a test. SHELL is bash: in a
+// workspace it is zsh, whose /etc/zsh/zshenv runs that hook in every zsh.
 const kept =
-  /^(PATH|USER|LOGNAME|SHELL|LANG|LC_\w+|TERM|TZ|TMPDIR|CARGO_TERM_COLOR|(https?|no|all)_proxy|(HTTPS?|NO|ALL)_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_(FILE|DIR))$/;
+  /^(PATH|USER|LOGNAME|LANG|LC_\w+|TERM|TZ|TMPDIR|CARGO_TERM_COLOR|(https?|no|all)_proxy|(HTTPS?|NO|ALL)_PROXY|NODE_EXTRA_CA_CERTS|SSL_CERT_(FILE|DIR))$/;
 
 // `home` is an empty folder in place of the caller's, whose logins and
 // settings a CI runner doesn't have. Tools and caches stay where they are.
@@ -41,6 +44,7 @@ export function cleanEnvironment(environment, realHome, home) {
   return {
     ...clean,
     CI: "true",
+    SHELL: "/bin/bash",
     HOME: home,
     CARGO_HOME: environment.CARGO_HOME || join(realHome, ".cargo"),
     RUSTUP_HOME: environment.RUSTUP_HOME || join(realHome, ".rustup"),
