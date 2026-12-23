@@ -15,8 +15,8 @@ use std::{net::IpAddr, sync::Arc, thread, time::Duration};
 /// One fetch in the Pod takes well under a second; its own request allows 30 s.
 const CLAUDE_LOGIN_PUSH_TIMEOUT: Duration = Duration::from_secs(40);
 
-/// Served without a token to the lifecycle Pod's own loopback.
-/// Called by provider-auth, in this Pod, when the login changes (ADM-217).
+/// Called by provider-auth over this Pod's loopback, with no token, when the
+/// login changes (ADM-217).
 pub(crate) fn routes() -> Router<Arc<Api>> {
     Router::new().route(
         "/v1/claude-login/push",
