@@ -135,6 +135,15 @@ fn default_key(harness: &str) -> Option<&'static str> {
     }
 }
 
+/// A `--model` as typed, in a spec's form. A bare one (sonnet) has no
+/// provider; the harness it is checked against fills in its own.
+pub fn typed_model(model: &str) -> Value {
+    match model.split_once('/') {
+        Some((provider, id)) => json!({"provider":provider,"id":id}),
+        None => json!({"id":model}),
+    }
+}
+
 /// The model of a spec, as the CLI (`{"id"}` for a bare `--model sonnet`)
 /// or a bot (`{"provider","id"}`) sends it.
 fn spec_model(model: &Value) -> Result<(Option<String>, String)> {

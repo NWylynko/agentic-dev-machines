@@ -51,7 +51,7 @@ pub fn operator_route(
 ) -> Option<Result<(u16, Value)>> {
     (method == "POST" && path == UPDATE_CHECK_ROUTE).then(|| {
         let mut request: Value = serde_json::from_slice(body)?;
-        crate::installation_defaults::apply_to_request(&mut request["update"])?;
+        crate::installation_defaults::apply_to_request(&cli.store()?, &mut request["update"])?;
         let update: OperationRequest = serde_json::from_value(request["update"].take())
             .context("decode the workspace update to check")?;
         let found = check(cli, &update, request["releaseImage"] == true)?;

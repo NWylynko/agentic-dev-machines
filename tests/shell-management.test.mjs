@@ -447,6 +447,7 @@ else if (args[0] === "exec") {
 
   const created = await run([
     "create",
+    "--json",
     "manage-current",
     "--model",
     "faux/faux-1",
