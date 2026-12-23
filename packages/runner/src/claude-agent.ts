@@ -23,6 +23,7 @@ import {
   claudeLoginResumes,
 } from "./claude-login.ts";
 import type { WorkspaceConnectors } from "./connectors.ts";
+import { clockNote } from "./clock.ts";
 import { shortReason } from "./drain.ts";
 import { diskFullNote } from "./disk-full.ts";
 import { dockerResetNote } from "./docker-reset.ts";
@@ -167,6 +168,9 @@ export class ClaudeCodeSession {
         async () =>
           connectors.claudeNote(await this.loadedConnectors(), config.name),
       ]);
+    // Pi's bots get it from clockExtension (ADM-116).
+    if (config.role === "bot")
+      this.noteSources.push(["clock", async () => clockNote()]);
     if (config.environment === "pod") {
       this.noteSources.push(["disk-full", diskFullNote()]);
       if (config.role === "coding" && process.env.DOCKER_HOST)
