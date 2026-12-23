@@ -1316,7 +1316,7 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
     };
     // TASK-176: a cache the image put on the replicated work volume.
     let caches = if workspace.phase == "deleted"
-        || workspaces::has_no_pods(&workspace)
+        || workspaces::has_no_pods(workspace)
         || workspace.role != "coding"
     {
         Value::Null
