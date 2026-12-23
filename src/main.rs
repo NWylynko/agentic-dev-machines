@@ -1,4 +1,5 @@
 mod agent_queue;
+mod agent_slots;
 mod agents_file;
 mod auto_name;
 mod claude_agents;
@@ -20,6 +21,7 @@ mod lifecycle_http;
 mod lifecycle_routes;
 mod longhorn_storage;
 mod loops;
+mod lost_agents;
 mod manager_messages;
 mod models;
 mod node_cache;

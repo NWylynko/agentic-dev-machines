@@ -257,6 +257,7 @@ pub fn run(cli: &Cli) -> Result<()> {
                     .context("verify authenticated lifecycle connection after setup")?;
             }
             crate::installation_defaults::move_defaults(&connection)?;
+            crate::agent_slots::install(&connection)?;
             timezone_unset = crate::settings::client_value(
                 &connection,
                 crate::installation_defaults::DEFAULT_TIMEZONE,

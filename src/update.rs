@@ -539,6 +539,7 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
         }
     };
     crate::installation_defaults::move_defaults(&connected)?;
+    crate::agent_slots::install(&connected)?;
     advance_saved_release_images(cli)?;
     // Only an older released client's `adm update --workspace` selects
     // workspaces here; this release's `adm update` never does (TASK-226).

@@ -60,6 +60,8 @@ pub fn until_ready(
             };
             // A newer update replaced this one: it must not wait any longer.
             crate::lifecycle::ensure_operation_current(cli)?;
+            // Its node died and it is held at 0: it waits for a slot first.
+            crate::lost_agents::ensure_not_leaving(cli, &w.id)?;
             if doing != shown {
                 eprintln!("adm: {operation} {}: {stage}: {doing}", w.name);
                 shown.clone_from(&doing);
@@ -87,7 +89,7 @@ fn timed_out(error: &anyhow::Error) -> bool {
 
 /// The Kubernetes API did not answer. It says nothing about the Pod; the
 /// lifecycle's own Lease ends the wait if this lasts.
-fn unreachable(error: &anyhow::Error) -> bool {
+pub(crate) fn unreachable(error: &anyhow::Error) -> bool {
     let text = format!("{error:#}");
     [
         "Unable to connect to the server",

@@ -130,7 +130,8 @@ pub fn doctor(cli: &Cli, storage_class: &str, json_output: bool) -> Result<()> {
     };
     let external_mcp = external_mcp_report(cli, &lifecycle);
     let failover = failover_report(cli, nodes.as_array().map(Vec::len));
-    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"workspaces":health,"lifecycle":lifecycle,"externalMcp":external_mcp,"failover":failover,"providers":providers,"github":github,"infisical":infisical,"state":cli.state_path()});
+    let agent_slots = crate::agent_slots::report(cli);
+    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"workspaces":health,"lifecycle":lifecycle,"externalMcp":external_mcp,"failover":failover,"agentSlots":agent_slots,"providers":providers,"github":github,"infisical":infisical,"state":cli.state_path()});
     if json_output {
         print_json(&report)
     } else {
@@ -762,6 +763,7 @@ fn print_doctor_report(report: &Value) {
     }
     print_workspace_health(&report["workspaces"]);
     print_failover_report(&report["failover"]);
+    crate::agent_slots::print_report(&report["agentSlots"]);
     print_external_mcp_report(&report["externalMcp"]);
     println!("Providers:");
     if let Some(providers) = report["providers"].as_array() {

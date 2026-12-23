@@ -116,7 +116,7 @@ fn wait_for_power_change(since: u64) {
 
 // --- Admission (inside the store's admission transaction) ------------------------
 
-fn load(connection: &Connection, workspace_id: &str) -> Result<Workspace> {
+pub(crate) fn load(connection: &Connection, workspace_id: &str) -> Result<Workspace> {
     let raw: String = connection
         .query_row(
             "SELECT spec FROM workspaces WHERE id=?1",
@@ -127,7 +127,7 @@ fn load(connection: &Connection, workspace_id: &str) -> Result<Workspace> {
     Ok(serde_json::from_str(&raw)?)
 }
 
-fn put(connection: &Connection, fence: i64, w: &Workspace) -> Result<()> {
+pub(crate) fn put(connection: &Connection, fence: i64, w: &Workspace) -> Result<()> {
     let changed = connection.execute(
         "UPDATE workspaces SET phase=?2,spec=?3,fencing_token=?4 WHERE id=?1 AND fencing_token<=?4",
         params![w.id, w.phase, serde_json::to_string(w)?, fence],
@@ -515,7 +515,7 @@ fn idle_line(workspace: &Value) -> Option<String> {
 impl WorkspaceStore {
     /// Runs `change` on the workspace in one transaction, only while
     /// `operation_id` has not been superseded.
-    fn step<T>(
+    pub(crate) fn step<T>(
         &mut self,
         workspace_id: &str,
         operation_id: &str,
@@ -740,6 +740,17 @@ pub fn end_superseded_drain(store: &WorkspaceStore, workspace_id: &str) -> Resul
     Ok(())
 }
 
+/// Ends the workspace's drain, whose runner is gone with its node (ADM-250).
+pub(crate) fn end_drain(workspace_id: &str) {
+    if let Some(stream) = locked(&DRAINS)
+        .get(workspace_id)
+        .and_then(|drain| drain.stream.as_ref())
+    {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+    notify_power_changed();
+}
+
 /// Waits until the runner says its work is done. A runner that can't be asked
 /// may still have work (its Pod is moving, say), so the stop stays pending,
 /// says why, and asks again when a runner next renews its lease.
@@ -753,6 +764,10 @@ fn drain(cli: &Cli, w: &Workspace, operation_id: &str, force: bool) -> Result<Dr
             return Ok(hold);
         };
         ensure_operation_current(cli)?;
+        // Its node died (ADM-250): there is no work left to wait for.
+        if cli.store()?.find(&w.id)?.stop_scaling {
+            return Ok(hold);
+        }
         eprintln!(
             "adm lifecycle: stopping {} ({}): its runner did not finish draining: {error:#}",
             w.name, w.id
@@ -884,7 +899,7 @@ pub fn wait_for_start_apply(workspace_id: &str) {
     drop(locked(&START_APPLIES.of(workspace_id)));
 }
 
-fn power_operation_id(cli: &Cli) -> Result<String> {
+pub(crate) fn power_operation_id(cli: &Cli) -> Result<String> {
     cli.lifecycle_operation_id
         .clone()
         .context("stop and start need a durable operation ID")
@@ -910,16 +925,22 @@ pub fn stop_persisted(cli: &Cli, workspace_id: &str, force: bool, idle: bool) ->
                 // Not a failure: the agent goes on, and its runner asks again
                 // once it has been idle long enough.
                 let (w, ()) = cli.store()?.step(workspace_id, &operation_id, |_, w| {
-                    w.phase = "ready".into();
-                    w.idle_stop = false;
-                    w.stop_operation_id = None;
+                    // Unless its node died (ADM-250).
+                    if !w.stop_scaling {
+                        w.phase = "ready".into();
+                        w.idle_stop = false;
+                        w.stop_operation_id = None;
+                    }
                     Ok(())
                 })?;
-                eprintln!(
-                    "adm lifecycle: {} ({}) keeps running: {error:#}",
-                    w.name, w.id
-                );
-                return Ok(w);
+                if !w.stop_scaling {
+                    eprintln!(
+                        "adm lifecycle: {} ({}) keeps running: {error:#}",
+                        w.name, w.id
+                    );
+                    return Ok(w);
+                }
+                None
             }
         }
     } else {
@@ -949,16 +970,59 @@ pub fn stop_persisted(cli: &Cli, workspace_id: &str, force: bool, idle: bool) ->
                     &w.namespace,
                     "--type=merge",
                     "-p",
-                    r#"{"spec":{"replicas":0}}"#,
+                    // Whatever a dead node left on it is dealt with by this.
+                    &json!({
+                        "metadata":{"labels":{crate::lost_agents::LOST_LABEL:null}},
+                        "spec":{"replicas":0},
+                    })
+                    .to_string(),
                 ],
                 None,
             )?;
         }
         Ok(())
     })?;
+    wait_for_pods_to_go(cli, &w, "stop")?;
+    ensure_operation_current(cli)?;
+    let mut store = cli.store()?;
+    store.revoke_runtime_lease_for_update(workspace_id, &operation_id)?;
+    if w.queue.is_some() {
+        lifecycle_stage(cli, "stop", &w.name, "freeing its agent slot", || {
+            crate::agent_queue::free_slot(cli, &w)
+        })?;
+    }
+    let (w, ()) = store.step(workspace_id, &operation_id, |connection, w| {
+        forget_maintenance(connection, &w.id)?;
+        connection.execute(
+            "DELETE FROM waiting_prompts WHERE workspace_id=?1 AND refused IS NOT NULL",
+            [&w.id],
+        )?;
+        w.phase = STOPPED.into();
+        w.stopped_at = Some(crate::workspaces::now());
+        w.stop_scaling = false;
+        w.queue = None;
+        w.lost_node = None;
+        w.last_error = None;
+        Ok(())
+    })?;
+    crate::lifecycle::notify_runtime_maintenance_changed();
+    eprintln!("adm lifecycle: stopped {} ({})", w.name, w.id);
+    Ok(w)
+}
+
+/// A controller update waits for no acknowledgement from a gone Pod.
+pub(crate) fn forget_maintenance(connection: &Connection, workspace_id: &str) -> Result<()> {
+    connection.execute(
+        "DELETE FROM runtime_maintenance_leases WHERE workspace_id=?1",
+        [workspace_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn wait_for_pods_to_go(cli: &Cli, w: &Workspace, operation: &str) -> Result<()> {
     lifecycle_stage(
         cli,
-        "stop",
+        operation,
         &w.name,
         "waiting for its Pods to go",
         || match kubectl(
@@ -980,35 +1044,7 @@ pub fn stop_persisted(cli: &Cli, workspace_id: &str, force: bool, idle: bool) ->
             }
             _ => Ok(()),
         },
-    )?;
-    ensure_operation_current(cli)?;
-    let mut store = cli.store()?;
-    store.revoke_runtime_lease_for_update(workspace_id, &operation_id)?;
-    if w.queue.is_some() {
-        lifecycle_stage(cli, "stop", &w.name, "freeing its agent slot", || {
-            crate::agent_queue::delete_workload(cli, &w)
-        })?;
-    }
-    let (w, ()) = store.step(workspace_id, &operation_id, |connection, w| {
-        // A controller update waits for no acknowledgement from a gone Pod.
-        connection.execute(
-            "DELETE FROM runtime_maintenance_leases WHERE workspace_id=?1",
-            [&w.id],
-        )?;
-        connection.execute(
-            "DELETE FROM waiting_prompts WHERE workspace_id=?1 AND refused IS NOT NULL",
-            [&w.id],
-        )?;
-        w.phase = STOPPED.into();
-        w.stopped_at = Some(crate::workspaces::now());
-        w.stop_scaling = false;
-        w.queue = None;
-        w.last_error = None;
-        Ok(())
-    })?;
-    crate::lifecycle::notify_runtime_maintenance_changed();
-    eprintln!("adm lifecycle: stopped {} ({})", w.name, w.id);
-    Ok(w)
+    )
 }
 
 pub fn start_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
@@ -1040,6 +1076,7 @@ pub fn start_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
     let is_claude = w.harness.as_deref() == Some(crate::claude_agents::CLAUDE_HARNESS);
     let was_ready = w.phase == "ready";
     if !was_ready {
+        crate::lost_agents::back_in_line(cli, &mut w, "start")?;
         if !take_slot(cli, &mut w, &operation_id)? {
             crate::agent_queue::notify_queued();
             return Ok(w);
@@ -1064,6 +1101,7 @@ pub fn start_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
             cli.store()?.step(workspace_id, &operation_id, |_, w| {
                 w.phase = "ready".into();
                 w.stopped_at = None;
+                w.lost_node = None;
                 Ok(())
             })?;
             let waiting = cli.store()?.waiting_prompts(workspace_id)?;
@@ -1088,6 +1126,7 @@ pub fn start_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
                 if !waiting {
                     w.phase = "ready".into();
                     w.stopped_at = None;
+                    w.lost_node = None;
                 }
                 Ok(!waiting)
             })?;
@@ -1112,13 +1151,14 @@ fn take_slot(cli: &Cli, w: &mut Workspace, operation_id: &str) -> Result<bool> {
             w.queue = queue;
             Ok(())
         })?;
+        crate::agent_queue::notify_queued();
     }
     if w.queue.is_none() || crate::agent_queue::admitted(cli, w)? {
         return mark(cli, w, operation_id, STARTING).map(|()| true);
     }
     let mut waiting = w.clone();
     waiting.phase = crate::agent_queue::QUEUED.into();
-    apply(cli, &waiting)?;
+    crate::agent_queue::retried(cli, || apply(cli, &waiting))?;
     let admitted = lifecycle_stage(cli, "start", &w.name, "asking Kueue for a slot", || {
         crate::agent_queue::first_decision(cli, &waiting)
     })?;
@@ -1138,7 +1178,7 @@ fn mark(cli: &Cli, w: &mut Workspace, operation_id: &str, phase: &str) -> Result
     Ok(())
 }
 
-fn apply(cli: &Cli, w: &Workspace) -> Result<()> {
+pub(crate) fn apply(cli: &Cli, w: &Workspace) -> Result<()> {
     let update = crate::lifecycle::update_locks().of(&w.id);
     let _update = locked(&update);
     let applying = START_APPLIES.of(&w.id);
