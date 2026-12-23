@@ -256,8 +256,12 @@ export function botExtension(
                           ).toISOString(),
                         }
                       : {}),
-                    ...(agent.runtime_status?.activity?.status === "idle" &&
-                    agent.runtime_status.idle
+                    // Not only status idle: needs_model and error do nothing
+                    // either (ADM-198).
+                    ...(agent.runtime_status?.idle &&
+                    !["running", "waiting"].includes(
+                      agent.runtime_status.activity?.status ?? "running",
+                    )
                       ? agent.runtime_status.idle.blockedBy
                         ? {
                             notIdleBecause: agent.runtime_status.idle.blockedBy,

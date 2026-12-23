@@ -451,26 +451,37 @@ pub fn describe_duration(seconds: u64) -> String {
     }
 }
 
+/// The runner's idle report, unless a turn runs or waits for an answer. The
+/// status needn't be `idle`: a Pi agent with no model (`needs_model`) or a
+/// failed turn (`error`) does nothing either, and is stopped just the same.
+fn idle_report<'a>(workspace: &'a Value, activity: &Value) -> Option<&'a Value> {
+    (!matches!(activity["status"].as_str()?, "running" | "waiting"))
+        .then(|| workspace["runtime_status"].get("idle"))
+        .flatten()
+}
+
 /// `adm list`'s ACTIVITY for an idle or stopped agent: "idle 1h 5m",
-/// "stopped (idle)".
+/// "needs_model, idle 1h 5m", "stopped (idle)".
 pub fn describe_idle(workspace: &Value, activity: &Value) -> Option<String> {
-    match activity["status"].as_str()? {
-        STOPPED if workspace["idle_stop"] == true => Some("stopped (idle)".into()),
-        "idle" => workspace["runtime_status"]["idle"]["forSeconds"]
-            .as_u64()
-            .filter(|seconds| *seconds >= 60)
-            .map(|seconds| format!("idle {}", describe_duration(seconds))),
-        _ => None,
+    let status = activity["status"].as_str()?;
+    if status == STOPPED {
+        return (workspace["idle_stop"] == true).then(|| "stopped (idle)".into());
     }
+    let seconds = idle_report(workspace, activity)?["forSeconds"]
+        .as_u64()
+        .filter(|seconds| *seconds >= 60)?;
+    let idle = format!("idle {}", describe_duration(seconds));
+    Some(if status == "idle" {
+        idle
+    } else {
+        format!("{status}, {idle}")
+    })
 }
 
 /// `adm status`: since when the agent is idle and what happens next, or why
 /// an agent with no turn going does not count as idle.
 fn idle_line(workspace: &Value) -> Option<String> {
-    let idle = &workspace["runtime_status"]["idle"];
-    if workspace["runtime_status"]["activity"]["status"] != "idle" {
-        return None;
-    }
+    let idle = idle_report(workspace, &workspace["runtime_status"]["activity"])?;
     let reasons = idle["blockedBy"]
         .as_array()
         .into_iter()
@@ -479,7 +490,7 @@ fn idle_line(workspace: &Value) -> Option<String> {
         .collect::<Vec<_>>();
     if !reasons.is_empty() {
         return Some(format!(
-            "Idle: no turn is running, but it doesn't count as idle because of {}",
+            "Idle: no; it doesn't count as idle because of {}",
             reasons.join(" and ")
         ));
     }

@@ -264,6 +264,12 @@ test(
       (await c.call("listAgents", {})).agents.find(({ id }) => id === "alpha");
     c.agent.runtime_status.idle = { forSeconds: 600, stopsAfterSeconds: 7200 };
     assert.equal((await listed()).idleSeconds, 600);
+    c.agent.runtime_status.activity = { status: "needs_model" };
+    assert.equal((await listed()).idleSeconds, 600);
+    assert.equal((await listed()).status, "needs_model");
+    c.agent.runtime_status.activity = { status: "running" };
+    assert.equal((await listed()).idleSeconds, undefined);
+    c.agent.runtime_status.activity = { status: "idle" };
     c.agent.runtime_status.idle = { forSeconds: 0, blockedBy: ["a server"] };
     assert.deepEqual((await listed()).notIdleBecause, ["a server"]);
     assert.equal((await listed()).idleSeconds, undefined);
