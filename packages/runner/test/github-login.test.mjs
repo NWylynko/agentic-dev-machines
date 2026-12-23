@@ -36,6 +36,8 @@ case "$1 $2" in
     echo "Open this URL to continue in your web browser: https://github.com/login/device" >&2
     mkdir -p "$GH_CONFIG_DIR"
     printf 'github.com:\\n    oauth_token: %s\\n    user: %s\\n' "$TOKEN" "$ACCOUNT" > "$GH_CONFIG_DIR/hosts.yml"
+    # gh 2.108.0's words when it gets an expiring token it did not ask for.
+    [ -z "$EXPIRING" ] || echo "! Host issues expiring refreshable token" >&2
     echo "✓ Logged in as $ACCOUNT" >&2
     ;;
   "auth token")
@@ -108,11 +110,13 @@ test(
         assert.equal(code, 0, `adm ${args.join(" ")}: ${stdout}${stderr}`);
       return { code, stdout, stderr };
     };
-    const login = (token, account, code) =>
+    const login = (token, account, code, expiring = "") =>
       writeFile(
         join(fakeDir, "next-login"),
-        `TOKEN=${token}\nACCOUNT=${account}\nCODE=${code}\n`,
+        `TOKEN=${token}\nACCOUNT=${account}\nCODE=${code}\nEXPIRING=${expiring}\n`,
       );
+    const expiringWarnings = () =>
+      logs.filter((line) => line.includes("github_login_expires"));
     const tokenRoute = () => fetch(`${authorityUrl}/v1/runtime/repos/token`);
     const stateFile = join(directory, "authority", "github.json");
 
@@ -147,11 +151,15 @@ test(
     const status = await adm(["repos", "status"]);
     assert.match(status.stdout, /GitHub: connected as nwylynko/);
 
-    // A second login replaces the first.
-    await login("gho_SECONDsecret0002", "other-account", "ABCD-5678");
+    // A second login replaces the first. GitHub may issue an expiring token
+    // although gh asked for none: the login works for now, and the log says so.
+    assert.deepEqual(expiringWarnings(), []);
+    await login("gho_SECONDsecret0002", "other-account", "ABCD-5678", "1");
     const second = await adm(["repos", "login", "github"]);
     assert.match(second.stdout, /enter ABCD-5678/);
     assert.match(second.stdout, /connected as other-account/);
+    assert.equal(expiringWarnings().length, 1, logs.join("\n"));
+    assert.match(expiringWarnings()[0], /"level":"warn"/);
     assert.equal(
       (await (await tokenRoute()).json()).token,
       "gho_SECONDsecret0002",
@@ -181,12 +189,15 @@ test(
 
     // Beyond gh's defaults (repo, read:org, gist), the login asks for workflow
     // (push .github/workflows changes) and read:packages (pull private GHCR).
+    // Only the token is kept, so nothing could refresh an expiring one (ADM-238).
     const logins = (await readFile(join(fakeDir, "argv.log"), "utf8"))
       .split("\n")
       .filter((line) => line.startsWith("auth login"));
     assert.ok(logins.length > 0);
-    for (const line of logins)
+    for (const line of logins) {
       assert.match(line, / --scopes workflow,read:packages( |$)/);
+      assert.match(line, / --no-expiring( |$)/);
+    }
 
     // Logs record login and logout without any token; argv never carries one.
     const everything = [
