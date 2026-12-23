@@ -12831,31 +12831,37 @@ fn an_agent_idle_past_the_limit_is_stopped_and_a_prompt_brings_it_back() {
         json!({"forSeconds":3900,"stopsAfterSeconds":7200}).to_string(),
     )
     .unwrap();
-    assert!(fixture.cli_ok(&["list"]).0.contains("idle 1h 5m"));
-    let status = fixture.cli_ok(&["status", "quiet-agent"]).0;
-    assert!(
-        status.contains("Idle: for 1h 5m; stopped by itself after 2h idle"),
-        "{status}"
-    );
+    // A runner has 1 s to answer, and a busy machine misses that now and then:
+    // ask again until it did.
+    let answered = |command: &[&str]| {
+        wait_for(|| Some(fixture.cli_ok(command).0).filter(|out| !out.contains("unavailable  ")))
+    };
+    let shows = |command: &[&str], text: &str| {
+        let out = answered(command);
+        assert!(out.contains(text), "{text}: {out}");
+    };
+    let status = ["status", "quiet-agent"];
+    shows(&["list"], "idle 1h 5m");
+    shows(&status, "Idle: for 1h 5m; stopped by itself after 2h idle");
     // A Pi agent with no model picked, or whose last turn failed, does nothing
     // either: its state stays visible beside the idle time.
     for state in ["needs_model", "error"] {
         fs::write(fixture.file(&format!("activity-{id}")), state).unwrap();
-        let list = fixture.cli_ok(&["list"]).0;
-        assert!(list.contains(&format!("{state}, idle 1h 5m")), "{list}");
-        let status = fixture.cli_ok(&["status", "quiet-agent"]).0;
-        assert!(status.contains("Idle: for 1h 5m"), "{status}");
+        shows(&["list"], &format!("{state}, idle 1h 5m"));
+        shows(&status, "Idle: for 1h 5m");
     }
     let report =
         json!({"forSeconds":0,"blockedBy":["a process running in the background: sleep 900"]});
     fs::write(fixture.file(&format!("idle-{id}")), report.to_string()).unwrap();
-    let blocked = "doesn't count as idle because of a process running in the background: sleep 900";
-    let status = fixture.cli_ok(&["status", "quiet-agent"]).0;
-    assert!(status.contains(blocked), "{status}");
+    shows(
+        &status,
+        "doesn't count as idle because of a process running in the background: sleep 900",
+    );
     // While a turn runs there is nothing to say about idleness.
     fs::write(fixture.file(&format!("activity-{id}")), "running").unwrap();
-    let status = fixture.cli_ok(&["status", "quiet-agent"]).0;
-    assert!(!status.contains("Idle: "), "{status}");
+    let running = answered(&status);
+    assert!(running.contains("running"), "{running}");
+    assert!(!running.contains("Idle: "), "{running}");
     fs::remove_file(fixture.file(&format!("activity-{id}"))).unwrap();
     assert_eq!(fixture.reports_idle(&agent, 7199), None);
     assert_eq!(fixture.record(id)["phase"], "ready");
