@@ -2084,7 +2084,7 @@ fn docker_engine_items(w: &Workspace, lifecycle_namespace: &str) -> Vec<Value> {
     let ids = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"docker-engine-ids","namespace":w.namespace,"labels":labels},"data":{"subid":DOCKER_ENGINE_SUBIDS,"daemon.json":docker_engine_config(lifecycle_namespace)}});
     let socket_check = json!({"exec":{"command":["docker",format!("--host={DOCKER_SOCKET}"),"version"]},"periodSeconds":5});
     // A fresh scratch filesystem is owned by root; rootless dockerd is 1000.
-    let prepare = json!({"name":"prepare","image":DOCKER_ENGINE_IMAGE,"imagePullPolicy":"IfNotPresent","resources":init_resources(),"command":["sh","-euc",format!("mkdir -p /workspace/.adm/docker {DOCKER_DATA_ROOT} && chown 1000:1000 /workspace/.adm/docker {DOCKER_DATA_ROOT}")],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"},{"name":"scratch","mountPath":SCRATCH_MOUNT}]});
+    let prepare = json!({"name":"prepare","image":DOCKER_ENGINE_IMAGE,"imagePullPolicy":"IfNotPresent","resources":init_resources(),"command":["sh","-euc",format!("mkdir -p /workspace/.adm/docker {DOCKER_DATA_ROOT} {SCRATCH_MOUNT}/home && chown 1000:1000 /workspace/.adm/docker {DOCKER_DATA_ROOT} {SCRATCH_MOUNT}/home")],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"},{"name":"scratch","mountPath":SCRATCH_MOUNT}]});
     let docker = json!({"name":"docker","image":DOCKER_ENGINE_IMAGE,"imagePullPolicy":"IfNotPresent",
         "args":["dockerd",format!("--host={DOCKER_SOCKET}"),format!("--data-root={DOCKER_DATA_ROOT}"),"--config-file=/etc/adm-docker/daemon.json"],
         "env":[{"name":"DOCKER_TLS_CERTDIR","value":""}],
@@ -2099,12 +2099,12 @@ fn docker_engine_items(w: &Workspace, lifecycle_namespace: &str) -> Vec<Value> {
             {"name":"ids","mountPath":"/etc/adm-docker/daemon.json","subPath":"daemon.json","readOnly":true},
             {"name":"ids","mountPath":"/etc/subuid","subPath":"subid","readOnly":true},
             {"name":"ids","mountPath":"/etc/subgid","subPath":"subid","readOnly":true},
-            {"name":"home","mountPath":"/home/rootless"}]});
+            {"name":"scratch","mountPath":"/home/rootless","subPath":"home"}]});
     let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"docker","namespace":w.namespace,"labels":labels},"spec":{"replicas":replicas(w),"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{
         "hostUsers":false,"automountServiceAccountToken":false,"enableServiceLinks":false,"terminationGracePeriodSeconds":30,
         "affinity":{"podAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":[{"labelSelector":{"matchLabels":workspace_selector},"topologyKey":"kubernetes.io/hostname"}]}},
         "initContainers":[prepare],"containers":[docker],
-        "volumes":[{"name":"work","persistentVolumeClaim":{"claimName":"work"}},scratch_volume(&labels),{"name":"ids","configMap":{"name":"docker-engine-ids"}},{"name":"home","emptyDir":{}}]}}}});
+        "volumes":[{"name":"work","persistentVolumeClaim":{"claimName":"work"}},scratch_volume(&labels),{"name":"ids","configMap":{"name":"docker-engine-ids"}}]}}}});
     // Headless, so docker:PORT reaches any port a container publishes.
     let service = json!({"apiVersion":"v1","kind":"Service","metadata":{"name":"docker","namespace":w.namespace,"labels":labels},"spec":{"clusterIP":"None","selector":labels}});
     let ingress = json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":{"name":"docker-engine","namespace":w.namespace,"labels":labels},"spec":{"podSelector":{"matchLabels":labels},"policyTypes":["Ingress"],"ingress":[{"from":[{"podSelector":{"matchLabels":workspace_selector}}]}]}});
@@ -2277,7 +2277,9 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
     let service = json!({"apiVersion":"v1","kind":"Service","metadata":metadata(w,"workspace"),"spec":{"selector":labels,"ports":[{"name":"http","port":7432,"targetPort":7432}]}});
     let mounts = vec![
         json!({"name":"work","mountPath":"/workspace","mountPropagation":"HostToContainer"}),
-        json!({"name":"shm","mountPath":"/dev/shm"}),
+        // On the scratch disk, not an emptyDir: `kubectl drain` refuses a node
+        // whose Pods have one (ADM-126).
+        json!({"name":"scratch","mountPath":"/dev/shm","subPath":"shm"}),
         json!({"name":"runtime-config","mountPath":"/run/adm","readOnly":true}),
         json!({"name":"runtime-token","mountPath":"/var/run/secrets/kubernetes.io/serviceaccount","readOnly":true}),
         json!({"name":"scratch","mountPath":SCRATCH_MOUNT}),
@@ -2285,7 +2287,6 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
     let volumes = vec![
         json!({"name":"work","persistentVolumeClaim":{"claimName":"work"}}),
         scratch_volume(&labels),
-        json!({"name":"shm","emptyDir":{"medium":"Memory","sizeLimit":"256Mi"}}),
         json!({"name":"runtime-config","configMap":{"name":"workspace-runtime","items":[{"key":"workspace.json","path":"workspace.json"}]}}),
         json!({"name":"runtime-token","projected":{"sources":[{"serviceAccountToken":{"audience":"adm-lifecycle","expirationSeconds":3600,"path":"token"}}]}}),
     ];
@@ -2351,7 +2352,18 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
             .push(json!({"name":"scratch","mountPath":IGNORED_PATHS_MOUNT,"subPath":"ignored"}));
         containers.push(json!({"name":"repositories","image":w.repositories_image,"imagePullPolicy":"IfNotPresent","command":["/usr/local/bin/adm-repositories","serve","--state","/workspace/.adm/repositories","--git-root","/workspace/.adm/git","--views","/workspace/.adm/views","--mount","/workspace/.adm/catalog","--ignored",IGNORED_PATHS_MOUNT,"--uid","1000","--gid","1000","--artifact-fs","/usr/local/bin/artifact-fs"],"securityContext":{"privileged":true,"runAsUser":1000,"runAsGroup":1000,"runAsNonRoot":true},"env":[{"name":"ADM_LIFECYCLE_URL","value":lifecycle_url}],"resources":{"requests":{"cpu":"50m","memory":"128Mi"},"limits":{"cpu":REPOSITORIES_CPU_LIMIT,"memory":REPOSITORIES_MEMORY_LIMIT}},"volumeMounts":sidecar_mounts}));
     }
-    let init = json!({"name":"initialize","image":w.workspace_image,"imagePullPolicy":"IfNotPresent","resources":init_resources(),"command":["/usr/local/bin/adm-init-workspace",if w.repositories{"repositories"}else{"plain"}],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"},{"name":"scratch","mountPath":SCRATCH_MOUNT}]});
+    // The /dev/shm folder is made here, not by the image's script: a start
+    // applies this manifest with the images a workspace recorded last, and an
+    // older one would leave the folder to the kubelet, closed to UID 1000.
+    let prepare = format!(
+        "mkdir -p {SCRATCH_MOUNT}/shm && chmod 1777 {SCRATCH_MOUNT}/shm && exec /usr/local/bin/adm-init-workspace {}",
+        if w.repositories {
+            "repositories"
+        } else {
+            "plain"
+        }
+    );
+    let init = json!({"name":"initialize","image":w.workspace_image,"imagePullPolicy":"IfNotPresent","resources":init_resources(),"command":["sh","-euc",prepare],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"},{"name":"scratch","mountPath":SCRATCH_MOUNT}]});
     // ~ lives on the volume, so an agent's work outside /repos (a bot's, all
     // of it) survives a container restart. The first start copies the image's
     // own home (dotfiles, the .zshrc link, a custom image's additions) there,

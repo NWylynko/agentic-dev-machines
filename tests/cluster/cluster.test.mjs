@@ -276,6 +276,54 @@ test("a coding workspace runs Docker containers through its own rootless Docker"
   await destroyPassed("ci-docker");
 });
 
+// ADM-126: an emptyDir in either Pod makes a plain `kubectl drain` refuse the
+// node. The cluster has one node, so the plain command over the whole node is a
+// dry run, and only this workspace's Pods are really drained and come back here.
+test("a plain kubectl drain evicts a coding workspace and its Docker engine, which come back with their files", async () => {
+  // With /repos, so its Pod has every volume a coding workspace can have.
+  await adm("create", "ci-drain", ...small.filter((arg) => arg !== "--no-repositories"));
+  const namespace = await namespaceOf("ci-drain");
+  const pods = async () => JSON.parse(await kubectl("-n", namespace, "get", "pods", "-o", "json")).items;
+  const before = await pods();
+  assert.equal(before.length, 2, before.map((pod) => pod.metadata.name).join(" "));
+  const node = before[0].spec.nodeName;
+  await inWorkspace("ci-drain", "echo kept > ~/drain-proof && echo kept > /workspace/drain-proof");
+  // Other software's Pods can still be refused (k3s's metrics-server has an
+  // emptyDir), but none of ADM's: not a workspace's, nor the control plane's.
+  const { output, refused } = await run("kubectl", ["drain", node, "--ignore-daemonsets", "--dry-run=server"]).then(
+    ({ stdout, stderr }) => ({ output: stdout + stderr, refused: [] }),
+    ({ stdout, stderr }) => ({
+      output: stdout + stderr,
+      refused: [...stderr.matchAll(/cannot delete [^:]*: ([^\]\n]*)/g)].flatMap(([, list]) => list.match(/[\w.-]+\/[\w.-]+/g) ?? []),
+    }),
+  );
+  assert.ok(refused.length > 0 || output.includes(before[0].metadata.name), output);
+  assert.deepEqual(refused.filter((pod) => pod.startsWith("adm-")), [], output);
+  try {
+    for (const pod of before) {
+      const label = ["adm.dev/workspace-id", "adm.dev/docker-engine-of"].find((name) => pod.metadata.labels[name]);
+      await kubectl("drain", node, `--pod-selector=${label}=${pod.metadata.labels[label]}`, "--timeout=180s");
+    }
+  } finally {
+    await kubectl("uncordon", node);
+  }
+  for (const deployment of ["workspace", "docker"])
+    await kubectl("-n", namespace, "rollout", "status", `deploy/${deployment}`, "--timeout=300s");
+  const after = await pods();
+  for (const pod of before)
+    assert.ok(!after.some((other) => other.metadata.uid === pod.metadata.uid), `${pod.metadata.name} was replaced`);
+  assert.equal(await inWorkspace("ci-drain", "cat ~/drain-proof /workspace/drain-proof"), "kept\nkept\n");
+  await eventually("Docker running a container after the drain", async () =>
+    assert.equal((await inWorkspace("ci-drain", "docker run --rm busybox:1.37 echo from-a-container")).trim(), "from-a-container"),
+  );
+  // /dev/shm is on the scratch disk: open to every user, bigger than a
+  // container's own 64Mi, and enough for a browser an agent starts itself.
+  assert.equal((await inWorkspace("ci-drain", "stat -c %a /dev/shm")).trim(), "1777");
+  await inWorkspace("ci-drain", "head -c 100M /dev/zero > /dev/shm/proof && rm /dev/shm/proof");
+  assert.match(await inWorkspace("ci-drain", "chromium --headless --no-sandbox --dump-dom 'data:text/html,<p>after-the-drain</p>' 2>/dev/null"), /<p>after-the-drain<\/p>/);
+  await destroyPassed("ci-drain");
+});
+
 // TASK-171: Docker Hub pulls go through the cluster image cache, so a second
 // workspace's pull of the same image is served from the cache's copy.
 test("a second workspace's Docker Hub pull comes from the cluster image cache", async () => {
