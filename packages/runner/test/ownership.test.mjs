@@ -61,9 +61,11 @@ function contend(directory) {
   };
 }
 
+// 24 real runners, nearly all CPU spent loading their modules: 21 s to over
+// 50 s on 2 CPUs, by how busy the machine is. The limit only catches a hang.
 test(
   "simultaneous recovery admits exactly one runner owner",
-  { timeout: 30_000 },
+  { timeout: 120_000 },
   async () => {
     const directory = await mkdtemp(join(tmpdir(), "adm-owner-race-"));
     try {
@@ -95,9 +97,10 @@ test(
   },
 );
 
+// CPU-bound like the test above; the limit only catches a hang.
 test(
   "restored stale owner metadata cannot displace a live runner",
-  { timeout: 15_000 },
+  { timeout: 60_000 },
   async (t) => {
     const directory = await mkdtemp(
       join(tmpdir(), "adm-owner-restored-stale-"),
