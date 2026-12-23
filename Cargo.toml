@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 anyhow = "1.0"
+axum = { version = "0.8", default-features = false }
 clap = { version = "4.5", features = ["derive", "env"] }
 clap_complete = "4.6.7"
 serde = { version = "1.0", features = ["derive"] }
@@ -18,7 +19,11 @@ uuid = { version = "1.18", features = ["v4", "serde"] }
 libc = "0.2"
 base64 = "0.22"
 ring = "0.17"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["service", "tokio"] }
 subtle = "2.6"
+tokio = { version = "1", default-features = false, features = ["net", "rt", "time"] }
 
 [dev-dependencies]
 tempfile = "3.23"

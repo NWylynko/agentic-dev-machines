@@ -1,5 +1,7 @@
 #[path = "lifecycle/contract.rs"]
 mod contract;
+#[path = "lifecycle/server.rs"]
+mod server;
 mod support;
 use serde_json::{Value, json};
 use std::{
