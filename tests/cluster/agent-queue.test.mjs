@@ -8,7 +8,7 @@
 // agents start straight away again with Kueue still installed.
 // Run: node --test tests/cluster/agent-queue.test.mjs
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -281,12 +281,17 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
 // ADM-68: a stopped agent holds no slot, and starting it queues like a create.
 // ADM-198: an idle one is stopped by itself; one with a process running in the
 // background is not.
-test("an idle agent is stopped and admits the next in line, and starting it again waits for a slot", async () => {
+test("an idle agent is stopped and admits the next in line, and starting it again waits for a slot", async (t) => {
   const ticketed = async (name) => JSON.parse(await adm("create", name, "--ticket", "LOW-5", ...small)).phase;
   assert.equal(await ticketed("ci-q-stop-a"), "ready");
   assert.equal(await ticketed("ci-q-stop-b"), "ready");
-  const busy = adm("exec", "ci-q-stop-b", "--", "sleep", "900");
-  busy.catch(() => {}); // ends when b is destroyed
+  // Ends when b is destroyed, and with the test should it fail before that:
+  // left alone it would keep this file running for its whole 15 minutes.
+  // Its own process group, so that adm's kubectl ends too.
+  const busy = spawn(admBin, ["exec", "ci-q-stop-b", "--", "sleep", "900"], { detached: true, stdio: "ignore" });
+  t.after(() => {
+    if (busy.exitCode === null && busy.signalCode === null) process.kill(-busy.pid);
+  });
   assert.equal(await ticketed("ci-q-stop-c"), "queued");
   const { namespace } = await agent("ci-q-stop-a");
   await adm("exec", "ci-q-stop-a", "--", "sh", "-c", "echo kept > ~/kept");
