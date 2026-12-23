@@ -98,6 +98,13 @@ async function twoHoursPassFor(state) {
   }
 }
 
+/** The running Claude's session record, for a test that holds a state of it. */
+async function sessionRecordOf({ state }) {
+  const sessions = join(state, "config", "sessions");
+  const [record] = await claudeSessionRecords(sessions);
+  return { file: join(sessions, `${record.pid}.json`), record };
+}
+
 async function claudeWorkspace(t, { readyDeadlineMs } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "adm-runner-claude-"));
   const api = startTuiFake();
@@ -936,8 +943,6 @@ if (args[0] === "get" && args[1] === "pod") {
     });
 }
 
-// ADM-188: adm prompt chooses the conversation, so a person (or the external
-// MCP) can start a cold Claude agent fresh, as a bot's promptAgent can.
 // ADM-225: Claude still writes to the old conversation's transcript after
 // /clear (its cost), so the newest file is not always the current one.
 test(
@@ -971,6 +976,20 @@ test(
     // The late write, still the newest when the new turn ends.
     const later = new Date(Date.now() + 60_000);
     await utimes(old, later, later);
+    // Claude idle on the old conversation while the new turn has no reply:
+    // the wait is for the new one, so it must not end here.
+    const { file, record } = await sessionRecordOf(c);
+    await writeFile(
+      file,
+      JSON.stringify({ ...record, sessionId, status: "idle" }),
+    );
+    // Long enough for the runner to see it and answer wrongly.
+    await Promise.race([
+      waited,
+      new Promise((resolve) => setTimeout(resolve, 1000)),
+    ]);
+    // Claude's own record again: it only changes the status in it.
+    await writeFile(file, JSON.stringify(record));
     c.api.release();
     const { status, body } = await c.within(waited, "the waited reply");
     assert.equal(status, 200, JSON.stringify(body));
@@ -1003,12 +1022,9 @@ test(
       c.activityUntil((a) => a.status === "idle"),
       "idle after the task",
     );
-    const sessions = join(c.state, "config", "sessions");
-    const [name] = (await readdir(sessions)).filter((file) =>
-      file.endsWith(".json"),
-    );
-    const whole = await readFile(join(sessions, name), "utf8");
-    await writeFile(join(sessions, name), whole.slice(0, 20));
+    const { file } = await sessionRecordOf(c);
+    const whole = await readFile(file, "utf8");
+    await writeFile(file, whole.slice(0, 20));
     const prompted = c.runner.request(`/v1/workspaces/${id}/input`, "POST", {
       message: "right after the turn",
     });
@@ -1017,7 +1033,7 @@ test(
       prompted,
       new Promise((resolve) => setTimeout(resolve, 1000)),
     ]);
-    await writeFile(join(sessions, name), whole);
+    await writeFile(file, whole);
     const { status, body } = await c.within(prompted, "the prompt's answer");
     assert.equal(status, 202, JSON.stringify(body));
     await c.within(
@@ -1027,6 +1043,51 @@ test(
   },
 );
 
+// ADM-225: claude --continue first names a conversation it never writes, and
+// the resumed one about 50 ms later. Until then a prompt must still meet the
+// real conversation, or a cold one would be reloaded without asking.
+test(
+  "a cold Claude agent whose record names a conversation not written yet still refuses to reload",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    await c.admClaude(["start", "--task"], "warm up BIGCONTEXT");
+    await c.within(
+      c.api.waitFor((line) => line.text === "warm up BIGCONTEXT"),
+      "the task",
+    );
+    await c.within(
+      (async () => {
+        for (;;) {
+          const { body } = await c.runner.request(`/v1/workspaces/${id}`);
+          if (body.status === "idle" && body.promptCache?.state === "warm")
+            return;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      })(),
+      "idle on a warm cache",
+    );
+    await twoHoursPassFor(c.state);
+    const { file, record } = await sessionRecordOf(c);
+    await writeFile(
+      file,
+      JSON.stringify({
+        ...record,
+        sessionId: "0c0c0c0c-0000-4000-8000-000000000225",
+      }),
+    );
+    const { status, body } = await c.runner.request(
+      `/v1/workspaces/${id}/input`,
+      "POST",
+      { message: "after the restart" },
+    );
+    assert.equal(status, 409, JSON.stringify(body));
+    assert.equal(body.error.code, "CLAUDE_CODE_CACHE_COLD");
+  },
+);
+
+// ADM-188: adm prompt chooses the conversation, so a person (or the external
+// MCP) can start a cold Claude agent fresh, as a bot's promptAgent can.
 test(
   "adm prompt --clear starts a cold Claude agent on a new conversation and --conversation continue reloads it",
   { skip, timeout: 180000 },
