@@ -10,10 +10,19 @@
 // (research/claude-code/tui-driving.md). Hooks miss an Escape; the record
 // does not.
 import { execFile, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { realpathSync, watch } from "node:fs";
-import { access, mkdir, open, readdir, readFile, stat } from "node:fs/promises";
+import {
+  access,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { promisify } from "node:util";
 import {
@@ -22,6 +31,7 @@ import {
   claudeLoginFailureText,
   claudeLoginResumes,
 } from "./claude-login.ts";
+import type { ClaudeRestart } from "./claude-resume.ts";
 import type { WorkspaceConnectors } from "./connectors.ts";
 import { clockNote } from "./clock.ts";
 import { shortReason } from "./drain.ts";
@@ -152,6 +162,8 @@ export class ClaudeCodeSession {
   loginResumeError?: string;
   /** "change": loginResumeError was set, which no file Claude writes shows. */
   readonly loginResumeEvents = new EventEmitter().setMaxListeners(0);
+  /** The turn this Claude's restart cut off (ADM-180), once a runner looks. */
+  restart?: ClaudeRestart;
   // The workspace notes Pi gets as prompt sections, from the same renderers
   // and under the same conditions (packages/runner/src/workspace.ts).
   private readonly noteSources: [string, () => Promise<string | undefined>][];
@@ -453,11 +465,14 @@ export class ClaudeCodeSession {
       record.status === "idle" || record.status === "shell"
         ? await claudeLoginFailure(this)
         : undefined;
+    const problem = loginFailure
+      ? claudeLoginFailureText(this, loginFailure)
+      : record.status === "idle"
+        ? await this.restart?.problem()
+        : undefined;
     return {
       status: activity,
-      ...(loginFailure
-        ? { error: claudeLoginFailureText(this, loginFailure).slice(0, 2000) }
-        : {}),
+      ...(problem ? { error: problem.slice(0, 2000) } : {}),
       ...(record.waitingFor ? { waitingFor: record.waitingFor } : {}),
       ...(question && "questions" in question
         ? { pendingQuestions: question.questions }
@@ -496,6 +511,19 @@ export class ClaudeCodeSession {
       : undefined;
     if (delivered) return delivered;
     await this.whenStarted();
+    // Sent again after a restart: what Claude had then goes on by itself.
+    const before = await this.deliveredBeforeRestart(requestId, message);
+    if (before) {
+      await this.restart?.resume();
+      this.deliveredInputs.set(requestId!, before);
+      return before;
+    }
+    // The turn a restart cut off goes first, and this prompt queues behind it.
+    if (conversation === "clear") await this.restart?.drop();
+    else if (await this.restart?.resume()) {
+      whenBusy = "followUp";
+      conversation = "continue"; // reloaded already, if it was cold
+    }
     // After /clear Claude names its new conversation before it creates the
     // transcript: the prompt is confirmed in that file, from its start.
     const clearedSession =
@@ -527,6 +555,19 @@ export class ClaudeCodeSession {
     const offset = transcript
       ? ((await stat(transcript).catch(() => undefined))?.size ?? 0)
       : 0;
+    const result = {
+      status: "admitted",
+      queued: inTurn,
+      ...(clearedSession ? { clearedSession } : {}),
+    };
+    if (requestId)
+      await this.noteInput({
+        requestId,
+        text: textDigest(message),
+        file: transcript,
+        offset,
+        result,
+      });
     // load-buffer reads stdin: an argument is capped ("command too long").
     const buffer = `adm-input-${randomUUID()}`;
     const load = spawn("tmux", ["load-buffer", "-b", buffer, "-"], {
@@ -576,23 +617,9 @@ export class ClaudeCodeSession {
           .toString("utf8")
           .split("\n");
         lines.pop(); // an unfinished line
-        return lines.some((line) => {
-          let entry: TranscriptEntry;
-          try {
-            entry = JSON.parse(line);
-          } catch {
-            return false;
-          }
-          return (entry.type === "queue-operation" &&
-            entry.operation === "enqueue" &&
-            withoutPastedContentTags(entry.content ?? "").trim() ===
-              expected) ||
-            (entry.type === "user" &&
-              !entry.isMeta &&
-              userText(entry)?.trim() === expected)
-            ? true
-            : false;
-        })
+        return lines.some((line) =>
+          parseTranscript(line).some((entry) => takenText(entry) === expected),
+        )
           ? true
           : undefined;
       },
@@ -612,11 +639,6 @@ export class ClaudeCodeSession {
       },
       CLAUDE_INPUT_DEADLINE_MS,
     );
-    const result = {
-      status: "admitted",
-      queued: inTurn,
-      ...(clearedSession ? { clearedSession } : {}),
-    };
     if (requestId) {
       this.deliveredInputs.set(requestId, result);
       // Only a retry after a lost acknowledgement needs the receipt.
@@ -624,6 +646,59 @@ export class ClaudeCodeSession {
         this.deliveredInputs.delete(this.deliveredInputs.keys().next().value!);
     }
     return result;
+  }
+
+  /**
+   * The answer to a request that an earlier runner typed into Claude and
+   * Claude took: request IDs outlive a restart (ADM-180), since the lifecycle
+   * sends a prompt again when its answer was lost with the Pod.
+   */
+  private async deliveredBeforeRestart(
+    requestId: string | undefined,
+    message: string,
+  ) {
+    const noted = requestId
+      ? (await this.notedInputs()).find(
+          (input) => input.requestId === requestId,
+        )
+      : undefined;
+    if (!noted || noted.text !== textDigest(message)) return undefined;
+    const file = noted.file ?? (await this.transcriptFile());
+    const content =
+      file &&
+      (await readFile(file).catch((error) => {
+        if (error.code === "ENOENT") return undefined;
+        throw error;
+      }));
+    if (!content) return undefined;
+    const taken = parseTranscript(
+      content.subarray(noted.offset).toString("utf8"),
+    ).some((entry) => takenText(entry) === message.trim());
+    return taken ? noted.result : undefined;
+  }
+
+  private async notedInputs(): Promise<NotedInput[]> {
+    try {
+      return JSON.parse(
+        await readFile(join(this.state, "inputs.json"), "utf8"),
+      );
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    }
+  }
+
+  /** Before it is typed: whether Claude took it is in the transcript. */
+  private async noteInput(input: NotedInput) {
+    const inputs = [
+      ...(await this.notedInputs()).filter(
+        ({ requestId }) => requestId !== input.requestId,
+      ),
+      input,
+    ].slice(-64);
+    const file = join(this.state, "inputs.json");
+    await writeFile(`${file}.tmp`, JSON.stringify(inputs));
+    await rename(`${file}.tmp`, file);
   }
 
   /** Calls `changed` whenever `unfinishedWork` may have a new answer. */
@@ -671,7 +746,9 @@ export class ClaudeCodeSession {
         : undefined;
     if (loginFailure && claudeLoginResumes(this, loginFailure))
       return ["the current turn, about to resume on the renewed Claude login"];
-    return [];
+    return status.status === "idle"
+      ? ((await this.restart?.unfinishedWork()) ?? [])
+      : [];
   }
 
   /**
@@ -688,6 +765,8 @@ export class ClaudeCodeSession {
       return [
         `Claude Code's state (${shortReason(status.error ?? status.status)})`,
       ];
+    if (await this.restart?.problem())
+      return ["a turn its restart cut off, which needs a prompt"];
     const failure = await claudeLoginFailure(this);
     return failure && !failure.aborted
       ? ["a turn that waits for a newer Claude login"]
@@ -786,6 +865,7 @@ export class ClaudeCodeSession {
     ) {
       // Nothing to stop, but a turn its login stopped would be resumed.
       await abortClaudeLoginFailure(this);
+      await this.restart?.drop();
       return this.status();
     }
     // Claude ignores answers to a question for its first 250 ms
@@ -822,6 +902,8 @@ export class ClaudeCodeSession {
       },
       CLAUDE_INPUT_DEADLINE_MS,
     );
+    // An Escape before Claude's first words leaves no trace.
+    await this.restart?.end();
     return this.status();
   }
 
@@ -1183,10 +1265,31 @@ export class ClaudeCodeSession {
     return files.sort((a, b) => b.modified - a.modified)[0]?.file;
   }
 
-  private deliveredInputs = new Map<
-    string,
-    { status: string; queued: boolean; clearedSession?: string }
-  >();
+  private deliveredInputs = new Map<string, InputResult>();
+}
+
+type InputResult = { status: string; queued: boolean; clearedSession?: string };
+
+/** A prompt about to be typed, and where the transcript will have it. */
+type NotedInput = {
+  requestId: string;
+  /** Its digest. */
+  text: string;
+  file?: string;
+  offset: number;
+  result: InputResult;
+};
+
+const textDigest = (text: string) =>
+  createHash("sha256").update(text.trim()).digest("hex");
+
+/** The prompt this entry shows Claude took, as a turn or into its queue. */
+function takenText(entry: TranscriptEntry) {
+  if (entry.type === "queue-operation" && entry.operation === "enqueue")
+    return withoutPastedContentTags(entry.content ?? "").trim();
+  return entry.type === "user" && !entry.isMeta
+    ? userText(entry)?.trim()
+    : undefined;
 }
 
 /** How long Claude may take to show a prompt or an Escape in its files. */
@@ -1194,7 +1297,7 @@ const CLAUDE_INPUT_DEADLINE_MS = 15_000;
 /** Claude's 250 ms answer grace on a new question, plus timer slack. */
 const CLAUDE_QUESTION_ANSWER_GRACE_MS = 300;
 
-function parseTranscript(text: string) {
+export function parseTranscript(text: string) {
   return text
     .split("\n")
     .filter((line) => line.trim())
@@ -1221,12 +1324,18 @@ export type TranscriptEntry = {
   content?: string;
   isMeta?: boolean;
   isSidechain?: boolean;
+  uuid?: string;
+  /** The summary a compaction left in place of the conversation so far. */
+  isCompactSummary?: boolean;
+  /** Bash: the command it started in the background. */
+  toolUseResult?: { backgroundTaskId?: string };
   /** An answer Claude wrote itself for a failed request, and its kind. */
   isApiErrorMessage?: boolean;
   error?: string;
   attachment?: { type?: string; prompt?: string };
   message?: {
     model?: string;
+    stop_reason?: string | null;
     content?:
       | string
       | {
@@ -1260,7 +1369,7 @@ function formatDuration(ms: number) {
  * `<pasted_content id="N">\n...\n</pasted_content id="N">` (2.1.316 kept
  * the bare text). The prompt is what was typed, without the wrapper.
  */
-function withoutPastedContentTags(text: string) {
+export function withoutPastedContentTags(text: string) {
   const wrapped =
     /^\s*<pasted_content id="([^"]*)">\n?([\s\S]*?)\n?<\/pasted_content id="\1">\s*$/.exec(
       text,
@@ -1268,7 +1377,7 @@ function withoutPastedContentTags(text: string) {
   return wrapped ? wrapped[2]! : text;
 }
 
-function userText(entry: TranscriptEntry) {
+export function userText(entry: TranscriptEntry) {
   const text = userTranscriptText(entry);
   return text === undefined
     ? undefined
@@ -1287,7 +1396,7 @@ function slashCommand(text: string) {
   return command ? `${command[1]}${command[2] ? ` ${command[2]}` : ""}` : text;
 }
 
-function userTranscriptText(entry: TranscriptEntry) {
+export function userTranscriptText(entry: TranscriptEntry) {
   const content = entry.message?.content;
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return undefined;

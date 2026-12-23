@@ -25,18 +25,22 @@ const within = (promise, ms, what) =>
   ]);
 
 /** Polls `check` until it returns something truthy. */
-export const until = async (check, what, ms = 30000) =>
-  within(
+export const until = async (check, what, ms = 30000) => {
+  // A check that never holds must not keep the test file running.
+  const deadline = Date.now() + ms;
+  return within(
     (async () => {
-      for (;;) {
+      while (Date.now() < deadline) {
         const value = await check();
         if (value) return value;
         await new Promise((resolve) => setTimeout(resolve, 100));
       }
+      return new Promise(() => {}); // `within` says what timed out
     })(),
     ms,
     what,
   );
+};
 
 /** Every text Claude sent the model in one request: system and messages. */
 export function requestText(raw) {
@@ -59,6 +63,7 @@ export function requestText(raw) {
  */
 export async function claudePod({ root, apiPort, env }) {
   const bodies = [];
+  let answering = true;
   const proxy = createServer(async (request, response) => {
     let raw = "";
     for await (const chunk of request) raw += chunk;
@@ -67,6 +72,8 @@ export async function claudePod({ root, apiPort, env }) {
       !request.url.includes("count_tokens")
     )
       bodies.push(raw);
+    // The model never answers: Claude waits until it is killed.
+    if (!answering) return;
     const upstream = httpRequest(
       {
         host: "127.0.0.1",
@@ -109,7 +116,7 @@ export async function claudePod({ root, apiPort, env }) {
     const [code] = await once(child, "close");
     assert.equal(code, 0, `adm-claude ${args.join(" ")}: ${output}`);
   };
-  const stopClaude = async () => {
+  const stopClaude = async (signal) => {
     const pid = (
       await tmux(
         "display-message",
@@ -119,6 +126,7 @@ export async function claudePod({ root, apiPort, env }) {
         "#{pane_pid}",
       ).catch(() => "")
     ).trim();
+    if (signal && pid && pid !== "0") process.kill(Number(pid), signal);
     await tmux("kill-server").catch(() => {});
     if (pid && pid !== "0")
       await run("tail", ["--pid", pid, "-f", "/dev/null"]);
@@ -162,6 +170,13 @@ export async function claudePod({ root, apiPort, env }) {
       await tmux("send-keys", "-t", "=claude:", "-l", text);
       await tmux("send-keys", "-t", "=claude:", "Enter");
     },
+    /** Whether the model answers from now on. */
+    set answering(value) {
+      answering = value;
+    },
+    /** Its node died: Claude gets no chance to save anything. */
+    crash: () => stopClaude("SIGKILL"),
+    tmux,
     restart: async () => {
       await stopClaude();
       await admClaude(["boot"]);
