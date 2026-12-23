@@ -8258,18 +8258,15 @@ fn workspace_pods_reserve_real_resources_and_spread_across_nodes() {
         assert_eq!(preferred.len(), 1, "{preferred:?}");
         preferred[0].clone()
     };
-    let assert_spreads = |pod: &Value| {
+    // A bot is no reason to keep a coding agent off a node (ADM-249).
+    let assert_spreads_among = |role: &str, pod: &Value| {
         let term = spread_term(pod);
         let term = &term["podAffinityTerm"];
         assert_eq!(term["topologyKey"], "kubernetes.io/hostname");
         assert_eq!(
-            term["labelSelector"]["matchLabels"]["app.kubernetes.io/managed-by"],
-            "adm"
+            term["labelSelector"],
+            json!({"matchLabels": {"app.kubernetes.io/managed-by": "adm", "adm.dev/role": role}})
         );
-        let roles = &term["labelSelector"]["matchExpressions"][0];
-        assert_eq!(roles["key"], "adm.dev/role");
-        assert_eq!(roles["operator"], "In");
-        assert_eq!(roles["values"], json!(["coding", "bot"]));
         // Every workspace namespace, not only this one.
         assert_eq!(
             term["namespaceSelector"]["matchLabels"]["app.kubernetes.io/managed-by"],
@@ -8291,7 +8288,7 @@ fn workspace_pods_reserve_real_resources_and_spread_across_nodes() {
         json!({"cpu": "500m", "memory": "1Gi"})
     );
     assert_eq!(resources["default"], json!({"cpu": "2", "memory": "4Gi"}));
-    assert_spreads(pod);
+    assert_spreads_among("coding", pod);
     // The engine-node preference stays and outweighs the spread, so a
     // rescheduled Pod still returns to where its RWO volume is attached.
     let engine_preference =
@@ -8357,7 +8354,7 @@ fn workspace_pods_reserve_real_resources_and_spread_across_nodes() {
         size(&items)["defaultRequest"],
         json!({"cpu": "100m", "memory": "128Mi"})
     );
-    assert_spreads(bot_pod);
+    assert_spreads_among("bot", bot_pod);
 }
 
 fn install_fake_shell_session(root: &Path) {
