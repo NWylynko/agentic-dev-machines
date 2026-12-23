@@ -2257,15 +2257,16 @@ pub(crate) fn kubernetes_quantity(text: &str) -> Option<f64> {
     (value.is_finite() && value >= 0.0).then_some(value * scale)
 }
 
-/// Every workspace Pod (coding and bot) softly avoids nodes that already run
-/// other workspaces, so equal nodes fill evenly (TASK-251). Each workspace has
+/// Every workspace Pod softly avoids nodes that already run others of its
+/// role, so equal nodes fill evenly with coding agents (TASK-251) however the
+/// bots, which are mostly idle, are placed (ADM-249). Each workspace has
 /// its own namespace and topologySpreadConstraints only count Pods in the
 /// incoming Pod's namespace, so this is a podAntiAffinity term over every
 /// ADM namespace. Weight 1: the scheduler normalizes the score across nodes,
 /// so the weight only matters against the engine-node preference (100).
-fn workspace_spread_term() -> Value {
+fn workspace_spread_term(w: &Workspace) -> Value {
     json!({"weight":1,"podAffinityTerm":{
-        "labelSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY},"matchExpressions":[{"key":"adm.dev/role","operator":"In","values":["coding","bot"]}]},
+        "labelSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":w.role}},
         "namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY}},
         "topologyKey":"kubernetes.io/hostname"}})
 }
@@ -2451,7 +2452,7 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
     }
     let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata(w,"workspace"),"spec":{"replicas":replicas(w),"progressDeadlineSeconds":crate::pod_wait::PROGRESS_DEADLINE_SECONDS,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"serviceAccountName":"adm-runtime","automountServiceAccountToken":false,"terminationGracePeriodSeconds":30,"initContainers":init_containers,"containers":containers,"volumes":volumes}}}});
     let mut deployment = deployment;
-    deployment["spec"]["template"]["spec"]["affinity"] = json!({"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[workspace_spread_term()]}});
+    deployment["spec"]["template"]["spec"]["affinity"] = json!({"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[workspace_spread_term(w)]}});
     if w.role == "coding" {
         // Follow the engine's node when rescheduled, where the RWO volume is
         // attached. Weight 100 against the spread's 1: the spread never moves
