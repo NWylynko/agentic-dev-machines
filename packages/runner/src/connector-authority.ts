@@ -15,8 +15,12 @@ import {
   type McpOAuthStateStore,
 } from "@earendil-works/pi-mcp/oauth";
 
+/** Whether a new workspace gets the connector without asking (ADM-218). */
+type ConnectorAccess = "default" | "opt-in";
 type ConnectorRecord = {
   url: string;
+  /** Records stored before ADM-218 have none: they are default. */
+  access?: ConnectorAccess;
   addedAt: number;
   /** Increments on every completed sign-in so running agents reconnect. */
   revision: number;
@@ -86,6 +90,16 @@ function validConnectorUrl(value: unknown): string {
   return String(url);
 }
 
+function validConnectorAccess(value: unknown): ConnectorAccess {
+  if (value !== "default" && value !== "opt-in")
+    throw new ConnectorError(
+      400,
+      "INVALID_CONNECTOR",
+      "access must be default or opt-in",
+    );
+  return value;
+}
+
 function validConnectorClient(value: any): ConnectorClient | undefined {
   if (value.clientId === undefined) return undefined;
   if (typeof value.clientId !== "string" || !value.clientId.trim())
@@ -125,6 +139,7 @@ function publicConnector(name: string, record: ConnectorRecord) {
   return {
     name,
     url: record.url,
+    access: record.access ?? "default",
     revision: record.revision,
     signedIn: Boolean(record.oauth?.tokens),
     addedAt: record.addedAt,
@@ -480,6 +495,10 @@ export async function createConnectorAuthority({
           );
         const connectorUrl = validConnectorUrl(value.url);
         const client = validConnectorClient(value);
+        const access =
+          value.access === undefined
+            ? undefined
+            : validConnectorAccess(value.access);
         const existing = state.connectors[value.name];
         if (existing) {
           if (existing.url !== connectorUrl)
@@ -500,6 +519,11 @@ export async function createConnectorAuthority({
               delete target.oauth;
               delete target.error;
             });
+          // Adding again without an access keeps the one it has.
+          if (access && access !== existing.access)
+            await persist((draft) => {
+              draft.connectors[value.name]!.access = access;
+            });
           return send(
             response,
             200,
@@ -519,6 +543,7 @@ export async function createConnectorAuthority({
         await persist((draft) => {
           draft.connectors[value.name] = {
             url: connectorUrl,
+            access: access ?? "default",
             addedAt: Date.now(),
             revision: 0,
             ...(client ? { client } : {}),
@@ -531,7 +556,7 @@ export async function createConnectorAuthority({
         );
       }
       const match =
-        /^\/v1\/connectors\/([a-z][a-z0-9-]*)(?:\/(logout|sign-in|sign-in\/complete))?$/.exec(
+        /^\/v1\/connectors\/([a-z][a-z0-9-]*)(?:\/(access|logout|sign-in|sign-in\/complete))?$/.exec(
           path,
         );
       if (!match)
@@ -545,6 +570,15 @@ export async function createConnectorAuthority({
           delete draft.connectors[name];
         });
         return send(response, 200, { name, removed: true });
+      }
+      if (request.method === "POST" && action === "access") {
+        record(name);
+        const access = validConnectorAccess((await body(request)).access);
+        await persist((draft) => {
+          const target = draft.connectors[name];
+          if (target) target.access = access;
+        });
+        return send(response, 200, publicConnector(name, record(name)));
       }
       if (request.method === "POST" && action === "logout") {
         record(name);

@@ -388,12 +388,13 @@ If the server exits, the call in flight fails with `Browser tools stopped; they 
 
 ## MCP connectors
 
-An MCP connector is a remote MCP server shared by every coding agent and bot in the installation. Add one and sign in with the browser:
+An MCP connector is a remote MCP server the installation shares with its coding agents and bots. Add one and sign in with the browser:
 
 ```sh
 adm mcp add linear https://mcp.linear.app/mcp
 adm mcp list
 adm mcp login linear    # sign in again, for example after the grant was revoked
+adm mcp set linear --access opt-in   # new workspaces get it only when asked
 adm mcp logout linear   # every agent loses its tools until the next sign-in
 adm mcp remove linear
 ```
@@ -414,17 +415,17 @@ The `github` connector shows whether checks passed, but not their logs. GitHub s
 adm mcp add github-actions https://api.githubcopilot.com/mcp/x/actions --client-id CLIENT_ID
 ```
 
-It adds `actions_get`, `actions_list`, `actions_run_trigger` and `get_job_logs`: read runs and job logs, and also re-run, cancel and start workflows. Every bot and coding agent gets it, except workspaces created with an `--mcp` list that leaves it out. A Claude that is already running sees it only after it restarts.
+It adds `actions_get`, `actions_list`, `actions_run_trigger` and `get_job_logs`: read runs and job logs, and also re-run, cancel and start workflows. Like any connector, it reaches new workspaces while it is `default`, not ones that already have a fixed list (see [Which workspaces get a connector](#which-workspaces-get-a-connector)).
 
 The coding agent that opened a pull request watches and fixes its own CI. A bot's access is the backup, for when that agent is stuck or gone.
 
 ### How agents use connectors
 
-Every agent, Pi or Claude Code, coding agent or bot, checks the installation's connectors when a turn starts, unless it did so in the last 30 seconds. A Pi agent then has a new connector's tools at once. A Claude Code agent is told what changed, but Claude Code itself loads connectors only when it starts, and never reconnects one by itself:
+Every agent, Pi or Claude Code, coding agent or bot, checks the connectors it was given when a turn starts, unless it did so in the last 30 seconds. A Pi agent then has the tools of a connector that was signed in at once. A Claude Code agent is told what changed, but Claude Code itself loads connectors only when it starts, and never reconnects one by itself:
 
 | What changed while Claude Code runs | What to do |
 | --- | --- |
-| A connector was added | Restart Claude Code: `adm NAME`, `/exit`, `adm NAME` again. The conversation continues |
+| A connector was added, and the workspace gets it (it shows `all`, below) | Restart Claude Code: `adm NAME`, `/exit`, `adm NAME` again. The conversation continues |
 | A connector that was signed out when Claude started is signed in | Type `/mcp reconnect CONNECTOR` in Claude Code |
 | A connector was signed out or removed | Nothing: Claude is told. Its tools can keep working until the server refuses the last access token |
 
@@ -434,14 +435,21 @@ For Pi agents, connector tools are named `mcp_<connector>_<tool>`, are available
 
 Only remote Streamable HTTP servers with OAuth sign-in are supported. The per-workspace `--mcp-config` stdio grants were removed.
 
-By default every agent receives every connector. To give a workspace only some of them, name them at create time:
+### Which workspaces get a connector
+
+Each connector is `default` or `opt-in`, shown in the ACCESS column of `adm mcp list` (`access` with `--json`). New connectors are `default`; add one with `adm mcp add NAME URL --opt-in`, or change it with `adm mcp set NAME --access opt-in` (or `default`). A new workspace, coding or bot, gets the `default` ones. Ask for others at create time:
 
 ```sh
-adm create my-agent --mcp github,linear
+adm create my-agent --with-mcp cloudflare   # the default ones and cloudflare
+adm create my-agent --mcp github,linear     # exactly these, opt-in or not
 adm create my-agent --mcp github,linear --harness claude   # the same for a Claude Code agent
 ```
 
-Each name must be in `adm mcp list` (signed out is fine; it works once signed in), or the create fails, lists the installation's connectors and creates nothing. `adm inspect NAME` shows the list as `MCP connectors` (`all` without `--mcp`). The lifecycle enforces it from the Pod's identity: the workspace's Pi and Claude Code see only those connectors, and a token request for any other one is refused (403). A listed connector removed later with `adm mcp remove` simply drops out. The list can't be changed after create, and the built-in `browser`, `bot` and `manager` servers are not connectors and are unaffected.
+Each name must be in `adm mcp list` (signed out is fine; it works once signed in), or the create fails, lists the installation's connectors and creates nothing. A bot's `createAgent` takes the same choices as `mcp` and `withMcp`, and can name any connector of the installation, including one the bot itself wasn't given.
+
+The workspace's list is fixed at create, and `adm inspect NAME` shows it as `MCP connectors` (`none` when it is empty). So a connector you add later, or make `default` later, does not reach workspaces that already exist, and one you make `opt-in` stays with those that have it. Workspaces created without `--mcp` before connectors had an access have no list: they show `all` and keep getting every connector, opt-in and later ones included.
+
+The lifecycle enforces the list from the Pod's identity: the workspace's Pi and Claude Code see only those connectors, and a token request for any other one is refused (403). A listed connector removed later with `adm mcp remove` simply drops out. The built-in `browser`, `bot` and `manager` servers are not connectors and are unaffected.
 
 ## GitHub login
 
@@ -455,7 +463,7 @@ adm repos logout github
 
 The cluster runs `gh auth login --web` itself (the provider-auth container in `adm-control` carries `gh`), so nothing is installed on the client. Complete the device flow in any browser. The token lives in `github.json` on the lifecycle persistent volume, next to the provider logins; it is never in an image, client config, or workspace volume. A second login replaces the first, and `adm repos logout github` deletes it.
 
-Every coding workspace gets the login without per-workspace setup: the Pod's `git` credential helper and `gh` (a wrapper ahead of `/usr/bin/gh`) fetch the token from `GET /v1/runtime/repos/token` with the Pod's projected identity, and the repositories sidecar does the same for lazy private fetches. Bots are refused (403). `gh auth login` requests the `repo`, `read:org`, `gist`, `workflow` and `read:packages` scopes, so agents can view and re-run Actions, push `.github/workflows` changes and pull private GHCR packages; a login made before these scopes were added lacks `workflow` and `read:packages` until you run `adm repos login github` again. The OAuth token does not expire and reaches every repository you can access, read and write, including organization repositories. GitHub lists it as "GitHub CLI" under Authorized OAuth Apps, and pushes and pull requests are made as you. `--credential-env GH_TOKEN=SECRET:KEY` overrides the login for one workspace.
+Every coding workspace gets the login without per-workspace setup: the Pod's `git` credential helper and `gh` (a wrapper ahead of `/usr/bin/gh`) fetch the token from `GET /v1/runtime/repos/token` with the Pod's projected identity, and the repositories sidecar does the same for lazy private fetches. Bots are refused (403). `gh auth login` requests the `repo`, `read:org`, `gist`, `workflow` and `read:packages` scopes, so agents can view and re-run Actions, push `.github/workflows` changes and pull private GHCR packages; a login made before these scopes were added lacks `workflow` and `read:packages` until you run `adm repos login github` again. The login asks GitHub for an OAuth token that does not expire, because ADM keeps only the token and cannot refresh it. If GitHub issues an expiring one anyway, `adm system-log --service provider-auth` has a `github_login_expires` warning. A login made with an ADM release before ADM-238 may hold a token that GitHub rejects after about 8 hours: after `adm update`, run `adm repos login github` once more. The token reaches every repository you can access, read and write, including organization repositories. GitHub lists it as "GitHub CLI" under Authorized OAuth Apps, and pushes and pull requests are made as you. `--credential-env GH_TOKEN=SECRET:KEY` overrides the login for one workspace.
 
 A missing login fails git, `gh` and the sidecar with `run adm repos login github`; a token GitHub rejects (revoked) is reported by the Pod's Git helper with the same instruction. Both leave `github_token_unavailable` / `github_token_rejected` lines in `adm system-log --service provider-auth`, alongside `github_login_started`, `github_login_succeeded`, `github_login_failed` and `github_logout`. The token is never logged.
 

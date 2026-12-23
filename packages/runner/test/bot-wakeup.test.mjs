@@ -34,8 +34,7 @@ async function startBot(t, name, extra = {}) {
   // model null: no --model either, as in a Pod (ADM-192).
   const runner = await startRunner(
     directory,
-    // Its own tmux: inside an ADM Pod the default server's session `claude` is
-    // the agent running the tests.
+    // Never the tmux server of an agent running this test.
     { TMUX_TMPDIR: directory },
     { defaultModel: extra.model !== null },
   );

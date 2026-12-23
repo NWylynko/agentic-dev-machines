@@ -399,7 +399,7 @@ pub enum Action {
     Login { provider: Option<String> },
     /// Revoke the shared provider login.
     Logout { provider: String },
-    /// Manage MCP connectors shared by every agent in this installation.
+    /// Manage this installation's MCP connectors and which new workspaces get them.
     Mcp {
         #[command(subcommand)]
         command: connectors::McpAction,
@@ -1483,8 +1483,9 @@ fn print_inspect(status: &Value) -> Result<()> {
         };
         let value = &workspace[key];
         let rendered = match value {
-            // Created without --mcp: every installation connector (TASK-230).
+            // Created before ADM-218 without --mcp: every installation connector.
             Value::Null if key == "connectors" => "all".to_owned(),
+            Value::Array(names) if key == "connectors" && names.is_empty() => "none".to_owned(),
             Value::Array(names) if key == "connectors" => names
                 .iter()
                 .filter_map(Value::as_str)
@@ -1650,13 +1651,15 @@ fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Wo
         .operation_id
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let mut spec = lifecycle::CreateIntent::from_workspace(&workspace);
+    spec.with_connectors = options.with_mcp.clone();
     let receipt = cli.request_lifecycle(
         "POST",
         "/v1/operations",
         Some(&serde_json::to_value(
             lifecycle::OperationRequest::Create {
                 operation_id,
-                spec: Box::new(lifecycle::CreateIntent::from_workspace(&workspace)),
+                spec: Box::new(spec),
             },
         )?),
     )?;

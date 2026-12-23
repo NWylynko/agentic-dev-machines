@@ -90,6 +90,11 @@ const server = createServer(async (request, response) => {
     response.end(JSON.stringify({ repo: body.repo, ref: "main" }));
     return;
   }
+  if (path === "/v1/connectors") {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end("[]");
+    return;
+  }
   // Not logged in to GitHub: the shared base clones the public repository.
   if (path === "/v1/runtime/repos/token") {
     response.writeHead(409, { "content-type": "application/json" });

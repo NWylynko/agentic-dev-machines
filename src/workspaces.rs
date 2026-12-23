@@ -146,7 +146,9 @@ pub struct Workspace {
     pub effort: Option<String>,
     /// The installation MCP connectors this workspace gets (`adm create
     /// --mcp`, TASK-230): the lifecycle serves its Pod only these on the
-    /// runtime connector routes. None means every connector.
+    /// runtime connector routes. Fixed at create: without --mcp, the ones that
+    /// were default then (ADM-218). Empty is none; no list, on a workspace
+    /// from before ADM-218, is every connector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connectors: Option<Vec<String>>,
     /// The Tracker ticket a coding agent works on (`--ticket ADM-184`): its
@@ -319,9 +321,17 @@ pub struct CreateOptions {
     /// Bot (name or ID) this coding agent reports to; gives the agent the messageManager tool.
     #[arg(long, value_name = "BOT")]
     pub manager: Option<String>,
-    /// Give the workspace only these installation MCP connectors (see `adm mcp list`); omitted gives it every one.
+    /// Give the workspace only these installation MCP connectors; omitted gives it the default ones (see `adm mcp list`).
     #[arg(long, value_name = "NAME[,NAME...]", value_delimiter = ',')]
     pub mcp: Option<Vec<String>>,
+    /// Give the workspace these MCP connectors on top of the default ones, for opt-in ones.
+    #[arg(
+        long,
+        value_name = "NAME[,NAME...]",
+        value_delimiter = ',',
+        conflicts_with = "mcp"
+    )]
+    pub with_mcp: Option<Vec<String>>,
     /// Which agent works here: pi, or claude for a Claude Code agent that takes adm prompt
     /// instead of Pi (needs adm login claude; --prompt unless you attach), or none for a
     /// coding workspace with no agent, just a shell. Default: the installation's
@@ -724,6 +734,31 @@ fn ensure_creation_not_running(
     Ok(())
 }
 
+/// Whether a repeated create names the connectors the unfinished workspace's
+/// own create named (ADM-218): the workspace has only the resulting list.
+fn asks_for_same_connectors(
+    connection: &Connection,
+    existing: &Workspace,
+    spec: &crate::lifecycle::CreateIntent,
+) -> Result<bool> {
+    let first: Option<String> = connection
+        .query_row(
+            "SELECT request FROM lifecycle_operations WHERE operation_id=?1",
+            [&existing.creation_operation_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(first) = first else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        crate::lifecycle::stored_request_from_str(&first)?,
+        crate::lifecycle::OperationRequest::Create { spec: first, .. }
+            if first.connectors == spec.connectors
+                && first.with_connectors == spec.with_connectors
+    ))
+}
+
 impl WorkspaceStore {
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_fenced(path, 0)
@@ -796,7 +831,7 @@ impl WorkspaceStore {
         }
         let created_workspace = match request {
             OperationRequest::Create { spec, .. } => {
-                let requested = spec.clone().allocate(operation_id)?;
+                let mut requested = spec.clone().allocate(operation_id)?;
                 let existing = transaction
                     .query_row(
                         "SELECT spec FROM workspaces WHERE name=?1 AND phase!='deleted'",
@@ -825,6 +860,11 @@ impl WorkspaceStore {
                                 existing.repository.as_deref().unwrap_or("none"),
                                 requested_repository
                             );
+                        }
+                        // Asking for the same connectors as the first create
+                        // keeps its list, even if the defaults changed since.
+                        if asks_for_same_connectors(&transaction, &existing, spec)? {
+                            requested.connectors = existing.connectors.clone();
                         }
                         ensure!(
                             same_creation_spec(&existing, &requested),

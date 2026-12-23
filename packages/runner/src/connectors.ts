@@ -1,5 +1,6 @@
-// Installation MCP connectors inside one workspace runtime. The cluster
-// authority owns registration and OAuth; this runtime reads its token-free
+// The MCP connectors one workspace was given (the lifecycle leaves out the
+// rest, ADM-218), inside its runtime. The cluster authority owns registration
+// and OAuth; this runtime reads its token-free
 // catalog on the way into a turn, at most once per CONNECTOR_CHECK_INTERVAL_MS
 // (ADM-177), and tells the agent what is there and what needs sign-in.
 // For Pi it also keeps one Streamable HTTP session per signed-in connector and
@@ -134,7 +135,7 @@ function message(error: unknown) {
 }
 
 const CONNECTORS_INTRODUCTION =
-  "MCP connectors are shared by every agent in this ADM installation. The user adds one with `adm mcp add NAME URL` and signs in with `adm mcp login NAME`; you cannot add or sign in to connectors yourself, so ask the user when one is missing or needs sign-in.";
+  "These are the MCP connectors this workspace was given from its ADM installation, normally fixed when the workspace is created (`adm create --mcp` or `--with-mcp`), so one that is missing may need a new workspace. The user adds one to the installation with `adm mcp add NAME URL` and signs in with `adm mcp login NAME`; you cannot add or sign in to connectors yourself, so ask the user when one is missing or needs sign-in.";
 
 /** The same words for both harnesses. */
 const unavailableLine = (connection: ConnectorConnection) =>

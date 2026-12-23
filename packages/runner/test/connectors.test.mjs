@@ -138,13 +138,37 @@ test(
     );
     assert.match(
       added.stdout,
-      /Signed in to linear\. Every ADM agent can use its tools: lookup, hang/,
+      /Signed in to linear\. Its tools: lookup, hang/,
     );
     assert.equal(added.page, "Signed in to linear. You can close this tab.");
+    // ADM-218: a new connector is default, and adding one says who gets it.
     assert.match(
-      (await adm("mcp", "list")).stdout,
-      /linear\s+signed in\s+http/,
+      added.stdout,
+      /Added MCP connector linear \(default\): new workspaces get it\. Existing workspaces keep the connectors they were created with; only those created without a connector list/,
     );
+    const access = async () => {
+      const table = (await adm("mcp", "list")).stdout;
+      assert.match(table, /^NAME\s+ACCESS\s+STATE\s+URL$/m);
+      const json = JSON.parse((await adm("mcp", "list", "--json")).stdout);
+      return [
+        /^linear\s+(\S+)\s+signed in\s+http/m.exec(table)?.[1],
+        json[0].access,
+      ];
+    };
+    assert.deepEqual(await access(), ["default", "default"]);
+    assert.match(
+      (await adm("mcp", "set", "linear", "--access", "opt-in")).stdout,
+      /linear is now opt-in: new workspaces get it only with --with-mcp linear or --mcp\. Existing workspaces keep/,
+    );
+    assert.deepEqual(await access(), ["opt-in", "opt-in"]);
+    // Adding it again without --opt-in, or signing in again, changes nothing.
+    await adm("mcp", "add", "linear", fixture.url);
+    assert.deepEqual(await access(), ["opt-in", "opt-in"]);
+    await adm("mcp", "set", "linear", "--access", "default");
+    await adm("mcp", "add", "linear", fixture.url, "--opt-in");
+    assert.deepEqual(await access(), ["opt-in", "opt-in"]);
+    await adm("mcp", "set", "linear", "--access", "default");
+    assert.deepEqual(await access(), ["default", "default"]);
 
     // Each already-running agent picks the connector up on its next turn.
     const lookups = {};
@@ -527,7 +551,7 @@ test(
     );
     assert.match(
       signedIn.stdout,
-      /Signed in to linear\. Every ADM agent can use its tools: lookup, hang/,
+      /Signed in to linear\. Its tools: lookup, hang/,
     );
     // The callback URL was handed to the CLI on stdin. Nothing fetched it.
     assert.ok(signedIn.callback instanceof URL);
@@ -679,7 +703,7 @@ test(
     assert.equal(added.page, "Signed in to linear. You can close this tab.");
     assert.match(
       added.stdout,
-      /Signed in to linear\. Every ADM agent can use its tools: lookup, hang/,
+      /Signed in to linear\. Its tools: lookup, hang/,
     );
     const listed = await adm(["mcp", "list", "--json"]);
     const [record] = JSON.parse(listed.stdout);
