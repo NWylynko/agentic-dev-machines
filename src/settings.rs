@@ -9,6 +9,7 @@
 //! external MCP, a bot's createAgent). `default-model-pi` and
 //! `default-model-claude` are each harness's default model (unset by
 //! default), checked against what the harness can run (`src/models.rs`).
+//! `default-timezone` is every workspace's clock (`src/installation_defaults.rs`).
 
 use crate::Cli;
 use crate::workspaces::{WorkspaceStore, now};
@@ -24,8 +25,8 @@ pub const DEFAULT_HARNESS: &str = "default-harness";
 struct Setting {
     key: &'static str,
     description: &'static str,
-    /// The values it takes; empty for a model setting, whose values
-    /// `models::setting_value` checks.
+    /// The values it takes; empty for a free-form setting, whose values
+    /// `validate` checks.
     choices: &'static [&'static str],
     /// `None`: unset until someone sets it, and `adm settings unset` clears it.
     default: Option<&'static str>,
@@ -55,6 +56,12 @@ const SETTINGS: &[Setting] = &[
         description: "Claude Code's effort level for every Claude agent created without --effort (a person changes it in the session with /effort)",
         choices: crate::models::CLAUDE_EFFORT_LEVELS,
         default: Some("medium"),
+    },
+    Setting {
+        key: crate::installation_defaults::DEFAULT_TIMEZONE,
+        description: "the clock of every workspace created without --timezone, as an IANA zone name such as America/Toronto; unset, UTC. Existing workspaces keep theirs until adm update-workspace",
+        choices: &[],
+        default: None,
     },
     Setting {
         key: crate::workspace_power::IDLE_STOP,
@@ -104,6 +111,11 @@ fn validate(key: &str, value: &str) -> Result<String> {
     if setting.choices.is_empty() {
         if crate::agent_queue::SETTINGS.contains(&key) {
             return crate::agent_queue::setting_value(key, value);
+        }
+        if key == crate::installation_defaults::DEFAULT_TIMEZONE {
+            let value = value.trim();
+            crate::setup::validate_timezone(value)?;
+            return Ok(value.to_owned());
         }
         if key == crate::workspace_power::IDLE_STOP {
             return crate::workspace_power::idle_stop_setting(value);
@@ -344,7 +356,7 @@ pub enum SettingsAction {
     Get { key: String },
     /// Change one setting; it applies to the next create at once.
     Set { key: String, value: String },
-    /// Clear a setting that may be unset (a default model), or reset a queue name to its default.
+    /// Clear a setting that may be unset (a default model or the timezone), or reset a queue name to its default.
     Unset { key: String },
 }
 
@@ -467,7 +479,9 @@ fn edit_interactively(cli: &Cli, document: &Value) -> Result<()> {
     if setting["default"].is_null() || free_form {
         let answer = ask(&format!(
             "New {key}? ({}, - to {}, Enter to keep it) ",
-            if setting["default"].is_null() {
+            if key == crate::installation_defaults::DEFAULT_TIMEZONE {
+                "an IANA zone name"
+            } else if setting["default"].is_null() {
                 "a model"
             } else {
                 "a name"

@@ -143,7 +143,7 @@ struct Prepared {
 fn prepare_operation(call: &Call, store: &WorkspaceStore) -> Result<Prepared> {
     let mut request: Value = call.body()?;
     let default_harness = crate::settings::apply_default_harness(store, &mut request)?;
-    crate::installation_defaults::apply_to_request(&mut request)?;
+    crate::installation_defaults::apply_to_request(store, &mut request)?;
     crate::models::admit_create_model(store, &mut request)?;
     crate::models::admit_create_effort(store, &mut request)?;
     let warnings = crate::workspace_size::admit_create(call.cli(), &request)?;

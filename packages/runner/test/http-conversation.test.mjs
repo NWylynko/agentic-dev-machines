@@ -739,6 +739,8 @@ test("a bot without a selected model waits without admitting onboarding", async 
   });
   assert.equal(input.status, 409);
   assert.equal(input.body.error.code, "MODEL_REQUIRED");
+  // The error names a way that needs no terminal (ADM-82).
+  assert.match(input.body.error.message, /adm prompt NAME MESSAGE --model PROVIDER\/MODEL_ID/);
 });
 
 test(
