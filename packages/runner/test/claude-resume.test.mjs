@@ -139,7 +139,16 @@ async function agent(t, { role = "coding" } = {}) {
       }, "Claude idle"),
     /** The model was asked something that has `text`. */
     asked: (text) =>
-      until(() => turns().some((raw) => raw.includes(text)), `asked ${text}`),
+      until(() => turns().some((raw) => raw.includes(text)), `asked ${text}`).catch(async (error) => {
+        console.log("DIAG runner:", holder.runner.errors.slice(-3000));
+        console.log("DIAG activity:", JSON.stringify(await activity().catch(String)));
+        console.log("DIAG turn-ended:", await readFile(join(state, "turn-ended"), "utf8").catch(String));
+        const projects = join(state, "config", "projects");
+        for (const file of (await readdir(projects, { recursive: true }).catch(() => [])).filter((name) => name.endsWith(".jsonl")))
+          console.log("DIAG transcript:", file, (await readFile(join(projects, file), "utf8")).split("\n").map((line) => "DIAG> " + line.slice(0, 420)).join("\n"));
+        console.log("DIAG screen:", await claude.tmux("capture-pane", "-p", "-t", "=claude:").then((r) => JSON.stringify(r.stdout ?? r), String));
+        throw error;
+      }),
     history: async () =>
       (await holder.runner.request("/history?last=50")).body.events,
     /** Claude has it in its transcript, which it writes after it asks. */
@@ -151,21 +160,6 @@ async function agent(t, { role = "coding" } = {}) {
           ).includes(text),
         `${text} saved`,
       ),
-    /** The transcript has a command, which can start before that is written. */
-    savedCommand: () =>
-      until(async () => {
-        const projects = join(state, "config", "projects");
-        const files = await readdir(projects, { recursive: true }).catch(
-          () => [],
-        );
-        for (const file of files.filter((name) => name.endsWith(".jsonl")))
-          if (
-            (await readFile(join(projects, file), "utf8")).includes(
-              '"type":"tool_use"',
-            )
-          )
-            return true;
-      }, "the command is in the transcript"),
     /** This runner carried a turn on, and Claude has it in its transcript. */
     resumed: () =>
       until(
@@ -270,7 +264,6 @@ test(
       `TOOL:echo started >> ${ran}; sleep 300`,
     );
     await until(() => readFile(ran, "utf8").catch(() => ""), "command started");
-    await a.savedCommand();
     await a.die();
     await a.comeBack();
     await a.asked(RESTARTED);

@@ -1,0 +1,44 @@
+name: Scratch resume test (ADM-243)
+on:
+  push:
+    branches: [agent/adm-243-scratch-images]
+permissions:
+  contents: read
+  packages: read
+jobs:
+  loop:
+    strategy: {fail-fast: false, matrix: {copy: [1, 2, 3, 4, 5]}}
+    runs-on: ubuntu-24.04
+    # A published adm-dev, by digest, so nothing pushed to GHCR changes what runs
+    # here. A pull request that changes image/ runs in this image too; its own is
+    # smoke tested by the image job. To move it, see "CI's image" in AGENTS.md.
+    container:
+      image: ghcr.io/nwylynko/agentic-dev-machines/adm-dev:sha-96dc92218347@sha256:1ac4d108e33cf832d19ca8a8e509b7957470d6e9c8dae41c644f018881164939
+      # An init that reaps orphans, as in a workspace.
+      options: --init
+    # It takes 10 to 13 minutes; a test that hangs ends here (ADM-228).
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # What npm ci, go and govulncheck download, where the image keeps it.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /var/lib/adm-node-cache
+          key: verify-adm-dev-${{ hashFiles('package-lock.json', 'packages/repositories/go.sum') }}
+          restore-keys: verify-adm-dev-
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: adm-dev
+
+      # GitHub runs a container job's actions as root. A workspace's user is node
+      # (1000), who owns the checkout, the caches and /workspace.
+      - run: install -d /workspace && chown -R node:node . /workspace /var/lib/adm-node-cache /var/lib/adm-scratch
+
+      - run: |
+          npm ci
+          cargo build
+          for i in 1 2 3; do npm test > /tmp/t.$i 2>&1 && echo "RESULT $i pass" || { echo "RESULT $i FAIL"; grep -E "DIAG|✖|timed out" /tmp/t.$i | cut -c1-600 | tail -80; }; done
+        shell: setpriv --reuid=node --regid=node --init-groups env HOME=/home/node bash -e {0}
+
