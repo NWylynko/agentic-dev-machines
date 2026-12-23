@@ -1,6 +1,6 @@
 import "./host-environment.ts";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -233,4 +233,59 @@ test("a sign-in only completes with the state it issued", async (t) => {
   );
   assert.equal(forged.status, 409);
   assert.equal((await api.call("/v1/connectors")).body[0].signedIn, false);
+});
+
+test("a connector is default or opt-in, survives a restart, and one stored before ADM-218 is default", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "adm-connector-access-"));
+  const authPath = join(directory, "auth.json");
+  await writeFile(
+    join(directory, "connectors.json"),
+    JSON.stringify({
+      connectors: {
+        older: { url: "https://older.example/mcp", addedAt: 1, revision: 0 },
+      },
+    }),
+  );
+  let api = await startAuthority(authPath);
+  t.after(async () => {
+    await api.authority.close();
+    await rm(directory, { recursive: true });
+  });
+  const access = async () =>
+    Object.fromEntries(
+      (await api.call("/v1/connectors")).body.map((entry) => [
+        entry.name,
+        entry.access,
+      ]),
+    );
+  assert.deepEqual(await access(), { older: "default" });
+  const added = await api.call("/v1/connectors", "POST", {
+    name: "newer",
+    url: "https://newer.example/mcp",
+    access: "opt-in",
+  });
+  assert.equal(added.status, 201);
+  assert.equal(added.body.access, "opt-in");
+  const set = await api.call("/v1/connectors/older/access", "POST", {
+    access: "opt-in",
+  });
+  assert.equal(set.status, 200, JSON.stringify(set.body));
+  assert.equal(set.body.access, "opt-in");
+  await api.call("/v1/connectors/newer/access", "POST", { access: "default" });
+
+  await api.authority.close();
+  api = await startAuthority(authPath);
+  assert.deepEqual(await access(), { older: "opt-in", newer: "default" });
+  for (const [path, body, status] of [
+    ["/v1/connectors/older/access", { access: "all" }, 400],
+    ["/v1/connectors/older/access", {}, 400],
+    ["/v1/connectors/missing/access", { access: "default" }, 404],
+    [
+      "/v1/connectors",
+      { name: "bad", url: "https://bad.example/mcp", access: "none" },
+      400,
+    ],
+  ])
+    assert.equal((await api.call(path, "POST", body)).status, status, path);
+  assert.deepEqual(await access(), { older: "opt-in", newer: "default" });
 });

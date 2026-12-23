@@ -292,7 +292,7 @@ fn start_runner_stub(upstreams: PathBuf) -> (String, u16, std::thread::JoinHandl
                 )
             } else if first_line.starts_with("GET /v1/connectors ") {
                 // Two installation MCP connectors (TASK-230).
-                ("200 OK", r#"[{"name":"a","url":"https://a.example/mcp"},{"name":"b","url":"https://b.example/mcp"}]"#.to_owned())
+                ("200 OK", r#"[{"name":"a","access":"default","url":"https://a.example/mcp"},{"name":"b","access":"default","url":"https://b.example/mcp"}]"#.to_owned())
             } else if first_line.starts_with("GET /v1/runtime/repos/token ") {
                 // Not logged in: shared bases clone public repositories.
                 (
@@ -3701,6 +3701,8 @@ fn overlapping_create_retries_report_the_in_progress_operation() {
         "release",
         // Report-only since TASK-240: pi, claude+pi or claude.
         "harness",
+        // The admitted list; the create asked for none by name (ADM-218).
+        "connectors",
     ] {
         spec.as_object_mut().unwrap().remove(field);
     }
