@@ -59,6 +59,8 @@ export async function streamWorkspaceDrain(
       const waitingFor = await workspace.unfinishedWork(force);
       if (ended) return;
       if (!waitingFor.length) {
+        // What a stop ends is over: no start carries it on (ADM-180).
+        await workspace.claudeCode?.restart?.end(true);
         drained = true;
         send({ drained: true });
         return;

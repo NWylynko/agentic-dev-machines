@@ -40,6 +40,7 @@ import {
   claudeStateDirectory,
 } from "./claude-agent.ts";
 import { pullClaudeLogin, watchClaudeLogin } from "./claude-login.ts";
+import { watchClaudeRestart } from "./claude-resume.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
 import {
   agentMessageInput,
@@ -578,6 +579,15 @@ async function openWorkspace(
     connectorLifecycleFromEnvironment({ lifecycleUrl, tokenFile }),
   );
   workspaces.set(config.id, workspace);
+  // A turn its Pod's end cut off goes on by itself (ADM-180), before any
+  // prompt: `input` carries it on first too.
+  if (workspace.claudeCode && !passive)
+    await watchClaudeRestart(workspace.claudeCode, (resume) =>
+      serialized(async () => {
+        await assertActive(config.id);
+        await resume();
+      }),
+    );
   // A turn the shared login's renewal stopped goes on by itself (ADM-217),
   // unless a prompt that waited for this start comes first (ADM-68).
   if (workspace.claudeCode && !passive)
