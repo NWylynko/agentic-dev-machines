@@ -19,7 +19,7 @@ use std::{
 /// reads take ~0.25 s live, so one hung runtime delays a list by at most this.
 const RUNTIME_STATUS_TIMEOUT: Duration = Duration::from_secs(1);
 const MAX_RUNTIME_STATUS_BYTES: u64 = 64 * 1024;
-const UPDATE_MAINTENANCE_SECONDS: u64 = 300;
+pub(crate) const MAX_UPDATE_MAINTENANCE_SECONDS: u64 = 300;
 const UPDATE_MAINTENANCE_ACK_TIMEOUT: Duration = Duration::from_secs(25);
 static RUNTIME_MAINTENANCE_SIGNAL: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
 pub const INSTALLATION_GUIDE: &str = "https://github.com/NWylynko/agentic-dev-machines/blob/main/docs/installation.md#in-cluster-lifecycle-owner";
@@ -436,42 +436,6 @@ pub struct OperationReceipt {
     pub superseded_by: Option<String>,
 }
 
-/// Long enough to ride out a lifecycle restart or the loss of the lifecycle node
-/// (TASK-91): runners stop on rejection, and on their own deadline only after
-/// five minutes without the lifecycle.
-const RUNTIME_LEASE_SECONDS: u64 = 300;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RuntimeLeaseRequest {
-    holder: String,
-    #[serde(rename = "fencingToken")]
-    fencing_token: Option<u64>,
-    #[serde(rename = "maintenanceId")]
-    maintenance_id: Option<String>,
-    #[serde(rename = "expiresAt")]
-    expires_at: Option<u64>,
-    /// `idle-stop`: how long the runner has seen its agent idle (ADM-198).
-    #[serde(rename = "idleSeconds")]
-    idle_seconds: Option<u64>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RuntimeMaintenanceRequest {
-    #[serde(rename = "maintenanceId")]
-    maintenance_id: String,
-    #[serde(
-        rename = "durationSeconds",
-        default = "default_update_maintenance_seconds"
-    )]
-    duration_seconds: u64,
-}
-
-fn default_update_maintenance_seconds() -> u64 {
-    UPDATE_MAINTENANCE_SECONDS
-}
-
 pub(crate) fn notify_runtime_maintenance_changed() {
     let mut generation = RUNTIME_MAINTENANCE_SIGNAL
         .0
@@ -481,7 +445,10 @@ pub(crate) fn notify_runtime_maintenance_changed() {
     RUNTIME_MAINTENANCE_SIGNAL.1.notify_all();
 }
 
-fn wait_for_runtime_maintenance(cli: &crate::Cli, maintenance_id: &str) -> Result<Vec<String>> {
+pub(crate) fn wait_for_runtime_maintenance(
+    cli: &crate::Cli,
+    maintenance_id: &str,
+) -> Result<Vec<String>> {
     let deadline = Instant::now() + UPDATE_MAINTENANCE_ACK_TIMEOUT;
     loop {
         cli.check_lifecycle_fence()?;
@@ -511,12 +478,6 @@ fn wait_for_runtime_maintenance(cli: &crate::Cli, maintenance_id: &str) -> Resul
             .wait_timeout(guard, remaining)
             .expect("runtime maintenance signal wait");
     }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RuntimeAuthorizeRequest {
-    action: String,
 }
 
 #[derive(Clone)]
@@ -691,14 +652,6 @@ pub(crate) struct UpdateLocks(Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>);
 pub(crate) fn update_locks() -> &'static UpdateLocks {
     static LOCKS: std::sync::OnceLock<UpdateLocks> = std::sync::OnceLock::new();
     LOCKS.get_or_init(UpdateLocks::default)
-}
-
-/// A receipt with any size warnings from admission (TASK-310).
-fn with_warnings(mut receipt: Value, warnings: Vec<String>) -> Value {
-    if !warnings.is_empty() {
-        receipt["warnings"] = serde_json::json!(warnings);
-    }
-    receipt
 }
 
 impl UpdateLocks {
@@ -922,7 +875,7 @@ fn run_operation(cli: &crate::Cli, operation_id: &str) {
 /// The lifecycle can't answer right now, whatever the request: it lost its
 /// ownership, or another write held its database past the busy timeout
 /// (ADM-229). Callers read a 4xx as final, and a runner as a lost fence.
-fn lifecycle_unavailable(error: &anyhow::Error) -> bool {
+pub(crate) fn lifecycle_unavailable(error: &anyhow::Error) -> bool {
     error.is::<crate::lease::LifecycleOwnershipLost>()
         || error
             .downcast_ref::<rusqlite::Error>()
@@ -975,16 +928,14 @@ pub(crate) fn runtime_http_error_status(
 }
 
 pub(crate) fn is_runtime_auth_route(method: &str, path: &str) -> bool {
-    (method == "GET" && path == "/v1/runtime/workspaces")
-        || (method == "POST" && path == "/v1/runtime/operations")
-        || (method == "POST"
-            && matches!(
-                path,
-                "/v1/provider-auth/resolve"
-                    | "/v1/provider-auth/catalog"
-                    | "/v1/runtime/connectors/catalog"
-                    | "/v1/runtime/connectors/token"
-            ))
+    (method == "POST"
+        && matches!(
+            path,
+            "/v1/provider-auth/resolve"
+                | "/v1/provider-auth/catalog"
+                | "/v1/runtime/connectors/catalog"
+                | "/v1/runtime/connectors/token"
+        ))
         || (method == "GET" && path == "/v1/runtime/agents-file")
         || is_claude_credentials_route(method, path)
         || (method == "GET" && path == "/v1/runtime/repos/token")
@@ -992,22 +943,6 @@ pub(crate) fn is_runtime_auth_route(method: &str, path: &str) -> bool {
         || (method == "GET" && path == "/v1/runtime/repos/registry")
         || (method == "POST" && path == "/v1/runtime/repos/rejected")
         || (method == "POST" && path.starts_with("/v1/runtime/repos/opened/"))
-        || crate::manager_messages::is_agent_message_route(method, path)
-        || crate::manager_messages::is_adopt_agent_route(method, path)
-        || (method == "POST"
-            && path
-                .strip_prefix("/v1/workspaces/")
-                .and_then(|path| path.split_once("/runtime/"))
-                .is_some_and(|(_, endpoint)| {
-                    matches!(
-                        endpoint,
-                        "authorize" | "lease" | "lease/renew" | "lease/ack" | "check" | "idle-stop"
-                    )
-                }))
-        || (method == "GET"
-            && path
-                .strip_prefix("/v1/runtime/operations/")
-                .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok()))
 }
 
 pub fn request(
@@ -1161,32 +1096,11 @@ fn request_with_token_timeout(
 
 pub(crate) fn route(
     cli: &crate::Cli,
-    wake: &mpsc::Sender<String>,
     method: &str,
     path: &str,
     body: &[u8],
     authorization: &str,
 ) -> Result<(u16, Value)> {
-    if method == "GET" && path == "/health" {
-        if let Err(error) = cli.check_lifecycle_fence() {
-            return Ok((
-                503,
-                serde_json::json!({"status":"unavailable","service":"adm-lifecycle","error":format!("lifecycle Lease ownership lost: {error:#}")}),
-            ));
-        }
-        // The same store path as every other route: a database that fails or
-        // hangs here fails or times out the probe, and kubelet restarts the Pod.
-        if let Err(error) = cli.store() {
-            return Ok((
-                503,
-                serde_json::json!({"status":"unavailable","service":"adm-lifecycle","ownerEpoch":cli.lifecycle_fence.as_ref().map(crate::lease::LeaseFence::epoch),"error":format!("lifecycle database unavailable: {error:#}")}),
-            ));
-        }
-        return Ok((
-            200,
-            serde_json::json!({"status":"ok","service":"adm-lifecycle","ownerEpoch":cli.lifecycle_fence.as_ref().map(crate::lease::LeaseFence::epoch)}),
-        ));
-    }
     // Operator routes of the external MCP's OAuth state (TASK-238).
     if let Some(response) = crate::external_mcp::route(cli, method, path, body)? {
         return Ok(response);
@@ -1201,62 +1115,6 @@ pub(crate) fn route(
         return crate::claude_login::push_claude_login(cli);
     }
     let mut store = cli.store()?;
-    if method == "POST" && path == "/v1/runtime/maintenance/extend" {
-        cli.check_lifecycle_fence()?;
-        let request: RuntimeMaintenanceRequest = serde_json::from_slice(body)?;
-        ensure!(
-            request.duration_seconds <= UPDATE_MAINTENANCE_SECONDS,
-            "controller update maintenance cannot exceed {UPDATE_MAINTENANCE_SECONDS} seconds"
-        );
-        revoke_leases_of_gone_pods(cli, &mut store)?;
-        let (expires_at, workspace_ids) =
-            store.extend_runtime_leases(&request.maintenance_id, request.duration_seconds)?;
-        notify_runtime_maintenance_changed();
-        return Ok((
-            200,
-            serde_json::json!({"maintenanceId":request.maintenance_id,"expiresAt":expires_at,"workspaceIds":workspace_ids}),
-        ));
-    }
-    if method == "POST" && path == "/v1/runtime/maintenance/await" {
-        cli.check_lifecycle_fence()?;
-        let request: RuntimeMaintenanceRequest = serde_json::from_slice(body)?;
-        let missing = wait_for_runtime_maintenance(cli, &request.maintenance_id)?;
-        ensure!(
-            missing.is_empty(),
-            "workspace runtimes did not acknowledge controller update maintenance: {}",
-            missing.join(", ")
-        );
-        return Ok((
-            200,
-            serde_json::json!({"maintenanceId":request.maintenance_id,"ready":true}),
-        ));
-    }
-    if method == "POST" && path == "/v1/runtime/maintenance/complete" {
-        cli.check_lifecycle_fence()?;
-        let request: RuntimeMaintenanceRequest = serde_json::from_slice(body)?;
-        let expires_at = store.complete_runtime_maintenance(&request.maintenance_id)?;
-        notify_runtime_maintenance_changed();
-        return Ok((
-            200,
-            serde_json::json!({"maintenanceId":request.maintenance_id,"completed":true,"expiresAt":expires_at}),
-        ));
-    }
-    // A failed `adm update` releases its window here instead of leaving it to
-    // expire: it no longer needs every runtime's ack (TASK-92).
-    if method == "POST" && path == "/v1/runtime/maintenance/cancel" {
-        cli.check_lifecycle_fence()?;
-        let request: RuntimeMaintenanceRequest = serde_json::from_slice(body)?;
-        let cancelled = store.cancel_runtime_maintenance(&request.maintenance_id)?;
-        notify_runtime_maintenance_changed();
-        eprintln!(
-            "adm lifecycle cancelled controller maintenance window {} (was open: {cancelled})",
-            request.maintenance_id
-        );
-        return Ok((
-            200,
-            serde_json::json!({"maintenanceId":request.maintenance_id,"cancelled":cancelled}),
-        ));
-    }
     if path.starts_with("/v1/provider-auth/")
         || path == "/v1/connectors"
         || path.starts_with("/v1/connectors/")
@@ -1276,22 +1134,6 @@ pub(crate) fn route(
     }
     if let Some(result) = crate::repo_registry::operator_route(&mut store, method, path, body) {
         return result;
-    }
-    if crate::manager_messages::is_agent_message_route(method, path) {
-        cli.check_lifecycle_fence()?;
-        drop(store);
-        return crate::manager_messages::deliver_agent_message(
-            cli,
-            wake,
-            path,
-            body,
-            authorization,
-        );
-    }
-    if crate::manager_messages::is_adopt_agent_route(method, path) {
-        cli.check_lifecycle_fence()?;
-        drop(store);
-        return crate::manager_messages::adopt_agent(cli, path, authorization);
     }
     if method == "GET" && path == "/v1/runtime/repos/registry" {
         let caller = authorize_runtime_caller(cli, &store, authorization)?;
@@ -1411,405 +1253,6 @@ pub(crate) fn route(
             crate::registry_pull::remove_registry_pull_secrets(cli)?;
         }
         return Ok((status, response));
-    }
-    if method == "GET" && path == "/v1/runtime/workspaces" {
-        cli.check_lifecycle_fence()?;
-        let caller = authorize_runtime_caller(cli, &store, authorization)?;
-        ensure!(
-            caller.role == "bot",
-            "runtime caller is not authorized for workspace directory"
-        );
-        let mut workspaces = store
-            .list(true)?
-            .into_iter()
-            .filter(|workspace| {
-                workspace.role == "coding"
-                    && workspace.phase != "deleting"
-                    && workspace.phase != "deleted"
-            })
-            .collect::<Vec<_>>();
-        enrich_runtime_status(cli, &mut workspaces)?;
-        let directory = workspaces
-            .into_iter()
-            .map(|workspace| {
-                serde_json::json!({
-                    "id": workspace.id,
-                    "name": workspace.name,
-                    "role": workspace.role,
-                    "phase": workspace.phase,
-                    "namespace": workspace.namespace,
-                    "harness": workspace.harness.as_deref().unwrap_or("pi"),
-                    "manager": workspace.manager,
-                    "stopped_at": workspace.stopped_at,
-                    "idle_stop": workspace.idle_stop,
-                    "waiting_prompts": workspace.waiting_prompts,
-                    "runtime_status": workspace.runtime_status,
-                })
-            })
-            .collect::<Vec<_>>();
-        return Ok((200, serde_json::Value::Array(directory)));
-    }
-    if method == "POST" && path == "/v1/runtime/operations" {
-        cli.check_lifecycle_fence()?;
-        let caller = authorize_runtime_caller(cli, &store, authorization)?;
-        ensure!(
-            caller.role == "bot",
-            "runtime caller is not authorized for lifecycle operations"
-        );
-        let mut value: Value = serde_json::from_slice(body)?;
-        let defaulted = crate::settings::apply_default_harness(&store, &mut value)?;
-        crate::installation_defaults::apply_to_request(&store, &mut value)?;
-        crate::models::admit_create_model(&store, &mut value)?;
-        crate::models::admit_create_effort(&store, &mut value)?;
-        let size_warnings = crate::workspace_size::admit_create(cli, &value)?;
-        if value["kind"] == "create" {
-            crate::client_release::apply_release_images_to_bot_create(&mut value["spec"])?;
-            // The creating bot manages the agent (TASK-140), whatever the spec says.
-            value["spec"]["manager"] = Value::String(caller.id.clone());
-        }
-        let mut request = request_from_json(&value)?;
-        match &mut request {
-            OperationRequest::Create { spec, .. } => {
-                ensure!(
-                    spec.role == "coding",
-                    "runtime caller is not authorized to create this workspace role"
-                );
-                // The caller is a bot, so its agent queues (ADM-197): the
-                // manager set above decides that, not anything it sent.
-                ensure!(
-                    !spec.skip_queue,
-                    "a bot's agents always wait in the agent queue; only adm create has --skip-queue"
-                );
-                crate::claude_agents::refuse_no_agent_from_bot(spec, defaulted)?;
-                // Nobody types to a bot's agent: its Claude starts on the task.
-                crate::claude_agents::require_claude_task(spec)?;
-                crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
-                crate::claude_agents::require_model_login(spec)?;
-                crate::connectors::admit_create_connectors(spec)?;
-            }
-            OperationRequest::Delete { workspace_id, .. } => {
-                let target = store.find(workspace_id)?;
-                ensure!(
-                    target.role == "coding",
-                    "runtime caller is not authorized to delete this workspace role"
-                );
-            }
-            OperationRequest::Stop { workspace_id, .. }
-            | OperationRequest::Start { workspace_id, .. } => {
-                ensure!(
-                    store.find(workspace_id)?.role == "coding",
-                    "runtime caller is not authorized for lifecycle operations on a bot"
-                );
-            }
-            OperationRequest::Update { .. } => anyhow::bail!(
-                "runtime callers cannot update workspace images; use `adm update-workspace`"
-            ),
-        }
-        let receipt = admit(&mut store, &request)?;
-        crate::workspace_power::end_superseded_drain(&store, &receipt.workspace_id)?;
-        if receipt.status != "completed" {
-            let _ = wake.send(receipt.operation_id.clone());
-        }
-        return Ok((
-            202,
-            with_warnings(serde_json::to_value(receipt)?, size_warnings),
-        ));
-    }
-    if let Some(operation_id) = path.strip_prefix("/v1/runtime/operations/")
-        && method == "GET"
-    {
-        cli.check_lifecycle_fence()?;
-        let caller = authorize_runtime_caller(cli, &store, authorization)?;
-        ensure!(
-            caller.role == "bot",
-            "runtime caller is not authorized for lifecycle operations"
-        );
-        return match store.lifecycle_operation(operation_id) {
-            Ok(receipt) if store.find(&receipt.workspace_id)?.role == "coding" => {
-                Ok((200, serde_json::to_value(receipt)?))
-            }
-            _ => Ok((
-                404,
-                serde_json::json!({"error":{"code":"OPERATION_NOT_FOUND"}}),
-            )),
-        };
-    }
-    if method == "POST" && path == "/v1/operations" {
-        cli.check_lifecycle_fence()?;
-        let mut value: Value = serde_json::from_slice(body)?;
-        let defaulted = crate::settings::apply_default_harness(&store, &mut value)?;
-        crate::installation_defaults::apply_to_request(&store, &mut value)?;
-        crate::models::admit_create_model(&store, &mut value)?;
-        crate::models::admit_create_effort(&store, &mut value)?;
-        let size_warnings = crate::workspace_size::admit_create(cli, &value)?;
-        crate::manager_messages::resolve_create_manager(&store, &mut value)?;
-        let mut request = request_from_json(&value)?;
-        if let OperationRequest::Create { spec, .. } = &mut request {
-            crate::claude_agents::require_no_agent_options(spec, defaulted)?;
-            crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
-            crate::claude_agents::require_model_login(spec)?;
-            crate::connectors::admit_create_connectors(spec)?;
-        }
-        let receipt = admit(&mut store, &request)?;
-        crate::workspace_power::end_superseded_drain(&store, &receipt.workspace_id)?;
-        if receipt.status != "completed" {
-            let _ = wake.send(receipt.operation_id.clone());
-        }
-        return Ok((
-            202,
-            with_warnings(serde_json::to_value(receipt)?, size_warnings),
-        ));
-    }
-    if let Some(operation_id) = path.strip_prefix("/v1/operations/")
-        && method == "GET"
-    {
-        return match store.lifecycle_operation(operation_id) {
-            Ok(receipt) => Ok((200, serde_json::to_value(receipt)?)),
-            Err(_) => Ok((
-                404,
-                serde_json::json!({"error":{"code":"OPERATION_NOT_FOUND"}}),
-            )),
-        };
-    }
-    if method == "GET" && path == "/v1/workspaces" {
-        let mut workspaces = store.list(true)?;
-        enrich_runtime_status(cli, &mut workspaces)?;
-        return Ok((200, serde_json::to_value(workspaces)?));
-    }
-    if let Some(id) = path.strip_prefix("/v1/workspaces/")
-        && method == "GET"
-    {
-        return match store.find(id) {
-            Ok(mut workspace) if workspace.id == id => {
-                enrich_runtime_status(cli, std::slice::from_mut(&mut workspace))?;
-                Ok((200, serde_json::to_value(workspace)?))
-            }
-            _ => Ok((
-                404,
-                serde_json::json!({"error":{"code":"WORKSPACE_NOT_FOUND"}}),
-            )),
-        };
-    }
-    // TASK-310: change a ready workspace's limits in place. One at a time
-    // with the workspace's updates, which re-render its Pods.
-    if let Some(id) = path
-        .strip_prefix("/v1/workspaces/")
-        .and_then(|path| path.strip_suffix("/resize"))
-        && method == "POST"
-    {
-        cli.check_lifecycle_fence()?;
-        let value: Value = serde_json::from_slice(body)?;
-        if let Some(field) = value
-            .as_object()
-            .context("resize request must be an object")?
-            .keys()
-            .find(|key| !["cpu", "memory"].contains(&key.as_str()))
-        {
-            anyhow::bail!("resize request has unknown field `{field}`");
-        }
-        let lock = update_locks().of(id);
-        let _guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let resized = crate::workspace_size::resize(
-            cli,
-            &mut store,
-            id,
-            value["cpu"].as_str(),
-            value["memory"].as_str(),
-        )?;
-        return Ok((200, resized));
-    }
-    // ADM-86: another name for a workspace, whose ID stays the same.
-    if let Some(id) = path
-        .strip_prefix("/v1/workspaces/")
-        .and_then(|path| path.strip_suffix("/rename"))
-        && method == "POST"
-    {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Rename {
-            name: String,
-        }
-        cli.check_lifecycle_fence()?;
-        let request: Rename = serde_json::from_slice(body)?;
-        let renamed = store.rename_workspace(id, &request.name)?;
-        return Ok((200, serde_json::to_value(renamed)?));
-    }
-    if let Some(id) = path
-        .strip_prefix("/v1/workspaces/")
-        .and_then(|path| path.strip_suffix("/herdr"))
-        && method == "PUT"
-    {
-        cli.check_lifecycle_fence()?;
-        let value: Value = serde_json::from_slice(body)?;
-        let space = value["spaceId"].as_str();
-        return match store.bind_herdr_space(id, space) {
-            Ok(workspace) => Ok((200, serde_json::to_value(workspace)?)),
-            Err(error) if lifecycle_unavailable(&error) => Err(error),
-            Err(error) => Ok((
-                404,
-                serde_json::json!({"error":{"code":"WORKSPACE_NOT_FOUND","message":format!("{error:#}")}}),
-            )),
-        };
-    }
-    if let Some((id, endpoint)) = path
-        .strip_prefix("/v1/workspaces/")
-        .and_then(|path| path.split_once("/runtime/"))
-    {
-        cli.check_lifecycle_fence()?;
-        if method == "POST" && endpoint == "authorize" {
-            let request: RuntimeAuthorizeRequest = serde_json::from_slice(body)?;
-            if let Some(call) =
-                crate::workspace_power::authorize_lifecycle_call(authorization, id, &request.action)
-            {
-                return Ok((200, call?));
-            }
-            if let Some(delivery) = crate::manager_messages::authorize_agent_message_delivery(
-                authorization,
-                id,
-                &request.action,
-            ) {
-                return Ok((200, delivery?));
-            }
-            ensure!(
-                request.action != "message",
-                "runtime caller is not authorized for workspace {id}: agent messages arrive only through the lifecycle"
-            );
-            let target =
-                authorize_workspace_action(cli, &store, id, &request.action, authorization)?;
-            let mut stopping = target.phase == crate::workspace_power::STOPPING;
-            // New work for an agent the lifecycle is stopping because it was
-            // idle: it isn't any more (ADM-198).
-            if stopping
-                && matches!(
-                    request.action.as_str(),
-                    "prompt" | "resume" | "bash" | "goal" | "loop"
-                )
-                && let Some(start) = crate::workspace_power::cancel_idle_stop(&mut store, &target)?
-            {
-                let _ = wake.send(start);
-                stopping = false;
-            }
-            ensure!(
-                !stopping || !matches!(request.action.as_str(), "prompt" | "resume" | "bash"),
-                "workspace {} is stopping and takes no new work; adm start {} cancels a stop that still waits",
-                target.name,
-                target.name
-            );
-            // Ending a goal or loop is how a stop gets done, so the runner
-            // refuses only new ones.
-            return Ok((200, serde_json::json!({"allowed":true,"stopping":stopping})));
-        }
-        let request: RuntimeLeaseRequest = serde_json::from_slice(body)?;
-        ensure!(
-            uuid::Uuid::parse_str(&request.holder).is_ok(),
-            "holder must be a Pod UID"
-        );
-        authorize_runtime(cli, id, &request.holder, authorization)?;
-        // A start still delivers the prompts that waited for it: the runner
-        // resumes no turn of its own before them (ADM-68).
-        let is_starting = |store: &crate::workspaces::WorkspaceStore| -> Result<bool> {
-            Ok(store.find(id)?.phase == crate::workspace_power::STARTING)
-        };
-        let lease = match (method, endpoint) {
-            ("POST", "lease") => {
-                ensure!(
-                    request.fencing_token.is_none(),
-                    "lease acquisition must not include fencingToken"
-                );
-                let claim =
-                    match store.claim_runtime_lease(id, &request.holder, RUNTIME_LEASE_SECONDS) {
-                        Err(error) if format!("{error:#}").contains("held by another pod") => {
-                            revoke_lease_of_moved_workspace(cli, &mut store, id, &request.holder)?;
-                            store.claim_runtime_lease(id, &request.holder, RUNTIME_LEASE_SECONDS)
-                        }
-                        claim => claim,
-                    };
-                let (fencing_token, expires_at) = claim?;
-                crate::workspace_power::notify_power_changed();
-                serde_json::json!({"workspaceId":id,"holder":request.holder,"fencingToken":fencing_token,"expiresAt":expires_at,"starting":is_starting(&store)?})
-            }
-            ("POST", "lease/renew") => {
-                let fencing_token = request
-                    .fencing_token
-                    .context("lease renewal needs fencingToken")?;
-                let expires_at = store.renew_runtime_lease(
-                    id,
-                    &request.holder,
-                    fencing_token,
-                    RUNTIME_LEASE_SECONDS,
-                )?;
-                let maintenance_id =
-                    store.runtime_maintenance_for_lease(id, &request.holder, fencing_token)?;
-                let workspace = store.find(id)?;
-                let idle_stop_after = crate::workspace_power::idle_stop_limit(&store, &workspace)?;
-                notify_runtime_maintenance_changed();
-                crate::workspace_power::notify_power_changed();
-                serde_json::json!({"workspaceId":id,"holder":request.holder,"fencingToken":fencing_token,"expiresAt":expires_at,"maintenanceId":maintenance_id,"idleStopAfterSeconds":idle_stop_after,"name":workspace.name,"starting":is_starting(&store)?})
-            }
-            ("POST", "lease/ack") => {
-                let fencing_token = request
-                    .fencing_token
-                    .context("maintenance acknowledgement needs fencingToken")?;
-                let acknowledged = store.acknowledge_runtime_maintenance(
-                    id,
-                    &request.holder,
-                    fencing_token,
-                    request
-                        .maintenance_id
-                        .as_deref()
-                        .context("maintenance acknowledgement needs maintenanceId")?,
-                    request
-                        .expires_at
-                        .context("maintenance acknowledgement needs expiresAt")?,
-                )?;
-                match acknowledged {
-                    crate::workspaces::RuntimeMaintenanceAck::Acknowledged => {
-                        notify_runtime_maintenance_changed();
-                        serde_json::json!({"acknowledged":true})
-                    }
-                    crate::workspaces::RuntimeMaintenanceAck::WindowEnded => {
-                        eprintln!(
-                            "adm lifecycle runtime maintenance ack for ended window {} from workspace {id} holder {} answered window-ended; its lease stays valid",
-                            request.maintenance_id.as_deref().unwrap_or_default(),
-                            request.holder
-                        );
-                        serde_json::json!({"acknowledged":false,"reason":"window-ended"})
-                    }
-                }
-            }
-            // ADM-198: the runner has seen its agent idle for the whole
-            // `coding-agent-idle-stop` period, on a lease renewal.
-            ("POST", "idle-stop") => {
-                let fencing_token = request
-                    .fencing_token
-                    .context("an idle stop needs fencingToken")?;
-                store.check_runtime_lease(id, &request.holder, fencing_token)?;
-                let idle_seconds = request
-                    .idle_seconds
-                    .context("an idle stop needs idleSeconds")?;
-                let maintenance = store
-                    .runtime_maintenance_for_lease(id, &request.holder, fencing_token)?
-                    .is_some();
-                let stop = if maintenance {
-                    None
-                } else {
-                    crate::workspace_power::admit_idle_stop(&mut store, id, idle_seconds)?
-                };
-                if let Some(operation_id) = &stop {
-                    let _ = wake.send(operation_id.clone());
-                }
-                serde_json::json!({"operationId":stop})
-            }
-            ("POST", "check") => {
-                let fencing_token = request
-                    .fencing_token
-                    .context("runtime check needs fencingToken")?;
-                store.check_runtime_lease(id, &request.holder, fencing_token)?;
-                serde_json::json!({"valid":true})
-            }
-            _ => return Ok((404, serde_json::json!({"error":{"code":"NOT_FOUND"}}))),
-        };
-        return Ok((200, lease));
     }
     Ok((404, serde_json::json!({"error":{"code":"NOT_FOUND"}})))
 }
@@ -1992,7 +1435,7 @@ fn is_connector_route(method: &str, path: &str) -> bool {
         )
 }
 
-fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Result<()> {
+pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Result<()> {
     if !workspaces
         .iter()
         .any(|workspace| workspace.phase != "deleted")
@@ -2480,7 +1923,7 @@ fn pod_runtime_status(pod: &Value) -> Value {
 /// the old holder so the replacement claims now instead of crash-looping until
 /// the 300 s lease runs out; a partitioned old runner gets 403 on its next renew.
 /// While the holder Pod still exists, nothing is revoked and the claim stays 403.
-fn revoke_lease_of_moved_workspace(
+pub(crate) fn revoke_lease_of_moved_workspace(
     cli: &crate::Cli,
     store: &mut WorkspaceStore,
     workspace_id: &str,
@@ -2543,7 +1986,10 @@ fn revoke_lease_if_holder_pod_gone(
 /// release the leases whose Pod is gone (a crash loop or a dead node): they
 /// can never acknowledge, and they blocked `adm update` for up to a lease's
 /// 300 s, including the update that would fix that workspace (2026-12-03).
-fn revoke_leases_of_gone_pods(cli: &crate::Cli, store: &mut WorkspaceStore) -> Result<()> {
+pub(crate) fn revoke_leases_of_gone_pods(
+    cli: &crate::Cli,
+    store: &mut WorkspaceStore,
+) -> Result<()> {
     for (workspace_id, holder) in store.active_runtime_leases()? {
         if revoke_lease_if_holder_pod_gone(cli, store, &workspace_id, &holder, "holder-pod-gone")? {
             eprintln!(
@@ -2554,7 +2000,7 @@ fn revoke_leases_of_gone_pods(cli: &crate::Cli, store: &mut WorkspaceStore) -> R
     Ok(())
 }
 
-fn authorize_runtime(
+pub(crate) fn authorize_runtime(
     cli: &crate::Cli,
     workspace_id: &str,
     holder: &str,
@@ -2705,7 +2151,7 @@ fn review_runtime_token(cli: &crate::Cli, authorization: &str) -> Result<Runtime
     Ok(identity)
 }
 
-fn authorize_workspace_action(
+pub(crate) fn authorize_workspace_action(
     cli: &crate::Cli,
     store: &WorkspaceStore,
     target_id: &str,
@@ -2893,12 +2339,6 @@ mod provider_auth_wait_tests {
         assert!(is_runtime_auth_route("POST", "/v1/provider-auth/resolve"));
         assert!(is_runtime_auth_route("POST", "/v1/provider-auth/catalog"));
         assert!(!is_runtime_auth_route("GET", "/v1/provider-auth/catalog"));
-        assert!(is_runtime_auth_route("GET", "/v1/runtime/workspaces"));
-        assert!(is_runtime_auth_route("POST", "/v1/runtime/operations"));
-        assert!(is_runtime_auth_route(
-            "GET",
-            "/v1/runtime/operations/00000000-0000-4000-8000-000000000001"
-        ));
         assert!(is_runtime_auth_route("GET", "/v1/runtime/agents-file"));
         assert!(is_runtime_auth_route("GET", "/v1/runtime/repos/token"));
         assert!(!is_runtime_auth_route("POST", "/v1/repos/logout"));
@@ -2906,14 +2346,6 @@ mod provider_auth_wait_tests {
         assert!(!is_runtime_auth_route("PUT", "/v1/agents-file"));
         assert!(!is_runtime_auth_route("GET", "/v1/agents-file"));
         assert!(!is_runtime_auth_route("POST", "/v1/provider-auth/logout"));
-        assert!(!is_runtime_auth_route(
-            "GET",
-            "/v1/runtime/operations/../../provider-auth/logout"
-        ));
-        assert!(!is_runtime_auth_route(
-            "POST",
-            "/v1/runtime/operations/00000000-0000-4000-8000-000000000001"
-        ));
     }
 
     /// The activity `collect_runtime_status` reports for one workspace whose
