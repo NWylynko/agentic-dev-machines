@@ -3701,6 +3701,8 @@ fn overlapping_create_retries_report_the_in_progress_operation() {
         "release",
         // Report-only since TASK-240: pi, claude+pi or claude.
         "harness",
+        // The admitted list; the create asked for none by name (ADM-218).
+        "connectors",
     ] {
         spec.as_object_mut().unwrap().remove(field);
     }

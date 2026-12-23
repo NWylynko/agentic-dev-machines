@@ -1258,7 +1258,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
                 let (status, body) = if recording {
                     ("200 OK", "{}")
                 } else if headers.starts_with("GET /v1/connectors ") {
-                    ("200 OK", "[]")
+                    ("200 OK", r#"[{"name":"linear","access":"default"}]"#)
                 } else {
                     assert!(
                         headers.starts_with("GET /v1/runtime/repos/token "),
@@ -1274,6 +1274,8 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             }
             let body = if headers.starts_with("POST /v1/provider-auth/catalog ") {
                 r#"{"synthetic":{"auth":{"source":"OAuth","type":"oauth"},"models":["allowed"],"allModels":["allowed"]}}"#
+            } else if headers.starts_with("POST /v1/runtime/connectors/catalog ") {
+                "[]"
             } else {
                 r#"{"auth":{"apiKey":"synthetic-shared-access"},"source":"OAuth"}"#
             };
@@ -4271,10 +4273,12 @@ fn authenticated_runtime_requests_and_health_start_a_constant_number_of_kubectl_
                     "409 Conflict",
                     r#"{"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"not logged in"}}"#,
                 )
-            } else if first_line.starts_with("GET /v1/connectors ") {
+            } else if first_line.starts_with("GET /v1/connectors ")
+                || first_line.starts_with("POST /v1/runtime/connectors/catalog ")
+            {
                 ("200 OK", "[]")
             } else {
-                ("200 OK", r#"{"revision":1,"connectors":[]}"#)
+                ("200 OK", r#"{"revision":1}"#)
             };
             answer_fake_server_request(&mut stream, status, body);
         }
