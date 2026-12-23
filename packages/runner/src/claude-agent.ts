@@ -22,6 +22,7 @@ import {
   claudeLoginFailureText,
   claudeLoginResumes,
 } from "./claude-login.ts";
+import type { WorkspaceConnectors } from "./connectors.ts";
 import { shortReason } from "./drain.ts";
 import { diskFullNote } from "./disk-full.ts";
 import { dockerResetNote } from "./docker-reset.ts";
@@ -150,7 +151,7 @@ export class ClaudeCodeSession {
   // and under the same conditions (packages/runner/src/workspace.ts).
   private readonly noteSources: [string, () => Promise<string | undefined>][];
 
-  constructor(config: WorkspaceConfig) {
+  constructor(config: WorkspaceConfig, connectors?: WorkspaceConnectors) {
     this.config = config;
     if (!config.localRoot)
       throw new Error(
@@ -159,6 +160,13 @@ export class ClaudeCodeSession {
     this.state = claudeStateDirectory(config);
     this.configDir = join(this.state, "config");
     this.noteSources = [];
+    // Every agent, coding or bot, as Pi's section (ADM-177).
+    if (connectors)
+      this.noteSources.push([
+        "mcp-connectors",
+        async () =>
+          connectors.claudeNote(await this.loadedConnectors(), config.name),
+      ]);
     if (config.environment === "pod") {
       this.noteSources.push(["disk-full", diskFullNote()]);
       if (config.role === "coding" && process.env.DOCKER_HOST)
@@ -182,6 +190,29 @@ export class ClaudeCodeSession {
       if (text) notes[key] = text;
     }
     return notes;
+  }
+
+  /**
+   * The connectors the running Claude loaded, name to URL: adm-claude writes
+   * mcp.json only when it starts Claude, and Claude reads it only then.
+   */
+  private async loadedConnectors() {
+    let text: string;
+    try {
+      text = await readFile(join(this.state, "mcp.json"), "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
+      throw error;
+    }
+    const { mcpServers } = JSON.parse(text) as {
+      mcpServers: Record<string, { type: string; url?: string }>;
+    };
+    // The stdio servers (browser, bot, manager) are ADM's own.
+    return new Map(
+      Object.entries(mcpServers).flatMap(([name, { type, url }]) =>
+        type === "http" && url ? [[name, url] as const] : [],
+      ),
+    );
   }
 
   /** tmux, on the Pod's (or TMUX_TMPDIR's) default server. */

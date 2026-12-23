@@ -255,7 +255,7 @@ export class Workspace {
   ) {
     this.config = config;
     if (config.harness === "claude")
-      this.claudeCode = new ClaudeCodeSession(config);
+      this.claudeCode = new ClaudeCodeSession(config, connectors);
     this.harness = harness;
     this.conversation = conversation;
     this.models = models;
@@ -491,7 +491,8 @@ export class Workspace {
         // Every agent, coding or bot, receives every installation connector.
         connectors = new WorkspaceConnectors(
           connectorLifecycle,
-          registry,
+          // Claude Code connects by itself; its runner only reads the catalog.
+          config.harness === "claude" ? undefined : registry,
           assertActive,
         );
         await connectors.reconcile();
@@ -835,8 +836,8 @@ export class Workspace {
     requestId?: string,
     whenBusy: "steer" | "followUp" | "reject" = "steer",
   ) {
-    // Connector changes reach running agents at their next turn.
-    await this.connectors?.reconcile();
+    // Connector changes reach running agents as a turn starts.
+    await this.connectors?.refresh();
     return this.withAdmission(async () => {
       if (!this.config.model)
         throw new ApiError(
@@ -1358,7 +1359,7 @@ export class Workspace {
         );
         return;
       }
-      await this.connectors?.reconcile();
+      await this.connectors?.refresh();
       await this.admitScheduled(call, async () => {
         const schedule = await this.harness.snapshot(
           scheduleDocument,
@@ -1402,7 +1403,7 @@ export class Workspace {
     conversationId: ConversationId,
     call: Context,
   ) {
-    await this.connectors?.reconcile();
+    await this.connectors?.refresh();
     return this.admitScheduled(call, async () => {
       const schedule = await this.harness.snapshot(
         scheduleDocument,

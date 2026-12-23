@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // The workspace notes Pi agents get as prompt sections (disk nearly full,
-// Docker reset), for Claude Code (TASK-314). The runner renders them from the
-// same code it gives Pi (packages/runner/src/disk-full.ts, docker-reset.ts)
+// Docker reset, MCP connectors), for Claude Code (TASK-314, ADM-177). The
+// runner renders them from the same code it gives Pi
+// (packages/runner/src/disk-full.ts, docker-reset.ts, connectors.ts)
 // and serves them at GET /v1/workspaces/ID/notes, so the text and conditions
 // cannot drift.
 //   turn STATE   Claude's UserPromptSubmit hook, before every prompt: print
