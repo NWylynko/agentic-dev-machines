@@ -59,8 +59,19 @@ export function claudeAgentUnsupported(action: string): ApiError {
   );
 }
 
+/** Field 22 of /proc/PID/stat; undefined for a process that is gone. */
+async function processStart(pid: number): Promise<string | undefined> {
+  const stat = await readFile(`/proc/${pid}/stat`, "utf8").catch(
+    () => undefined,
+  );
+  // The second field, the command, may hold spaces and parentheses.
+  return stat?.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+}
+
 type ClaudeSessionRecord = {
   pid: number;
+  /** When the process started, as /proc/PID/stat has it. */
+  procStart?: string;
   sessionId: string;
   cwd: string;
   /** shell: the turn ended, but a background shell runs on, and Claude
@@ -296,6 +307,13 @@ export class ClaudeCodeSession {
     );
   }
 
+  /**
+   * The session record of the Claude that runs as `pid`, once it says what
+   * that Claude is doing. None yet is a Claude that is still starting: its
+   * first record has no status for about 0.1 s, and until then the file can be
+   * an earlier process's. The records are on the volume, and in a new Pod
+   * Claude often gets the pid it had in the last one.
+   */
   async record(pid: number): Promise<ClaudeSessionRecord | undefined> {
     const sessions = join(this.configDir, "sessions");
     // null: no record. undefined: Claude rewrites it in place and this read
@@ -309,11 +327,17 @@ export class ClaudeCodeSession {
         if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
         throw error;
       }
+      let record: ClaudeSessionRecord;
       try {
-        return JSON.parse(text) as ClaudeSessionRecord;
+        record = JSON.parse(text) as ClaudeSessionRecord;
       } catch {
         return undefined;
       }
+      if (record.status === undefined) return null;
+      const started = await processStart(pid);
+      return record.procStart && started && record.procStart !== started
+        ? null
+        : record;
     };
     const record = await read();
     if (record !== undefined) return record ?? undefined;

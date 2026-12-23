@@ -1043,6 +1043,48 @@ test(
   },
 );
 
+// The records are on the volume, named by pid, and a new Pod gives its Claude
+// the same pid again: the last Pod's "idle" must not make a starting Claude
+// ready. Claude's own first record has no status for about 0.1 s.
+test(
+  "a session record left by an earlier process, or with no status yet, is a Claude that is still starting",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    await c.admClaude(["start", "--task"], "warm up");
+    await c.within(
+      c.api.waitFor((line) => line.text === "warm up"),
+      "the task",
+    );
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "idle after the task",
+    );
+    const { file } = await sessionRecordOf(c);
+    const whole = await readFile(file, "utf8");
+    const { status: _, ...noStatus } = JSON.parse(whole);
+    const post = (action, body) =>
+      c.runner.request(`/v1/workspaces/${id}/${action}`, "POST", body);
+    for (const record of [{ ...JSON.parse(whole), procStart: "1" }, noStatus]) {
+      await writeFile(file, JSON.stringify(record));
+      assert.equal((await c.activity()).status, "unavailable");
+      const refused = await post("input", { message: "too soon" });
+      assert.equal(refused.status, 409, JSON.stringify(refused.body));
+      assert.match(refused.body.error.message, /it has not started yet/);
+      let ready = false;
+      const waited = post("agent-ready", {}).then((answer) => {
+        ready = true;
+        return answer;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 500));
+      assert.equal(ready, false, "a start waits for the real record");
+      await writeFile(file, whole);
+      const answer = await c.within(waited, "ready once Claude's record says so");
+      assert.equal(answer.status, 200, JSON.stringify(answer.body));
+    }
+  },
+);
+
 // ADM-225: claude --continue first names a conversation it never writes, and
 // the resumed one about 50 ms later. Until then a prompt must still meet the
 // real conversation, or a cold one would be reloaded without asking.
