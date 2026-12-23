@@ -11,11 +11,15 @@
 //! default), checked against what the harness can run (`src/models.rs`).
 
 use crate::Cli;
+use crate::lifecycle_http::{Answer, Api, Call, Refusal, operator, operator_as_sent};
 use crate::workspaces::{WorkspaceStore, now};
 use anyhow::{Context, Result, bail, ensure};
+use axum::{Router, http::Method};
 use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::io::{BufRead, IsTerminal, Write};
+use std::sync::Arc;
 
 pub const SETTINGS_TABLES: &str = "CREATE TABLE IF NOT EXISTS installation_settings(singleton INTEGER PRIMARY KEY CHECK(singleton=1),revision INTEGER NOT NULL,document TEXT NOT NULL,updated_at INTEGER NOT NULL);";
 
@@ -138,21 +142,43 @@ impl StoredSettings {
             .map(str::to_owned))
     }
 
-    fn to_json(&self) -> Result<Value> {
+    fn described(&self) -> Result<DescribedSettings> {
         let settings = SETTINGS
             .iter()
             .map(|setting| {
-                Ok(json!({
-                    "key": setting.key,
-                    "value": self.value(setting.key)?,
-                    "default": setting.default,
-                    "choices": setting.choices,
-                    "description": setting.description,
-                }))
+                Ok(DescribedSetting {
+                    key: setting.key,
+                    value: self.value(setting.key)?,
+                    default: setting.default,
+                    choices: setting.choices,
+                    description: setting.description,
+                })
             })
-            .collect::<Result<Vec<_>>>()?;
-        Ok(json!({"revision": self.revision, "updatedAt": self.updated_at, "settings": settings}))
+            .collect::<Result<_>>()?;
+        Ok(DescribedSettings {
+            revision: self.revision,
+            updated_at: self.updated_at,
+            settings,
+        })
     }
+}
+
+/// The answer to both settings routes.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DescribedSettings {
+    revision: u64,
+    updated_at: Option<u64>,
+    settings: Vec<DescribedSetting>,
+}
+
+#[derive(Serialize)]
+struct DescribedSetting {
+    key: &'static str,
+    value: Option<String>,
+    default: Option<&'static str>,
+    choices: &'static [&'static str],
+    description: &'static str,
 }
 
 impl WorkspaceStore {
@@ -233,69 +259,74 @@ impl WorkspaceStore {
     }
 }
 
-/// `GET /v1/settings` and `PUT /v1/settings/KEY` for the operator.
-pub fn operator_route(
-    cli: &Cli,
-    store: &mut WorkspaceStore,
-    method: &str,
-    path: &str,
-    body: &[u8],
-) -> Option<Result<(u16, Value)>> {
-    if method == "GET" && path == "/v1/settings" {
-        return Some(
-            store
-                .installation_settings()
-                .and_then(|settings| Ok((200, settings.to_json()?))),
-        );
-    }
-    let key = path.strip_prefix("/v1/settings/")?;
-    if method != "PUT" {
-        return None;
-    }
-    Some((|| {
-        cli.check_lifecycle_fence()?;
-        let request: Value = serde_json::from_slice(body).context("invalid settings request")?;
-        let value = match &request["value"] {
-            Value::Null => {
-                ensure!(
-                    resettable(key)?,
-                    "{key} always has a value; set it to one of its choices instead"
-                );
-                None
-            }
-            value => Some(validate(
-                key,
-                value
-                    .as_str()
-                    .context("a setting's value must be a string, or null to unset it")?,
-            )?),
-        };
-        // A Pi default nobody can use is refused now, not at every create.
-        if key == crate::models::DEFAULT_MODEL_PI
-            && let Some(model) = &value
-        {
-            let (provider, _) = model.split_once('/').expect("validated PROVIDER/MODEL_ID");
-            crate::claude_agents::require_provider_login(provider)?;
+pub(crate) fn routes() -> Router<Arc<Api>> {
+    Router::new()
+        .route(
+            "/v1/settings",
+            operator(&Method::GET, |call| {
+                Ok((
+                    200,
+                    call.cli().store()?.installation_settings()?.described()?,
+                ))
+            }),
+        )
+        .route(
+            &format!("{SETTING_ROUTE}{{*key}}"),
+            operator_as_sent(&Method::PUT, change_setting),
+        )
+}
+
+const SETTING_ROUTE: &str = "/v1/settings/";
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SettingChange {
+    /// None unsets it.
+    value: Option<String>,
+    /// The revision the change was made to.
+    base_revision: u64,
+}
+
+fn change_setting(call: &Call) -> Answer<DescribedSettings> {
+    call.cli().check_lifecycle_fence()?;
+    let key = call
+        .path_as_sent()
+        .strip_prefix(SETTING_ROUTE)
+        .context("not a setting's route")?;
+    let SettingChange {
+        value,
+        base_revision,
+    } = call.body()?;
+    let value = match value {
+        None => {
+            ensure!(
+                resettable(key)?,
+                "{key} always has a value; set it to one of its choices instead"
+            );
+            None
         }
-        let base = request["baseRevision"]
-            .as_u64()
-            .context("a settings change must name the baseRevision it read")?;
-        match store.set_installation_setting(key, value.as_deref(), base)? {
-            Ok(()) => {
-                match &value {
-                    Some(value) => eprintln!("adm lifecycle: setting {key} is now {value}"),
-                    None => eprintln!("adm lifecycle: setting {key} is now unset"),
-                }
-                Ok((200, store.installation_settings()?.to_json()?))
-            }
-            Err(current) => Ok((
-                409,
-                json!({"error":{"code":"SETTINGS_CONFLICT","message":format!(
-                    "installation settings changed since revision {base} (now revision {current}); read them again and retry"
-                )}}),
-            )),
-        }
-    })())
+        Some(value) => Some(validate(key, &value)?),
+    };
+    // A Pi default nobody can use is refused now, not at every create.
+    if key == crate::models::DEFAULT_MODEL_PI
+        && let Some(model) = &value
+    {
+        let (provider, _) = model.split_once('/').expect("validated PROVIDER/MODEL_ID");
+        crate::claude_agents::require_provider_login(provider)?;
+    }
+    let mut store = call.cli().store()?;
+    if let Err(current) = store.set_installation_setting(key, value.as_deref(), base_revision)? {
+        return Err(Refusal::new(409, "SETTINGS_CONFLICT")
+            .because(format!(
+                "installation settings changed since revision {base_revision} (now revision {current}); read them again and retry"
+            ))
+            .into());
+    }
+    match &value {
+        Some(value) => eprintln!("adm lifecycle: setting {key} is now {value}"),
+        None => eprintln!("adm lifecycle: setting {key} is now unset"),
+    }
+    Ok((200, store.installation_settings()?.described()?))
 }
 
 /// A setting with no default can be unset; a free-form one with a default

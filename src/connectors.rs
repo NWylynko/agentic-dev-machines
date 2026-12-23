@@ -484,7 +484,11 @@ pub(crate) fn admit_create_connectors(spec: &mut crate::lifecycle::CreateIntent)
         spec.connectors.is_none() || spec.with_connectors.is_none(),
         "--mcp names a workspace's MCP connectors exactly, so it can't be combined with --with-mcp"
     );
-    let (status, installed) = crate::lifecycle::proxy_provider_auth("GET", "/v1/connectors", b"")?;
+    let (status, installed) = crate::provider_auth_routes::proxy_provider_auth(
+        &reqwest::Method::GET,
+        "/v1/connectors",
+        b"",
+    )?;
     ensure!(
         status == 200,
         "cannot read the installation's MCP connectors (provider auth answered {status}): {installed}"
@@ -577,18 +581,7 @@ pub(crate) fn restrict_runtime_catalog(
 
 /// Refuses a token request for a connector the calling workspace wasn't given,
 /// before provider auth is asked.
-pub(crate) fn require_runtime_connector(
-    connectors: &Option<Vec<String>>,
-    body: &[u8],
-) -> Result<()> {
-    let Some(connectors) = connectors else {
-        return Ok(());
-    };
-    let request: Value =
-        serde_json::from_slice(body).context("MCP connector token request is not JSON")?;
-    let name = request["name"]
-        .as_str()
-        .context("MCP connector token request needs a name")?;
+pub(crate) fn require_runtime_connector(connectors: &[String], name: &str) -> Result<()> {
     ensure!(
         connectors.iter().any(|allowed| allowed == name),
         "MCP connector {name} is not one of this workspace's connectors ({}; adm create --mcp or --with-mcp)",

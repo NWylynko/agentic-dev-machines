@@ -86,7 +86,7 @@ GET /v1/settings
 PUT /v1/settings/default-harness {}
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"default-harness always has a value; set it to one of its choices instead"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `baseRevision` at line 1 column 2"}}
 POST /v1/update-check {}
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
@@ -118,7 +118,7 @@ GET /v1/repos/registry
 POST /v1/repos/registry {}
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"repo is required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `repo` at line 1 column 2"}}
 DELETE /v1/repos/registry/example/app
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
@@ -134,11 +134,11 @@ GET /v1/external-mcp/clients/{nowhere}
 POST /v1/external-mcp/approvals {}
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: clientId must be a string"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `clientId` at line 1 column 2"}}
 POST /v1/external-mcp/approvals/approve {}
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: code must be a string"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `code` at line 1 column 2"}}
 GET /v1/external-mcp/approvals/{nowhere}/wait?seconds=0
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
@@ -146,15 +146,15 @@ GET /v1/external-mcp/approvals/{nowhere}/wait?seconds=0
 POST /v1/external-mcp/approvals/{nowhere}/code {}
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: codeHash must be a string"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `codeHash` at line 1 column 2"}}
 POST /v1/external-mcp/token {}
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: grantType must be a string"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `grantType` at line 1 column 2"}}
 POST /v1/external-mcp/verify {}
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: accessHash must be a string"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `accessHash` at line 1 column 2"}}
 GET /v1/external-mcp/grants
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
@@ -514,7 +514,7 @@ GET /v1/settings/default-harness
     operator: 404 {"error":{"code":"NOT_FOUND"}}
 PUT /v1/settings/ {}
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown setting ; settings are default-harness, default-model-pi, default-model-claude, default-claude-effort, coding-agent-idle-stop, queue-cluster-queue, queue-slot-resource, queue-tracker-connector"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/update-check
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     operator: 404 {"error":{"code":"NOT_FOUND"}}
@@ -529,16 +529,16 @@ POST /v1/runtime/maintenance/nothing {}
     operator: 404 {"error":{"code":"NOT_FOUND"}}
 PUT /v1/repos/registry {}
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/repos/registry/example/app
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 DELETE /v1/repos/registry
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 DELETE /v1/repos/registry/
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"repository must be OWNER/REPO"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 DELETE /v1/repos/registry/example
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"repository must be OWNER/REPO"}}
@@ -550,22 +550,22 @@ GET /v1/external-mcp
     operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/external-mcp/
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 404 {"error":{"code":"NOT_FOUND","message":"no external MCP route GET /v1/external-mcp/"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/external-mcp/nothing
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 404 {"error":{"code":"NOT_FOUND","message":"no external MCP route GET /v1/external-mcp/nothing"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/external-mcp/clients
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 404 {"error":{"code":"NOT_FOUND","message":"no external MCP route GET /v1/external-mcp/clients"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/external-mcp/clients/
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 404 {"error":{"code":"UNKNOWN_CLIENT","message":"unknown client_id"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/external-mcp/grants/
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 404 {"error":{"code":"NOT_FOUND","message":"no external MCP route GET /v1/external-mcp/grants/"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/external-mcp/grants?x=1
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 200 []
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/external-mcp/approvals/{nowhere}/wait
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     operator: 404 {"error":{"code":"UNKNOWN_APPROVAL","message":"unknown approval"}}
@@ -577,67 +577,67 @@ GET /v1/provider-auth
     operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/provider-auth/
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/provider-auth/nothing
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/provider-auth/providers/
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/provider-auth/providers?x=1
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 PATCH /v1/provider-auth/logout {}
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unsupported provider auth method"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/provider-auth/catalog
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 200 {"asked":"GET /v1/provider-auth/catalog","sent":null}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/provider-auth/login/nothing
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/provider-auth/login/{nowhere}/nothing
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/repos
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/repos/
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/repos/nothing
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/repos/login/nothing/events
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 PUT /v1/connectors {}
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/connectors/
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/connectors/linear
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 DELETE /v1/connectors/Linear
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 POST /v1/connectors/linear/nothing {}
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 DELETE /v1/agents-file
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/agents-file/
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/infisical/nothing
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 PUT /v1/infisical/status {}
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"unknown provider auth route"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/claude-login/push
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     operator: 404 {"error":{"code":"NOT_FOUND"}}
@@ -681,9 +681,8 @@ GET /v1/runtime/repos/nothing
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     operator: 404 {"error":{"code":"NOT_FOUND"}}
 POST /v1/runtime/repos/opened/ {}
-    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
-    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"repository must be OWNER/REPO"}}
-    operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
 POST /v1/runtime/repos/opened/example {}
     nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     coding: 400 {"error":{"code":"INVALID_REQUEST","message":"repository must be OWNER/REPO"}}
@@ -829,9 +828,9 @@ POST /v1/workspaces/{nowhere}/runtime/adopt {}
 POST /v1/runtime/connectors/token {"name":"notion"}
     coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"MCP connector notion is not one of this workspace's connectors (linear; adm create --mcp or --with-mcp)"}}
 POST /v1/runtime/connectors/token {}
-    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"MCP connector token request needs a name"}}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `name` at line 1 column 2"}}
 POST /v1/runtime/connectors/token not JSON
-    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"MCP connector token request is not JSON: expected ident at line 1 column 2"}}
+    coding: 400 {"error":{"code":"INVALID_REQUEST","message":"expected ident at line 1 column 2"}}
 
 # Controller maintenance
 POST /v1/runtime/maintenance/extend not JSON
@@ -907,13 +906,13 @@ POST /v1/workspaces/{nowhere}/resize {"cpu":"2"}
 
 # Settings
 PUT /v1/settings/default-harness not JSON
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid settings request: expected ident at line 1 column 2"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"expected ident at line 1 column 2"}}
 PUT /v1/settings/default-harness {"value":"claude"}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"a settings change must name the baseRevision it read"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `baseRevision` at line 1 column 18"}}
 PUT /v1/settings/default-harness {"value":"nothing","baseRevision":0}
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"default-harness must be one of pi, claude, none, not \"nothing\""}}
 PUT /v1/settings/default-harness {"value":1,"baseRevision":0}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"a setting's value must be a string, or null to unset it"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid type: integer `1`, expected a string at line 1 column 10"}}
 PUT /v1/settings/default-harness {"value":null,"baseRevision":0}
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"default-harness always has a value; set it to one of its choices instead"}}
 PUT /v1/settings/default-harness {"value":"pi","baseRevision":7}
@@ -937,7 +936,7 @@ POST /v1/update-check not JSON
 POST /v1/update-check {"update":{"operationId":"{nowhere}","kind":"delete","workspaceId":"{alpha}"}}
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"only an update can be checked"}}
 POST /v1/repos/registry not JSON
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"registry request must be JSON: expected ident at line 1 column 2"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"expected ident at line 1 column 2"}}
 POST /v1/repos/registry {"repo":"example"}
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"repository must be OWNER/REPO"}}
 POST /v1/repos/registry {"repo":"example/app"}
@@ -945,7 +944,7 @@ POST /v1/repos/registry {"repo":"example/app"}
 
 # External MCP
 POST /v1/external-mcp/clients not JSON
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: body is not JSON: expected ident at line 1 column 2"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"expected ident at line 1 column 2"}}
 POST /v1/external-mcp/clients {"clientName":"A client","redirectUris":null}
     operator: 400 {"error":{"code":"invalid_redirect_uri","message":"redirect_uris must list 1 to 5 URIs"}}
 POST /v1/external-mcp/clients {"clientName":"A client","redirectUris":7}
@@ -983,11 +982,11 @@ POST /v1/external-mcp/approvals/approve {"code":"{user-code}"}
 GET /v1/external-mcp/approvals/{approval}/wait?seconds=0
     operator: 200 {"status":"approved"}
 POST /v1/external-mcp/approvals/{approval}/code {"codeHash":"short"}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: codeHash must be a SHA-256 hex digest"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"a hash must be a SHA-256 hex digest at line 1 column 20"}}
 POST /v1/external-mcp/approvals/{approval}/code {"codeHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
     operator: 200 {"redirectUri":"http://localhost:1/callback","state":"s"}
 POST /v1/external-mcp/token {"grantType":"refresh_token"}
-    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"invalid external MCP request: refreshHash must be a string"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `refreshHash` at line 1 column 29"}}
 POST /v1/external-mcp/token {"grantType":"password"}
     operator: 400 {"error":{"code":"unsupported_grant_type","message":"unsupported grant type password"}}
 POST /v1/external-mcp/token {"accessHash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","clientId":"{client}","codeHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","codeVerifier":"dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk","grantType":"authorization_code","redirectUri":"http://localhost:1/callback","refreshHash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"}
