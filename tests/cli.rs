@@ -507,6 +507,71 @@ fn adm_in_herdr(root: &Path, arguments: &[&str], socket: &Path) -> Output {
         .expect("run CLI in fixture Herdr session")
 }
 
+/// A fake Herdr on `socket`, answering whatever `script` accepts, for a command
+/// that connects to it. Start it, run the command, then `finish` with the
+/// command's output: that ends an `accept` the command never answered, so a
+/// command that fails early fails the test with its own error instead of
+/// leaving it waiting forever (ADM-228).
+struct FakeHerdr<T> {
+    socket: PathBuf,
+    server: std::thread::JoinHandle<T>,
+}
+
+/// What `finish` sends to the socket: the command is over, stop accepting.
+const HERDR_COMMAND_ENDED: &str = "the command under test has ended";
+
+/// The connections a fake Herdr's script takes, each with its first request.
+struct HerdrListener(UnixListener);
+
+impl HerdrListener {
+    fn accept(&self) -> (std::io::BufReader<std::os::unix::net::UnixStream>, Value) {
+        use std::io::BufRead;
+        let (stream, _) = self.0.accept().unwrap();
+        let mut reader = std::io::BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert_ne!(
+            line.trim_end(),
+            HERDR_COMMAND_ENDED,
+            "the command never sent the request the fake Herdr waits for"
+        );
+        let request = serde_json::from_str(&line)
+            .unwrap_or_else(|error| panic!("not a Herdr request ({error}): {line:?}"));
+        (reader, request)
+    }
+}
+
+impl<T: Send + 'static> FakeHerdr<T> {
+    fn start(socket: &Path, script: impl FnOnce(HerdrListener) -> T + Send + 'static) -> Self {
+        let listener = HerdrListener(UnixListener::bind(socket).unwrap());
+        Self {
+            socket: socket.to_owned(),
+            server: std::thread::spawn(move || script(listener)),
+        }
+    }
+
+    /// The script's result, once the command it served has ended with `output`.
+    fn finish(self, output: &Output) -> T {
+        // Refused when the script is done and its listener is gone.
+        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&self.socket) {
+            let _ = writeln!(stream, "{HERDR_COMMAND_ENDED}");
+        }
+        self.server.join().unwrap_or_else(|panic| {
+            let reason = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("it panicked");
+            panic!(
+                "fake Herdr: {reason}\nthe command ended with {}\nstdout={}\nstderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    }
+}
+
 fn adm_in_herdr_with_input(root: &Path, arguments: &[&str], input: &str, socket: &Path) -> Output {
     let mut command = adm_command();
     command
@@ -2222,19 +2287,12 @@ fn interactive_create_attaches_once_to_the_created_workspace() {
 
 #[test]
 fn create_herdr_opens_and_attaches_by_explicit_ids_without_focusing_other_spaces() {
-    use std::io::BufRead;
-
     let root = fixture();
     let socket = root.path().join("herdr-create-attach.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
     let root_path = root.path().to_owned();
     let local_cwd = std::env::current_dir().unwrap();
-    let server = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let create: Value = serde_json::from_str(&line).unwrap();
+    let herdr = FakeHerdr::start(&socket, move |listener| {
+        let (mut reader, create) = listener.accept();
         assert_eq!(create["method"], "workspace.create");
         assert_eq!(create["params"]["focus"], false);
         assert_eq!(create["params"]["env"]["ADM_HERDR_INITIAL_PANE"], "local");
@@ -2264,11 +2322,7 @@ fn create_herdr_opens_and_attaches_by_explicit_ids_without_focusing_other_spaces
         )
         .unwrap();
 
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        line.clear();
-        reader.read_line(&mut line).unwrap();
-        let send: Value = serde_json::from_str(&line).unwrap();
+        let (mut reader, send) = listener.accept();
         assert_eq!(send["method"], "pane.send_input");
         assert_eq!(send["params"]["pane_id"], "pane-8");
         let text = send["params"]["text"].as_str().unwrap();
@@ -2304,7 +2358,7 @@ fn create_herdr_opens_and_attaches_by_explicit_ids_without_focusing_other_spaces
         &["create", "herdr-project", "--no-repositories", "--herdr"],
         &socket,
     );
-    let workspace_id = server.join().unwrap();
+    let workspace_id = herdr.finish(&output);
     assert!(
         output.status.success(),
         "stdout={} stderr={}",
@@ -2376,21 +2430,39 @@ fn create_herdr_rejects_no_attach_and_explicit_space_selection() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
 }
 
+/// ADM-228: `adm create --herdr` that fails before it reaches Herdr used to
+/// leave the test that ran it waiting forever.
+#[test]
+fn a_fake_herdr_that_is_never_reached_fails_with_the_commands_own_error() {
+    let root = fixture();
+    fs::write(root.path().join("missing-storage"), "fail provision").unwrap();
+    let socket = root.path().join("herdr-never-reached.sock");
+    let herdr = FakeHerdr::start(&socket, |listener| {
+        listener.accept();
+    });
+    let output = adm_in_herdr(
+        root.path(),
+        &["create", "fails-early", "--no-repositories", "--herdr"],
+        &socket,
+    );
+    assert!(!output.status.success());
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| herdr.finish(&output)))
+        .expect_err("the fake Herdr got no request");
+    let message = panic.downcast_ref::<String>().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!error.trim().is_empty());
+    assert!(message.contains("never sent the request"), "{message}");
+    assert!(message.contains(error.as_ref()), "{message}");
+}
+
 #[test]
 fn create_herdr_rename_failure_reports_both_immutable_ids_and_workspace_recovery() {
-    use std::io::BufRead;
-
     let root = fixture();
     fs::write(root.path().join("herdr-bin/fail-rename"), "fail").unwrap();
     let socket = root.path().join("herdr-rename-failure.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
     let root_path = root.path().to_owned();
-    let server = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let request: Value = serde_json::from_str(&line).unwrap();
+    let herdr = FakeHerdr::start(&socket, move |listener| {
+        let (mut reader, request) = listener.accept();
         assert_eq!(request["method"], "workspace.create");
         let created = assert_ok(adm(&root_path, &["list", "--json"]));
         assert!(
@@ -2416,7 +2488,7 @@ fn create_herdr_rename_failure_reports_both_immutable_ids_and_workspace_recovery
         &["create", "rename-fails", "--no-repositories", "--herdr"],
         &socket,
     );
-    server.join().unwrap();
+    herdr.finish(&output);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     let workspaces = assert_ok(adm(root.path(), &["list", "--json"]));
@@ -3802,16 +3874,10 @@ fn herdr_watch_only_destroys_on_an_explicit_workspace_closed_event() {
         &root.path().join("different-session.sock"),
     ));
     let socket = root.path().join("herdr.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
     let expected_workspace = workspace["id"].as_str().unwrap().to_owned();
-    let server = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        let mut writer = stream;
-        let mut line = String::new();
-
-        reader.read_line(&mut line).unwrap();
-        let subscribe: Value = serde_json::from_str(&line).unwrap();
+    let herdr = FakeHerdr::start(&socket, move |listener| {
+        let (mut reader, subscribe) = listener.accept();
+        let mut writer = reader.get_ref().try_clone().unwrap();
         assert_eq!(subscribe["method"], "events.subscribe");
         assert_eq!(
             subscribe["params"]["subscriptions"][0]["type"],
@@ -3870,7 +3936,7 @@ fn herdr_watch_only_destroys_on_an_explicit_workspace_closed_event() {
             .get_mut()
             .set_read_timeout(Some(std::time::Duration::from_millis(500)))
             .unwrap();
-        line.clear();
+        let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) => {}
             Ok(_) => panic!("watcher sent an unexpected request: {line}"),
@@ -3899,7 +3965,7 @@ fn herdr_watch_only_destroys_on_an_explicit_workspace_closed_event() {
         .env("HERDR_SOCKET_PATH", &socket);
     configure_lifecycle(&mut watcher, root.path());
     let output = watcher.output().expect("run public Herdr watcher");
-    let expected_workspace = server.join().unwrap();
+    let expected_workspace = herdr.finish(&output);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("\"status\":\"watching\""), "{stdout}");
     assert!(
@@ -3944,8 +4010,6 @@ fn herdr_watch_only_destroys_on_an_explicit_workspace_closed_event() {
 
 #[test]
 fn herdr_watch_replays_a_received_close_after_cleanup_failure() {
-    use std::io::BufRead;
-
     fn receipt_path(root: &Path, workspace_id: &str) -> PathBuf {
         let hash = workspace_id
             .bytes()
@@ -3956,15 +4020,10 @@ fn herdr_watch_replays_a_received_close_after_cleanup_failure() {
             .join(format!("herdr-closed-{hash:016x}.json"))
     }
 
-    fn fake_socket(path: &Path, close_space: Option<&'static str>) -> std::thread::JoinHandle<()> {
-        let listener = UnixListener::bind(path).unwrap();
-        std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-            let mut writer = stream;
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let subscribe: Value = serde_json::from_str(&line).unwrap();
+    fn fake_socket(path: &Path, close_space: Option<&'static str>) -> FakeHerdr<()> {
+        FakeHerdr::start(path, move |listener| {
+            let (mut reader, subscribe) = listener.accept();
+            let writer = reader.get_mut();
             assert_eq!(subscribe["method"], "events.subscribe");
             let _ = writeln!(
                 writer,
@@ -4031,7 +4090,7 @@ fn herdr_watch_replays_a_received_close_after_cleanup_failure() {
     let first_socket = root.path().join("herdr-first.sock");
     let first_server = fake_socket(&first_socket, Some("space-journal"));
     let failed_cleanup = watch(root.path(), &first_socket);
-    first_server.join().unwrap();
+    first_server.finish(&failed_cleanup);
     assert!(!failed_cleanup.status.success());
     assert!(
         String::from_utf8_lossy(&failed_cleanup.stderr).contains("lifecycle service unavailable")
@@ -4062,7 +4121,7 @@ fn herdr_watch_replays_a_received_close_after_cleanup_failure() {
     let retry_socket = root.path().join("herdr-retry.sock");
     let retry_server = fake_socket(&retry_socket, None);
     let recovered_cleanup = watch(root.path(), &retry_socket);
-    retry_server.join().unwrap();
+    retry_server.finish(&recovered_cleanup);
     let stdout = String::from_utf8_lossy(&recovered_cleanup.stdout);
     assert!(stdout.contains("\"status\":\"accepted\""), "{stdout}");
     assert!(!first_receipt.exists());
@@ -4550,20 +4609,13 @@ fn herdr_bind_renames_the_explicit_space_and_scopes_ownership_to_its_session() {
 
 #[test]
 fn herdr_open_returns_ids_from_a_stock_protocol_workspace_create_response() {
-    use std::io::BufRead;
-
     let root = fixture();
     let local_cwd = root.path().join("local-project");
     fs::create_dir_all(&local_cwd).unwrap();
     let expected_cwd = local_cwd.clone();
     let socket = root.path().join("herdr-create.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let server = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let request: Value = serde_json::from_str(&line).unwrap();
+    let herdr = FakeHerdr::start(&socket, move |listener| {
+        let (mut reader, request) = listener.accept();
         assert_eq!(request["method"], "workspace.create");
         assert_eq!(request["params"]["label"], "api-project");
         assert_eq!(
@@ -4606,7 +4658,7 @@ fn herdr_open_returns_ids_from_a_stock_protocol_workspace_create_response() {
         ],
         &socket,
     );
-    server.join().unwrap();
+    herdr.finish(&output);
     assert!(
         output.status.success(),
         "stdout={} stderr={}",
@@ -4722,14 +4774,9 @@ fn herdr_status_only_reports_event_delivery_when_watcher_and_socket_are_live() {
             .contains("no live watcher control socket")
     );
 
-    let listener = UnixListener::bind(&socket).unwrap();
     let (ready_tx, ready_rx) = mpsc::channel();
-    let server = std::thread::spawn(move || {
-        let (watch_stream, _) = listener.accept().unwrap();
-        let mut watch_reader = std::io::BufReader::new(watch_stream.try_clone().unwrap());
-        let mut line = String::new();
-        watch_reader.read_line(&mut line).unwrap();
-        let watch_request: Value = serde_json::from_str(&line).unwrap();
+    let herdr = FakeHerdr::start(&socket, move |listener| {
+        let (mut watch_reader, watch_request) = listener.accept();
         assert_eq!(watch_request["method"], "events.subscribe");
         writeln!(
             watch_reader.get_mut(),
@@ -4742,7 +4789,6 @@ fn herdr_status_only_reports_event_delivery_when_watcher_and_socket_are_live() {
         ready_tx.send(()).unwrap();
         let mut line = String::new();
         let _ = watch_reader.read_line(&mut line);
-        drop(watch_stream);
     });
 
     let mut watcher = adm_command();
@@ -4760,9 +4806,11 @@ fn herdr_status_only_reports_event_delivery_when_watcher_and_socket_are_live() {
         .stderr(Stdio::piped());
     configure_lifecycle(&mut watcher, root.path());
     let mut watcher = watcher.spawn().unwrap();
-    ready_rx
-        .recv_timeout(std::time::Duration::from_secs(3))
-        .unwrap();
+    if let Err(error) = ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        let _ = watcher.kill();
+        herdr.finish(&watcher.wait_with_output().unwrap());
+        panic!("the watcher subscribed too late: {error}");
+    }
     let mut watcher_stdout = std::io::BufReader::new(watcher.stdout.take().unwrap());
     let mut line = String::new();
     watcher_stdout.read_line(&mut line).unwrap();
@@ -4796,10 +4844,11 @@ fn herdr_status_only_reports_event_delivery_when_watcher_and_socket_are_live() {
             String::from_utf8_lossy(&disabled.stderr)
         );
     }
-    server.join().unwrap();
     let mut rest = String::new();
     watcher_stdout.read_to_string(&mut rest).unwrap();
-    assert!(watcher.wait().unwrap().success(), "{rest}");
+    let output = watcher.wait_with_output().unwrap();
+    herdr.finish(&output);
+    assert!(output.status.success(), "{rest}");
 }
 
 #[test]

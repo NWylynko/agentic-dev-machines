@@ -75,6 +75,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.verify == 'true'
     runs-on: ubuntu-24.04
+    # It takes 10 to 13 minutes; a test that hangs ends here (ADM-228).
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -416,7 +418,8 @@ jobs:
 
   # This build's own release assets and sha- images, installed with install.sh
   # on a throwaway single-node k3s + Longhorn cluster (tests/cluster/up.sh). A
-  # pull request's images come from its image job, and it doesn't wait for verify.
+  # pull request's images come from its image job. It waits for verify too: it
+  # needs promote, which a pull request skips, but only once verify has ended.
   cluster:
     if: >-
       !cancelled() && needs.plan.outputs.cluster == 'true' &&

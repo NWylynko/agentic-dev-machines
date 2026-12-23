@@ -1,6 +1,5 @@
 import "../../runner/test/host-environment.ts";
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer, request as httpRequest } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -19,6 +18,7 @@ import {
   startPodLifecycle,
   startPodRunner,
 } from "../../runner/test/pod-fixture.ts";
+import { startTerminal } from "./attach-harness.ts";
 import { TERMINAL_TEST_TIMEOUT_MS, TERMINAL_WAIT_MS } from "./wait-budget.ts";
 
 // Interpret Pi's main-screen CSI cursor moves/erases and skip SGR/mode/OSC codes.
@@ -143,7 +143,9 @@ test(
       role: "bot",
       model: false,
     });
+    const terminals: ReturnType<typeof startTerminal>[] = [];
     t.after(async () => {
+      await Promise.all(terminals.map((terminal) => terminal.stop()));
       await bot.stop();
       await lifecycle.close();
       await authority.close();
@@ -183,7 +185,6 @@ test(
       proxy.closeAllConnections();
       await new Promise<void>((resolve) => proxy.close(() => resolve()));
     });
-    const quote = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
     const attach = () => {
       const args = [
         process.execPath,
@@ -197,34 +198,17 @@ test(
         "--token-file",
         bot.tokenFile,
       ];
-      const child = spawn(
-        "script",
-        [
-          "--quiet",
-          "--return",
-          "--command",
-          `stty cols 80 rows 100 && exec ${args.map(quote).join(" ")}`,
-          "/dev/null",
-        ],
+      const terminal = startTerminal(
+        args,
+        { columns: 80, rows: 100 },
         {
-          stdio: ["pipe", "pipe", "pipe"],
-          detached: true,
-          env: {
-            ...process.env,
-            HOME: directory,
-            XDG_CONFIG_HOME: join(directory, "client"),
-          },
+          ...process.env,
+          HOME: directory,
+          XDG_CONFIG_HOME: join(directory, "client"),
         },
       );
-      t.after(() => {
-        if (child.exitCode === null && child.signalCode === null && child.pid) {
-          try {
-            process.kill(-child.pid, "SIGTERM");
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-          }
-        }
-      });
+      terminals.push(terminal);
+      const { child } = terminal;
       let output = "";
       const screen = new BotPtyScreen();
       child.stdout.on("data", (chunk) => {
