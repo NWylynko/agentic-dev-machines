@@ -4748,6 +4748,37 @@ fn a_lifecycle_without_its_lease_or_store_fence_answers_runtime_renewals_503() {
     assert_eq!(answer["error"]["code"], "LIFECYCLE_UNAVAILABLE", "{answer}");
 }
 
+/// ADM-229: a database another write holds past the 10 s busy timeout is an
+/// unavailable lifecycle too. Runners exit on a 4xx renewal, and the external
+/// MCP turns a 400 into a refused sign-in.
+#[test]
+fn a_database_locked_past_the_busy_timeout_answers_503_and_works_once_free() {
+    let fixture = start_maintenance_fixture();
+    let (workspace_id, pod_uid, lease) = fixture.leased_workspace("locked-database");
+    let renew_path = format!("/v1/workspaces/{workspace_id}/runtime/lease/renew");
+    let lease_body = json!({"holder":pod_uid,"fencingToken":lease["fencingToken"]});
+    let client_body = json!({"clientName":"Claude","redirectUris":["http://127.0.0.1/callback"]});
+    let answers = || {
+        thread::scope(|scope| {
+            let renewed = scope.spawn(|| fixture.runtime(&renew_path, &lease_body));
+            let registered = scope
+                .spawn(|| fixture.admin("POST", "/v1/external-mcp/clients", Some(&client_body)));
+            [renewed.join().unwrap(), registered.join().unwrap()]
+        })
+    };
+
+    let writer = fixture.database();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for (status, answer) in answers() {
+        assert_eq!(status, 503, "{answer}");
+        assert_eq!(answer["error"]["code"], "LIFECYCLE_UNAVAILABLE", "{answer}");
+    }
+    writer.execute_batch("ROLLBACK").unwrap();
+    for (status, answer) in answers() {
+        assert_eq!(status, 200, "{answer}");
+    }
+}
+
 /// Each request opens and closes its own SQLite connection. SQLite 3.51.0-3.51.1
 /// deadlocked when closing the last WAL connection raced another thread opening
 /// one (unixBigLock against pLockMutex). `/health` opens no connection and stayed

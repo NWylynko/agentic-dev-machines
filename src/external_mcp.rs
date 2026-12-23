@@ -18,7 +18,7 @@ use crate::workspaces::{WorkspaceStore, ensure_store_fence, now};
 use anyhow::{Context, Result, ensure};
 use base64::Engine;
 use clap::Subcommand;
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -415,7 +415,9 @@ fn register_client(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Val
     }
     let id = random_id();
     let created_at = now();
-    let transaction = store.connection.transaction()?;
+    let transaction = store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_store_fence(&transaction, store.fencing_token)?;
     transaction.execute(
         "INSERT INTO external_mcp_clients(client_id,client_name,redirect_uris,created_at) VALUES(?1,?2,?3,?4)",
@@ -482,7 +484,9 @@ fn create_approval(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Val
     let id = random_id();
     let created_at = now();
     let expires_at = created_at + APPROVAL_SECONDS;
-    let transaction = store.connection.transaction()?;
+    let transaction = store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_store_fence(&transaction, store.fencing_token)?;
     let mut code = user_code();
     // Codes are unique for good; retry the rare collision.
@@ -520,7 +524,9 @@ fn approve(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
         .filter(|c| !matches!(c, '-' | ' '))
         .collect::<String>()
         .to_ascii_uppercase();
-    let transaction = store.connection.transaction()?;
+    let transaction = store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_store_fence(&transaction, store.fencing_token)?;
     let found = transaction
         .query_row(
@@ -625,7 +631,9 @@ fn wait_for_approval(cli: &Cli, id: &str, wait: Duration) -> Result<(u16, Value)
 
 fn issue_code(store: &mut WorkspaceStore, id: &str, body: &Value) -> Result<(u16, Value)> {
     let code_hash = hash_field(body, "codeHash")?;
-    let transaction = store.connection.transaction()?;
+    let transaction = store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_store_fence(&transaction, store.fencing_token)?;
     let found = transaction
         .query_row(
@@ -670,7 +678,9 @@ fn redeem_code(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)>
     let verifier = string(body, "codeVerifier")?;
     let access_hash = hash_field(body, "accessHash")?;
     let refresh_hash = hash_field(body, "refreshHash")?;
-    let transaction = store.connection.transaction()?;
+    let transaction = store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_store_fence(&transaction, store.fencing_token)?;
     let found = transaction
         .query_row(
@@ -755,7 +765,9 @@ fn refresh(store: &mut WorkspaceStore, body: &Value) -> Result<(u16, Value)> {
     let client_id = string(body, "clientId")?;
     let access_hash = hash_field(body, "accessHash")?;
     let new_refresh_hash = hash_field(body, "newRefreshHash")?;
-    let transaction = store.connection.transaction()?;
+    let transaction = store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_store_fence(&transaction, store.fencing_token)?;
     let current = transaction
         .query_row(
@@ -859,7 +871,9 @@ fn grants(store: &WorkspaceStore) -> Result<Value> {
 }
 
 fn revoke(store: &mut WorkspaceStore, id: &str) -> Result<(u16, Value)> {
-    let transaction = store.connection.transaction()?;
+    let transaction = store
+        .connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)?;
     ensure_store_fence(&transaction, store.fencing_token)?;
     let name = transaction
         .query_row(
@@ -934,5 +948,115 @@ mod tests {
     fn utc_renders_unix_seconds() {
         assert_eq!(utc(0), "1970-01-01 00:00Z");
         assert_eq!(utc(1_765_459_800), "2025-12-11 13:30Z");
+    }
+
+    thread_local! {
+        /// Another connection's write, held open until the code under test
+        /// has to wait for it.
+        static HELD_WRITE: std::cell::RefCell<Option<rusqlite::Connection>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs `change` while another connection holds a write, which commits
+    /// only when SQLite tells `change` to wait. A transaction that reads
+    /// before it asks for the write lock is never told to wait: SQLite fails
+    /// its first write at once (ADM-229).
+    fn during_another_write(
+        directory: &std::path::Path,
+        store: &mut WorkspaceStore,
+        change: impl FnOnce(&mut WorkspaceStore) -> Result<(u16, Value)>,
+    ) -> (u16, Value) {
+        let other = rusqlite::Connection::open(directory.join("workspaces.sqlite")).unwrap();
+        other
+            .execute_batch(
+                "BEGIN IMMEDIATE; UPDATE lifecycle_owner SET fencing_token=fencing_token;",
+            )
+            .unwrap();
+        HELD_WRITE.set(Some(other));
+        store
+            .connection
+            .busy_handler(Some(|_| {
+                HELD_WRITE
+                    .take()
+                    .is_some_and(|other| other.execute_batch("COMMIT").is_ok())
+            }))
+            .unwrap();
+        let answer = change(store).expect("the change waits for the other write");
+        assert!(HELD_WRITE.take().is_none(), "the change never had to wait");
+        answer
+    }
+
+    #[test]
+    fn every_oauth_change_waits_for_another_write_instead_of_failing() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = WorkspaceStore::open(directory.path()).unwrap();
+        let mut run = |change: &dyn Fn(&mut WorkspaceStore) -> Result<(u16, Value)>| {
+            during_another_write(directory.path(), &mut store, change)
+        };
+        let hash = |digit: &str| digit.repeat(64);
+        // RFC 7636's example pair.
+        let verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        let challenge = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+
+        let (status, client) = run(&|store| {
+            register_client(
+                store,
+                &json!({"clientName":"Claude","redirectUris":[CLAUDE_REDIRECT_URI]}),
+            )
+        });
+        assert_eq!(status, 200, "{client}");
+        let mut connect = |code_hash: &str, access: &str, refresh_hash: &str| -> String {
+            let (status, approval) = run(&|store| {
+                create_approval(
+                    store,
+                    &json!({"clientId":client["clientId"],"redirectUri":CLAUDE_REDIRECT_URI,"codeChallenge":challenge}),
+                )
+            });
+            assert_eq!(status, 200, "{approval}");
+            let (status, approved) =
+                run(&|store| approve(store, &json!({"code":approval["userCode"]})));
+            assert_eq!(status, 200, "{approved}");
+            let (status, issued) = run(&|store| {
+                issue_code(
+                    store,
+                    approval["approvalId"].as_str().unwrap(),
+                    &json!({"codeHash":code_hash}),
+                )
+            });
+            assert_eq!(status, 200, "{issued}");
+            let (status, granted) = run(&|store| {
+                redeem_code(
+                    store,
+                    &json!({"codeHash":code_hash,"clientId":client["clientId"],"redirectUri":CLAUDE_REDIRECT_URI,"codeVerifier":verifier,"accessHash":access,"refreshHash":refresh_hash}),
+                )
+            });
+            assert_eq!(status, 200, "{granted}");
+            granted["grantId"].as_str().unwrap().to_owned()
+        };
+        connect(&hash("1"), &hash("2"), &hash("3"));
+        let second = connect(&hash("4"), &hash("5"), &hash("6"));
+
+        let rotate = |store: &mut WorkspaceStore| {
+            refresh(
+                store,
+                &json!({"refreshHash":hash("3"),"clientId":client["clientId"],"accessHash":hash("7"),"newRefreshHash":hash("8")}),
+            )
+        };
+        let (status, rotated) = run(&rotate);
+        assert_eq!(status, 200, "{rotated}");
+        // The same token again: the whole grant goes, its new tokens too.
+        let (status, reused) = run(&rotate);
+        assert_eq!(status, 400, "{reused}");
+        assert_eq!(reused["error"]["code"], "invalid_grant");
+
+        let (status, revoked) = run(&|store| revoke(store, &second));
+        assert_eq!(status, 200, "{revoked}");
+        assert_eq!(grants(&store).unwrap(), json!([]));
+        assert_eq!(
+            verify(&mut store, &json!({"accessHash":hash("7")}))
+                .unwrap()
+                .0,
+            403
+        );
     }
 }
