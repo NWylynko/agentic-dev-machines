@@ -1727,6 +1727,22 @@ fn route(
         )?;
         return Ok((200, resized));
     }
+    // ADM-86: another name for a workspace, whose ID stays the same.
+    if let Some(id) = path
+        .strip_prefix("/v1/workspaces/")
+        .and_then(|path| path.strip_suffix("/rename"))
+        && method == "POST"
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Rename {
+            name: String,
+        }
+        cli.check_lifecycle_fence()?;
+        let request: Rename = serde_json::from_slice(body)?;
+        let renamed = store.rename_workspace(id, &request.name)?;
+        return Ok((200, serde_json::to_value(renamed)?));
+    }
     if let Some(id) = path
         .strip_prefix("/v1/workspaces/")
         .and_then(|path| path.strip_suffix("/herdr"))
@@ -1833,11 +1849,11 @@ fn route(
                 )?;
                 let maintenance_id =
                     store.runtime_maintenance_for_lease(id, &request.holder, fencing_token)?;
-                let idle_stop_after =
-                    crate::workspace_power::idle_stop_limit(&store, &store.find(id)?)?;
+                let workspace = store.find(id)?;
+                let idle_stop_after = crate::workspace_power::idle_stop_limit(&store, &workspace)?;
                 notify_runtime_maintenance_changed();
                 crate::workspace_power::notify_power_changed();
-                serde_json::json!({"workspaceId":id,"holder":request.holder,"fencingToken":fencing_token,"expiresAt":expires_at,"maintenanceId":maintenance_id,"idleStopAfterSeconds":idle_stop_after,"starting":is_starting(&store)?})
+                serde_json::json!({"workspaceId":id,"holder":request.holder,"fencingToken":fencing_token,"expiresAt":expires_at,"maintenanceId":maintenance_id,"idleStopAfterSeconds":idle_stop_after,"name":workspace.name,"starting":is_starting(&store)?})
             }
             ("POST", "lease/ack") => {
                 let fencing_token = request

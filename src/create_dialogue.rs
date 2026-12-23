@@ -17,7 +17,7 @@ const RECENT_IMAGES: usize = 5;
 pub fn ask_missing(cli: &Cli, options: &mut workspaces::CreateOptions) -> Result<()> {
     let given = |id: &str| options.given.iter().any(|given| given == id);
     if options.name.is_empty() {
-        options.name = ask_name()?;
+        options.name = ask_name(cli)?;
     }
     if options.role == "coding" && !given("repo") && !given("new_repo") && !given("no_repositories")
     {
@@ -48,9 +48,13 @@ fn ask(question: &str) -> Result<String> {
     Ok(answer.trim().to_owned())
 }
 
-fn ask_name() -> Result<String> {
+fn ask_name(cli: &Cli) -> Result<String> {
+    let default = crate::auto_name::generate(cli)?;
     loop {
-        let name = ask("Name for the new agent? ")?;
+        let name = ask(&format!("Name for the new agent? (Enter for {default}) "))?;
+        if name.is_empty() {
+            return Ok(default);
+        }
         match workspaces::validate_name(&name) {
             Ok(()) => return Ok(name),
             Err(error) => println!("  {error:#}"),
