@@ -530,9 +530,8 @@ impl HerdrListener {
         let mut reader = std::io::BufReader::new(stream);
         let mut line = String::new();
         reader.read_line(&mut line).unwrap();
-        assert_ne!(
-            line.trim_end(),
-            HERDR_COMMAND_ENDED,
+        assert!(
+            line.trim_end() != HERDR_COMMAND_ENDED,
             "the command never sent the request the fake Herdr waits for"
         );
         let request = serde_json::from_str(&line)
