@@ -761,3 +761,11 @@ The `cluster` job took 35–38 minutes at 0.6–1.1 of 4 CPUs, so nearly all of 
 - **Saved clusters and snapshots were not built.** Bring-up is about a minute, and a snapshot can go stale.
 - **Three tests moved to the fake cluster**, each checked by breaking the product: a newer `adm update-workspace` replacing a failed one (`tests/lifecycle.rs` `a_newer_workspace_update_supersedes…`), `adm port` after a refused connection (`tests/cli.rs` `port_survives_a_refused…`), and a bot without the node cache (`tests/cli.rs` `coding_workspaces_share_the_node_cache_folder…`, and one look at the real bot Pod in the question test).
 - **Races the faster cluster showed,** both in the tests: a create right after a lifecycle restart gets 503 until provider auth answers (`lifecycleBack`), and `adm create` returns when the agent's Pod is ready, which can be before Docker's.
+
+## 2026-12-23 — typed handlers for the lifecycle's core routes (ADM-166, part 3 of 4)
+
+- `src/lifecycle_routes.rs` has health, operations, workspaces, an update's maintenance window, and what a workspace's Pod asks. Requests and answers are structs. Settings, repositories, image builds, the external MCP and the provider-auth proxy are still in `route()`; part 4 moves them.
+- What axum would do and the old server didn't, turned off: a GET route answers HEAD, captured path parts are percent-decoded, a query is ignored, and `Allow` lists a path's methods (which tells a caller without a token that the path exists).
+- serde fills a struct's fields from a JSON array, in order, so `Call::body` refuses an array first.
+- A create's body stays a `Value` until admission has filled in the defaults; only then is it an `OperationRequest`.
+- Changed answers are the diff of `tests/lifecycle/contract.txt`: a wrong path under a route is a plain 404 for the operator (401 for others) instead of that route's own error, and a body of the wrong shape is 400 with serde's words. Of these only a wrong body for `PUT .../herdr` was a success before: `{"spaceId":7}`, or an unknown field such as `{"space":"x"}`, unbound the space.

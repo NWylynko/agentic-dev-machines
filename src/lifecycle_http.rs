@@ -15,8 +15,9 @@ use anyhow::{Context, Result};
 use axum::{
     Extension, Router,
     body::{Body, Bytes},
-    extract::State,
+    extract::{RawPathParams, State},
     http::{HeaderMap, Method, Request, Response, StatusCode, Uri, header},
+    routing::{MethodFilter, MethodRouter},
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::{body::Incoming, server::conn::http1, service::Service};
@@ -24,6 +25,7 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     io,
@@ -58,8 +60,6 @@ pub(crate) struct Api {
     pub(crate) release: Option<String>,
 }
 
-type Answer = Result<(u16, Value)>;
-
 /// Serves `api` on `listener` for as long as the process runs.
 pub(crate) fn serve(listener: std::net::TcpListener, api: Api) -> Result<()> {
     // One thread moves bytes; the requests' own threads do the work.
@@ -75,7 +75,10 @@ pub(crate) fn serve(listener: std::net::TcpListener, api: Api) -> Result<()> {
             .context("listen for lifecycle requests")?;
         let listener =
             tokio::net::TcpListener::from_std(listener).context("listen for lifecycle requests")?;
-        let app = Router::new().fallback(answer).with_state(Arc::new(api));
+        let app = crate::lifecycle_routes::routes()
+            .fallback(answer)
+            .method_not_allowed_fallback(answer)
+            .with_state(Arc::new(api));
         loop {
             match listener.accept().await {
                 Ok((stream, peer)) => {
@@ -147,14 +150,255 @@ async fn receive(
         }
         Err(error) => return Err(error),
     };
-    let response = app
+    let mut response = app
         .call(Request::from_parts(head, Body::from(body)))
         .await?;
+    // axum's list of a path's methods would tell a stranger that it exists.
+    response.headers_mut().remove(header::ALLOW);
     Ok(response)
 }
 
-/// Decides who is asking, before anything about the route: a caller without a
-/// valid token gets 401 whether or not the path exists.
+/// One request, whole, as its route's handler sees it.
+pub(crate) struct Call {
+    api: Arc<Api>,
+    /// What stands for `{id}` in the route's path.
+    id: String,
+    body: Bytes,
+    authorization: String,
+}
+
+/// A status, and what becomes the JSON body.
+pub(crate) type Answer<T> = Result<(u16, T)>;
+
+impl Call {
+    pub(crate) fn cli(&self) -> &crate::Cli {
+        &self.api.cli
+    }
+
+    pub(crate) fn release(&self) -> Option<&str> {
+        self.api.release.as_deref()
+    }
+
+    /// Hands an admitted operation to the workers.
+    pub(crate) fn wake(&self, operation_id: &str) {
+        let _ = self.api.wake.send(operation_id.to_owned());
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn authorization(&self) -> &str {
+        &self.authorization
+    }
+
+    /// The body as JSON. No content type is asked for.
+    pub(crate) fn body<T: DeserializeOwned>(&self) -> Result<T> {
+        // serde would also fill a struct's fields from an array, in order.
+        if self.body.trim_ascii_start().starts_with(b"[") {
+            return Err(BadBody("the request must be a JSON object".into()).into());
+        }
+        Ok(serde_json::from_slice(&self.body).map_err(|error| BadBody(error.to_string()))?)
+    }
+}
+
+/// A body that is not what the route reads: always 400. Its text may quote the
+/// caller, so it must never reach `runtime_http_error_status`, which finds the
+/// status of other errors by their words.
+#[derive(Debug)]
+pub(crate) struct BadBody(String);
+
+impl From<anyhow::Error> for BadBody {
+    fn from(error: anyhow::Error) -> Self {
+        Self(format!("{error:#}"))
+    }
+}
+
+/// A refusal with a status and code of its own.
+#[derive(Debug)]
+pub(crate) struct Refusal {
+    status: u16,
+    code: &'static str,
+    message: Option<String>,
+}
+
+impl Refusal {
+    pub(crate) fn new(status: u16, code: &'static str) -> Self {
+        Self {
+            status,
+            code,
+            message: None,
+        }
+    }
+
+    pub(crate) fn because(self, message: String) -> Self {
+        Self {
+            message: Some(message),
+            ..self
+        }
+    }
+}
+
+/// The path fits a route, but not what the route takes there.
+#[derive(Debug)]
+pub(crate) struct NoSuchPath;
+
+impl std::fmt::Display for BadBody {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Display for Refusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.message.as_deref().unwrap_or(self.code))
+    }
+}
+
+impl std::fmt::Display for NoSuchPath {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("no such path")
+    }
+}
+
+impl std::error::Error for BadBody {}
+impl std::error::Error for Refusal {}
+impl std::error::Error for NoSuchPath {}
+
+/// Who may call a route. Every route names one, so none is open by oversight.
+#[derive(Clone, Copy)]
+enum Access {
+    Public,
+    /// The lifecycle's own bearer.
+    Operator,
+    /// Any bearer: the handler has it reviewed as a workspace Pod's token.
+    Pod,
+}
+
+pub(crate) fn public<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::Public, method, handler)
+}
+
+pub(crate) fn operator<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::Operator, method, handler)
+}
+
+pub(crate) fn pod<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::Pod, method, handler)
+}
+
+fn declare<T: Serialize + 'static>(
+    access: Access,
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    let filter = MethodFilter::try_from(method.clone()).expect("a method axum routes");
+    let method = method.clone();
+    let route = async move |State(api): State<Arc<Api>>,
+                            Extension(peer): Extension<SocketAddr>,
+                            asked: Method,
+                            uri: Uri,
+                            headers: HeaderMap,
+                            params: RawPathParams,
+                            body: Bytes| {
+        // axum also gives a GET route HEAD, decodes what it captures, and
+        // ignores a query. Paths here match exactly, and an ID is not empty.
+        let id = params
+            .iter()
+            .find(|(name, _)| *name == "id")
+            .map(|(_, id)| id.to_owned());
+        if asked != method
+            || uri.query().is_some()
+            || uri.path().contains('%')
+            || id.as_deref() == Some("")
+        {
+            return answer(State(api), Extension(peer), asked, uri, headers, body).await;
+        }
+        let caller = Caller::of(&api, &headers);
+        if !matches!(access, Access::Public)
+            && let Some(refused) = caller.refuse(
+                &api,
+                &headers,
+                matches!(access, Access::Pod) && caller.has_bearer(),
+            )
+        {
+            return refused;
+        }
+        let call = Call {
+            api,
+            id: id.unwrap_or_default(),
+            body,
+            authorization: caller.authorization,
+        };
+        on_a_thread(&format!("{asked} {uri}"), caller.operator, move || {
+            let (status, answer) = handler(&call)?;
+            Ok((status, serde_json::to_vec(&answer)?))
+        })
+        .await
+    };
+    axum::routing::on(filter, route)
+}
+
+struct Caller {
+    authorization: String,
+    operator: bool,
+}
+
+impl Caller {
+    fn of(api: &Api, headers: &HeaderMap) -> Self {
+        let authorization = authorization(headers).to_owned();
+        let operator = authorization
+            .strip_prefix("Bearer ")
+            .is_some_and(|bearer| api.operator.is_of(bearer));
+        Self {
+            authorization,
+            operator,
+        }
+    }
+
+    fn has_bearer(&self) -> bool {
+        self.authorization.starts_with("Bearer ")
+    }
+
+    /// The answer to a caller that may not go on: an operator on another
+    /// release, or one that is neither the operator nor `allowed` otherwise.
+    fn refuse(&self, api: &Api, headers: &HeaderMap, allowed: bool) -> Option<Response<Body>> {
+        if !self.operator {
+            return (!allowed).then(unauthorized);
+        }
+        let other_release = crate::client_release::reject_other_client_release(
+            api.release.as_deref(),
+            headers
+                .get(crate::client_release::RELEASE_HEADER)
+                .and_then(|release| release.to_str().ok()),
+            headers.contains_key(crate::client_release::RELEASE_UPDATE_HEADER),
+        )?;
+        Some(json_response(
+            426,
+            &error_body("CLIENT_RELEASE_MISMATCH", &other_release),
+        ))
+    }
+}
+
+fn unauthorized() -> Response<Body> {
+    json_response(
+        401,
+        &error_body("UNAUTHORIZED", "valid lifecycle bearer token required"),
+    )
+}
+
+/// Every path without a handler of its own yet. Who is asking is decided before
+/// anything about the path: a caller without a valid token gets 401 whether or
+/// not it exists.
 async fn answer(
     State(api): State<Arc<Api>>,
     Extension(peer): Extension<SocketAddr>,
@@ -169,43 +413,17 @@ async fn answer(
         .map_or("", |path| path.as_str())
         .to_owned();
     let method = method.as_str().to_owned();
-    let authorization = authorization(&headers).to_owned();
-    let public_health = method == "GET" && path == "/health";
-    let runtime_route =
-        is_runtime_auth_route(&method, &path) && authorization.starts_with("Bearer ");
+    let caller = Caller::of(&api, &headers);
     // provider-auth, in this Pod (ADM-217).
     let claude_login_push = crate::claude_login::is_claude_login_push(&method, &path)
         && peer.ip().to_canonical().is_loopback();
-    let operator = authorization
-        .strip_prefix("Bearer ")
-        .is_some_and(|bearer| api.operator.is_of(bearer));
-    if operator
-        && !public_health
-        && let Some(message) = crate::client_release::reject_other_client_release(
-            api.release.as_deref(),
-            headers
-                .get(crate::client_release::RELEASE_HEADER)
-                .and_then(|release| release.to_str().ok()),
-            headers.contains_key(crate::client_release::RELEASE_UPDATE_HEADER),
-        )
-    {
-        return json_response(426, &error_body("CLIENT_RELEASE_MISMATCH", &message));
+    let allowed = claude_login_push || is_runtime_auth_route(&method, &path) && caller.has_bearer();
+    if let Some(refused) = caller.refuse(&api, &headers, allowed) {
+        return refused;
     }
-    if !(public_health || operator || runtime_route || claude_login_push) {
-        return json_response(
-            401,
-            &error_body("UNAUTHORIZED", "valid lifecycle bearer token required"),
-        );
-    }
-    let asked = format!("{method} {path}");
-    on_a_thread(&asked, move || {
-        let (status, mut body) = route(&api.cli, &api.wake, &method, &path, &body, &authorization)?;
-        if public_health {
-            // The external MCP's readiness compares its own release with this
-            // (ADM-182); public like the rest of /health.
-            body["release"] = json!(api.release);
-        }
-        Ok((status, body))
+    on_a_thread(&format!("{method} {path}"), caller.operator, move || {
+        let (status, answer) = route(&api.cli, &method, &path, &body, &caller.authorization)?;
+        Ok((status, serde_json::to_vec(&answer)?))
     })
     .await
 }
@@ -220,28 +438,46 @@ fn authorization(headers: &HeaderMap) -> &str {
     }
 }
 
-/// Runs a route on a thread where it may block, and puts its result or error
+/// Runs a route on a thread where it may block, and puts its error, if any,
 /// into the API's JSON.
 async fn on_a_thread(
     asked: &str,
-    route: impl FnOnce() -> Answer + Send + 'static,
+    operator: bool,
+    route: impl FnOnce() -> Answer<Vec<u8>> + Send + 'static,
 ) -> Response<Body> {
-    match tokio::task::spawn_blocking(route).await {
-        Ok(Ok((status, body))) => json_response(status, &body),
-        Ok(Err(error)) => {
-            let message = format!("{error:#}");
-            let (status, code) = runtime_http_error_status(&error, &message);
-            json_response(status, &error_body(code, &message))
-        }
+    let error = match tokio::task::spawn_blocking(route).await {
+        Ok(Ok((status, body))) => return json_bytes(status, body),
+        Ok(Err(error)) => error,
         // The panic itself is on stderr already.
         Err(_) => {
             eprintln!("adm lifecycle: {asked} panicked");
-            json_response(
+            return json_response(
                 500,
                 &error_body("INTERNAL_ERROR", "the lifecycle failed on this request"),
-            )
+            );
         }
+    };
+    if let Some(refusal) = error.downcast_ref::<Refusal>() {
+        let body = match &refusal.message {
+            Some(message) => error_body(refusal.code, message),
+            None => json!({"error":{"code":refusal.code}}),
+        };
+        return json_response(refusal.status, &body);
     }
+    if error.is::<NoSuchPath>() {
+        return if operator {
+            json_response(404, &json!({"error":{"code":"NOT_FOUND"}}))
+        } else {
+            unauthorized()
+        };
+    }
+    let message = format!("{error:#}");
+    let (status, code) = if error.is::<BadBody>() {
+        (400, "INVALID_REQUEST")
+    } else {
+        runtime_http_error_status(&error, &message)
+    };
+    json_response(status, &error_body(code, &message))
 }
 
 fn error_body(code: &str, message: &str) -> Value {
@@ -249,7 +485,11 @@ fn error_body(code: &str, message: &str) -> Value {
 }
 
 fn json_response(status: u16, body: &Value) -> Response<Body> {
-    let mut response = Response::new(Body::from(body.to_string()));
+    json_bytes(status, body.to_string().into_bytes())
+}
+
+fn json_bytes(status: u16, body: Vec<u8>) -> Response<Body> {
+    let mut response = Response::new(Body::from(body));
     *response.status_mut() =
         StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     response.headers_mut().insert(
@@ -309,6 +549,50 @@ mod tests {
         }
     }
 
+    /// serde quotes the caller in its errors, and other errors get their status
+    /// by the words in them: `deleting` alone would make this 410.
+    #[test]
+    fn a_body_that_quotes_another_error_is_still_a_bad_request() {
+        let address = start();
+        let put = |body: &str| {
+            send(
+                address,
+                &format!(
+                    "PUT /v1/workspaces/made-up/herdr HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer lifecycle-admin-secret\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+        };
+        for body in [
+            r#"{"workspace is deleting":1}"#,
+            r#"{"not authorized":1}"#,
+            r#"{"spaceId":7}"#,
+            r#"[null]"#,
+            "",
+        ] {
+            let answer = put(body);
+            assert!(answer.starts_with("HTTP/1.1 400 "), "{body}: {answer}");
+            assert!(answer.contains(r#""code":"INVALID_REQUEST""#), "{answer}");
+        }
+    }
+
+    #[test]
+    fn a_stranger_cannot_tell_which_paths_exist() {
+        let address = start();
+        let ask = |path: &str| {
+            let answer = send(
+                address,
+                &format!("DELETE {path} HTTP/1.1\r\nHost: localhost\r\n\r\n"),
+            );
+            answer
+                .lines()
+                .filter(|line| !line.starts_with("date:"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert_eq!(ask("/v1/workspaces"), ask("/v1/no-such-path"));
+    }
+
     #[test]
     fn two_authorizations_are_none() {
         let address = start();
@@ -330,7 +614,9 @@ mod tests {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
-        let response = runtime.block_on(on_a_thread("GET /made-up", || panic!("made-up secret")));
+        let response = runtime.block_on(on_a_thread("GET /made-up", true, || {
+            panic!("made-up secret")
+        }));
         assert_eq!(response.status(), 500);
         let body = runtime
             .block_on(response.into_body().collect())
