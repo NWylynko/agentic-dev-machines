@@ -390,8 +390,13 @@ if (role === "adm-dev") {
   ].join(" && "));
 } else if (role === "adm-code") {
   await execute("docker", ["run", "--rm", image, "/usr/local/bin/adm-dev-entrypoint", "--check"]);
-  // The fsmonitor hook ArtifactFS writes into each shared git dir execs this path.
-  await run(["test -x /usr/local/bin/artifact-fs", "/usr/local/bin/artifact-fs --help >/dev/null"].join(" && "));
+  // The fsmonitor hook ArtifactFS writes into each repository runs this path. It
+  // starts ArtifactFS, and outside a main checkout has git check every file (ADM-255).
+  await run([
+    "/usr/local/bin/artifact-fs --help >/dev/null",
+    "cd /tmp",
+    `test "$(ARTIFACT_FS_ROOT=/workspace/.adm/repositories/a/b /usr/local/bin/artifact-fs fsmonitor-hook --name b 2 token | od -An -c | tr -d ' ')" = '/\\0/\\0'`,
+  ].join(" && "));
   // The everyday build tools the node:bookworm base used to bring; npm needs python3, make and g++ for native modules.
   await run(["curl", "make", "gcc", "g++", "python3", "pkg-config", "ssh", "unzip", "xz", "bzip2", "file", "patch", "gpg"].map((command) => `command -v ${command} >/dev/null`).join(" && "));
   await smokeWorkspaceShellLocaleAndSudo();

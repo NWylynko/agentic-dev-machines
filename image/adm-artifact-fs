@@ -1,0 +1,19 @@
+#!/bin/sh
+# /usr/local/bin/artifact-fs in coding workspaces (ADM-255). ArtifactFS points
+# each repository's core.fsmonitor at a hook that runs this path, and rewrites
+# hook and setting on every mount, so ADM's part is here and not in the config.
+# ArtifactFS answers for the main checkout whichever folder git asks from. Git
+# runs the hook in the worktree's root, so anywhere but the main checkout (a
+# linked worktree) the answer is "check every file".
+artifact_fs=/usr/local/lib/adm/artifact-fs
+[ "$1" = fsmonitor-hook ] || exec "$artifact_fs" "$@"
+
+# ARTIFACT_FS_ROOT is VOLUME/repositories/OWNER/REPO.
+volume=${ARTIFACT_FS_ROOT%/repositories/*/*}
+repository=${ARTIFACT_FS_ROOT#"$volume/repositories/"}
+case "$(pwd -P)" in
+  "$volume/catalog/$repository" | "$volume/views/$repository") exec "$artifact_fs" "$@" ;;
+esac
+# "/" is every file. Git's hook protocol 2 reads it after a token, protocol 1
+# at the start; this is both.
+printf '/\0/\0'
