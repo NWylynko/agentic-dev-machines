@@ -13135,6 +13135,147 @@ fn an_agent_that_is_busy_or_cannot_be_asked_is_never_stopped_for_idleness() {
     assert_eq!(fixture.lines("idle-drains").len(), drains);
 }
 
+/// ADM-86: a create without a name gets a made-up one, and `adm rename` gives
+/// a workspace another name while everything that goes by its ID stays.
+#[test]
+fn an_unnamed_create_gets_a_name_and_adm_rename_changes_only_the_name() {
+    let mut fixture = start_power_fixture();
+    let refused = |fixture: &MaintenanceFixture, arguments: &[&str], expected: &str| {
+        let output = fixture.cli(arguments).output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !output.status.success() && stderr.contains(expected),
+            "adm {arguments:?} should fail with {expected:?}: {stderr}"
+        );
+    };
+    let unnamed = || -> Value {
+        let (stdout, stderr) =
+            fixture.cli_ok(&["create", "--no-attach", "--json", "--no-repositories"]);
+        let created: Value = serde_json::from_str(&stdout).unwrap();
+        let name = created["name"].as_str().unwrap();
+        let words: Vec<&str> = name.split('-').collect();
+        assert!(
+            words.len() == 3
+                && words[0] == "auto"
+                && words[1..]
+                    .iter()
+                    .all(|word| !word.is_empty() && word.bytes().all(|b| b.is_ascii_lowercase())),
+            "{name}"
+        );
+        assert!(
+            stderr.contains(&format!("adm: creating workspace {name};")),
+            "{stderr}"
+        );
+        created
+    };
+    let (first, second) = (unnamed(), unnamed());
+    let (old, other) = (
+        first["name"].as_str().unwrap(),
+        second["name"].as_str().unwrap(),
+    );
+    let id = first["id"].as_str().unwrap();
+    assert_ne!(old, other);
+    // Another name each time, so not for a retry by operation ID.
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    refused(
+        &fixture,
+        &["create", "--no-attach", "--operation-id", &operation_id],
+        "--operation-id needs a workspace name",
+    );
+
+    refused(
+        &fixture,
+        &["rename", old, other],
+        &format!("workspace name {other} is already in use"),
+    );
+    refused(
+        &fixture,
+        &["rename", old, "Not Valid"],
+        "invalid workspace name: Not Valid",
+    );
+    refused(&fixture, &["rename", "nobody", "real-name"], "not found");
+    let (stdout, _) = fixture.cli_ok(&["rename", old, "real-name"]);
+    assert_eq!(stdout, format!("Renamed {old} ({id}) to real-name\n"));
+    let mut expected = first.clone();
+    expected["name"] = json!("real-name");
+    let stored = |fixture: &MaintenanceFixture| -> (String, Value) {
+        let (name, spec): (String, String) = fixture
+            .database()
+            .query_row(
+                "SELECT name,spec FROM workspaces WHERE id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        (name, serde_json::from_str(&spec).unwrap())
+    };
+    let (name, spec) = stored(&fixture);
+    assert_eq!(name, "real-name");
+    for (key, value) in spec.as_object().unwrap() {
+        assert_eq!(*value, expected[key], "{key}");
+    }
+    let shown: Value =
+        serde_json::from_str(&fixture.cli_ok(&["status", "real-name", "--json"]).0).unwrap();
+    assert_eq!(shown["workspace"]["id"], id, "{shown}");
+    refused(&fixture, &["status", old], "not found");
+
+    // By ID, back again, and to the name it already has.
+    fixture.cli_ok(&["rename", id, old]);
+    let renamed: Value =
+        serde_json::from_str(&fixture.cli_ok(&["rename", old, "real-name", "--json"]).0).unwrap();
+    assert_eq!(
+        (&renamed["id"], &renamed["name"]),
+        (&json!(id), &json!("real-name"))
+    );
+    fixture.cli_ok(&["rename", "real-name", "real-name"]);
+
+    // A stopped one too, and it starts under its new name.
+    let stop = fixture.admitted("stop", id, json!({}));
+    fixture.operation_reaches(&stop, "completed");
+    fixture.cli_ok(&["rename", "real-name", "resting"]);
+    fixture.restart();
+    assert!(fixture.cli_ok(&["list"]).0.contains("resting"));
+    let start = fixture.admitted("start", id, json!({}));
+    fixture.operation_reaches(&start, "completed");
+    assert_eq!(stored(&fixture).0, "resting");
+    assert_eq!(fixture.record(id)["name"], "resting");
+
+    // Its worker saves the record it read, so a rename waits for it.
+    fs::remove_file(fixture.file("storage-release")).unwrap();
+    let operation_id = uuid::Uuid::new_v4().to_string();
+    let (status, receipt) = fixture.admin(
+        "POST",
+        "/v1/operations",
+        Some(
+            &json!({"operationId":operation_id,"kind":"create","spec":workspace_spec("half-made")}),
+        ),
+    );
+    assert_eq!(status, 202, "{receipt}");
+    refused(
+        &fixture,
+        &["rename", "half-made", "too-soon"],
+        &format!("while its create operation {operation_id} is unfinished"),
+    );
+    fs::write(fixture.file("storage-release"), "go").unwrap();
+    fixture.operation_reaches(&operation_id, "completed");
+    fixture.cli_ok(&["rename", "half-made", "made"]);
+    // The old name is free again.
+    fixture.ready_workspace(workspace_spec("half-made"));
+
+    // Its runner hears of the name at its next lease renewal.
+    let (leased, holder, claim) = fixture.leased_workspace("leased");
+    fixture.cli_ok(&["rename", "leased", "leased-later"]);
+    let (status, renewed) = fixture.runtime(
+        &format!("/v1/workspaces/{leased}/runtime/lease/renew"),
+        &json!({"holder":holder,"fencingToken":claim["fencingToken"]}),
+    );
+    assert_eq!(
+        (status, &renewed["name"]),
+        (200, &json!("leased-later")),
+        "{renewed}"
+    );
+}
+
 /// ADM-198: work that arrives while an idle agent is being stopped cancels
 /// the stop; once its Pods are going, a prompt waits and starts it again. A
 /// person's `adm stop` takes the place of an idle stop and is not cancelled.

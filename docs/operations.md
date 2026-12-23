@@ -162,6 +162,8 @@ A workspace has one active chat (conversation) at a time, shared by every attach
 
 In a terminal (stdin and stdout both terminals, no `--no-attach`), `adm create` asks for whatever its flags left out, each with its default, which Enter takes: the name (so a bare `adm create` works), the repository to check out (coding agents, from `adm repos list`, or none, or another `OWNER/REPO`; not asked with `--repo`, `--new-repo` or `--no-repositories`), the harness (the `default-harness` setting first; `none` for coding workspaces), the model (Pi and Claude, each offered its own `default-model-pi`/`default-model-claude`, which Enter keeps; not asked for `none`) and the image. The image question lists the release image, then up to 5 images that workspaces of the same role used most recently, live or deleted, newest first, each marked `in use` or `last created … ago`, then `another` to type one. Flags answer their questions, so a fully specified create asks nothing. A pipe or `--no-attach` never asks, and then the name is required.
 
+The name is optional: `adm create` makes one up, such as `auto-happy-cookie`, and prints it before it starts. In a terminal it asks, and Enter takes the one it offers. `adm rename auto-happy-cookie my-project` (or the workspace's ID) names it later. Only the name changes: the ID, files, history, running work and an open `adm attach` stay, and the old name is free again. It works on a ready or stopped workspace, not while an operation such as a create, stop or update is unfinished, and not to a name another workspace has. A bound Herdr space keeps its old title.
+
 When both stdin and stdout are terminals, a successful `adm create NAME` attaches once to that workspace's durable agent. Without a default model, the normal `/model` selector remains available in the terminal. Pipes and redirected output stay creation-only and print one line; use `--no-attach` to request that behavior explicitly from an interactive shell, or `--json` for the ready workspace's record. If attachment fails after creation, the error includes the immutable workspace ID and the recovery command `adm attach IMMUTABLE_ID`. Closing or detaching the terminal leaves the workspace and agent running.
 
 If coding tools cannot use Kubernetes, verify that the selected host kubeconfig reaches the intended cluster and run `adm reconnect NAME --kubeconfig PATHS`. The command checks the namespace's immutable workspace ownership, then updates the Pod runtime's host-side tool connection while retaining the namespace, workspace ID, files, history, goals, and loops. If active work blocks the rebind, stop it deliberately with `adm abort NAME`, then retry. A workspace Pod replacement retains the registered connection. The `--kubeconfig` argument accepts the ordinary colon-separated merge list; CLI-relative entries are resolved from the current directory.
@@ -628,5 +630,19 @@ ADM_LIVE_CLUSTER=1 ADM_LIFECYCLE_URL=http://127.0.0.1:7433 ADM_LIFECYCLE_TOKEN_F
 ```
 
 The suite checks that this image is present on every schedulable node before creating anything. Ordinary `npm test` does not mutate the cluster. Passing the local-path experiment does not prove cross-node storage durability, a sudden-node-failure loss window, live account refresh, or connectivity from client laptops.
+
+CI's cluster tests (`tests/cluster`) run on a machine of their own. After `npm run ci` passes and before opening a pull request, run them on your pushed branch on a GitHub machine:
+
+```sh
+gh workflow run cluster-tests.yml --ref BRANCH
+```
+
+It publishes nothing. The same command runs anywhere else: on a fresh Ubuntu 24.04 machine with Docker, this builds the checked-out commit and runs all of them in about 45 minutes. `CLUSTER_GITHUB_TOKEN` must hold a real GitHub token that can only read public repositories, because tests clone from github.com with it:
+
+```sh
+tests/cluster/run-on-throwaway-machine.sh --throwaway-machine
+```
+
+It installs a cluster as root and doesn't clean up, so delete the machine afterwards. It refuses to run in an ADM workspace or where it finds a cluster. `--help` lists what the machine needs and the exit codes.
 
 On 2026-10-16, an isolated Kubernetes permission check verified the lifecycle role against a Pod using an older cached image: target Pod-bound `adm-runtime` TokenRequest succeeded, TokenReview confirmed the namespace, ServiceAccount, Pod UID, and audience, an unrelated audience was rejected, another ServiceAccount name and TokenRequest from the workspace ServiceAccount were forbidden, Pod exec ran as UID 1000, and a namespace apply retry succeeded. The temporary namespaces, ClusterRole, and binding were removed. This validates those API permissions only; it does not validate the new workspace image, full runtime startup, provider access, or persistence across a real Pod replacement.

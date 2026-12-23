@@ -243,7 +243,7 @@ pub struct CredentialEnvRef {
 
 #[derive(Args)]
 pub struct CreateOptions {
-    /// In a terminal, adm create asks for it when left out (TASK-255).
+    /// Left out, adm create makes one up, such as auto-happy-cookie, or offers it in a terminal.
     #[arg(default_value = "", hide_default_value = true)]
     pub name: String,
     /// Create options the command line gave, by argument ID: interactive
@@ -1780,6 +1780,70 @@ impl WorkspaceStore {
         transaction.commit()?;
         Ok(workspace)
     }
+    /// `adm rename` (ADM-86). Only the name changes: everything durable goes by
+    /// the ID. Refused while an operation is at work, because its worker saves
+    /// the whole record it read before and would put the old name back.
+    pub fn rename_workspace(&mut self, workspace_id: &str, name: &str) -> Result<Workspace> {
+        validate_name(name)?;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_store_fence(&transaction, self.fencing_token)?;
+        let raw: String = transaction
+            .query_row(
+                "SELECT spec FROM workspaces WHERE id=?1 AND phase!='deleted'",
+                [workspace_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .with_context(|| format!("workspace not found: {workspace_id}"))?;
+        let mut workspace: Workspace = serde_json::from_str(&raw)?;
+        let busy: Option<(String, String)> = transaction
+            .query_row(
+                "SELECT kind,operation_id FROM lifecycle_operations WHERE workspace_id=?1 AND status IN ('accepted','running','queued') ORDER BY rowid DESC LIMIT 1",
+                [workspace_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((kind, operation_id)) = busy {
+            bail!(
+                "workspace {} can't be renamed while its {kind} operation {operation_id} is unfinished; try again after it",
+                workspace.name
+            );
+        }
+        ensure!(
+            matches!(
+                workspace.phase.as_str(),
+                "ready" | crate::workspace_power::STOPPED
+            ),
+            "workspace {} is {}; only a ready or stopped one can be renamed",
+            workspace.name,
+            workspace.phase
+        );
+        let taken: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workspaces WHERE name=?1 AND id!=?2 AND phase!='deleted')",
+            [name, workspace_id],
+            |row| row.get(0),
+        )?;
+        ensure!(!taken, "workspace name {name} is already in use");
+        workspace.name = name.to_owned();
+        let changed = transaction.execute(
+            "UPDATE workspaces SET name=?2,spec=?3,fencing_token=?4 WHERE id=?1 AND fencing_token<=?4",
+            params![
+                workspace.id,
+                workspace.name,
+                serde_json::to_string(&workspace)?,
+                self.fencing_token as i64
+            ],
+        )?;
+        ensure!(
+            changed == 1,
+            LifecycleOwnershipLost("workspace lifecycle fencing token is stale".into())
+        );
+        transaction.commit()?;
+        Ok(workspace)
+    }
+
     /// TASK-310: a ready workspace's new size, once `adm resize` applied it.
     pub fn set_workspace_size(
         &mut self,

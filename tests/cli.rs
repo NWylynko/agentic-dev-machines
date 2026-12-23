@@ -8101,11 +8101,38 @@ fn interactive_create_asks_only_for_what_flags_left_out_and_offers_recent_images
     assert!(status.success(), "{screen}");
     assert!(!screen.contains('?'), "{screen}");
     let unnamed = adm(root.path(), &["create"]);
-    assert!(!unnamed.status.success(), "{unnamed:?}");
     assert!(
-        String::from_utf8_lossy(&unnamed.stderr).contains("adm create needs a workspace name"),
+        String::from_utf8_lossy(&unnamed.stderr).contains("adm: creating workspace auto-"),
         "{unnamed:?}"
     );
+    let created = assert_ok_text(unnamed);
+    assert!(created.starts_with("Created auto-"), "{created}");
+
+    // In a terminal, Enter takes the made-up name it offers (ADM-86).
+    let (status, screen) = dialogue_cli(
+        root.path(),
+        &project,
+        json!([["Name for the new agent? (Enter for auto-", "\r"]]),
+        &[
+            "create",
+            "--no-repositories",
+            "--role",
+            "coding",
+            "--harness",
+            "claude",
+            "--model",
+            "sonnet",
+            "--image",
+            "registry.example/adm-code:named",
+        ],
+    );
+    assert!(status.success(), "{screen}");
+    let offered = screen
+        .split("(Enter for ")
+        .nth(1)
+        .and_then(|rest| rest.split(')').next())
+        .unwrap();
+    assert_eq!(listed_workspace(root.path(), offered)["name"], offered);
 }
 
 // TASK-255: `adm claude` and `adm create --claude` are gone; what's left

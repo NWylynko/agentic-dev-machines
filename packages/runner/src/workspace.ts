@@ -872,6 +872,16 @@ export class Workspace {
     });
   }
 
+  /**
+   * `adm rename` (ADM-86), heard of at the next lease renewal: what the agent
+   * and its errors say from now on (`adm NAME`) has to name it as it is.
+   */
+  renamed(name: string) {
+    if (this.config.name === name) return;
+    this.config = { ...this.config, name };
+    if (this.claudeCode) this.claudeCode.config.name = name;
+  }
+
   private requireModel() {
     if (!this.config.model)
       throw new ApiError(
