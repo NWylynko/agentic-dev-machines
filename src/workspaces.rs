@@ -253,6 +253,9 @@ pub struct CreateOptions {
     /// Return the created workspace without opening an attached terminal.
     #[arg(long, conflicts_with_all = ["herdr", "herdr_space"])]
     pub no_attach: bool,
+    /// Print the workspace record as JSON, without opening an attached terminal (adm manifest always prints JSON).
+    #[arg(long, conflicts_with_all = ["herdr", "herdr_space"])]
+    pub json: bool,
     /// Open a new stock Herdr space and run `adm attach` in its initial pane.
     #[arg(long, conflicts_with_all = ["no_attach", "herdr_space"])]
     pub herdr: bool,
@@ -305,10 +308,10 @@ pub struct CreateOptions {
     /// Starting Git ref for a new branch; defaults to the remote default branch.
     #[arg(long, requires_all = ["repo", "branch"])]
     pub base: Option<String>,
-    /// Provider/model-id; overrides the model chosen in adm setup.
+    /// The agent's model, one its harness can run; otherwise the installation's default-model-pi or default-model-claude (adm settings).
     #[arg(long)]
     pub model: Option<String>,
-    /// IANA timezone for the workspace clock; otherwise the one chosen in adm setup, else the installation's.
+    /// IANA timezone for the workspace clock; otherwise the installation's default-timezone (adm settings), else UTC.
     #[arg(long)]
     pub timezone: Option<String>,
     /// Inject one key from a Secret created in this workspace's namespace: ENV=SECRET:KEY.
@@ -536,13 +539,7 @@ impl CreateOptions {
         let id = Uuid::new_v4().simple().to_string();
         // A bare --model (sonnet) has no provider: admission checks it against
         // the harness, which fills in Claude's (src/models.rs, TASK-255).
-        let model = self
-            .model
-            .as_ref()
-            .map(|model| match model.split_once('/') {
-                Some((provider, id)) => json!({"provider":provider,"id":id}),
-                None => json!({"id":model}),
-            });
+        let model = self.model.as_deref().map(crate::models::typed_model);
         let cwd = self.selected_repo().map_or_else(
             || "/repos".to_owned(),
             |repository| format!("/repos/{repository}"),
@@ -2257,15 +2254,16 @@ pub(crate) fn kubernetes_quantity(text: &str) -> Option<f64> {
     (value.is_finite() && value >= 0.0).then_some(value * scale)
 }
 
-/// Every workspace Pod (coding and bot) softly avoids nodes that already run
-/// other workspaces, so equal nodes fill evenly (TASK-251). Each workspace has
+/// Every workspace Pod softly avoids nodes that already run others of its
+/// role, so equal nodes fill evenly with coding agents (TASK-251) however the
+/// bots, which are mostly idle, are placed (ADM-249). Each workspace has
 /// its own namespace and topologySpreadConstraints only count Pods in the
 /// incoming Pod's namespace, so this is a podAntiAffinity term over every
 /// ADM namespace. Weight 1: the scheduler normalizes the score across nodes,
 /// so the weight only matters against the engine-node preference (100).
-fn workspace_spread_term() -> Value {
+fn workspace_spread_term(w: &Workspace) -> Value {
     json!({"weight":1,"podAffinityTerm":{
-        "labelSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY},"matchExpressions":[{"key":"adm.dev/role","operator":"In","values":["coding","bot"]}]},
+        "labelSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":w.role}},
         "namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY}},
         "topologyKey":"kubernetes.io/hostname"}})
 }
@@ -2451,7 +2449,7 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
     }
     let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata(w,"workspace"),"spec":{"replicas":replicas(w),"progressDeadlineSeconds":crate::pod_wait::PROGRESS_DEADLINE_SECONDS,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"serviceAccountName":"adm-runtime","automountServiceAccountToken":false,"terminationGracePeriodSeconds":30,"initContainers":init_containers,"containers":containers,"volumes":volumes}}}});
     let mut deployment = deployment;
-    deployment["spec"]["template"]["spec"]["affinity"] = json!({"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[workspace_spread_term()]}});
+    deployment["spec"]["template"]["spec"]["affinity"] = json!({"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[workspace_spread_term(w)]}});
     if w.role == "coding" {
         // Follow the engine's node when rescheduled, where the RWO volume is
         // attached. Weight 100 against the spread's 1: the spread never moves

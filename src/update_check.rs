@@ -61,7 +61,7 @@ struct CheckRequest {
 
 fn answer_check(call: &Call) -> Answer<UpdateCheck> {
     let mut request: CheckRequest = call.body()?;
-    crate::installation_defaults::apply_to_request(&mut request.update)?;
+    crate::installation_defaults::apply_to_request(&call.cli().store()?, &mut request.update)?;
     let update: OperationRequest = serde_json::from_value(request.update)
         .context("decode the workspace update to check")
         .map_err(BadBody::from)?;

@@ -3,6 +3,7 @@ import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import {
   chmod,
+  mkdir,
   mkdtemp,
   readFile,
   rm,
@@ -91,17 +92,17 @@ const lifecycle = createServer(async (request, response) => {
     } else {
       value = { allowed: true };
     }
-  } else if (path.endsWith("/runtime/lease")) {
+  } else if (
+    path.endsWith("/runtime/lease") ||
+    path.endsWith("/runtime/lease/renew")
+  ) {
     value = {
       workspaceId,
       holder: body.holder,
       fencingToken: 1,
       expiresAt: Math.floor(Date.now() / 1000) + 30,
     };
-  } else if (
-    path.endsWith("/runtime/check") ||
-    path.endsWith("/runtime/lease/renew")
-  ) {
+  } else if (path.endsWith("/runtime/check")) {
     value = { valid: true };
   } else {
     status = 404;
@@ -118,8 +119,12 @@ await writeFile(
   kubectl,
   `#!${process.execPath}
 import http from "node:http";
+import { appendFileSync } from "node:fs";
 const args = process.argv.slice(2);
-if (args[0] === "get" && args[1] === "pod") {
+if (args.includes("secret")) {
+  appendFileSync(${JSON.stringify(join(root, "secret-reads"))}, "read\\n");
+  process.stdout.write(${JSON.stringify(lifecycleToken)});
+} else if (args[0] === "get" && args[1] === "pod") {
   process.stdout.write(JSON.stringify({
     metadata: { name: ${JSON.stringify(podName)}, namespace: ${JSON.stringify(namespace)}, uid: ${JSON.stringify(podUid)}, labels: { "adm.dev/workspace-id": ${JSON.stringify(workspaceId)}, "app.kubernetes.io/managed-by": "adm" } },
     spec: { serviceAccountName: "adm-runtime" },
@@ -233,11 +238,11 @@ try {
       answer: "Private pod diagnostic.",
     });
   const first = JSON.parse(
-    (await runCli(["prompt", "fixture-bot", message, "--request-id", "fixture-id"]))
+    (await runCli(["prompt", "fixture-bot", message, "--request-id", "fixture-id", "--json"]))
       .stdout,
   );
   const duplicate = JSON.parse(
-    (await runCli(["prompt", "fixture-bot", message, "--request-id", "fixture-id"]))
+    (await runCli(["prompt", "fixture-bot", message, "--request-id", "fixture-id", "--json"]))
       .stdout,
   );
   assert.equal(first.status, "admitted");
@@ -338,6 +343,67 @@ try {
     assert.ok(Date.now() < released, "the timed-out turn finished on its own");
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
+
+  // ADM-82: one line for a person, and --model for an agent nobody attaches to.
+  const status = async () => {
+    const response = await fetch(`${url}/v1/workspaces/${workspaceId}`, {
+      headers: { authorization: `Bearer ${runtimeToken}` },
+    });
+    return (await response.json()).status;
+  };
+  const idle = async () => {
+    const deadline = Date.now() + 15_000;
+    for (let now; (now = await status()) !== "idle"; ) {
+      assert.ok(Date.now() < deadline, `the bot is idle again, not ${now}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+  await idle();
+  const refused = await runCliResult(["prompt", "fixture-bot", "not sent", "--model", "faux/no-such-model"]);
+  assert.equal(refused.code, 1, refused.stdout);
+  assert.match(refused.stderr, /the prompt was not sent to fixture-bot: .*not in the configured catalog/);
+  const switched = await runCliResult(["prompt", "fixture-bot", "with a model", "--model", "faux/faux-1", "--wait"]);
+  assert.equal(switched.code, 0, switched.stderr);
+  assert.equal(switched.stdout, "Echo: with a model\n");
+  assert.ok(
+    lifecycleRequests.some((entry) => entry.body.action === "model"),
+    "--model goes through the runner's own model route",
+  );
+  assert.deepEqual(await runCliResult(["prompt", "fixture-bot", "one line"]), {
+    code: 0,
+    stdout: "Sent to fixture-bot\n",
+    stderr: "",
+  });
+  await idle();
+  assert.deepEqual(await runCliResult(["abort", "fixture-bot"]), {
+    code: 0,
+    stdout: "Aborted fixture-bot (nothing was running)\n",
+    stderr: "",
+  });
+  assert.equal(
+    JSON.parse((await runCliResult(["abort", "fixture-bot", "--json"])).stdout).id,
+    workspaceId,
+  );
+
+  // A command makes several lifecycle requests and reads the operator token's
+  // Secret once for all of them.
+  const config = join(root, "config");
+  await mkdir(join(config, "adm"), { recursive: true });
+  await writeFile(
+    join(config, "adm", "config.json"),
+    JSON.stringify({
+      lifecycle: { url: lifecycleUrl, forward: false, namespace: "adm-system", kubectl, kubeconfig: join(root, "kubeconfig") },
+    }),
+  );
+  const before = lifecycleRequests.length;
+  await exec(binary, ["prompt", "fixture-bot", "one token"], {
+    env: { ...process.env, XDG_CONFIG_HOME: config },
+  });
+  const asOperator = lifecycleRequests
+    .slice(before)
+    .filter((entry) => entry.authorization === `Bearer ${lifecycleToken}`);
+  assert.ok(asOperator.length > 1, JSON.stringify(asOperator));
+  assert.equal(await readFile(join(root, "secret-reads"), "utf8"), "read\n");
   console.log("Pod-owned bot prompt and lifecycle routing scenario passed");
 } finally {
   podRunner.kill("SIGTERM");

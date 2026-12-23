@@ -65,6 +65,17 @@ test(
     const previousPath = process.env.PATH;
     process.env.PATH = `${fakeDir}:${previousPath}`;
     const logs = [];
+    // GitHub as `adm repos status` asks it: the tokens it accepts, or an outage.
+    const accepted = new Set(["gho_FIRSTsecret0001", "gho_SECONDsecret0002"]);
+    let outage;
+    const github = createServer((request, response) => {
+      const token = request.headers.authorization?.replace("Bearer ", "");
+      const status = outage ?? (accepted.has(token) ? 200 : 401);
+      response.writeHead(status, { "content-type": "application/json" }).end("{}");
+    });
+    github.listen(0, "127.0.0.1");
+    await once(github, "listening");
+    process.env.ADM_GITHUB_API_URL = `http://127.0.0.1:${github.address().port}`;
     const authority = await createProviderAuthAuthority({
       authPath: join(directory, "authority", "auth.json"),
       log: (line) => logs.push(line),
@@ -74,7 +85,10 @@ test(
     );
     t.after(async () => {
       process.env.PATH = previousPath;
+      delete process.env.ADM_GITHUB_API_URL;
       await authority.close();
+      github.closeAllConnections();
+      github.close();
       await rm(directory, { recursive: true });
     });
     const authorityUrl = `http://127.0.0.1:${authority.server.address().port}`;
@@ -151,6 +165,26 @@ test(
     const status = await adm(["repos", "status"]);
     assert.match(status.stdout, /GitHub: connected as nwylynko/);
 
+    // GitHub failing says nothing about the login (ADM-239).
+    outage = 503;
+    const failing = await adm(["repos", "status"]);
+    assert.match(failing.stdout, /GitHub: logged in as nwylynko, but .* is unknown: GitHub answered 503/);
+    assert.doesNotMatch(failing.stdout, /rejected|adm repos login/);
+    const reachable = process.env.ADM_GITHUB_API_URL;
+    process.env.ADM_GITHUB_API_URL = "http://127.0.0.1:1";
+    const unreachable = await adm(["repos", "status", "--json"]);
+    assert.equal(JSON.parse(unreachable.stdout).status, "unknown");
+    assert.match(JSON.parse(unreachable.stdout).error, /could not ask GitHub/);
+    process.env.ADM_GITHUB_API_URL = reachable;
+    outage = undefined;
+
+    // GitHub no longer accepting the stored token is a rejection, whatever is
+    // stored, and names the command that fixes it.
+    accepted.delete("gho_FIRSTsecret0001");
+    const rejected = await adm(["repos", "status"]);
+    assert.match(rejected.stdout, /GitHub: login rejected: .*nwylynko.*; run adm repos login github/);
+    assert.ok(logs.some((line) => line.includes("github_token_rejected")), logs.join("\n"));
+
     // A second login replaces the first. GitHub may issue an expiring token
     // although gh asked for none: the login works for now, and the log says so.
     assert.deepEqual(expiringWarnings(), []);
@@ -158,6 +192,8 @@ test(
     const second = await adm(["repos", "login", "github"]);
     assert.match(second.stdout, /enter ABCD-5678/);
     assert.match(second.stdout, /connected as other-account/);
+    // The new login shows as connected again.
+    assert.match((await adm(["repos", "status"])).stdout, /GitHub: connected as other-account/);
     assert.equal(expiringWarnings().length, 1, logs.join("\n"));
     assert.match(expiringWarnings()[0], /"level":"warn"/);
     assert.equal(

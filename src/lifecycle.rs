@@ -939,6 +939,34 @@ pub fn request_wait(
     request_with_token_wait(url, token.as_deref().map(str::trim), method, path, body)
 }
 
+/// How long one command reuses the token it read: most make several requests
+/// within a second (each read is a kubectl process), while `adm port` runs for
+/// hours and must notice a new token.
+const KUBERNETES_TOKEN_REUSE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The operator token for a client's requests, read from its Secret.
+pub fn client_token(cli: &crate::Cli) -> Result<String> {
+    type Read = (std::time::Instant, [String; 3], String);
+    static LAST: std::sync::Mutex<Option<Read>> = std::sync::Mutex::new(None);
+    let source = [
+        cli.kubectl.clone(),
+        cli.kubeconfig_reference()?,
+        cli.lifecycle_namespace.clone(),
+    ];
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((read_at, from, token)) = last.as_ref()
+        && read_at.elapsed() < KUBERNETES_TOKEN_REUSE
+        && *from == source
+    {
+        return Ok(token.clone());
+    }
+    let token = kubernetes_token(cli)?;
+    *last = Some((std::time::Instant::now(), source, token.clone()));
+    Ok(token)
+}
+
 pub fn kubernetes_token(cli: &crate::Cli) -> Result<String> {
     let bytes = crate::workspaces::kubectl(
         cli,

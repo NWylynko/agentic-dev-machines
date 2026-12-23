@@ -91,8 +91,10 @@ step "ADM from $installer"
 curl -fsSL "$installer" | sh -s -- "$@" --no-setup
 adm="$HOME/.local/bin/adm"
 
-step "adm setup: release images, adm-replicated, this machine's timezone, install"
-printf '\n\n\n\nyes\n' | "$adm" setup
+step "adm setup: release images, adm-replicated, install"
+# Enter takes each default. The fifth is for a --version from before ADM-153,
+# which also asks for a timezone; setup now asks four questions.
+printf '\n\n\n\n\n' | "$adm" setup
 
 step "point ADM at the fakes and write the GitHub and Claude logins"
 fake="http://$node_ip:8080"
