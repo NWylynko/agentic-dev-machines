@@ -682,3 +682,11 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - It is an estimate: `BestEffortFIFO` starts a smaller Workload ahead of one that doesn't fit, and Kueue orders an evicted Workload by its eviction time (ADM's queue has no preemption). `adm list` shows `queued ~2 of 5`, `adm status` `estimated place 2 of 5 waiting`, and listAgents `estimatedPlaceInLine` (was `placeInLine`).
 - The lifecycle's ClusterRole no longer asks for `visibility.kueue.x-k8s.io`.
 - Test: `tests/lifecycle.rs` `queued_agents_show_their_estimated_place_in_line_from_workloads`; the cluster test checks the order against a real Kueue.
+
+## 2026-12-23 — external MCP sign-ins wait for the database (ADM-229)
+
+- Before: the seven transactions in `src/external_mcp.rs` were rusqlite's default (deferred). Each reads first (`ensure_store_fence`) and then writes. SQLite never runs the busy timeout for a connection that already holds a read, so if another connection was writing, the first write failed at once with "database is locked", answered as 400. Seen in CI as a failed `adm external-mcp approve`.
+- Now they are `Immediate`, like every other store transaction: the write lock comes first, under the 10 s busy timeout, and the reads see what the previous writer committed. Checks and their order are unchanged. Two refreshes with the same token at once now run one after the other, so the second revokes the grant (reuse) where it used to fail as locked.
+- A database still locked after the timeout is 503 `LIFECYCLE_UNAVAILABLE` on every route, matched on `ErrorCode::DatabaseBusy`. A 400 there also made a runner's lease renewal or check fence it, which restarts the Pod; a 503 is waited out.
+- The external MCP server turned any failed register, authorize or code request into a refusal, or "already used". A 5xx from the lifecycle is now 503 there too, and the sign-in page says ADM is unavailable.
+- Tests: `every_oauth_change_waits_for_another_write_instead_of_failing` (`src/external_mcp.rs`: SQLite's busy handler commits the other write, so nothing depends on timing), `tests/lifecycle.rs` `a_database_locked_past_the_busy_timeout_answers_503_and_works_once_free`, `packages/external-mcp/test/lifecycle-unavailable.test.mjs`.
