@@ -1133,7 +1133,7 @@ fn follow_operation(
 }
 
 /// `adm stop NAME [--force]`.
-pub fn run_stop(cli: &Cli, name: &str, force: bool) -> Result<()> {
+pub fn run_stop(cli: &Cli, name: &str, force: bool, json: bool) -> Result<()> {
     let w = cli.active_workspace(name)?;
     let receipt = submit(
         cli,
@@ -1144,17 +1144,22 @@ pub fn run_stop(cli: &Cli, name: &str, force: bool) -> Result<()> {
         },
     )?;
     let stopped = follow_operation(cli, "stop", &w, receipt.operation_id)?;
-    eprintln!(
-        "adm: {} is stopped; adm start {} brings it back",
-        w.name, w.name
-    );
-    crate::print_json(&stopped)
+    if json {
+        return crate::print_json(&stopped);
+    }
+    println!("{} is stopped; adm start {} brings it back", w.name, w.name);
+    Ok(())
 }
 
 /// `adm start NAME`.
-pub fn run_start(cli: &Cli, name: &str) -> Result<()> {
+pub fn run_start(cli: &Cli, name: &str, json: bool) -> Result<()> {
     let w = cli.active_workspace(name)?;
-    crate::print_json(&start_and_wait(cli, &w)?)
+    let started = start_and_wait(cli, &w)?;
+    if json {
+        return crate::print_json(&started);
+    }
+    println!("{} is {}", started.name, started.phase);
+    Ok(())
 }
 
 fn start_and_wait(cli: &Cli, w: &Workspace) -> Result<Workspace> {

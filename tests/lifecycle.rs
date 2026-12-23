@@ -396,6 +396,11 @@ fn stock_workspace_spec(name: &str) -> Value {
 /// Sets the installation's Pi default model (TASK-255), as `adm settings set
 /// default-model-pi` does.
 fn set_default_model_pi(url: &str, model: &str) {
+    set_setting(url, "default-model-pi", model);
+}
+
+/// Changes an installation setting, as `adm settings set KEY VALUE` does.
+fn set_setting(url: &str, key: &str, value: &str) {
     let settings: Value = request_with_token(
         url,
         "GET",
@@ -409,8 +414,8 @@ fn set_default_model_pi(url: &str, model: &str) {
     let set = request_with_token(
         url,
         "PUT",
-        "/v1/settings/default-model-pi",
-        Some(&json!({"value":model,"baseRevision":settings["revision"]})),
+        &format!("/v1/settings/{key}"),
+        Some(&json!({"value":value,"baseRevision":settings["revision"]})),
         Some("synthetic-lifecycle-token"),
     )
     .unwrap();
@@ -1646,7 +1651,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .args(["--runner-url", &runner_url])
         .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
         .arg(root.path().join("token"))
-        .args(["create", "cli-created", "--no-repositories"])
+        .args(["create", "--json", "cli-created", "--no-repositories"])
         .output()
         .expect("run public CLI against lifecycle service");
     assert!(
@@ -1672,6 +1677,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .arg(root.path().join("token"))
         .args([
             "destroy",
+            "--json",
             "cli-created",
             "--operation-id",
             destroy_operation,
@@ -1761,7 +1767,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .args(["--runner-url", &runner_url, "--lifecycle-url", &url])
         .args(["--lifecycle-token-file"])
         .arg(root.path().join("token"))
-        .args(["destroy", "cli-created"])
+        .args(["destroy", "--json", "cli-created"])
         .output()
         .expect("repeat destroy by workspace name");
     assert!(repeated.status.success());
@@ -1778,6 +1784,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .arg(root.path().join("token"))
         .args([
             "destroy",
+            "--json",
             "cli-created",
             "--operation-id",
             "cd5044e2-362f-40b9-ac7a-6eb540a2d287",
@@ -1811,7 +1818,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .args(["--runner-url", &runner_url, "--lifecycle-url", &url])
         .args(["--lifecycle-token-file"])
         .arg(root.path().join("token"))
-        .args(["destroy", "cli-created", "--wait"])
+        .args(["destroy", "--json", "cli-created", "--wait"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -1844,6 +1851,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .arg(root.path().join("token"))
         .args([
             "destroy",
+            "--json",
             deletion_id,
             "--operation-id",
             "9bd0ee01-f814-4475-b1b7-02326bd9a1ff",
@@ -2006,6 +2014,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .arg(root.path().join("token"))
         .args([
             "destroy",
+            "--json",
             "durable-test",
             "--operation-id",
             failed_delete_id,
@@ -6437,21 +6446,14 @@ fn adm_update_waits_for_the_replaced_lifecycle_and_completes_its_maintenance_win
             .contains(&json!({"name":"ADM_RELEASE","value":"v9.9.9"})),
         "the updated lifecycle knows its release, to turn away other clients: {lifecycle_container}"
     );
-    assert!(
-        lifecycle_container["env"]
-            .as_array()
-            .unwrap()
-            .contains(&json!({"name":"ADM_DEFAULT_TIMEZONE","value":"America/Toronto"})),
-        "the updated lifecycle applies the installation's timezone to every create (TASK-241): {lifecycle_container}"
-    );
-    // The default model is a setting now (TASK-255); the client config's
-    // model is never handed to the lifecycle.
-    assert!(
-        !lifecycle_container
-            .to_string()
-            .contains("ADM_DEFAULT_MODEL"),
-        "{lifecycle_container}"
-    );
+    // The default model and timezone are settings now (TASK-255, ADM-153);
+    // the client config's are never handed to the lifecycle.
+    for retired in ["ADM_DEFAULT_MODEL", "ADM_DEFAULT_TIMEZONE"] {
+        assert!(
+            !lifecycle_container.to_string().contains(retired),
+            "{lifecycle_container}"
+        );
+    }
     for (variable, role) in [
         ("ADM_CODE_IMAGE", "adm-code"),
         ("ADM_WORKSPACE_IMAGE", "adm-workspace"),
@@ -6496,21 +6498,38 @@ fn adm_update_waits_for_the_replaced_lifecycle_and_completes_its_maintenance_win
     );
 }
 
-/// TASK-255: the installation's default model moves once from the lifecycle's
-/// `ADM_DEFAULT_MODEL` env (written by adm setup before) to the
-/// `default-model-pi` setting, and the env var is gone after the update. An
-/// already-set setting is left alone, no env var moves nothing, and running
-/// `adm update` again changes nothing.
+/// TASK-255, ADM-153: the installation's default model and timezone move once
+/// from the lifecycle's `ADM_DEFAULT_MODEL` and `ADM_DEFAULT_TIMEZONE` env
+/// (written by adm setup and update before) to the `default-model-pi` and
+/// `default-timezone` settings, and the env vars are gone after the update.
+/// An already-set setting is left alone, no env var moves nothing, and
+/// running `adm update` again changes nothing.
 #[test]
-fn adm_update_moves_the_default_model_env_into_the_pi_setting_once() {
-    let setting = |fixture: &MaintenanceFixture| {
+fn adm_update_moves_the_retired_default_env_into_settings_once() {
+    const MOVED: [(&str, &str, &str, &str, &str); 2] = [
+        (
+            "ADM_DEFAULT_MODEL",
+            "default model",
+            "default-model-pi",
+            "faux/faux-default",
+            "faux/faux-other",
+        ),
+        (
+            "ADM_DEFAULT_TIMEZONE",
+            "default timezone",
+            "default-timezone",
+            "America/Toronto",
+            "Europe/Berlin",
+        ),
+    ];
+    let setting = |fixture: &MaintenanceFixture, key: &str| {
         let (status, settings) = fixture.admin("GET", "/v1/settings", None);
         assert_eq!(status, 200, "{settings}");
         settings["settings"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|setting| setting["key"] == "default-model-pi")
+            .find(|setting| setting["key"] == key)
             .unwrap_or_else(|| panic!("{settings}"))["value"]
             .clone()
     };
@@ -6527,6 +6546,17 @@ fn adm_update_moves_the_default_model_env_into_the_pi_setting_once() {
             .unwrap()["env"]
             .to_string()
     };
+    let installed_env = |fixture: &MaintenanceFixture| {
+        let env = MOVED
+            .iter()
+            .map(|(name, _, _, value, _)| json!({"name":name,"value":value}))
+            .collect::<Vec<_>>();
+        fs::write(
+            fixture.root.path().join("controller-env.json"),
+            json!(env).to_string(),
+        )
+        .unwrap();
+    };
     let update = |fixture: &MaintenanceFixture, proxy: u16| {
         let output = run_adm_update_services(fixture, proxy);
         let report = update_report(fixture, &output);
@@ -6534,62 +6564,66 @@ fn adm_update_moves_the_default_model_env_into_the_pi_setting_once() {
         String::from_utf8_lossy(&output.stderr).into_owned()
     };
 
-    // Set: the value moves, and the env var is gone.
+    // Set: the values move, and the env vars are gone.
     let fixture = start_maintenance_fixture();
     let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
-    fs::write(
-        fixture.root.path().join("controller-env.json"),
-        json!([{"name":"ADM_DEFAULT_MODEL","value":"faux/faux-default"}]).to_string(),
-    )
-    .unwrap();
-    assert!(setting(&fixture).is_null());
+    installed_env(&fixture);
+    for (_, _, key, _, _) in MOVED {
+        assert!(setting(&fixture, key).is_null());
+    }
     let stderr = update(&fixture, proxy);
-    assert_eq!(setting(&fixture), "faux/faux-default", "{stderr}");
-    assert!(
-        stderr.contains("moved the default model faux/faux-default to setting default-model-pi"),
-        "{stderr}"
-    );
-    assert!(!applied_env(&fixture).contains("ADM_DEFAULT_MODEL"));
+    for (env, what, key, value, _) in MOVED {
+        assert_eq!(setting(&fixture, key), value, "{stderr}");
+        assert!(
+            stderr.contains(&format!("moved the {what} {value} to setting {key}")),
+            "{stderr}"
+        );
+        assert!(!applied_env(&fixture).contains(env));
+    }
     // From now on the installed lifecycle has no env var: a second update
-    // changes nothing, even after the setting was changed by hand.
+    // changes nothing, even after the settings were changed by hand.
     fs::remove_file(fixture.root.path().join("controller-env.json")).unwrap();
-    let (status, settings) = fixture.admin("GET", "/v1/settings", None);
-    let (status_set, changed) = fixture.admin(
-        "PUT",
-        "/v1/settings/default-model-pi",
-        Some(&json!({"value":"faux/faux-other","baseRevision":settings["revision"]})),
-    );
-    assert_eq!((status, status_set), (200, 200), "{changed}");
+    for (_, _, key, _, other) in MOVED {
+        let (status, settings) = fixture.admin("GET", "/v1/settings", None);
+        let (status_set, changed) = fixture.admin(
+            "PUT",
+            &format!("/v1/settings/{key}"),
+            Some(&json!({"value":other,"baseRevision":settings["revision"]})),
+        );
+        assert_eq!((status, status_set), (200, 200), "{changed}");
+    }
     let stderr = update(&fixture, proxy);
-    assert_eq!(setting(&fixture), "faux/faux-other", "{stderr}");
-    assert!(!stderr.contains("default model"), "{stderr}");
-    assert!(
-        !fixture
-            .root
-            .path()
-            .join("client-state/default-model-migration")
-            .exists()
-    );
+    for (_, what, key, _, other) in MOVED {
+        assert_eq!(setting(&fixture, key), other, "{stderr}");
+        assert!(!stderr.contains(what), "{stderr}");
+        assert!(
+            !fixture
+                .root
+                .path()
+                .join(format!("client-state/{}-migration", what.replace(' ', "-")))
+                .exists()
+        );
+    }
 
-    // Already set: an older install's env var does not overwrite it.
-    fs::write(
-        fixture.root.path().join("controller-env.json"),
-        json!([{"name":"ADM_DEFAULT_MODEL","value":"faux/faux-default"}]).to_string(),
-    )
-    .unwrap();
+    // Already set: an older install's env vars do not overwrite them.
+    installed_env(&fixture);
     let stderr = update(&fixture, proxy);
-    assert_eq!(setting(&fixture), "faux/faux-other", "{stderr}");
-    assert!(
-        stderr.contains("default-model-pi is already faux/faux-other"),
-        "{stderr}"
-    );
+    for (_, _, key, _, other) in MOVED {
+        assert_eq!(setting(&fixture, key), other, "{stderr}");
+        assert!(
+            stderr.contains(&format!("{key} is already {other}")),
+            "{stderr}"
+        );
+    }
 
-    // Absent: nothing to move, nothing set.
+    // Absent: nothing to move, nothing set. This machine's zone is not used.
     let fixture = start_maintenance_fixture();
     let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
     let stderr = update(&fixture, proxy);
-    assert!(setting(&fixture).is_null(), "{stderr}");
-    assert!(!stderr.contains("default model"), "{stderr}");
+    for (_, what, key, _, _) in MOVED {
+        assert!(setting(&fixture, key).is_null(), "{stderr}");
+        assert!(!stderr.contains(what), "{stderr}");
+    }
 }
 
 /// The client picks a new workspace's images, so a client on another release
@@ -7329,7 +7363,6 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
     fs::write(
         root.path().join("service-env.json"),
         json!([
-            ["ADM_DEFAULT_TIMEZONE", "America/Toronto"],
             ["ADM_CODE_IMAGE", "ghcr.io/example/adm-code:v9.9.9"],
             [
                 "ADM_WORKSPACE_IMAGE",
@@ -7358,6 +7391,7 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
     let _service = start_service(root.path(), port);
     wait_for(|| request(&url, "GET", "/health", None).ok());
     set_default_model_pi(&url, "faux/faux-default");
+    set_setting(&url, "default-timezone", "America/Toronto");
 
     let completed_workspace = |operation_id: &str| -> Value {
         let receipt: Value = wait_for(|| {
@@ -8350,6 +8384,7 @@ fn a_create_is_refused_while_its_model_provider_is_not_logged_in() {
 
     let refused = adm(&[
         "create",
+        "--json",
         "openai-ws",
         "--no-repositories",
         "--model",
@@ -8366,6 +8401,7 @@ fn a_create_is_refused_while_its_model_provider_is_not_logged_in() {
     fs::write(root.path().join("openai-login"), "login_expired").unwrap();
     let refused = adm(&[
         "create",
+        "--json",
         "openai-ws",
         "--no-repositories",
         "--model",
@@ -8381,6 +8417,7 @@ fn a_create_is_refused_while_its_model_provider_is_not_logged_in() {
 
     let refused = adm(&[
         "create",
+        "--json",
         "nope-ws",
         "--no-repositories",
         "--model",
@@ -8398,7 +8435,14 @@ fn a_create_is_refused_while_its_model_provider_is_not_logged_in() {
         ("anthropic-ws", "anthropic/claude-sonnet-5-5"),
         ("faux-ws", "faux/faux-1"),
     ] {
-        let created = adm(&["create", name, "--no-repositories", "--model", model]);
+        let created = adm(&[
+            "create",
+            "--json",
+            name,
+            "--no-repositories",
+            "--model",
+            model,
+        ]);
         assert!(
             created.status.success(),
             "{model}: {}",
@@ -8409,6 +8453,7 @@ fn a_create_is_refused_while_its_model_provider_is_not_logged_in() {
     // The same check for a bot's createAgent.
     let bot = adm(&[
         "create",
+        "--json",
         "model-bot",
         "--role",
         "bot",
@@ -8516,6 +8561,7 @@ fn adm_create_harness_claude_starts_a_claude_code_agent_with_its_task() {
     let listed = || String::from_utf8_lossy(&adm(&["list", "--json"]).stdout).into_owned();
     let create = [
         "create",
+        "--json",
         "w",
         "--no-repositories",
         "--harness",
@@ -8536,6 +8582,7 @@ fn adm_create_harness_claude_starts_a_claude_code_agent_with_its_task() {
     fs::write(root.path().join("claude-login"), "authenticated").unwrap();
     let without_task = adm(&[
         "create",
+        "--json",
         "w",
         "--no-repositories",
         "--harness",
@@ -8556,6 +8603,12 @@ fn adm_create_harness_claude_starts_a_claude_code_agent_with_its_task() {
     );
     let workspace: Value = serde_json::from_slice(&created.stdout).unwrap();
     assert_eq!(workspace["harness"], "claude", "{workspace}");
+    // The record has the whole task; a list leaves it out (ADM-82).
+    assert!(workspace["prompt"].is_string(), "{workspace}");
+    let listed = adm(&["list", "--json"]);
+    let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(listed[0]["id"], workspace["id"], "{listed}");
+    assert!(listed[0].get("prompt").is_none(), "{listed}");
     assert_eq!(workspace["role"], "coding", "{workspace}");
     let exec_log = fs::read_to_string(root.path().join("exec-log")).unwrap();
     let starts = exec_log
@@ -8593,11 +8646,7 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
     fs::write(root.path().join("claude-login"), "unauthenticated").unwrap();
     fs::write(
         root.path().join("service-env.json"),
-        json!([
-            ["ADM_PROVIDER_AUTH_URL", authority_url],
-            ["ADM_DEFAULT_TIMEZONE", "America/Toronto"]
-        ])
-        .to_string(),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
     )
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
@@ -8615,6 +8664,7 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
     let _service = start_service(root.path(), port);
     wait_for(|| request(&url, "GET", "/health", None).ok());
     set_default_model_pi(&url, "anthropic/claude-sonnet-5-5");
+    set_setting(&url, "default-timezone", "America/Toronto");
     let operator = |method: &str, path: &str, body: Option<&Value>| {
         request_with_token(&url, method, path, body, Some("synthetic-lifecycle-token")).unwrap()
     };
@@ -9004,9 +9054,21 @@ fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
     let set = adm(&["settings", "set", "default-harness", "claude"]);
     assert!(set.status.success());
 
+    // ADM-153: the default timezone is a setting too, checked when it is set
+    // and used by the next create.
+    let refused = adm(&["settings", "set", "default-timezone", "Bad Zone"]);
+    assert!(
+        !refused.status.success()
+            && String::from_utf8_lossy(&refused.stderr).contains("IANA zone name"),
+        "{refused:?}"
+    );
+    let set = adm(&["settings", "set", "default-timezone", "America/Toronto"]);
+    assert!(set.status.success(), "{set:?}");
+
     // Every CLI create without --harness is now a Claude Code agent.
     let agent = created(adm(&[
         "create",
+        "--json",
         "w",
         "--no-repositories",
         "--prompt",
@@ -9014,9 +9076,13 @@ fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
         "--no-attach",
     ]));
     assert_eq!(agent["harness"], "claude", "{agent}");
+    assert_eq!(agent["timezone"], "America/Toronto", "{agent}");
+    let unset = adm(&["settings", "unset", "default-timezone"]);
+    assert!(unset.status.success(), "{unset:?}");
     // --harness pi still wins.
     let pi = created(adm(&[
         "create",
+        "--json",
         "w-pi",
         "--no-repositories",
         "--harness",
@@ -9024,9 +9090,16 @@ fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
         "--no-attach",
     ]));
     assert!(pi["harness"].is_null(), "Pi is stored as no harness: {pi}");
+    assert!(pi["timezone"].is_null(), "unset again: {pi}");
     // Without a terminal nobody would type to Claude, so a create that
     // follows the setting needs its task too.
-    let refused = adm(&["create", "w-no-task", "--no-repositories", "--no-attach"]);
+    let refused = adm(&[
+        "create",
+        "--json",
+        "w-no-task",
+        "--no-repositories",
+        "--no-attach",
+    ]);
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
         !refused.status.success()
@@ -9039,6 +9112,7 @@ fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
     // started in its bot container, and listed with HARNESS claude.
     let bot = created(adm(&[
         "create",
+        "--json",
         "boss-bot",
         "--role",
         "bot",
@@ -9288,6 +9362,7 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
     // Claude gets no model at all.
     let (stored, applied) = create(&[
         "create",
+        "--json",
         "claude-plain",
         "--no-repositories",
         "--prompt",
@@ -9312,6 +9387,7 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
     ok(&["settings", "set", "default-model-claude", "sonnet"]);
     let (stored, applied) = create(&[
         "create",
+        "--json",
         "claude-default",
         "--no-repositories",
         "--prompt",
@@ -9328,6 +9404,7 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
     ] {
         let (stored, _) = create(&[
             "create",
+            "--json",
             name,
             "--no-repositories",
             "--prompt",
@@ -9348,6 +9425,7 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
     // Pi gets the Pi default.
     let (stored, applied) = create(&[
         "create",
+        "--json",
         "pi-default",
         "--no-repositories",
         "--harness",
@@ -9362,6 +9440,7 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
     refused(
         &[
             "create",
+            "--json",
             "claude-grok",
             "--no-repositories",
             "--harness",
@@ -9377,6 +9456,7 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
     refused(
         &[
             "create",
+            "--json",
             "pi-sonnet",
             "--no-repositories",
             "--harness",
@@ -9396,6 +9476,7 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
     // A bot's createAgent is held to the same rule.
     let bot: Value = serde_json::from_str(&ok(&[
         "create",
+        "--json",
         "model-bot",
         "--role",
         "bot",
@@ -9493,6 +9574,7 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
     assert_eq!(ok(&["settings", "get", "default-model-claude"]).trim(), "");
     let (stored, _) = create(&[
         "create",
+        "--json",
         "claude-unset",
         "--no-repositories",
         "--prompt",
@@ -9873,15 +9955,23 @@ fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
         serde_json::from_slice(&output.stdout).unwrap()
     };
 
-    let only_a = created(&["create", "only-a", "--no-repositories", "--mcp", "a"]);
+    let only_a = created(&[
+        "create",
+        "--json",
+        "only-a",
+        "--no-repositories",
+        "--mcp",
+        "a",
+    ]);
     assert_eq!(only_a["connectors"], json!(["a"]), "{only_a}");
-    let both = created(&["create", "both", "--no-repositories"]);
+    let both = created(&["create", "--json", "both", "--no-repositories"]);
     assert!(
         both.get("connectors").is_none(),
         "omitted --mcp means every connector: {both}"
     );
     let bot = created(&[
         "create",
+        "--json",
         "only-b-bot",
         "--role",
         "bot",
@@ -9894,7 +9984,14 @@ fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
 
     // An unknown name fails the create, names the known connectors, and
     // creates nothing.
-    let refused = adm(&["create", "typo", "--no-repositories", "--mcp", "a,nope"]);
+    let refused = adm(&[
+        "create",
+        "--json",
+        "typo",
+        "--no-repositories",
+        "--mcp",
+        "a,nope",
+    ]);
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
@@ -10617,7 +10714,7 @@ fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
     let create_and_destroy = |arguments: &[&str]| -> (Value, Vec<Vec<String>>) {
         let created: Value = serde_json::from_slice(&adm(arguments).stdout).unwrap();
         let namespace = created["namespace"].as_str().unwrap().to_owned();
-        adm(&["destroy", created["name"].as_str().unwrap()]);
+        adm(&["destroy", "--json", created["name"].as_str().unwrap()]);
         let mine = wait_for(|| {
             let mine: Vec<Vec<String>> = calls()
                 .into_iter()
@@ -10641,8 +10738,13 @@ fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
     let service_log = || fs::read_to_string(root.path().join("service.log")).unwrap();
 
     // An admitted agent: its Workload goes, waited and bounded, before its namespace.
-    let (created, mine) =
-        create_and_destroy(&["create", "slotted", "--no-repositories", "--no-attach"]);
+    let (created, mine) = create_and_destroy(&[
+        "create",
+        "--json",
+        "slotted",
+        "--no-repositories",
+        "--no-attach",
+    ]);
     assert_eq!(
         created["queue"]["clusterQueue"], "coding-agents",
         "{created}"
@@ -10666,8 +10768,13 @@ fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
     // A queued agent Kueue never admitted holds no quota: its Workload is
     // deleted all the same (it frees nothing) and the destroy completes.
     fs::write(root.path().join("kueue-pending"), "yes").unwrap();
-    let (created, mine) =
-        create_and_destroy(&["create", "waiting", "--no-repositories", "--no-attach"]);
+    let (created, mine) = create_and_destroy(&[
+        "create",
+        "--json",
+        "waiting",
+        "--no-repositories",
+        "--no-attach",
+    ]);
     assert_eq!(created["phase"], "queued", "{created}");
     assert!(
         mine.iter().position(is_workload_delete) < mine.iter().position(is_namespace_delete),
@@ -10677,7 +10784,13 @@ fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
 
     // Freeing the slot times out: the destroy still deletes the namespace and says why.
     fs::write(root.path().join("kueue-workload-delete-times-out"), "yes").unwrap();
-    let (_, mine) = create_and_destroy(&["create", "stuck", "--no-repositories", "--no-attach"]);
+    let (_, mine) = create_and_destroy(&[
+        "create",
+        "--json",
+        "stuck",
+        "--no-repositories",
+        "--no-attach",
+    ]);
     assert!(mine.iter().any(is_namespace_delete), "{mine:?}");
     assert!(
         service_log().contains("stuck: could not free its Kueue slot before deleting its namespace; deleting the namespace anyway"),
@@ -10689,9 +10802,10 @@ fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
     // Nothing holding a slot gets the new step: a bot, a workspace with no
     // agent, and an agent created while the cluster had no Kueue.
     for arguments in [
-        &["create", "boss", "--role", "bot"][..],
+        &["create", "--json", "boss", "--role", "bot"][..],
         &[
             "create",
+            "--json",
             "plain-shell",
             "--no-repositories",
             "--harness",
@@ -10704,8 +10818,13 @@ fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
         assert!(!mine.iter().any(is_workload_delete), "{mine:?}");
     }
     fs::remove_file(root.path().join("kueue-installed")).unwrap();
-    let (created, mine) =
-        create_and_destroy(&["create", "unqueued", "--no-repositories", "--no-attach"]);
+    let (created, mine) = create_and_destroy(&[
+        "create",
+        "--json",
+        "unqueued",
+        "--no-repositories",
+        "--no-attach",
+    ]);
     assert_eq!(created["phase"], "ready", "{created}");
     assert!(created.get("queue").is_none(), "{created}");
     assert!(!mine.iter().any(is_workload_delete), "{mine:?}");
@@ -10808,6 +10927,7 @@ fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
     ] {
         let created: Value = serde_json::from_str(&adm(&[
             "create",
+            "--json",
             name,
             "--ticket",
             ticket,
@@ -10921,6 +11041,7 @@ fn queued_agents_show_their_estimated_place_in_line_from_workloads() {
     ] {
         let created: Value = serde_json::from_str(&adm(&[
             "create",
+            "--json",
             name,
             "--ticket",
             ticket,
@@ -11020,6 +11141,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
 
     let shell = created(adm(&[
         "create",
+        "--json",
         "shell-only",
         "--no-repositories",
         "--harness",
@@ -11082,6 +11204,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     // A Pi bot, so --manager names a live one.
     let bot = created(adm(&[
         "create",
+        "--json",
         "boss",
         "--role",
         "bot",
@@ -11097,7 +11220,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
         ("with-manager", &["--manager", "boss"]),
         ("as-bot", &["--role", "bot"]),
     ] {
-        let mut arguments = vec!["create", name, "--harness", "none", "--no-attach"];
+        let mut arguments = vec!["create", "--json", name, "--harness", "none", "--no-attach"];
         if extra[0] != "--role" {
             arguments.push("--no-repositories");
         }
@@ -11120,6 +11243,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     );
     let defaulted = created(adm(&[
         "create",
+        "--json",
         "shell-by-default",
         "--no-repositories",
         "--no-attach",
@@ -11127,7 +11251,14 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     assert_eq!(defaulted["harness"], "none", "{defaulted}");
     assert!(defaulted["model"].is_null(), "{defaulted}");
     // A bot is an agent: following default-harness none it is refused.
-    let refused = adm(&["create", "bot-by-default", "--role", "bot", "--no-attach"]);
+    let refused = adm(&[
+        "create",
+        "--json",
+        "bot-by-default",
+        "--role",
+        "bot",
+        "--no-attach",
+    ]);
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
         !refused.status.success()
@@ -11287,6 +11418,7 @@ fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
     let claude = |name: &'static str, extra: &[&'static str]| -> Vec<&'static str> {
         let mut arguments = vec![
             "create",
+            "--json",
             name,
             "--no-repositories",
             "--harness",
@@ -11342,6 +11474,7 @@ fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
     refused(
         &[
             "create",
+            "--json",
             "pi-effort",
             "--no-repositories",
             "--harness",
@@ -11355,6 +11488,7 @@ fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
     refused(
         &[
             "create",
+            "--json",
             "none-effort",
             "--no-repositories",
             "--harness",
@@ -11372,6 +11506,7 @@ fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
     // A Pi agent is stored with no effort.
     let (stored, applied) = create(&[
         "create",
+        "--json",
         "pi-plain",
         "--no-repositories",
         "--harness",
@@ -11383,6 +11518,7 @@ fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
     // A bot's createAgent takes effort beside the model, held to the same rule.
     let bot: Value = serde_json::from_str(&ok(&[
         "create",
+        "--json",
         "effort-bot",
         "--role",
         "bot",
@@ -11581,6 +11717,7 @@ fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
     let create = |name: &str, extra: &[&str]| -> (String, String) {
         let mut arguments = vec![
             "create",
+            "--json",
             name,
             "--no-repositories",
             "--harness",
@@ -11596,6 +11733,7 @@ fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
     refused(
         &[
             "create",
+            "--json",
             "too-big",
             "--no-repositories",
             "--harness",
@@ -11609,6 +11747,7 @@ fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
     refused(
         &[
             "create",
+            "--json",
             "too-many",
             "--no-repositories",
             "--harness",
@@ -11780,6 +11919,7 @@ fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
     // A bot's createAgent gets the same refusal.
     let (stdout, _) = ok(&[
         "create",
+        "--json",
         "sizing-bot",
         "--role",
         "bot",
@@ -12228,8 +12368,11 @@ fn stop_scales_an_idle_workspace_to_zero_and_start_brings_it_back() {
     let id = workspace["id"].as_str().unwrap().to_owned();
     assert_eq!(fixture.replicas(&workspace), (Some(1), Some(1)));
 
-    let (_, stderr) = fixture.cli_ok(&["stop", "idle-agent"]);
-    assert!(stderr.contains("stopped"), "{stderr}");
+    let (stdout, _) = fixture.cli_ok(&["stop", "idle-agent"]);
+    assert_eq!(
+        stdout,
+        "idle-agent is stopped; adm start idle-agent brings it back\n"
+    );
     let stopped = fixture.record(&id);
     assert_eq!(stopped["phase"], "stopped", "{stopped}");
     assert!(stopped["stopped_at"].as_u64().is_some(), "{stopped}");
@@ -12282,7 +12425,7 @@ fn stop_scales_an_idle_workspace_to_zero_and_start_brings_it_back() {
         "{status}"
     );
     // Stopping it again has nothing to do.
-    fixture.cli_ok(&["stop", "idle-agent"]);
+    fixture.cli_ok(&["stop", "--json", "idle-agent"]);
     assert_eq!(fixture.record(&id)["phase"], "stopped");
     assert_eq!(fixture.replicas(&workspace), (Some(0), Some(0)));
     assert!(
@@ -12291,7 +12434,7 @@ fn stop_scales_an_idle_workspace_to_zero_and_start_brings_it_back() {
         service_log(fixture.root.path())
     );
 
-    let (_, stderr) = fixture.cli_ok(&["start", "idle-agent"]);
+    let (_, stderr) = fixture.cli_ok(&["start", "--json", "idle-agent"]);
     assert!(stderr.contains("starting idle-agent"), "{stderr}");
     let started = fixture.record(&id);
     assert_eq!(started["phase"], "ready", "{started}");

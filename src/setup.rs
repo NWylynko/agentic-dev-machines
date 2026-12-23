@@ -21,9 +21,10 @@ pub struct Config {
     /// is read from older config files and dropped on the next save.
     #[serde(rename = "model", default, skip_serializing)]
     _retired_model: Option<serde::de::IgnoredAny>,
-    /// IANA timezone for workspace clocks (TZ in each workspace Pod).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timezone: Option<String>,
+    /// The timezone `adm setup` used to ask for, now the installation setting
+    /// `default-timezone` (ADM-153), dropped the same way.
+    #[serde(rename = "timezone", default, skip_serializing)]
+    _retired_timezone: Option<serde::de::IgnoredAny>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<LifecycleConfig>,
 }
@@ -102,12 +103,6 @@ pub fn local_timezone() -> Option<String> {
         .filter(|tz| validate_timezone(tz).is_ok())
 }
 
-/// The timezone a new or updated workspace gets: the one chosen in adm setup,
-/// else this machine's.
-pub fn workspace_timezone(config: &Config) -> Option<String> {
-    config.timezone.clone().or_else(local_timezone)
-}
-
 impl Config {
     fn validate(&self) -> Result<()> {
         if let Some(image) = &self.image {
@@ -118,9 +113,6 @@ impl Config {
         }
         if let Some(storage_class) = &self.storage_class {
             validate_value(storage_class, "storageClass")?;
-        }
-        if let Some(timezone) = &self.timezone {
-            validate_timezone(timezone)?;
         }
         Ok(())
     }
@@ -213,21 +205,12 @@ pub fn run(cli: &Cli) -> Result<()> {
         "StorageClass",
         config.storage_class.as_deref().unwrap_or("adm-replicated"),
     )?);
-    // '-' (no saved zone) keeps following this machine, so a client that
-    // moves timezones moves its new workspaces too.
-    let timezone = prompt(
-        &format!(
-            "Workspace timezone (IANA, e.g. America/Toronto; '-' follows this machine, now {})",
-            local_timezone().as_deref().unwrap_or("UTC")
-        ),
-        config.timezone.as_deref().unwrap_or("-"),
-    )?;
-    config.timezone = (!timezone.is_empty() && timezone != "-").then_some(timezone);
     config.validate()?;
     let install = prompt(
         "Install/update the cluster controller and verify client access? (yes/no)",
         "yes",
     )?;
+    let mut timezone_unset = false;
     let connected = match install.to_ascii_lowercase().as_str() {
         "yes" | "y" => {
             let mut connection = cli.clone_for_lifecycle();
@@ -267,7 +250,12 @@ pub fn run(cli: &Cli) -> Result<()> {
                     .request_lifecycle("GET", "/v1/workspaces", None)
                     .context("verify authenticated lifecycle connection after setup")?;
             }
-            crate::installation_defaults::move_default_model(&connection)?;
+            crate::installation_defaults::move_defaults(&connection)?;
+            timezone_unset = crate::settings::client_value(
+                &connection,
+                crate::installation_defaults::DEFAULT_TIMEZONE,
+            )?
+            .is_none();
             config.lifecycle = Some(LifecycleConfig {
                 url: (!connection.lifecycle_forward).then_some(connection.lifecycle_url),
                 forward: connection.lifecycle_forward,
@@ -285,6 +273,15 @@ pub fn run(cli: &Cli) -> Result<()> {
     println!("Saved {}", path.display());
     if connected {
         println!("Lifecycle controller is installed and the authenticated connection is ready.");
+        if timezone_unset {
+            println!(
+                "Workspace clocks run in UTC. To change that for new workspaces: adm settings set {} {}",
+                crate::installation_defaults::DEFAULT_TIMEZONE,
+                local_timezone()
+                    .filter(|timezone| timezone != "UTC" && timezone != "Etc/UTC")
+                    .unwrap_or_else(|| "America/Toronto".to_owned())
+            );
+        }
     } else if config.lifecycle.is_some() {
         println!(
             "Lifecycle connection settings retained. Run `adm doctor` to check current availability."

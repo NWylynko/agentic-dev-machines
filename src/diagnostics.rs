@@ -119,14 +119,102 @@ pub fn doctor(cli: &Cli, storage_class: &str, json_output: bool) -> Result<()> {
             (unavailable.clone(), unavailable)
         }
     };
+    let health = match &workspaces {
+        Ok(workspaces) => workspace_health(workspaces, lifecycle["release"].as_str()),
+        Err(error) => json!({"status":"unavailable","error":error}),
+    };
+    let github = if lifecycle_reachable {
+        crate::repos::github_status(cli)
+    } else {
+        json!({"status":"unavailable","error":"the lifecycle service is unreachable"})
+    };
     let external_mcp = external_mcp_report(cli, &lifecycle);
     let failover = failover_report(cli, nodes.as_array().map(Vec::len));
-    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"lifecycle":lifecycle,"externalMcp":external_mcp,"failover":failover,"providers":providers,"infisical":infisical,"state":cli.state_path()});
+    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"workspaces":health,"lifecycle":lifecycle,"externalMcp":external_mcp,"failover":failover,"providers":providers,"github":github,"infisical":infisical,"state":cli.state_path()});
     if json_output {
         print_json(&report)
     } else {
         print_doctor_report(&report);
         Ok(())
+    }
+}
+
+/// Workspaces that should run and don't (ADM-82), from the lifecycle's own
+/// list: stopped, queued and deleted ones are as they should be.
+/// `otherRelease` counts the ones on another release than the lifecycle's,
+/// which is no problem: only adm update-workspace moves them.
+fn workspace_health(workspaces: &Value, lifecycle_release: Option<&str>) -> Value {
+    let live = workspaces
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|workspace| workspace["phase"] != "deleted")
+        .collect::<Vec<_>>();
+    let problems = live
+        .iter()
+        .filter_map(|workspace| {
+            let runtime = &workspace["runtime_status"];
+            let reason = match workspace["phase"].as_str() {
+                Some("failed") => workspace["last_error"]
+                    .as_str()
+                    .unwrap_or("failed")
+                    .to_owned(),
+                Some("ready") if runtime["ready"] != true => {
+                    let phase = runtime["podPhase"].as_str().unwrap_or("Unknown");
+                    match runtime["containerReason"]
+                        .as_str()
+                        .or(runtime["error"].as_str())
+                    {
+                        Some(reason) => format!("its Pod is not ready ({phase}): {reason}"),
+                        None => format!("its Pod is not ready ({phase})"),
+                    }
+                }
+                _ => return None,
+            };
+            Some(json!({"name":workspace["name"],"id":workspace["id"],"reason":reason}))
+        })
+        .collect::<Vec<_>>();
+    let other_release = lifecycle_release.map(|release| {
+        live.iter()
+            .filter_map(|workspace| {
+                crate::workspace_release(workspace["workspace_image"].as_str()?)
+            })
+            .filter(|running| *running != release)
+            .count()
+    });
+    json!({
+        "status": if problems.is_empty() { "ok" } else { "warning" },
+        "total": live.len(),
+        "otherRelease": other_release,
+        "problems": problems,
+    })
+}
+
+fn print_workspace_health(health: &Value) {
+    println!("Workspaces:");
+    if let Some(error) = health["error"].as_str() {
+        println!("  unavailable: {error}");
+        return;
+    }
+    let problems = health["problems"].as_array().map_or(&[][..], Vec::as_slice);
+    let total = health["total"].as_u64().unwrap_or(0);
+    if problems.is_empty() {
+        println!("  ok: none of {total} has a problem");
+    } else {
+        println!("  warning: {} of {total} not running", problems.len());
+    }
+    for problem in problems {
+        println!(
+            "  {} ({}): {}",
+            problem["name"].as_str().unwrap_or("?"),
+            problem["id"].as_str().unwrap_or("?"),
+            problem["reason"].as_str().unwrap_or("?")
+        );
+    }
+    if let Some(count @ 1..) = health["otherRelease"].as_u64() {
+        println!(
+            "  Note: {count} on another release than the lifecycle; adm update-workspace NAME moves one"
+        );
     }
 }
 
@@ -672,6 +760,7 @@ fn print_doctor_report(report: &Value) {
     if let Some(action) = report["lifecycle"]["action"].as_str() {
         println!("  Next: {action}");
     }
+    print_workspace_health(&report["workspaces"]);
     print_failover_report(&report["failover"]);
     print_external_mcp_report(&report["externalMcp"]);
     println!("Providers:");
@@ -688,6 +777,7 @@ fn print_doctor_report(report: &Value) {
     } else {
         println!("  unavailable");
     }
+    println!("{}", crate::repos::status_text(&report["github"]));
     println!("Infisical:");
     for line in crate::infisical::infisical_status_lines(&report["infisical"]) {
         println!("  {}", line.trim_start_matches("Infisical: "));

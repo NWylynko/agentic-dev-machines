@@ -20,8 +20,12 @@ pub enum ReposAction {
         /// Repository provider; only github is available.
         provider: Option<String>,
     },
-    /// Show which account the cluster is connected as.
-    Status,
+    /// Show which account the cluster is connected as, and whether GitHub still accepts the login.
+    Status {
+        /// Print the login's status as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Register a GitHub repository so every coding workspace shows it in /repos, stored once in a shared base. Run again to fetch new commits into the base.
     Clone {
         /// OWNER/REPO
@@ -71,9 +75,13 @@ pub fn run(cli: &Cli, action: &ReposAction) -> Result<()> {
             );
             Ok(())
         }
-        ReposAction::Status => {
+        ReposAction::Status { json } => {
             let github = github_status(cli);
-            println!("{}", status_text(&github));
+            if *json {
+                crate::print_json(&github)?;
+            } else {
+                println!("{}", status_text(&github));
+            }
             ensure!(
                 github["status"] != "unavailable",
                 "could not read the GitHub login status"
@@ -177,6 +185,15 @@ pub fn status_text(github: &serde_json::Value) -> String {
         Some("connected") => format!(
             "GitHub: connected as {}",
             github["account"].as_str().unwrap_or("unknown")
+        ),
+        Some("rejected") => format!(
+            "GitHub: login rejected: GitHub no longer accepts the login of {}, so agents can't fetch or push; run adm repos login github",
+            github["account"].as_str().unwrap_or("unknown")
+        ),
+        Some("unknown") => format!(
+            "GitHub: logged in as {}, but whether GitHub still accepts the login is unknown: {}",
+            github["account"].as_str().unwrap_or("unknown"),
+            github["error"].as_str().unwrap_or("no reason given")
         ),
         Some("not_logged_in") => "GitHub: not logged in; run adm repos login github".to_owned(),
         _ => format!(

@@ -180,13 +180,13 @@ test("through MCP Claude creates, prompts, reads and destroys a workspace with t
     return result.value;
   };
 
-  const created = await call('return await adm(["create","from-claude"])');
+  const created = await call('return await adm(["create","--json","from-claude"])');
   assert.equal(created.exitCode, 0, created.stderr);
   const workspace = JSON.parse(created.stdout);
   assert.equal(workspace.name, "from-claude");
 
   const prompted = await call(
-    'return await adm(["prompt","from-claude","fix the build"])',
+    'return await adm(["prompt","from-claude","fix the build","--json"])',
   );
   assert.equal(prompted.exitCode, 0, prompted.stderr);
   assert.equal(JSON.parse(prompted.stdout).accepted, true);
@@ -202,6 +202,11 @@ test("through MCP Claude creates, prompts, reads and destroys a workspace with t
     'return await adm(["destroy","from-claude","--wait"])',
   );
   assert.equal(destroyed.exitCode, 0, destroyed.stderr);
+  // One line, not the whole record, goes into Claude's context (ADM-82).
+  assert.equal(
+    destroyed.stdout,
+    `Destroyed from-claude (${workspace.id})\n`,
+  );
   const listed = await call('return await adm(["list","--json"])');
   assert.deepEqual(JSON.parse(listed.stdout), []);
 
@@ -238,12 +243,9 @@ test("through MCP Claude creates, prompts, reads and destroys a workspace with t
 });
 
 // TASK-241: the in-Pod adm has no setup config, so the installation's
-// defaults fill the create: the timezone written into the lifecycle by adm
-// setup/update, and the default model from adm settings (TASK-255).
+// default timezone and model from adm settings (TASK-255, ADM-153) fill the create.
 test("a workspace Claude creates gets the installation's timezone and default model, not the server Pod's", async (t) => {
-  const cluster = await startCluster(t, {
-    lifecycleEnv: { ADM_DEFAULT_TIMEZONE: "America/Toronto" },
-  });
+  const cluster = await startCluster(t);
   const { replicas } = await cluster.startServers();
   const session = await connect(cluster, new URL(replicas[0].url).origin);
   const set = await execute(
@@ -252,10 +254,16 @@ test("a workspace Claude creates gets the installation's timezone and default mo
     'return await adm(["settings","set","default-model-pi","anthropic/claude-sonnet-5-5"])',
   );
   assert.equal(set.value.exitCode, 0, set.value.stderr);
+  const zone = await execute(
+    replicas[0].url,
+    session.access_token,
+    'return await adm(["settings","set","default-timezone","America/Toronto"])',
+  );
+  assert.equal(zone.value.exitCode, 0, zone.value.stderr);
   const created = await execute(
     replicas[0].url,
     session.access_token,
-    'return await adm(["create","defaults"])',
+    'return await adm(["create","--json","defaults"])',
   );
   assert.equal(created.value.exitCode, 0, created.value.stderr);
   const workspace = JSON.parse(created.value.stdout);
@@ -269,7 +277,7 @@ test("a workspace Claude creates gets the installation's timezone and default mo
   const chosen = await execute(
     replicas[0].url,
     session.access_token,
-    'return await adm(["create","chosen","--timezone","Europe/Berlin","--model","openai/gpt-6"])',
+    'return await adm(["create","--json","chosen","--timezone","Europe/Berlin","--model","openai/gpt-6"])',
   );
   assert.equal(chosen.value.exitCode, 0, chosen.value.stderr);
   const explicit = JSON.parse(chosen.value.stdout);
@@ -301,20 +309,20 @@ test("a workspace Claude creates follows the installation's default-harness and 
   assert.match(untasked.stderr, /default-harness/);
 
   const created = await call(
-    'return await adm(["create","claude-agent","--prompt","Fix the build."])',
+    'return await adm(["create","--json","claude-agent","--prompt","Fix the build."])',
   );
   assert.equal(created.exitCode, 0, created.stderr);
   assert.equal(JSON.parse(created.stdout).harness, "claude");
 
   const pi = await call(
-    'return await adm(["create","pi-agent","--harness","pi"])',
+    'return await adm(["create","--json","pi-agent","--harness","pi"])',
   );
   assert.equal(pi.exitCode, 0, pi.stderr);
   assert.equal(JSON.parse(pi.stdout).harness ?? null, null);
 
   // A model Claude can't run is refused by the lifecycle, whoever asks.
   const grok = await call(
-    'return await adm(["create","claude-grok","--prompt","Fix it.","--model","xai/grok-4.7"])',
+    'return await adm(["create","--json","claude-grok","--prompt","Fix it.","--model","xai/grok-4.7"])',
   );
   assert.equal(grok.exitCode, 1);
   assert.match(
@@ -331,7 +339,7 @@ test("adm prompt --wait through MCP waits only as long as the call may run", asy
   const session = await connect(cluster, new URL(replicas[0].url).origin);
   const call = async (code) =>
     (await execute(replicas[0].url, session.access_token, code)).value;
-  const created = await call('return await adm(["create","waiter"])');
+  const created = await call('return await adm(["create","--json","waiter"])');
   assert.equal(created.exitCode, 0, created.stderr);
   const fitted = await call(
     'return await adm(["prompt","waiter","hi","--wait"],{timeoutSeconds:60})',
@@ -351,15 +359,15 @@ test("adm prompt --conversation clear through MCP reaches the agent", async (t) 
   const session = await connect(cluster, new URL(replicas[0].url).origin);
   const call = async (code) =>
     (await execute(replicas[0].url, session.access_token, code)).value;
-  const created = await call('return await adm(["create","fresh"])');
+  const created = await call('return await adm(["create","--json","fresh"])');
   assert.equal(created.exitCode, 0, created.stderr);
   const cleared = await call(
-    'return await adm(["prompt","fresh","brief","--conversation","clear"])',
+    'return await adm(["prompt","fresh","brief","--conversation","clear","--json"])',
   );
   assert.equal(cleared.exitCode, 0, cleared.stderr);
   assert.equal(JSON.parse(cleared.stdout).conversation, "clear");
   const shorthand = await call(
-    'return await adm(["prompt","fresh","brief","--clear"])',
+    'return await adm(["prompt","fresh","brief","--clear","--json"])',
   );
   assert.equal(shorthand.exitCode, 0, shorthand.stderr);
   assert.equal(JSON.parse(shorthand.stdout).conversation, "clear");
@@ -370,7 +378,7 @@ test("adm prompt --conversation clear through MCP reaches the agent", async (t) 
 test("adm loops lists an agent's goals, loops and wakeup and stops them, from a terminal and through MCP", async (t) => {
   const cluster = await startCluster(t);
   const adm = (...args) => cluster.client(args, { env: { TZ: "UTC" } });
-  const created = await adm("create", "busy", "--no-attach");
+  const created = await adm("create", "--json", "busy", "--no-attach");
   assert.equal(created.code, 0, created.stderr);
   const { id } = JSON.parse(created.stdout);
 
@@ -523,7 +531,7 @@ test("screenshot() and attachFile() return MCP image and resource blocks, refuse
   const created = await execute(
     replicas[0].url,
     session.access_token,
-    'return await adm(["create","shots"])',
+    'return await adm(["create","--json","shots"])',
   );
   assert.equal(created.value.exitCode, 0, created.value.stderr);
   const screenshotsBefore = (await readdir(tmpdir())).filter((name) =>
@@ -656,7 +664,7 @@ test("an adm call that hangs is killed at its timeoutSeconds with its whole proc
   const created = await execute(
     replicas[0].url,
     session.access_token,
-    'return await adm(["create","sleepy"])',
+    'return await adm(["create","--json","sleepy"])',
   );
   assert.equal(created.value.exitCode, 0, created.value.stderr);
   const started = Date.now();

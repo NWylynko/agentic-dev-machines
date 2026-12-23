@@ -836,15 +836,12 @@ export class Workspace {
     requestId?: string,
     whenBusy: "steer" | "followUp" | "reject" = "steer",
   ) {
+    // Before anything slower, so a prompt that can't run fails at once.
+    this.requireModel();
     // Connector changes reach running agents as a turn starts.
     await this.connectors?.refresh();
     return this.withAdmission(async () => {
-      if (!this.config.model)
-        throw new ApiError(
-          409,
-          "MODEL_REQUIRED",
-          "Select a model before submitting input",
-        );
+      this.requireModel();
       await this.freshConversationIfCacheExpired(this.conversation.id);
       const submissionId = await this.submitTurn(
         this.conversation,
@@ -858,6 +855,15 @@ export class Workspace {
       );
       return { submissionId: Number(submissionId), status: "admitted" };
     });
+  }
+
+  private requireModel() {
+    if (!this.config.model)
+      throw new ApiError(
+        409,
+        "MODEL_REQUIRED",
+        "This agent has no model. Send the prompt with adm prompt NAME MESSAGE --model PROVIDER/MODEL_ID, or pick one with /model in adm attach NAME",
+      );
   }
 
   /**

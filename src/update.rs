@@ -538,7 +538,7 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
             return Err(error);
         }
     };
-    crate::installation_defaults::move_default_model(&connected)?;
+    crate::installation_defaults::move_defaults(&connected)?;
     advance_saved_release_images(cli)?;
     // Only an older released client's `adm update --workspace` selects
     // workspaces here; this release's `adm update` never does (TASK-226).
@@ -1001,10 +1001,6 @@ fn upgrade_selected(
     images: &WorkspaceImages,
     operation_id: Option<&str>,
 ) -> Result<()> {
-    // The timezone chosen in this client's setup; without one the lifecycle
-    // applies the installation's (TASK-241), never this machine's, which is
-    // UTC in the external MCP's Pod.
-    let timezone = crate::setup::read_config()?.timezone;
     for update in updates {
         let workspace = cli.active_workspace(&update.workspace_id)?;
         let stopped = workspace.phase == crate::workspace_power::STOPPED;
@@ -1020,7 +1016,8 @@ fn upgrade_selected(
             image: update.image.clone(),
             workspace_image: Some(images.workspace.clone()),
             repositories_image: Some(images.repositories.clone()),
-            timezone: timezone.clone(),
+            // The lifecycle applies the installation's default-timezone.
+            timezone: None,
         };
         // A resumed operation always runs; it isn't a new update to weigh.
         if operation_id.is_none()

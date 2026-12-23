@@ -456,7 +456,7 @@ esac
     assert.equal(
       (await execute(adm, ["--version"], { cwd: unrelated, env: environment }))
         .stdout,
-      "adm 0.1.0\n",
+      "adm 0.1.0 (v9.8.7)\n",
     );
     const configPath = join(environment.XDG_CONFIG_HOME, "adm", "config.json");
     const savedConfig = JSON.parse(await readFile(configPath, "utf8"));

@@ -66,7 +66,7 @@ const workspacePod = async (namespace) =>
 
 test("with no Kueue in the cluster a coding agent with a ticket starts straight away", async () => {
   await assert.rejects(kubectl("get", "crd", "clusterqueues.kueue.x-k8s.io"), /NotFound/);
-  const created = JSON.parse(await adm("create", "ci-q-none", "--ticket", "LOW-1", ...small));
+  const created = JSON.parse(await adm("create", "--json", "ci-q-none", "--ticket", "LOW-1", ...small));
   assert.equal(created.phase, "ready", JSON.stringify(created));
   assert.equal(created.queue, undefined);
   assert.equal(created.ticket, "LOW-1");
@@ -134,7 +134,7 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
 
   // Two agents take both slots and start as usual.
   for (const name of ["ci-q-run-a", "ci-q-run-b"]) {
-    const created = JSON.parse(await adm("create", name, "--ticket", name === "ci-q-run-a" ? "LOW-1" : "LOW-2", ...small));
+    const created = JSON.parse(await adm("create", "--json", name, "--ticket", name === "ci-q-run-a" ? "LOW-1" : "LOW-2", ...small));
     assert.equal(created.phase, "ready", JSON.stringify(created));
     assert.equal(created.queue.clusterQueue, "coding-agents");
   }
@@ -146,7 +146,7 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
   //   HIGH-1: Tracker says high → 5 × 4 = 20
   //   LOW-3:  Tracker says urgent → beats everything
   for (const [name, ticket] of [["ci-q-weight", "HIGH-2"], ["ci-q-high", "HIGH-1"], ["ci-q-urgent", "LOW-3"]]) {
-    const created = JSON.parse(await adm("create", name, "--ticket", ticket, ...small));
+    const created = JSON.parse(await adm("create", "--json", name, "--ticket", ticket, ...small));
     assert.equal(created.phase, "queued", JSON.stringify(created));
   }
   const queue = async () => {
@@ -255,8 +255,8 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
 // ADM-68: a stopped agent holds no slot, and starting it queues like a create.
 test("stopping an agent admits the next in line, and starting it again waits for a slot", async () => {
   for (const name of ["ci-q-stop-a", "ci-q-stop-b"])
-    assert.equal(JSON.parse(await adm("create", name, ...small)).phase, "ready");
-  assert.equal(JSON.parse(await adm("create", "ci-q-stop-c", ...small)).phase, "queued");
+    assert.equal(JSON.parse(await adm("create", "--json", name, ...small)).phase, "ready");
+  assert.equal(JSON.parse(await adm("create", "--json", "ci-q-stop-c", ...small)).phase, "queued");
   await adm("stop", "ci-q-stop-a");
   const { namespace } = await agent("ci-q-stop-a");
   await assert.rejects(kubectl("-n", namespace, "get", "workloads.kueue.x-k8s.io", "agent"), /NotFound/);
@@ -274,7 +274,7 @@ test("stopping an agent admits the next in line, and starting it again waits for
 
 test("with Kueue installed but no ClusterQueue for coding agents, agents start straight away again", async () => {
   await kubectl("delete", "clusterqueues.kueue.x-k8s.io", "coding-agents", "--wait=true", "--timeout=120s");
-  const created = JSON.parse(await adm("create", "ci-q-after", "--ticket", "HIGH-1", ...small));
+  const created = JSON.parse(await adm("create", "--json", "ci-q-after", "--ticket", "HIGH-1", ...small));
   assert.equal(created.phase, "ready", JSON.stringify(created));
   assert.equal(created.queue, undefined);
   await destroy("ci-q-after");

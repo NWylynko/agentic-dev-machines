@@ -217,9 +217,10 @@ else: sys.exit(2)
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
-            // Two doctor runs of four requests: health, providers, Infisical and
-            // the workspaces whose caches it checks (TASK-176).
-            for _ in 0..8 {
+            // Two doctor runs of five requests: health, providers, Infisical,
+            // the GitHub login and the workspaces, whose health and caches it
+            // checks (TASK-176, ADM-82).
+            for _ in 0..10 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut request = [0u8; 4096];
                 let received = stream.read(&mut request).unwrap();
@@ -231,7 +232,20 @@ else: sys.exit(2)
                     continue;
                 }
                 if headers.starts_with("GET /v1/workspaces ") {
-                    let body = "[]";
+                    // Bots, so doctor looks for no caches in them.
+                    let body = json!([
+                        {"id":"1","name":"fine","role":"bot","phase":"ready","runtime_status":{"ready":true,"podPhase":"Running"}},
+                        {"id":"2","name":"crashing","role":"bot","phase":"ready","runtime_status":{"ready":false,"podPhase":"Running","containerReason":"CrashLoopBackOff"}},
+                        {"id":"3","name":"broken","role":"bot","phase":"failed","last_error":"no node has room","runtime_status":null},
+                        {"id":"4","name":"resting","role":"bot","phase":"stopped","runtime_status":{"ready":false,"podPhase":"Stopped"}},
+                        {"id":"5","name":"gone","role":"bot","phase":"deleted","runtime_status":null},
+                    ]);
+                    let body = body.to_string();
+                    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                    continue;
+                }
+                if headers.starts_with("GET /v1/repos/status ") {
+                    let body = r#"{"github":{"status":"rejected","account":"octocat"}}"#;
                     write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
                     continue;
                 }
@@ -351,6 +365,12 @@ else: sys.exit(2)
             "Cluster:",
             "Storage:",
             "Lifecycle service:",
+            "Workspaces:",
+            // Stopped and deleted ones are as they should be (ADM-82).
+            "warning: 2 of 4 not running",
+            "crashing (2): its Pod is not ready (Running): CrashLoopBackOff",
+            "broken (3): no node has room",
+            "GitHub: login rejected",
             "Infisical:",
             "State:",
         ] {
@@ -431,7 +451,7 @@ else: sys.exit(2)
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
         let mut requests = Vec::new();
-        for _ in 0..10 {
+        for _ in 0..12 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0u8; 8192];
             let received = stream.read(&mut request).unwrap();
@@ -440,7 +460,8 @@ else: sys.exit(2)
             let (status, body) = if headers.starts_with("GET /health ") {
                 (
                     "200 OK",
-                    json!({"status":"ok","service":"adm-lifecycle"}).to_string(),
+                    json!({"status":"ok","service":"adm-lifecycle","release":"sha-new"})
+                        .to_string(),
                 )
             } else if headers.starts_with("GET /v1/provider-auth/providers ") {
                 (

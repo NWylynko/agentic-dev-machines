@@ -153,17 +153,25 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     let url = format!("http://{}", listener.local_addr().unwrap());
     let token_path = root.path().join("controller-token");
     let server = std::thread::spawn(move || {
-        for _ in 0..4 {
+        // One list, and three setups that list workspaces and read whether the
+        // default timezone is set.
+        for _ in 0..7 {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0u8; 8192];
             let count = stream.read(&mut request).unwrap();
             let request = String::from_utf8_lossy(&request[..count]);
             let token = fs::read_to_string(&token_path).unwrap();
-            let authorized = request.starts_with("GET /v1/workspaces ")
+            let settings = request.starts_with("GET /v1/settings ");
+            let authorized = (settings || request.starts_with("GET /v1/workspaces "))
                 && request
                     .to_ascii_lowercase()
                     .contains(&format!("authorization: bearer {}", token.trim()));
-            let (status, body) = if authorized {
+            let (status, body) = if authorized && settings {
+                (
+                    "200 OK",
+                    r#"{"revision":0,"settings":[{"key":"default-timezone","value":null}]}"#,
+                )
+            } else if authorized {
                 ("200 OK", "[]")
             } else {
                 (
@@ -178,8 +186,15 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     let output = assert_ok(invoke(
         root.path(),
         &arguments,
-        "registry.example/adm-code:v2\n\nreplicated-work\n\n\n",
+        "registry.example/adm-code:v2\n\nreplicated-work\n\n",
     ));
+    // Setup asks for no timezone; it says where to set one (ADM-153).
+    let told = String::from_utf8_lossy(&output.stdout);
+    assert!(!told.contains("timezone ("), "{told}");
+    assert!(
+        told.contains("adm settings set default-timezone "),
+        "{told}"
+    );
     let config_path = root.path().join("config/adm/config.json");
     let configured: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(configured["lifecycle"]["url"], url);
@@ -343,7 +358,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         &arguments[..],
     ]
     .concat();
-    let output = assert_ok(invoke(root.path(), &released_arguments, "\n\n\n\n\n"));
+    let output = assert_ok(invoke(root.path(), &released_arguments, "\n\n\n\n"));
     assert!(
         String::from_utf8_lossy(&output.stderr)
             .contains("serving the external MCP at https://adm.example.com/mcp")
@@ -442,7 +457,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         "client-token",
         "setup",
     ];
-    assert_ok(invoke(root.path(), &explicit_arguments, "\n\n\n\n\n"));
+    assert_ok(invoke(root.path(), &explicit_arguments, "\n\n\n\n"));
     let configured: Value = serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
     assert_eq!(
         configured["lifecycle"]["tokenFile"],
@@ -458,7 +473,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     assert!(!calls.contains(token.trim()));
     let saved = fs::read(&config_path).unwrap();
     fs::write(root.path().join("fail-rollout"), "").unwrap();
-    let output = invoke(root.path(), &arguments, "\n\n\n\n\n");
+    let output = invoke(root.path(), &arguments, "\n\n\n\n");
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("ImagePullBackOff"));
     assert!(
@@ -487,7 +502,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         "{classes:?}"
     );
     fs::write(root.path().join("bases-pending"), "").unwrap();
-    let output = invoke(root.path(), &arguments, "\n\n\n\n\n");
+    let output = invoke(root.path(), &arguments, "\n\n\n\n");
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
@@ -506,7 +521,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         "synthetic-mismatched-token",
     )
     .unwrap();
-    let output = invoke(root.path(), &explicit_arguments, "\n\n\n\n\n");
+    let output = invoke(root.path(), &explicit_arguments, "\n\n\n\n");
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("does not match"), "{error}");
@@ -521,7 +536,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     fs::write(root.path().join("client-token"), &token).unwrap();
     fs::remove_file(root.path().join("longhorn-default-setting.json")).unwrap();
     fs::remove_file(root.path().join("applied.json")).unwrap();
-    let output = invoke(root.path(), &explicit_arguments, "\n\n\n\n\n");
+    let output = invoke(root.path(), &explicit_arguments, "\n\n\n\n");
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(

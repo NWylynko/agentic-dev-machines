@@ -1064,7 +1064,7 @@ fn lifecycle_progress_reports_delayed_readiness_and_removal_without_changing_jso
     let readiness = root.path().join("release-readiness");
     let (create, create_progress, create_stderr) = launch(
         root.path(),
-        &["create", "progress-demo", "--no-repositories"],
+        &["create", "--json", "progress-demo", "--no-repositories"],
     );
     wait_for_file(&root.path().join("entered-readiness"));
     let active_create_stage =
@@ -1123,8 +1123,10 @@ fn lifecycle_progress_reports_delayed_readiness_and_removal_without_changing_jso
 
     let removal = root.path().join("release-delete");
     fs::write(root.path().join("delay-delete"), "delay").unwrap();
-    let (destroy, destroy_progress, destroy_stderr) =
-        launch(root.path(), &["destroy", "progress-demo", "--wait"]);
+    let (destroy, destroy_progress, destroy_stderr) = launch(
+        root.path(),
+        &["destroy", "--json", "progress-demo", "--wait"],
+    );
     wait_for_file(&root.path().join("entered-delete"));
     let active_destroy_stage =
         wait_for_stage(&destroy_progress, "waiting for namespace removal started");
@@ -1192,13 +1194,16 @@ fn list_uses_the_directory_and_keeps_full_records_with_json() {
 
     let coding = assert_ok(adm(
         root.path(),
-        &["create", "coding-agent", "--no-repositories"],
+        &["create", "--json", "coding-agent", "--no-repositories"],
     ));
     let shell = assert_ok(adm(
         root.path(),
-        &["create", "shell-only", "--no-repositories"],
+        &["create", "--json", "shell-only", "--no-repositories"],
     ));
-    let bot = assert_ok(adm(root.path(), &["create", "observer", "--role", "bot"]));
+    let bot = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "observer", "--role", "bot"],
+    ));
 
     let pod_calls = root.path().join("kubectl-pod-calls");
     if pod_calls.exists() {
@@ -1251,7 +1256,10 @@ fn list_uses_the_directory_and_keeps_full_records_with_json() {
     );
 
     assert_eq!(
-        assert_ok(adm(root.path(), &["destroy", "shell-only", "--wait"]))["phase"],
+        assert_ok(adm(
+            root.path(),
+            &["destroy", "--json", "shell-only", "--wait"]
+        ))["phase"],
         "deleted"
     );
     let active = assert_ok(adm(root.path(), &["list", "--json"]));
@@ -1299,7 +1307,7 @@ fn shell_uses_public_cwd_as_an_argument_and_preserves_explicit_command_argv() {
     let root = fixture();
     assert_ok(adm(
         root.path(),
-        &["create", "shell-cwd", "--no-repositories"],
+        &["create", "--json", "shell-cwd", "--no-repositories"],
     ));
 
     let shell = adm(root.path(), &["shell", "shell-cwd"]);
@@ -1404,10 +1412,38 @@ fn shell_uses_public_cwd_as_an_argument_and_preserves_explicit_command_argv() {
         serde_json::from_slice(&fs::read(root.path().join("exec-args.json")).unwrap()).unwrap();
     let actual = args.as_array().unwrap();
     let command_start = actual.iter().position(|arg| arg == "--").unwrap() + 1;
+    // The command itself starts in the workspace's working directory, like
+    // its shell and agent (ADM-82), with its arguments untouched.
+    let run = &actual[command_start..];
+    assert_eq!(run[..2], ["sh", "-c"], "{run:?}");
     assert_eq!(
-        &actual[command_start..],
-        ["printf", "%s", "argument with spaces"]
+        run[3..],
+        ["adm-exec", "/repos", "printf", "%s", "argument with spaces"]
     );
+    let here = tempfile::tempdir().unwrap();
+    let script = |directory: &str| {
+        Command::new("sh")
+            .current_dir(here.path())
+            .args(["-c", run[2].as_str().unwrap(), "adm-exec", directory])
+            .args(["sh", "-c", "printf '%s|%s' \"$PWD\" \"$1\"; exit 3", "sh"])
+            .arg("argument with spaces")
+            .output()
+            .unwrap()
+    };
+    let there = script("/usr");
+    assert_eq!(
+        String::from_utf8_lossy(&there.stdout),
+        "/usr|argument with spaces"
+    );
+    assert_eq!(there.status.code(), Some(3));
+    // A /repos that is down doesn't stop it, and says so.
+    let missing = script("/no-such-directory");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr)
+            .contains("adm: /no-such-directory is not available; running in "),
+        "{missing:?}"
+    );
+    assert_eq!(missing.status.code(), Some(3));
 }
 
 #[test]
@@ -1494,6 +1530,7 @@ fn create_prepares_a_private_public_repository_inside_each_workspace_pod() {
         root.path(),
         &[
             "create",
+            "--json",
             "repo-demo",
             "--model",
             "faux/faux-1",
@@ -1531,7 +1568,7 @@ fn create_prepares_a_private_public_repository_inside_each_workspace_pod() {
 
     let second = assert_ok(adm(
         root.path(),
-        &["create", "repo-other", "--repo", "owner/project"],
+        &["create", "--json", "repo-other", "--repo", "owner/project"],
     ));
     let second_checkout = root
         .path()
@@ -1657,6 +1694,7 @@ fn create_checks_out_an_existing_remote_repository_branch() {
             root.path(),
             &[
                 "create",
+                "--json",
                 name,
                 "--repo",
                 "owner/project",
@@ -1689,6 +1727,7 @@ fn create_starts_a_new_repository_branch_from_the_remote_default() {
         root.path(),
         &[
             "create",
+            "--json",
             "new-branch",
             "--repo",
             "owner/project",
@@ -1740,6 +1779,7 @@ fn create_starts_a_new_repository_branch_from_an_explicit_base() {
         root.path(),
         &[
             "create",
+            "--json",
             "based-branch",
             "--repo",
             "owner/project",
@@ -1854,6 +1894,7 @@ fn repository_branch_retries_preserve_identity_edits_and_reject_changed_choices(
     fs::write(root.path().join("fail-ready-once"), "fail").unwrap();
     let args = [
         "create",
+        "--json",
         "branch-retry",
         "--repo",
         "owner/project",
@@ -1878,6 +1919,7 @@ fn repository_branch_retries_preserve_identity_edits_and_reject_changed_choices(
             root.path(),
             &[
                 "create",
+                "--json",
                 "branch-retry",
                 "--repo",
                 "owner/project",
@@ -2131,7 +2173,7 @@ fn destroy_does_not_call_a_host_runner_for_agent_cancellation() {
     let root = fixture();
     assert_ok(adm(
         root.path(),
-        &["create", "runner-error", "--no-repositories"],
+        &["create", "--json", "runner-error", "--no-repositories"],
     ));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -2160,7 +2202,10 @@ fn destroy_does_not_call_a_host_runner_for_agent_cancellation() {
 #[test]
 fn workspace_navigation_guidance_keeps_json_and_explicit_shell_argv_intact() {
     let root = fixture();
-    let created = adm(root.path(), &["create", "navigation", "--no-repositories"]);
+    let created = adm(
+        root.path(),
+        &["create", "--json", "navigation", "--no-repositories"],
+    );
     assert!(created.status.success(), "{created:?}");
     let workspace: Value =
         serde_json::from_slice(&created.stdout).expect("create keeps its workspace JSON on stdout");
@@ -2232,11 +2277,19 @@ fn workspace_navigation_guidance_keeps_json_and_explicit_shell_argv_intact() {
 }
 
 #[test]
-fn create_no_attach_keeps_the_ready_workspace_json_for_automation() {
+fn create_no_attach_prints_one_line_and_json_keeps_the_record_for_automation() {
     let root = fixture();
+    let line = assert_ok_text(adm(
+        root.path(),
+        &["create", "create-line", "--no-repositories", "--no-attach"],
+    ));
+    let listed = assert_ok(adm(root.path(), &["list", "--json"]));
+    let id = listed[0]["id"].as_str().unwrap();
+    assert_eq!(line, format!("Created create-line ({id}): ready\n"));
+
     let output = adm(
         root.path(),
-        &["create", "create-only", "--no-repositories", "--no-attach"],
+        &["create", "create-only", "--no-repositories", "--json"],
     );
 
     assert!(
@@ -2576,7 +2629,7 @@ fn shell_sessions_survive_a_dropped_connection_and_can_be_reattached() {
     let root = fixture();
     assert_ok(adm(
         root.path(),
-        &["create", "sessions", "--no-repositories"],
+        &["create", "--json", "sessions", "--no-repositories"],
     ));
     let output = without_host_adm_environment(&mut Command::new("python3"))
         .arg("tests/shell-sessions-e2e.py")
@@ -2600,7 +2653,7 @@ fn shell_sessions_are_not_mixed_with_one_shot_options_and_bots_have_a_shell() {
     let root = fixture();
     assert_ok(adm(
         root.path(),
-        &["create", "one-shot", "--no-repositories"],
+        &["create", "--json", "one-shot", "--no-repositories"],
     ));
     for conflicting in [
         vec!["shell", "one-shot", "name", "--manage"],
@@ -2612,7 +2665,14 @@ fn shell_sessions_are_not_mixed_with_one_shot_options_and_bots_have_a_shell() {
     // A bot has a shell too, in its own container.
     assert_ok(adm(
         root.path(),
-        &["create", "helper", "--role", "bot", "--no-repositories"],
+        &[
+            "create",
+            "--json",
+            "helper",
+            "--role",
+            "bot",
+            "--no-repositories",
+        ],
     ));
     let output = adm(root.path(), &["exec", "helper", "--", "true"]);
     assert!(output.status.success(), "{output:?}");
@@ -2769,7 +2829,7 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
     let root = fixture();
     assert_ok(adm(
         root.path(),
-        &["create", "preview", "--no-repositories"],
+        &["create", "--json", "preview", "--no-repositories"],
     ));
 
     // adm binds the address itself; kubectl only forwards on loopback behind it.
@@ -2859,7 +2919,7 @@ fn port_docker_forwards_from_the_docker_engine_not_the_workspace() {
     let root = fixture();
     assert_ok(adm(
         root.path(),
-        &["create", "preview", "--no-repositories"],
+        &["create", "--json", "preview", "--no-repositories"],
     ));
     let local = free_port().to_string();
     let mut docker = PortSession::start(
@@ -2896,7 +2956,7 @@ fn port_survives_a_refused_connection_and_a_dropped_stream_and_stops_when_the_wo
     let root = fixture();
     let first = assert_ok(adm(
         root.path(),
-        &["create", "preview", "--no-repositories"],
+        &["create", "--json", "preview", "--no-repositories"],
     ));
     // Nothing listens on the "Pod" port yet: the dev server is restarting.
     let pod_port = free_port();
@@ -2948,7 +3008,7 @@ fn port_survives_a_refused_connection_and_a_dropped_stream_and_stops_when_the_wo
     assert_ok_text(adm(root.path(), &["destroy", "preview", "--wait"]));
     let second = assert_ok(adm(
         root.path(),
-        &["create", "preview", "--no-repositories"],
+        &["create", "--json", "preview", "--no-repositories"],
     ));
     fs::write(root.path().join("port-forward-drop"), "").unwrap();
     let (status, stderr) = session.exited();
@@ -3000,7 +3060,7 @@ fn preview_hosts(stderr: &str) -> Vec<String> {
 #[test]
 fn agent_workspace_can_be_created_before_a_model_is_selected() {
     let root = fixture();
-    let output = adm(root.path(), &["create", "needs-model"]);
+    let output = adm(root.path(), &["create", "--json", "needs-model"]);
     assert!(
         output.status.success(),
         "{}",
@@ -3019,7 +3079,10 @@ fn agent_workspace_can_be_created_before_a_model_is_selected() {
 #[test]
 fn workspace_lifecycle_retains_tombstones_and_reused_names_get_new_identities() {
     let root = fixture();
-    let first = assert_ok(adm(root.path(), &["create", "demo", "--no-repositories"]));
+    let first = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "demo", "--no-repositories"],
+    ));
     assert_eq!(first["name"], "demo");
     assert_eq!(first["phase"], "ready");
     assert_eq!(
@@ -3036,7 +3099,7 @@ fn workspace_lifecycle_retains_tombstones_and_reused_names_get_new_identities() 
         first["id"]
     );
     assert_eq!(
-        assert_ok(adm(root.path(), &["destroy", "demo", "--wait"]))["phase"],
+        assert_ok(adm(root.path(), &["destroy", "--json", "demo", "--wait"]))["phase"],
         "deleted"
     );
     assert_eq!(
@@ -3047,7 +3110,10 @@ fn workspace_lifecycle_retains_tombstones_and_reused_names_get_new_identities() 
         assert_ok(adm(root.path(), &["list", "--json", "--all"]))[0]["phase"],
         "deleted"
     );
-    let second = assert_ok(adm(root.path(), &["create", "demo", "--no-repositories"]));
+    let second = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "demo", "--no-repositories"],
+    ));
     assert_ne!(first["id"], second["id"]);
 }
 
@@ -3057,7 +3123,10 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
     // showed it. The runner reports its wakeup in runtime-status; the
     // lifecycle passes it on and adm status shows it.
     let root = fixture();
-    let bot = assert_ok(adm(root.path(), &["create", "boss", "--role", "bot"]));
+    let bot = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "boss", "--role", "bot"],
+    ));
     let report = root.path().join(format!(
         "runtime-status-{}.json",
         bot["id"].as_str().unwrap()
@@ -3115,10 +3184,20 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
 #[test]
 fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_bot() {
     let root = fixture();
-    let bot = assert_ok(adm(root.path(), &["create", "boss", "--role", "bot"]));
+    let bot = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "boss", "--role", "bot"],
+    ));
     let worker = assert_ok(adm(
         root.path(),
-        &["create", "worker", "--no-repositories", "--manager", "boss"],
+        &[
+            "create",
+            "--json",
+            "worker",
+            "--no-repositories",
+            "--manager",
+            "boss",
+        ],
     ));
     assert_eq!(worker["manager"], bot["id"], "{worker}");
     assert_eq!(
@@ -3135,6 +3214,7 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
         root.path(),
         &[
             "create",
+            "--json",
             "worker-two",
             "--no-repositories",
             "--manager",
@@ -3166,7 +3246,10 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
         ),
         "{waiting}"
     );
-    let unmanaged = assert_ok(adm(root.path(), &["create", "solo", "--no-repositories"]));
+    let unmanaged = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "solo", "--no-repositories"],
+    ));
     assert!(unmanaged.get("manager").is_none(), "{unmanaged}");
 
     for (manager, expected) in [
@@ -3193,7 +3276,7 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
     );
     assert!(!bot_managed.status.success());
     assert_eq!(
-        assert_ok(adm(root.path(), &["destroy", "boss", "--wait"]))["phase"],
+        assert_ok(adm(root.path(), &["destroy", "--json", "boss", "--wait"]))["phase"],
         "deleted"
     );
     let destroyed = adm(
@@ -3208,7 +3291,10 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
 #[test]
 fn list_and_status_render_the_same_core_workspace_observation() {
     let root = fixture();
-    let workspace = assert_ok(adm(root.path(), &["create", "demo", "--no-repositories"]));
+    let workspace = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "demo", "--no-repositories"],
+    ));
     // TASK-87/TASK-114: real bytes on disk from Longhorn, work + scratch.
     let gib = 1u64 << 30;
     fs::write(
@@ -3312,7 +3398,10 @@ fn list_and_status_render_the_same_core_workspace_observation() {
 #[test]
 fn status_splits_a_workspaces_disk_into_what_uses_it() {
     let root = fixture();
-    let workspace = assert_ok(adm(root.path(), &["create", "demo", "--no-repositories"]));
+    let workspace = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "demo", "--no-repositories"],
+    ));
     let namespace = workspace["namespace"].as_str().unwrap();
     let gib = 1u64 << 30;
     fs::write(
@@ -3366,7 +3455,7 @@ fn failed_pod_summary_keeps_observed_node_and_failure_cause() {
     let root = fixture();
     assert_ok(adm(
         root.path(),
-        &["create", "crashed", "--no-repositories"],
+        &["create", "--json", "crashed", "--no-repositories"],
     ));
     fs::write(root.path().join("failed-pod"), "failed").unwrap();
 
@@ -3389,8 +3478,14 @@ fn failed_pod_summary_keeps_observed_node_and_failure_cause() {
 #[test]
 fn list_runtime_diagnostics_identify_the_workspace_row() {
     let root = fixture();
-    let coding = assert_ok(adm(root.path(), &["create", "editor", "--no-repositories"]));
-    let bot = assert_ok(adm(root.path(), &["create", "supervisor", "--role", "bot"]));
+    let coding = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "editor", "--no-repositories"],
+    ));
+    let bot = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "supervisor", "--role", "bot"],
+    ));
 
     let output = adm(root.path(), &["list"]);
     assert!(output.status.success(), "{output:?}");
@@ -3409,8 +3504,14 @@ fn list_runtime_diagnostics_identify_the_workspace_row() {
 #[test]
 fn status_is_concise_and_inspect_and_json_preserve_the_full_record() {
     let root = fixture();
-    let coding = assert_ok(adm(root.path(), &["create", "demo", "--no-repositories"]));
-    let bot = assert_ok(adm(root.path(), &["create", "supervisor", "--role", "bot"]));
+    let coding = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "demo", "--no-repositories"],
+    ));
+    let bot = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "supervisor", "--role", "bot"],
+    ));
 
     let status = adm(root.path(), &["status", "demo"]);
     assert!(
@@ -3547,7 +3648,7 @@ fn status_is_concise_and_inspect_and_json_preserve_the_full_record() {
     assert!(bot_inspect.contains("Pod"), "{bot_inspect}");
 
     assert_eq!(
-        assert_ok(adm(root.path(), &["destroy", "demo", "--wait"]))["phase"],
+        assert_ok(adm(root.path(), &["destroy", "--json", "demo", "--wait"]))["phase"],
         "deleted"
     );
     let deleted = adm(root.path(), &["status", "demo"]);
@@ -3664,6 +3765,7 @@ fn retrying_a_partially_applied_creation_resumes_the_same_workspace() {
         root.path(),
         &[
             "create",
+            "--json",
             "retry-me",
             "--no-repositories",
             "--operation-id",
@@ -3681,7 +3783,7 @@ fn retrying_a_partially_applied_creation_resumes_the_same_workspace() {
 #[test]
 fn overlapping_create_retries_report_the_in_progress_operation() {
     let root = fixture();
-    let args = ["create", "retry-overlap", "--no-repositories"];
+    let args = ["create", "--json", "retry-overlap", "--no-repositories"];
     fs::write(root.path().join("fail-wait-once"), "fail").unwrap();
     assert!(!adm(root.path(), &args).status.success());
     let original = assert_ok(adm(root.path(), &["list", "--json"]))[0].clone();
@@ -3757,7 +3859,10 @@ fn stale_failed_create_replay_cannot_resume_a_replacement_with_the_same_name() {
     fs::write(root.path().join("fail-wait-once"), "fail").unwrap();
     assert!(!adm(root.path(), &args).status.success());
     let original = assert_ok(adm(root.path(), &["list", "--json"]))[0].clone();
-    assert_ok(adm(root.path(), &["destroy", "retry-deleted", "--wait"]));
+    assert_ok(adm(
+        root.path(),
+        &["destroy", "--json", "retry-deleted", "--wait"],
+    ));
 
     fs::write(root.path().join("fail-wait-once"), "fail").unwrap();
     assert!(!adm(root.path(), &args).status.success());
@@ -3816,7 +3921,10 @@ fn retrying_creation_refuses_to_overwrite_a_namespace_with_changed_ownership() {
 #[test]
 fn destruction_refuses_a_namespace_whose_immutable_ownership_changed() {
     let root = fixture();
-    let workspace = assert_ok(adm(root.path(), &["create", "safe", "--no-repositories"]));
+    let workspace = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "safe", "--no-repositories"],
+    ));
     let cluster_path = root.path().join("cluster.json");
     let mut cluster: Value = serde_json::from_slice(&fs::read(&cluster_path).unwrap()).unwrap();
     cluster[workspace["namespace"].as_str().unwrap()]["metadata"]["labels"]["adm.dev/workspace-id"] =
@@ -3838,19 +3946,24 @@ fn herdr_watch_only_destroys_on_an_explicit_workspace_closed_event() {
     let root = fixture();
     let workspace = assert_ok(adm(
         root.path(),
-        &["create", "herdr-owned", "--no-repositories"],
+        &["create", "--json", "herdr-owned", "--no-repositories"],
     ));
     let other_workspace = assert_ok(adm(
         root.path(),
-        &["create", "herdr-other", "--no-repositories"],
+        &["create", "--json", "herdr-other", "--no-repositories"],
     ));
     let stale_workspace = assert_ok(adm(
         root.path(),
-        &["create", "herdr-stale", "--no-repositories"],
+        &["create", "--json", "herdr-stale", "--no-repositories"],
     ));
     let same_id_other_session = assert_ok(adm(
         root.path(),
-        &["create", "herdr-other-session", "--no-repositories"],
+        &[
+            "create",
+            "--json",
+            "herdr-other-session",
+            "--no-repositories",
+        ],
     ));
     assert_ok(adm_in_herdr(
         root.path(),
@@ -4060,11 +4173,16 @@ fn herdr_watch_replays_a_received_close_after_cleanup_failure() {
     let root = fixture();
     let workspace = assert_ok(adm(
         root.path(),
-        &["create", "journaled", "--no-repositories"],
+        &["create", "--json", "journaled", "--no-repositories"],
     ));
     let other_workspace = assert_ok(adm(
         root.path(),
-        &["create", "journaled-other-session", "--no-repositories"],
+        &[
+            "create",
+            "--json",
+            "journaled-other-session",
+            "--no-repositories",
+        ],
     ));
     assert_ok(adm_in_herdr(
         root.path(),
@@ -4148,7 +4266,7 @@ fn browser_refuses_to_enter_a_namespace_whose_immutable_ownership_changed() {
     let root = fixture();
     let workspace = assert_ok(adm(
         root.path(),
-        &["create", "browser-safe", "--no-repositories"],
+        &["create", "--json", "browser-safe", "--no-repositories"],
     ));
     let cluster_path = root.path().join("cluster.json");
     let mut cluster: Value = serde_json::from_slice(&fs::read(&cluster_path).unwrap()).unwrap();
@@ -4167,7 +4285,10 @@ fn browser_refuses_to_enter_a_namespace_whose_immutable_ownership_changed() {
 #[test]
 fn browser_screenshot_is_saved_on_the_client() {
     let root = fixture();
-    assert_ok(adm(root.path(), &["create", "ws", "--no-repositories"]));
+    assert_ok(adm(
+        root.path(),
+        &["create", "--json", "ws", "--no-repositories"],
+    ));
     let shot = root.path().join("x.png");
     let output = adm_from(
         root.path(),
@@ -4236,7 +4357,10 @@ fn browser_screenshot_is_saved_on_the_client() {
 #[test]
 fn browser_screenshot_fails_clearly_when_the_client_path_or_chromium_fails() {
     let root = fixture();
-    assert_ok(adm(root.path(), &["create", "ws", "--no-repositories"]));
+    assert_ok(adm(
+        root.path(),
+        &["create", "--json", "ws", "--no-repositories"],
+    ));
     let assert_one_line = |output: Output, expected: &str| {
         assert!(!output.status.success(), "expected failure");
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -4301,7 +4425,7 @@ fn herdr_schema_workspace_closed_event_destroys_only_its_bound_workspace() {
     let root = fixture();
     let workspace = assert_ok(adm(
         root.path(),
-        &["create", "herdr-owned", "--no-repositories"],
+        &["create", "--json", "herdr-owned", "--no-repositories"],
     ));
     assert_ok(adm_in_herdr(
         root.path(),
@@ -4350,7 +4474,7 @@ fn herdr_bind_renames_the_explicit_space_and_scopes_ownership_to_its_session() {
     let lifecycle_url = fs::read_to_string(root.path().join("lifecycle-url")).unwrap();
     let workspace = assert_ok(adm(
         root.path(),
-        &["create", "bound-project", "--no-repositories"],
+        &["create", "--json", "bound-project", "--no-repositories"],
     ));
     let prior_shell = root.path().join("prior-shell");
     let prior_args = root.path().join("prior-shell-args");
@@ -4671,7 +4795,7 @@ fn herdr_open_returns_ids_from_a_stock_protocol_workspace_create_response() {
 
     let workspace = assert_ok(adm(
         root.path(),
-        &["create", "initial-pane-race", "--no-repositories"],
+        &["create", "--json", "initial-pane-race", "--no-repositories"],
     ));
     let prior_shell = root.path().join("initial-pane-shell");
     let prior_args = root.path().join("initial-pane-args");
@@ -4862,7 +4986,7 @@ fn herdr_bind_requires_a_live_herdr_workspace_id() {
     assert!(String::from_utf8_lossy(&setup.stdout).contains("Close-event cleanup is optional"));
     assert_ok(adm(
         root.path(),
-        &["create", "herdr-owned", "--no-repositories"],
+        &["create", "--json", "herdr-owned", "--no-repositories"],
     ));
     let hook = adm(root.path(), &["herdr", "hook"]);
     assert!(hook.status.success());
@@ -4929,7 +5053,7 @@ fn status_reports_cluster_connection_errors_with_local_workspace_state() {
     let root = fixture();
     let workspace = assert_ok(adm(
         root.path(),
-        &["create", "offline-status", "--no-repositories"],
+        &["create", "--json", "offline-status", "--no-repositories"],
     ));
     fs::write(root.path().join("fail-status"), "offline").unwrap();
 
@@ -5433,6 +5557,7 @@ fn create_applies_the_bot_and_coding_role_images_to_their_pod_containers() {
             "--project-dir",
             release.to_str().unwrap(),
             "create",
+            "--json",
             "supervisor",
             "--role",
             "bot",
@@ -5459,6 +5584,7 @@ fn create_applies_the_bot_and_coding_role_images_to_their_pod_containers() {
             "--project-dir",
             release.to_str().unwrap(),
             "create",
+            "--json",
             "coding",
             "--no-attach",
         ],
@@ -5541,18 +5667,32 @@ fn list_shows_the_release_each_workspace_runs() {
     assert_ok(adm_from_release(
         root.path(),
         &old,
-        &["create", "behind", "--no-repositories", "--no-attach"],
-    ));
-    assert_ok(adm_from_release(
-        root.path(),
-        &new,
-        &["create", "current", "--role", "bot", "--no-attach"],
+        &[
+            "create",
+            "--json",
+            "behind",
+            "--no-repositories",
+            "--no-attach",
+        ],
     ));
     assert_ok(adm_from_release(
         root.path(),
         &new,
         &[
             "create",
+            "--json",
+            "current",
+            "--role",
+            "bot",
+            "--no-attach",
+        ],
+    ));
+    assert_ok(adm_from_release(
+        root.path(),
+        &new,
+        &[
+            "create",
+            "--json",
             "custom",
             "--role",
             "coding",
@@ -5783,7 +5923,7 @@ fn manifest_delivers_only_referenced_workspace_credentials_to_the_dev_pod() {
 }
 
 #[test]
-fn manifest_sets_the_workspace_timezone_from_the_flag_then_setup() {
+fn manifest_sets_the_workspace_timezone_from_the_flag_then_this_machine() {
     let tz = |manifest: &Value| {
         let deployment = manifest["items"]
             .as_array()
@@ -5804,15 +5944,25 @@ fn manifest_sets_the_workspace_timezone_from_the_flag_then_setup() {
         &["manifest", "example", "--timezone", "America/Toronto"],
     ));
     assert_eq!(tz(&flagged), Some(Value::from("America/Toronto")));
-    // The zone chosen in adm setup applies when the command line names none.
+    // A manifest is rendered here, without the installation's settings, so it
+    // follows this machine. A zone an older adm setup saved is ignored (ADM-153).
     fs::create_dir_all(root.path().join("config/adm")).unwrap();
     fs::write(
         root.path().join("config/adm/config.json"),
         r#"{"timezone":"Europe/Berlin"}"#,
     )
     .unwrap();
-    let configured = assert_ok(adm(root.path(), &["manifest", "example"]));
-    assert_eq!(tz(&configured), Some(Value::from("Europe/Berlin")));
+    let mut local = adm_command();
+    let local = assert_ok(
+        local
+            .env("HOME", root.path())
+            .env("XDG_CONFIG_HOME", root.path().join("config"))
+            .env("TZ", "Asia/Tokyo")
+            .args(["manifest", "example"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(tz(&local), Some(Value::from("Asia/Tokyo")));
     for invalid in ["Bad Zone", "../etc/passwd", "America//Toronto", "/UTC"] {
         let output = adm(root.path(), &["manifest", "example", "--timezone", invalid]);
         assert!(!output.status.success(), "{invalid} accepted");
@@ -6179,7 +6329,7 @@ fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
     let root = fixture();
     assert_ok(adm(
         root.path(),
-        &["create", "clubhouse", "--no-repositories"],
+        &["create", "--json", "clubhouse", "--no-repositories"],
     ));
     let home = root.path().join("exec-home");
     // The fake kubectl runs the placement script on this host, so a Cargo home
@@ -6680,7 +6830,7 @@ fn herdr_bound_pane_failure_stays_visible_until_the_user_closes_it() {
     let root = fixture();
     let workspace = assert_ok(adm(
         root.path(),
-        &["create", "pane-failure", "--no-repositories"],
+        &["create", "--json", "pane-failure", "--no-repositories"],
     ));
     let socket = root.path().join("herdr-pane-failure.sock");
     let bound = adm_in_herdr(
@@ -6828,8 +6978,14 @@ fn storage_shows_each_nodes_room_what_uses_it_and_what_can_be_removed() {
     );
     assert_ok_text(adm(root.path(), &["repos", "clone", "owner/small"]));
     assert_ok_text(adm(root.path(), &["repos", "clone", "owner/large"]));
-    let big = assert_ok(adm(root.path(), &["create", "big", "--no-repositories"]));
-    let small = assert_ok(adm(root.path(), &["create", "small", "--no-repositories"]));
+    let big = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "big", "--no-repositories"],
+    ));
+    let small = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "small", "--no-repositories"],
+    ));
 
     let node = |name: &str, used: u64| json!({"metadata":{"name":name},"status":{"diskStatus":{"d":{"storageMaximum":100 * gib,"storageAvailable":(100 - used) * gib}}}});
     fs::write(
@@ -7154,9 +7310,18 @@ fn images_lists_cached_and_unpacked_images_and_prune_frees_them() {
     let root = fixture();
     let gib = 1u64 << 30;
     let mib = 1u64 << 20;
-    let a = assert_ok(adm(root.path(), &["create", "alpha", "--no-repositories"]));
-    let b = assert_ok(adm(root.path(), &["create", "beta", "--no-repositories"]));
-    assert_ok(adm(root.path(), &["create", "bot", "--role", "bot"]));
+    let a = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "alpha", "--no-repositories"],
+    ));
+    let b = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "beta", "--no-repositories"],
+    ));
+    assert_ok(adm(
+        root.path(),
+        &["create", "--json", "bot", "--role", "bot"],
+    ));
     let image = |id: &str, size: u64, tags: &[&str], in_use: bool| json!({"Id":id,"Size":size,"RepoTags":tags,"inUse":in_use});
     fs::write(
         root.path().join(format!(
@@ -7282,7 +7447,7 @@ fn repos_remove_refuses_while_a_workspace_uses_the_repository_and_names_it() {
     assert_ok_text(adm(root.path(), &["repos", "clone", "owner/project"]));
     let workspace = assert_ok(adm(
         root.path(),
-        &["create", "api-fix", "--repo", "owner/project"],
+        &["create", "--json", "api-fix", "--repo", "owner/project"],
     ));
     let refused = adm(root.path(), &["repos", "remove", "owner/project"]);
     assert!(!refused.status.success());
@@ -7295,7 +7460,10 @@ fn repos_remove_refuses_while_a_workspace_uses_the_repository_and_names_it() {
     assert_eq!(registered_repositories(root.path()), ["owner/project"]);
     let listed = assert_ok_text(adm(root.path(), &["repos", "list"]));
     assert!(listed.contains("api-fix"), "{listed}");
-    assert_ok(adm(root.path(), &["destroy", "api-fix", "--wait"]));
+    assert_ok(adm(
+        root.path(),
+        &["destroy", "--json", "api-fix", "--wait"],
+    ));
     assert_ok_text(adm(root.path(), &["repos", "remove", "owner/project"]));
     assert_eq!(registered_repositories(root.path()), Vec::<String>::new());
 }
@@ -7305,7 +7473,7 @@ fn create_with_repo_registers_a_repository_that_is_not_registered_yet() {
     let root = repository_branch_fixture();
     assert_ok(adm(
         root.path(),
-        &["create", "new-repo", "--repo", "owner/project"],
+        &["create", "--json", "new-repo", "--repo", "owner/project"],
     ));
     assert_eq!(registered_repositories(root.path()), ["owner/project"]);
 }
@@ -7340,11 +7508,11 @@ fn create_defaults_to_the_repository_sidecar_and_the_registry_is_the_repos_view(
     );
     assert_eq!(init_mode(pod), "repositories");
 
-    let created = assert_ok(adm(root.path(), &["create", "with-view"]));
+    let created = assert_ok(adm(root.path(), &["create", "--json", "with-view"]));
     assert_eq!(created["repositories"], true);
     let plain = assert_ok(adm(
         root.path(),
-        &["create", "plain-repos", "--no-repositories"],
+        &["create", "--json", "plain-repos", "--no-repositories"],
     ));
     assert_eq!(plain["repositories"], false);
     let no_sidecar = assert_ok(adm(
@@ -7398,7 +7566,10 @@ fn assert_ok_text(output: Output) -> String {
 #[test]
 fn repositories_from_workspaces_created_with_the_old_catalog_flag_join_the_registry() {
     let root = fixture();
-    let legacy = assert_ok(adm(root.path(), &["create", "legacy", "--no-repositories"]));
+    let legacy = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "legacy", "--no-repositories"],
+    ));
     // A workspace stored before the registry carries its own catalog in its
     // spec; only GitHub entries with an explicit branch can be registered.
     let catalog = r#"{"repositories":[
@@ -7437,7 +7608,7 @@ fn create_with_new_repo_makes_an_empty_private_repository_and_opens_the_workspac
     .unwrap();
     let created = assert_ok(adm(
         root.path(),
-        &["create", "fresh-app", "--new-repo", "owner/fresh"],
+        &["create", "--json", "fresh-app", "--new-repo", "owner/fresh"],
     ));
     // GitHub has the repository with one empty commit on main.
     let bare = upstreams.join("owner/fresh.git");
@@ -7484,7 +7655,13 @@ fn create_with_new_repo_makes_an_empty_private_repository_and_opens_the_workspac
     // Retrying with the repository already registered carries on.
     assert_ok(adm(
         root.path(),
-        &["create", "fresh-app-retry", "--new-repo", "owner/fresh"],
+        &[
+            "create",
+            "--json",
+            "fresh-app-retry",
+            "--new-repo",
+            "owner/fresh",
+        ],
     ));
     // A repository that exists on GitHub but is not registered points at --repo.
     fake_github_repository(root.path(), "owner/existing", &["trunk"]);
@@ -7549,7 +7726,13 @@ fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
     install_fake_adm_claude(root.path());
     assert_ok(adm(
         root.path(),
-        &["create", "plain", "--no-repositories", "--no-attach"],
+        &[
+            "create",
+            "--json",
+            "plain",
+            "--no-repositories",
+            "--no-attach",
+        ],
     ));
     let manifest: Value =
         serde_json::from_slice(&fs::read(root.path().join("last-manifest.json")).unwrap()).unwrap();
@@ -7588,6 +7771,7 @@ fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
         root.path(),
         &[
             "create",
+            "--json",
             "clauded",
             "--no-repositories",
             "--harness",
@@ -7762,6 +7946,7 @@ fn interactive_create_asks_only_for_what_flags_left_out_and_offers_recent_images
     ] {
         let mut arguments = vec![
             "create",
+            "--json",
             name,
             "--no-attach",
             "--role",
@@ -7774,7 +7959,7 @@ fn interactive_create_asks_only_for_what_flags_left_out_and_offers_recent_images
         }
         assert_ok(adm(root.path(), &arguments));
     }
-    assert_ok(adm(root.path(), &["destroy", "x1", "--wait"]));
+    assert_ok(adm(root.path(), &["destroy", "--json", "x1", "--wait"]));
 
     let (status, screen) = dialogue_cli(
         root.path(),
@@ -7940,11 +8125,25 @@ fn list_status_and_inspect_show_which_workspaces_run_claude_code() {
     let root = fixture();
     let plain = assert_ok(adm(
         root.path(),
-        &["create", "plain-bot", "--role", "bot", "--no-attach"],
+        &[
+            "create",
+            "--json",
+            "plain-bot",
+            "--role",
+            "bot",
+            "--no-attach",
+        ],
     ));
     let claude = assert_ok(adm(
         root.path(),
-        &["create", "claude-bot", "--role", "bot", "--no-attach"],
+        &[
+            "create",
+            "--json",
+            "claude-bot",
+            "--role",
+            "bot",
+            "--no-attach",
+        ],
     ));
     let runner_reports = |workspace: &Value, status: Value| {
         fs::write(
@@ -8034,6 +8233,7 @@ fn a_claude_agent_gets_only_the_connectors_named_with_mcp() {
         root.path(),
         &[
             "create",
+            "--json",
             "limited",
             "--no-repositories",
             "--harness",
@@ -8079,6 +8279,7 @@ fn status_and_doctor_flag_a_claude_agent_that_carries_a_model_claude_cannot_run(
             root.path(),
             &[
                 "create",
+                "--json",
                 name,
                 "--no-repositories",
                 "--harness",
@@ -8403,6 +8604,7 @@ fn adm_name_opens_a_shell_in_a_workspace_with_no_agent() {
         root.path(),
         &[
             "create",
+            "--json",
             "shell-only",
             "--no-repositories",
             "--harness",
@@ -8487,4 +8689,117 @@ fn adm_name_opens_a_shell_in_a_workspace_with_no_agent() {
         "{calls:?}"
     );
     assert!(!root.path().join("attach-invocations.jsonl").exists());
+}
+
+/// ADM-82: `adm destroy` prints one line, and `adm inspect` shows when the
+/// workspace was made as a date.
+#[test]
+fn destroy_prints_one_line_and_inspect_a_date() {
+    let root = fixture();
+    let created = assert_ok(adm(
+        root.path(),
+        &["create", "--json", "polished", "--no-repositories"],
+    ));
+    let id = created["id"].as_str().unwrap();
+
+    let inspected = assert_ok_text(adm(root.path(), &["inspect", "polished"]));
+    let made = inspected
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Created at: "))
+        .unwrap_or_else(|| panic!("{inspected}"));
+    assert!(
+        made.starts_with("20") && made.contains("Z (") && made.ends_with(')'),
+        "{made}"
+    );
+
+    let destroyed = assert_ok_text(adm(root.path(), &["destroy", "polished"]));
+    assert!(
+        destroyed == format!("Destroyed polished ({id})\n")
+            || destroyed.starts_with(&format!("Destroying polished ({id}): accepted")),
+        "{destroyed}"
+    );
+    let waited = assert_ok_text(adm(root.path(), &["destroy", id, "--wait"]));
+    assert_eq!(waited, format!("Destroyed polished ({id})\n"));
+}
+
+/// ADM-82: the connection options every command takes are listed once, by
+/// `adm --help`, and still work after a command.
+#[test]
+fn only_the_top_level_help_lists_the_connection_options() {
+    let help = |arguments: &[&str]| {
+        let output = adm_command().args(arguments).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let options = [
+        "--state-dir",
+        "--kubectl",
+        "--kubeconfig",
+        "--runner-url",
+        "--lifecycle-url",
+        "--lifecycle-namespace",
+        "--lifecycle-token-file",
+        "--runtime-status-port",
+        "--project-dir",
+    ];
+    let top = help(&["--help"]);
+    for option in options {
+        assert!(top.contains(option), "{option}: {top}");
+    }
+    for arguments in [
+        &["help", "create"][..],
+        &["create", "--help"],
+        &["prompt", "--help"],
+        &["prompt", "-h"],
+        &["repos", "--help"],
+        &["repos", "status", "--help"],
+    ] {
+        let text = help(arguments);
+        for option in options {
+            assert!(!text.contains(option), "{arguments:?} {option}: {text}");
+        }
+        assert!(text.contains("adm --help"), "{arguments:?}: {text}");
+    }
+    assert!(help(&["prompt", "--help"]).contains("--model <PROVIDER/MODEL_ID>"));
+    let root = tempfile::tempdir().unwrap();
+    for arguments in [
+        ["--lifecycle-url", "http://127.0.0.1:9", "list", "--json"],
+        ["list", "--json", "--lifecycle-url", "http://127.0.0.1:9"],
+    ] {
+        let output = adm_command()
+            .env("HOME", root.path())
+            .env("XDG_CONFIG_HOME", root.path())
+            .args(arguments)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("127.0.0.1:9"),
+            "{output:?}"
+        );
+    }
+}
+
+/// ADM-82: `adm --version` names the release, as `adm doctor` names the
+/// lifecycle's, so the two can be matched.
+#[test]
+fn version_names_the_installed_release() {
+    let root = tempfile::tempdir().unwrap();
+    let release = installed_release(root.path(), "sha-3ec55f0");
+    let version = |project_dir: &Path| {
+        let output = adm_command()
+            .env("ADM_PROJECT_DIR", project_dir)
+            .arg("--version")
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let crate_version = env!("CARGO_PKG_VERSION");
+    assert_eq!(
+        version(&release),
+        format!("adm {crate_version} (sha-3ec55f0)\n")
+    );
+    assert_eq!(
+        version(root.path()),
+        format!("adm {crate_version} (unreleased build)\n")
+    );
 }
