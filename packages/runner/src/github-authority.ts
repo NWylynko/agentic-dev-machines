@@ -168,6 +168,9 @@ export async function createGithubAuthority({
           "--git-protocol", "https",
           "--insecure-storage",
           "--skip-ssh-key",
+          // Only the token is kept, so nothing could refresh an expiring one,
+          // gh's default since 2.108.0 (ADM-238). An older gh has no such flag.
+          "--no-expiring",
           // Added to gh's defaults (repo, read:org, gist): workflow lets
           // agents push .github/workflows changes; read:packages pulls
           // private GHCR packages.
@@ -181,10 +184,13 @@ export async function createGithubAuthority({
         },
       );
       let output = "";
+      let expires = false;
       let code: string | undefined;
       let uri: string | undefined;
       const read = (chunk: Buffer) => {
         output = (output + chunk).slice(-4000);
+        // GitHub decides: gh says so when it gets an expiring token anyway.
+        expires ||= output.includes("issues expiring refreshable token");
         code ??= /one-time code:\s*([A-Z0-9]{4}-[A-Z0-9]{4})/.exec(output)?.[1];
         uri ??= /continue in your web browser:\s*(https:\/\/\S+)/.exec(output)?.[1];
         if (code && uri) {
@@ -201,7 +207,8 @@ export async function createGithubAuthority({
       child.stderr.on("data", read);
       const exit = await new Promise<number | string>((resolve, reject) => {
         child.once("error", reject);
-        child.once("exit", (status, signal) => resolve(status ?? signal ?? "unknown"));
+        // Not "exit": gh's last lines may still be unread then.
+        child.once("close", (status, signal) => resolve(status ?? signal ?? "unknown"));
       });
       if (exit !== 0) throw new Error(`gh auth login exited ${exit}`);
       const token = (await ghOutput(["auth", "token", "--hostname", "github.com"], ghEnv(configDir))).trim();
@@ -209,6 +216,11 @@ export async function createGithubAuthority({
       const account = (await ghOutput(["api", "user", "--jq", ".login"], ghEnv(configDir, token))).trim();
       if (!account) throw new Error("gh could not read the account");
       await persist({ token, account, loggedInAt: new Date().toISOString() });
+      if (expires)
+        log("warn", "github_login_expires", {
+          account,
+          hint: "GitHub issued an expiring token although gh asked for none; this login stops working within hours",
+        });
       let repositories: number | undefined;
       try {
         repositories = (
