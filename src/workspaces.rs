@@ -2352,7 +2352,18 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
             .push(json!({"name":"scratch","mountPath":IGNORED_PATHS_MOUNT,"subPath":"ignored"}));
         containers.push(json!({"name":"repositories","image":w.repositories_image,"imagePullPolicy":"IfNotPresent","command":["/usr/local/bin/adm-repositories","serve","--state","/workspace/.adm/repositories","--git-root","/workspace/.adm/git","--views","/workspace/.adm/views","--mount","/workspace/.adm/catalog","--ignored",IGNORED_PATHS_MOUNT,"--uid","1000","--gid","1000","--artifact-fs","/usr/local/bin/artifact-fs"],"securityContext":{"privileged":true,"runAsUser":1000,"runAsGroup":1000,"runAsNonRoot":true},"env":[{"name":"ADM_LIFECYCLE_URL","value":lifecycle_url}],"resources":{"requests":{"cpu":"50m","memory":"128Mi"},"limits":{"cpu":REPOSITORIES_CPU_LIMIT,"memory":REPOSITORIES_MEMORY_LIMIT}},"volumeMounts":sidecar_mounts}));
     }
-    let init = json!({"name":"initialize","image":w.workspace_image,"imagePullPolicy":"IfNotPresent","resources":init_resources(),"command":["/usr/local/bin/adm-init-workspace",if w.repositories{"repositories"}else{"plain"}],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"},{"name":"scratch","mountPath":SCRATCH_MOUNT}]});
+    // The /dev/shm folder is made here, not by the image's script: a start
+    // applies this manifest with the images a workspace recorded last, and an
+    // older one would leave the folder to the kubelet, closed to UID 1000.
+    let prepare = format!(
+        "mkdir -p {SCRATCH_MOUNT}/shm && chmod 1777 {SCRATCH_MOUNT}/shm && exec /usr/local/bin/adm-init-workspace {}",
+        if w.repositories {
+            "repositories"
+        } else {
+            "plain"
+        }
+    );
+    let init = json!({"name":"initialize","image":w.workspace_image,"imagePullPolicy":"IfNotPresent","resources":init_resources(),"command":["sh","-euc",prepare],"securityContext":{"runAsUser":0},"volumeMounts":[{"name":"work","mountPath":"/workspace"},{"name":"scratch","mountPath":SCRATCH_MOUNT}]});
     // ~ lives on the volume, so an agent's work outside /repos (a bot's, all
     // of it) survives a container restart. The first start copies the image's
     // own home (dotfiles, the .zshrc link, a custom image's additions) there,

@@ -4956,7 +4956,7 @@ fn manifest_exposes_the_workspace_security_profile_and_isolated_storage() {
     assert!(items.iter().any(|item| item["kind"] == "NetworkPolicy"));
     assert_eq!(deployment["spec"]["strategy"]["type"], "Recreate");
     assert!(pod["containers"].as_array().unwrap().len() == 1);
-    assert_eq!(pod["initContainers"][0]["command"][1], "plain");
+    assert_eq!(init_mode(pod), "plain");
     assert_eq!(pod["initContainers"][0]["securityContext"]["runAsUser"], 0);
 }
 
@@ -5059,6 +5059,16 @@ fn home_directory_lives_on_the_work_volume_seeded_once_from_the_image() {
     assert_eq!(bot_runtime["localRoot"], "/workspace");
 }
 
+/// The mode the Pod's `initialize` container runs adm-init-workspace in.
+fn init_mode(pod: &Value) -> &str {
+    pod["initContainers"][0]["command"][2]
+        .as_str()
+        .unwrap()
+        .rsplit_once("exec /usr/local/bin/adm-init-workspace ")
+        .expect("the init container runs adm-init-workspace")
+        .1
+}
+
 /// ADM-126: `kubectl drain` refuses a node while a Pod on it has an emptyDir
 /// of any kind, so no ADM Pod may have one.
 #[test]
@@ -5091,6 +5101,18 @@ fn no_pod_has_an_empty_dir_that_would_stop_kubectl_drain() {
                         .unwrap()
                         .contains(
                             &json!({"name":"scratch","mountPath":"/dev/shm","subPath":"shm"})
+                        ),
+                    "{role}: {pod}"
+                );
+                // Made by the manifest itself: a workspace started after an
+                // update still runs its older adm-workspace image, whose
+                // script knows no shm folder.
+                assert!(
+                    pod["initContainers"][0]["command"][2]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(
+                            "mkdir -p /var/lib/adm-scratch/shm && chmod 1777 /var/lib/adm-scratch/shm && "
                         ),
                     "{role}: {pod}"
                 );
@@ -5240,8 +5262,7 @@ fn repository_sidecar_runs_as_the_development_user_and_catalog_is_the_repos_view
         "a coding workspace needs no GH_TOKEN Secret"
     );
     let init = &pod["initContainers"][0];
-    assert_eq!(init["command"][0], "/usr/local/bin/adm-init-workspace");
-    assert_eq!(init["command"][1], "repositories");
+    assert_eq!(init_mode(pod), "repositories");
     assert_eq!(init["securityContext"]["runAsUser"], 0);
 }
 
@@ -5807,7 +5828,7 @@ fn manifest_gives_the_workspace_unattended_container_administration() {
     assert!(items.iter().any(|item| item["kind"] == "NetworkPolicy"));
     assert_eq!(deployment["spec"]["strategy"]["type"], "Recreate");
     assert!(pod["containers"].as_array().unwrap().len() == 1);
-    assert_eq!(pod["initContainers"][0]["command"][1], "plain");
+    assert_eq!(init_mode(pod), "plain");
 }
 
 /// Docker for coding workspaces: a rootless dockerd in its own
@@ -7269,7 +7290,7 @@ fn create_defaults_to_the_repository_sidecar_and_the_registry_is_the_repos_view(
             .any(|item| item["metadata"]["name"] == "repositories"),
         "no per-workspace catalog ConfigMap"
     );
-    assert_eq!(pod["initContainers"][0]["command"][1], "repositories");
+    assert_eq!(init_mode(pod), "repositories");
 
     let created = assert_ok(adm(root.path(), &["create", "with-view"]));
     assert_eq!(created["repositories"], true);

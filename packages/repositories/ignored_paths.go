@@ -6,7 +6,7 @@ package main
 // on the replicated workspace volume: an npm install there took 55x as long as
 // on plain disk. Ignored paths (node_modules, build output, .env, local
 // databases) can be regenerated, so each repository gets a second backing
-// root, Config.Ignored/OWNER/REPO, on an emptyDir, and the catalog serves an
+// root, Config.Ignored/OWNER/REPO, on the Pod's scratch disk, and the catalog serves an
 // ignored path from it instead. That root mirrors the checkout's layout: an
 // ignored path keeps its relative path there, and a folder that only exists to
 // hold ignored paths (local/packages/x for packages/x/node_modules) is a

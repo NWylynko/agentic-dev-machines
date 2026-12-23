@@ -277,15 +277,28 @@ test("a coding workspace runs Docker containers through its own rootless Docker"
 });
 
 // ADM-126: an emptyDir in either Pod makes a plain `kubectl drain` refuse the
-// node. Only this workspace's Pods are drained: the cluster has one node.
-test("a plain kubectl drain moves a coding workspace and its Docker engine, and keeps their files", async () => {
-  await adm("create", "ci-drain", ...small);
+// node. The cluster has one node, so the plain command over the whole node is a
+// dry run, and only this workspace's Pods are really drained and come back here.
+test("a plain kubectl drain evicts a coding workspace and its Docker engine, which come back with their files", async () => {
+  // With /repos, so its Pod has every volume a coding workspace can have.
+  await adm("create", "ci-drain", ...small.filter((arg) => arg !== "--no-repositories"));
   const namespace = await namespaceOf("ci-drain");
   const pods = async () => JSON.parse(await kubectl("-n", namespace, "get", "pods", "-o", "json")).items;
   const before = await pods();
   assert.equal(before.length, 2, before.map((pod) => pod.metadata.name).join(" "));
   const node = before[0].spec.nodeName;
   await inWorkspace("ci-drain", "echo kept > ~/drain-proof && echo kept > /workspace/drain-proof");
+  // Other software's Pods can still be refused (k3s's metrics-server has an
+  // emptyDir), but none of ADM's: not a workspace's, nor the control plane's.
+  const { output, refused } = await run("kubectl", ["drain", node, "--ignore-daemonsets", "--dry-run=server"]).then(
+    ({ stdout, stderr }) => ({ output: stdout + stderr, refused: [] }),
+    ({ stdout, stderr }) => ({
+      output: stdout + stderr,
+      refused: [...stderr.matchAll(/cannot delete [^:]*: ([^\]\n]*)/g)].flatMap(([, list]) => list.match(/[\w.-]+\/[\w.-]+/g) ?? []),
+    }),
+  );
+  assert.ok(refused.length > 0 || output.includes(before[0].metadata.name), output);
+  assert.deepEqual(refused.filter((pod) => pod.startsWith("adm-")), [], output);
   try {
     for (const pod of before) {
       const label = ["adm.dev/workspace-id", "adm.dev/docker-engine-of"].find((name) => pod.metadata.labels[name]);
