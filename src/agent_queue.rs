@@ -574,8 +574,11 @@ pub fn status_lines(workspace: &Value, activity: &Value) -> Vec<String> {
 /// The ticket's priority (`urgent`, `high`, `medium`, `low` or `none`) from
 /// Tracker's `get_item`, through the installation MCP connector `connector`.
 fn tracker_ticket_priority(connector: &str, ticket: &str) -> Result<String> {
-    let (status, catalog) =
-        crate::lifecycle::proxy_provider_auth("POST", "/v1/runtime/connectors/catalog", b"{}")?;
+    let (status, catalog) = crate::provider_auth_routes::proxy_provider_auth(
+        &reqwest::Method::POST,
+        "/v1/runtime/connectors/catalog",
+        b"{}",
+    )?;
     ensure!(status == 200, "MCP connector catalog answered {status}");
     let url = catalog
         .as_array()
@@ -585,8 +588,8 @@ fn tracker_ticket_priority(connector: &str, ticket: &str) -> Result<String> {
         .and_then(|entry| entry["url"].as_str())
         .with_context(|| format!("no MCP connector {connector} (adm mcp add {connector} URL)"))?
         .to_owned();
-    let (status, token) = crate::lifecycle::proxy_provider_auth(
-        "POST",
+    let (status, token) = crate::provider_auth_routes::proxy_provider_auth(
+        &reqwest::Method::POST,
         "/v1/runtime/connectors/token",
         &serde_json::to_vec(&json!({"name":connector}))?,
     )?;

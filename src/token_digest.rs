@@ -80,6 +80,12 @@ mod tests {
     fn the_lifecycle_never_compares_a_token_itself() {
         for (file, source) in [
             ("lifecycle.rs", include_str!("lifecycle.rs")),
+            ("lifecycle_http.rs", include_str!("lifecycle_http.rs")),
+            ("lifecycle_routes.rs", include_str!("lifecycle_routes.rs")),
+            (
+                "provider_auth_routes.rs",
+                include_str!("provider_auth_routes.rs"),
+            ),
             ("manager_messages.rs", include_str!("manager_messages.rs")),
             ("workspace_power.rs", include_str!("workspace_power.rs")),
         ] {

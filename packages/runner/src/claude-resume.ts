@@ -393,9 +393,9 @@ export class ClaudeRestart {
    * time: a stop and the watch on Claude's status see the same end, and a stop
    * must not be forgotten.
    */
-  end(stopped = false) {
+  end(stopped = false, last?: TranscriptEntry) {
     const written = this.marking.then(async () => {
-      const entry = (await this.lastEntry())?.uuid;
+      const entry = (last ?? (await this.lastEntry()))?.uuid;
       if (!entry) return;
       const before = await this.ended();
       if (before.entry === entry && (before.stopped || !stopped)) return;
@@ -410,15 +410,19 @@ export class ClaudeRestart {
     // Until the last Claude's turn was looked at, an idle Claude says nothing
     // about it: marking it here would hide that it was cut off.
     if (!this.checked) return;
-    const { status, backgroundShell } = await this.session.status();
-    const idle = status === "idle" || backgroundShell;
-    if (!idle && (status === "running" || status === "waiting")) {
+    const pane = await this.session.pane();
+    const record = pane && (await this.session.record(pane));
+    if (record?.status === "busy" || record?.status === "waiting") {
       if (!this.busy) await rm(this.endedFile(), { force: true });
       this.busy = true;
-    } else if (idle && this.busy) {
+    } else if (record?.status && this.busy) {
       this.busy = false;
       const last = await this.lastEntry();
-      if (last) await this.end();
+      // Claude saves a prompt some 25 ms before its status says busy: one
+      // newer than this idle starts the next turn (ADM-266).
+      const idleSince = record.statusUpdatedAt ?? Infinity;
+      if (last && !(Date.parse(last.timestamp ?? "") > idleSince))
+        await this.end(false, last);
     }
   }
 

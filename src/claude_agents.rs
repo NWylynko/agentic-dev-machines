@@ -134,8 +134,11 @@ pub(crate) fn require_claude_task(spec: &crate::lifecycle::CreateIntent) -> Resu
 
 /// The installation's provider logins as provider auth reports them.
 fn provider_logins() -> Result<Vec<serde_json::Value>> {
-    let (status, providers) =
-        crate::lifecycle::proxy_provider_auth("GET", "/v1/provider-auth/providers", b"")?;
+    let (status, providers) = crate::provider_auth_routes::proxy_provider_auth(
+        &reqwest::Method::GET,
+        "/v1/provider-auth/providers",
+        b"",
+    )?;
     ensure!(
         status == 200,
         "cannot read the installation's provider logins (provider auth answered {status}): {providers}"

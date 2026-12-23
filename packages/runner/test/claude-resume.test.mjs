@@ -165,7 +165,7 @@ async function agent(t, { role = "coding" } = {}) {
         () =>
           /"claude_turn_resumed_after_restart".*/.exec(holder.runner.errors),
         "the turn is resumed",
-      ).then(([line]) => line),
+      ).then(([line]) => line, withLog),
     die: async () => {
       await claude.crash();
       await holder.runner.stop();
@@ -614,6 +614,39 @@ test("a Claude that is busy as it starts is waited for, and its idle doesn't end
   await writeFile(join(sessions, "1.json"), "idle");
   await until(() => typed.length, "the turn is carried on");
   assert.deepEqual(typed, [CLAUDE_RESUME_PROMPT]);
+});
+
+test("a prompt that Claude saves just after a turn ended isn't taken for its end", async (t) => {
+  const state = await mkdtemp(join(tmpdir(), "adm-claude-restart-"));
+  t.after(() => rm(state, { recursive: true }));
+  const at = Date.parse("2026-12-23T12:00:00Z");
+  const said = (type, uuid, ms) => ({
+    type,
+    uuid,
+    timestamp: new Date(at + ms).toISOString(),
+    message: { content: uuid, stop_reason: "end_turn" },
+  });
+  const transcript = [said("user", "first", 0)];
+  let record = { status: "busy", statusUpdatedAt: at + 20 };
+  const restart = await ClaudeRestart.open({
+    state,
+    pane: async () => ({ pid: 1, createdAt: at }),
+    record: async () => record,
+    transcriptTail: async () => transcript,
+  });
+  const ended = () => readFile(join(state, "turn-ended"), "utf8");
+  await restart.follow();
+  // The turn ended, and the next prompt is saved before Claude says busy.
+  record = { status: "idle", statusUpdatedAt: at + 1000 };
+  transcript.push(said("assistant", "answer", 990), said("user", "next", 1010));
+  await restart.follow();
+  await assert.rejects(ended, { code: "ENOENT" });
+  // Someone stops that turn before Claude's first words.
+  record = { status: "busy", statusUpdatedAt: at + 1040 };
+  await restart.follow();
+  record = { status: "idle", statusUpdatedAt: at + 2000 };
+  await restart.follow();
+  assert.equal(JSON.parse(await ended()).entry, "next");
 });
 
 test("claudeCutOff reads what a transcript ends with", () => {

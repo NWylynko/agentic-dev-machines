@@ -7,10 +7,7 @@
 //! Only receiving a request has a time limit. A route may take as long as it
 //! needs: some wait for a person to sign in.
 
-use crate::{
-    lifecycle::{is_runtime_auth_route, route, runtime_http_error_status},
-    token_digest::TokenDigest,
-};
+use crate::{lifecycle::runtime_http_error_status, token_digest::TokenDigest};
 use anyhow::{Context, Result};
 use axum::{
     Extension, Router,
@@ -76,8 +73,15 @@ pub(crate) fn serve(listener: std::net::TcpListener, api: Api) -> Result<()> {
         let listener =
             tokio::net::TcpListener::from_std(listener).context("listen for lifecycle requests")?;
         let app = crate::lifecycle_routes::routes()
-            .fallback(answer)
-            .method_not_allowed_fallback(answer)
+            .merge(crate::provider_auth_routes::routes())
+            .merge(crate::settings::routes())
+            .merge(crate::repo_registry::routes())
+            .merge(crate::update_check::routes())
+            .merge(crate::image_builds::routes())
+            .merge(crate::external_mcp::routes())
+            .merge(crate::claude_login::routes())
+            .fallback(no_such_path)
+            .method_not_allowed_fallback(no_such_path)
             .with_state(Arc::new(api));
         loop {
             match listener.accept().await {
@@ -163,6 +167,9 @@ pub(crate) struct Call {
     api: Arc<Api>,
     /// What stands for `{id}` in the route's path.
     id: String,
+    method: Method,
+    /// With its query, as the client sent it.
+    path: String,
     body: Bytes,
     authorization: String,
 }
@@ -186,6 +193,18 @@ impl Call {
 
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    pub(crate) fn method(&self) -> &Method {
+        &self.method
+    }
+
+    pub(crate) fn path_as_sent(&self) -> &str {
+        &self.path
+    }
+
+    pub(crate) fn body_as_sent(&self) -> &[u8] {
+        &self.body
     }
 
     pub(crate) fn authorization(&self) -> &str {
@@ -215,7 +234,7 @@ impl From<anyhow::Error> for BadBody {
 }
 
 /// A refusal with a status and code of its own.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct Refusal {
     status: u16,
     code: &'static str,
@@ -273,31 +292,66 @@ enum Access {
     Operator,
     /// Any bearer: the handler has it reviewed as a workspace Pod's token.
     Pod,
+    /// The operator, or a process in the lifecycle's own Pod.
+    ThisPod,
+}
+
+/// Which paths a route takes.
+#[derive(Clone, Copy, PartialEq)]
+enum Paths {
+    /// No query, nothing percent-encoded.
+    Exact,
+    /// The handler reads the path as the client sent it.
+    AsSent,
 }
 
 pub(crate) fn public<T: Serialize + 'static>(
     method: &Method,
     handler: fn(&Call) -> Answer<T>,
 ) -> MethodRouter<Arc<Api>> {
-    declare(Access::Public, method, handler)
+    declare(Access::Public, Paths::Exact, method, handler)
 }
 
 pub(crate) fn operator<T: Serialize + 'static>(
     method: &Method,
     handler: fn(&Call) -> Answer<T>,
 ) -> MethodRouter<Arc<Api>> {
-    declare(Access::Operator, method, handler)
+    declare(Access::Operator, Paths::Exact, method, handler)
 }
 
 pub(crate) fn pod<T: Serialize + 'static>(
     method: &Method,
     handler: fn(&Call) -> Answer<T>,
 ) -> MethodRouter<Arc<Api>> {
-    declare(Access::Pod, method, handler)
+    declare(Access::Pod, Paths::Exact, method, handler)
+}
+
+/// For a path that ends in what a person typed, or has a query.
+pub(crate) fn operator_as_sent<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::Operator, Paths::AsSent, method, handler)
+}
+
+pub(crate) fn pod_as_sent<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::Pod, Paths::AsSent, method, handler)
+}
+
+/// Also for a process in this Pod, over loopback, without a token.
+pub(crate) fn this_pod<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::ThisPod, Paths::Exact, method, handler)
 }
 
 fn declare<T: Serialize + 'static>(
     access: Access,
+    paths: Paths,
     method: &Method,
     handler: fn(&Call) -> Answer<T>,
 ) -> MethodRouter<Arc<Api>> {
@@ -317,25 +371,31 @@ fn declare<T: Serialize + 'static>(
             .find(|(name, _)| *name == "id")
             .map(|(_, id)| id.to_owned());
         if asked != method
-            || uri.query().is_some()
-            || uri.path().contains('%')
+            || paths == Paths::Exact && (uri.query().is_some() || uri.path().contains('%'))
             || id.as_deref() == Some("")
         {
-            return answer(State(api), Extension(peer), asked, uri, headers, body).await;
+            return no_such_path(State(api), headers).await;
         }
         let caller = Caller::of(&api, &headers);
+        let allowed = match access {
+            Access::Public => true,
+            Access::Operator => false,
+            Access::Pod => caller.has_bearer(),
+            Access::ThisPod => peer.ip().to_canonical().is_loopback(),
+        };
         if !matches!(access, Access::Public)
-            && let Some(refused) = caller.refuse(
-                &api,
-                &headers,
-                matches!(access, Access::Pod) && caller.has_bearer(),
-            )
+            && let Some(refused) = caller.refuse(&api, &headers, allowed)
         {
             return refused;
         }
         let call = Call {
             api,
             id: id.unwrap_or_default(),
+            method: asked.clone(),
+            path: uri
+                .path_and_query()
+                .map_or("", |path| path.as_str())
+                .to_owned(),
             body,
             authorization: caller.authorization,
         };
@@ -396,36 +456,16 @@ fn unauthorized() -> Response<Body> {
     )
 }
 
-/// Every path without a handler of its own yet. Who is asking is decided before
-/// anything about the path: a caller without a valid token gets 401 whether or
-/// not it exists.
-async fn answer(
-    State(api): State<Arc<Api>>,
-    Extension(peer): Extension<SocketAddr>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    body: Bytes,
-) -> Response<Body> {
-    // With its query and as the client sent it: routes match exactly.
-    let path = uri
-        .path_and_query()
-        .map_or("", |path| path.as_str())
-        .to_owned();
-    let method = method.as_str().to_owned();
-    let caller = Caller::of(&api, &headers);
-    // provider-auth, in this Pod (ADM-217).
-    let claude_login_push = crate::claude_login::is_claude_login_push(&method, &path)
-        && peer.ip().to_canonical().is_loopback();
-    let allowed = claude_login_push || is_runtime_auth_route(&method, &path) && caller.has_bearer();
-    if let Some(refused) = caller.refuse(&api, &headers, allowed) {
-        return refused;
-    }
-    on_a_thread(&format!("{method} {path}"), caller.operator, move || {
-        let (status, answer) = route(&api.cli, &method, &path, &body, &caller.authorization)?;
-        Ok((status, serde_json::to_vec(&answer)?))
-    })
-    .await
+/// Who is asking is decided before anything about the path: a caller without a
+/// valid token gets 401 whether or not it exists.
+async fn no_such_path(State(api): State<Arc<Api>>, headers: HeaderMap) -> Response<Body> {
+    Caller::of(&api, &headers)
+        .refuse(&api, &headers, false)
+        .unwrap_or_else(not_found)
+}
+
+fn not_found() -> Response<Body> {
+    json_response(404, &json!({"error":{"code":"NOT_FOUND"}}))
 }
 
 /// The request's one `Authorization`. With two of them, whoever passed the
@@ -466,7 +506,7 @@ async fn on_a_thread(
     }
     if error.is::<NoSuchPath>() {
         return if operator {
-            json_response(404, &json!({"error":{"code":"NOT_FOUND"}}))
+            not_found()
         } else {
             unauthorized()
         };

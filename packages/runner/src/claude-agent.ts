@@ -73,6 +73,8 @@ type ClaudeSessionRecord = {
    * while Claude starts: its first records, about 100 ms, have no status
    * (2.1.354, ADM-246). */
   status?: "idle" | "busy" | "shell" | "waiting";
+  /** When `status` last changed. */
+  statusUpdatedAt?: number;
   waitingFor?: string;
 };
 
@@ -972,7 +974,11 @@ export class ClaudeCodeSession {
       join(this.configDir, "sessions"),
       async () => {
         const record = await this.record(pane);
-        return record && record.sessionId !== status.sessionId
+        // Claude is busy with /clear itself for a moment: a prompt typed then
+        // would find it working on a turn (ADM-266).
+        return record &&
+          record.sessionId !== status.sessionId &&
+          record.status === "idle"
           ? record.sessionId
           : undefined;
       },

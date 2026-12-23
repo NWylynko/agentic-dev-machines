@@ -8,7 +8,9 @@
 //! https: never to a `WWW-Authenticate` realm, never through a redirect. Other
 //! registries are read without credentials, as the cluster's nodes pull them.
 
+use crate::lifecycle_http::{Answer, Api, Call, operator};
 use anyhow::{Context, Result, bail, ensure};
+use axum::{Router, http::Method};
 use reqwest::{
     StatusCode,
     blocking::{Client, RequestBuilder, Response},
@@ -18,10 +20,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
-pub const LATEST_BUILD_ROUTE: &str = "/v1/image-builds/latest";
+const LATEST_BUILD_ROUTE: &str = "/v1/image-builds/latest";
 /// All of one lookup's registry requests together; under the client's 30 s, so
 /// an unreachable registry is answered as that repository's failure.
 const REGISTRY_LOOKUP_LIMIT: Duration = Duration::from_secs(15);
@@ -84,45 +87,50 @@ pub fn build_digest(image: &str) -> Result<String> {
     }
 }
 
-/// Operator route. A registry failure is an answer (`{"error": reason}`), not
-/// a lifecycle failure.
-pub fn operator_route(
-    cli: &crate::Cli,
-    method: &str,
-    path: &str,
-    body: &[u8],
-) -> Option<Result<(u16, Value)>> {
-    (method == "POST" && path == LATEST_BUILD_ROUTE).then(|| {
-        cli.check_lifecycle_fence()?;
-        #[derive(Deserialize)]
-        struct Request {
-            images: Vec<String>,
+pub(crate) fn routes() -> Router<Arc<Api>> {
+    Router::new().route(LATEST_BUILD_ROUTE, operator(&Method::POST, answer_latest))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LatestBuildRequest {
+    images: Vec<String>,
+}
+
+/// A registry failure is an answer, not a lifecycle failure.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum LatestBuildAnswer {
+    Found(LatestBuild),
+    Failed { error: String },
+}
+
+fn answer_latest(call: &Call) -> Answer<LatestBuildAnswer> {
+    call.cli().check_lifecycle_fence()?;
+    let LatestBuildRequest { images } = call.body()?;
+    let repository = split_image(images.first().context("no image to look up")?).0;
+    ensure!(
+        images
+            .iter()
+            .all(|image| split_image(image).0 == repository),
+        "images must share one repository"
+    );
+    let answer = match Registry::for_repository(repository)?.latest(&images) {
+        Ok(found) => {
+            eprintln!(
+                "adm lifecycle: {repository}:latest is {}",
+                found.latest.digest
+            );
+            LatestBuildAnswer::Found(found)
         }
-        let request: Request = serde_json::from_slice(body)?;
-        let repository = split_image(request.images.first().context("no image to look up")?).0;
-        ensure!(
-            request
-                .images
-                .iter()
-                .all(|image| split_image(image).0 == repository),
-            "images must share one repository"
-        );
-        let registry = Registry::for_repository(repository)?;
-        let answer = match registry.latest(&request.images) {
-            Ok(found) => {
-                eprintln!(
-                    "adm lifecycle: {repository}:latest is {}",
-                    found.latest.digest
-                );
-                serde_json::to_value(found)?
+        Err(error) => {
+            eprintln!("adm lifecycle: could not look up {repository}:latest: {error:#}");
+            LatestBuildAnswer::Failed {
+                error: format!("{error:#}"),
             }
-            Err(error) => {
-                eprintln!("adm lifecycle: could not look up {repository}:latest: {error:#}");
-                json!({"error":format!("{error:#}")})
-            }
-        };
-        Ok((200, answer))
-    })
+        }
+    };
+    Ok((200, answer))
 }
 
 struct NotFound;

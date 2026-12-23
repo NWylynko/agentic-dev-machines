@@ -13,8 +13,11 @@ pub const REGISTRY_PULL_SECRET: &str = "adm-registry";
 
 /// The cluster GitHub login as (account, token), or None when logged out.
 pub fn cluster_github_login() -> Result<Option<(String, String)>> {
-    let (status, login) =
-        crate::lifecycle::proxy_provider_auth("GET", "/v1/runtime/repos/token", b"")?;
+    let (status, login) = crate::provider_auth_routes::proxy_provider_auth(
+        &reqwest::Method::GET,
+        "/v1/runtime/repos/token",
+        b"",
+    )?;
     match status {
         200 => Ok(Some((
             login["account"]

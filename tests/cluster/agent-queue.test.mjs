@@ -10,28 +10,10 @@
 // Run: node --test tests/cluster/agent-queue.test.mjs
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
+import { adm, admBin, eventually, kubectl, lifecycleBack, small } from "./helpers.mjs";
 
 const KUEUE_VERSION = "v0.21.1";
-const run = promisify(execFile);
-const admBin = process.env.ADM_BIN ?? join(homedir(), ".local/bin/adm");
-const adm = async (...args) => {
-  try {
-    return (await run(admBin, args, { maxBuffer: 16 << 20, timeout: 600_000 })).stdout;
-  } catch (error) {
-    throw new Error(`adm ${args.join(" ")} failed:\n${error.stdout ?? ""}${error.stderr ?? error.message}`);
-  }
-};
-const kubectl = async (...args) => {
-  try {
-    return (await run("kubectl", args, { maxBuffer: 64 << 20, timeout: 600_000 })).stdout;
-  } catch (error) {
-    throw new Error(`kubectl ${args.join(" ")} failed:\n${error.stdout ?? ""}${error.stderr ?? error.message}`);
-  }
-};
 const kubectlApply = async (yaml) => {
   const child = execFile("kubectl", ["apply", "-f", "-"]);
   child.stdin.end(yaml);
@@ -41,20 +23,6 @@ const kubectlApply = async (yaml) => {
   const code = await new Promise((resolve) => child.on("exit", resolve));
   if (code !== 0) throw new Error(`kubectl apply failed: ${output}`);
 };
-async function eventually(what, check, ms = 180_000) {
-  const deadline = Date.now() + ms;
-  let last;
-  for (;;) {
-    try {
-      return await check();
-    } catch (error) {
-      last = error;
-    }
-    if (Date.now() > deadline) throw new Error(`${what} within ${ms / 1000} s: ${last?.message}`);
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-  }
-}
-const small = ["--no-attach", "--no-repositories", "--storage-size", "2Gi", "--cpu", "1", "--memory", "2Gi"];
 // small with another --memory (clap refuses a repeated option).
 const withMemory = (memory) => small.map((arg, i) => (small[i - 1] === "--memory" ? memory : arg));
 const listed = async () => JSON.parse(await adm("list", "--json"));
@@ -77,7 +45,15 @@ test("with no Kueue in the cluster a coding agent with a ticket starts straight 
 
 test("Kueue installs with a 2-slot ClusterQueue for coding agents", async () => {
   await kubectl("apply", "--server-side", "-f", `https://github.com/kubernetes-sigs/kueue/releases/download/${KUEUE_VERSION}/manifests.yaml`);
-  await kubectl("-n", "kueue-system", "rollout", "status", "deploy/kueue-controller-manager", "--timeout=300s");
+  // In 1 of 4 runs Kueue's readiness answered 404 for 150 s instead of 12.
+  // Most likely it waits for its own certificate: it writes that into a Secret
+  // its Pod already mounts, and the kubelet refreshes such a mount slowly. A
+  // new Pod gets the written Secret at once.
+  const kueue = ["-n", "kueue-system", "rollout"];
+  await kubectl(...kueue, "status", "deploy/kueue-controller-manager", "--timeout=30s").catch(async () => {
+    await kubectl(...kueue, "restart", "deploy/kueue-controller-manager");
+    await kubectl(...kueue, "status", "deploy/kueue-controller-manager", "--timeout=300s");
+  });
   // Kueue's webhooks answer a little after the controller is up.
   await eventually("the ClusterQueue accepted", () =>
     kubectlApply(`
@@ -131,9 +107,7 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
      writeFileSync(file, JSON.stringify(state), { mode: 0o600 });`,
   );
   await kubectl("-n", "adm-system", "rollout", "restart", "deploy/adm-lifecycle");
-  await kubectl("-n", "adm-system", "rollout", "status", "deploy/adm-lifecycle", "--timeout=300s");
-  // Its Pod is ready before its provider auth answers (TASK-94).
-  await eventually("provider auth answers", () => adm("mcp", "list"));
+  await lifecycleBack();
 
   // Two agents take both slots and start as usual.
   for (const name of ["ci-q-run-a", "ci-q-run-b"]) {

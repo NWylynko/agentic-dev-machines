@@ -8,14 +8,16 @@
 use crate::{
     image_builds::{build_digest, split_image},
     lifecycle::OperationRequest,
+    lifecycle_http::{Answer, Api, BadBody, Call, operator},
     workspaces::{Workspace, kubectl, update_resources, workspace_container_name},
 };
 use anyhow::{Context, Result, ensure};
+use axum::{Router, http::Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{io::Write, process::Stdio};
+use std::{io::Write, process::Stdio, sync::Arc};
 
-pub const UPDATE_CHECK_ROUTE: &str = "/v1/update-check";
+const UPDATE_CHECK_ROUTE: &str = "/v1/update-check";
 
 #[derive(Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,20 +45,27 @@ pub fn check_update(cli: &crate::Cli, update: &Value, release_image: bool) -> Re
     serde_json::from_value(answer).context("decode the workspace update check")
 }
 
-pub fn operator_route(
-    cli: &crate::Cli,
-    method: &str,
-    path: &str,
-    body: &[u8],
-) -> Option<Result<(u16, Value)>> {
-    (method == "POST" && path == UPDATE_CHECK_ROUTE).then(|| {
-        let mut request: Value = serde_json::from_slice(body)?;
-        crate::installation_defaults::apply_to_request(&cli.store()?, &mut request["update"])?;
-        let update: OperationRequest = serde_json::from_value(request["update"].take())
-            .context("decode the workspace update to check")?;
-        let found = check(cli, &update, request["releaseImage"] == true)?;
-        Ok((200, serde_json::to_value(found)?))
-    })
+pub(crate) fn routes() -> Router<Arc<Api>> {
+    Router::new().route(UPDATE_CHECK_ROUTE, operator(&Method::POST, answer_check))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CheckRequest {
+    /// An `OperationRequest`, once the installation's defaults are filled in.
+    #[serde(default)]
+    update: Value,
+    #[serde(default)]
+    release_image: bool,
+}
+
+fn answer_check(call: &Call) -> Answer<UpdateCheck> {
+    let mut request: CheckRequest = call.body()?;
+    crate::installation_defaults::apply_to_request(&call.cli().store()?, &mut request.update)?;
+    let update: OperationRequest = serde_json::from_value(request.update)
+        .context("decode the workspace update to check")
+        .map_err(BadBody::from)?;
+    Ok((200, check(call.cli(), &update, request.release_image)?))
 }
 
 fn check(cli: &crate::Cli, update: &OperationRequest, release_image: bool) -> Result<UpdateCheck> {

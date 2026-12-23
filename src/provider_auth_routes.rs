@@ -1,0 +1,230 @@
+//! The routes provider-auth answers (`packages/runner`): model provider, GitHub
+//! and Infisical logins, connectors, and the shared agents file. It is in the
+//! lifecycle's own Pod and takes any caller, so who may ask is decided here
+//! (ADM-166).
+
+use crate::{
+    lifecycle::authorize_runtime_caller,
+    lifecycle_http::{Answer, Api, Call, NoSuchPath, operator, pod},
+    workspaces::{Workspace, WorkspaceStore},
+};
+use anyhow::{Context, Result, ensure};
+use axum::{Router, http::Method};
+use serde::Deserialize;
+use serde_json::Value;
+use std::sync::Arc;
+
+pub(crate) fn routes() -> Router<Arc<Api>> {
+    let (get, post, put, delete) = (Method::GET, Method::POST, Method::PUT, Method::DELETE);
+    Router::new()
+        .route("/v1/provider-auth/providers", operator(&get, proxy))
+        .route("/v1/provider-auth/login", operator(&post, proxy))
+        .route("/v1/provider-auth/logout", operator(&post, proxy))
+        .route("/v1/provider-auth/login/{id}", operator(&delete, login))
+        .route("/v1/provider-auth/login/{id}/events", operator(&get, login))
+        .route("/v1/provider-auth/login/{id}/reply", operator(&post, login))
+        .route("/v1/repos/status", operator(&get, proxy))
+        .route("/v1/repos/login", operator(&post, proxy))
+        .route("/v1/repos/logout", operator(&post, log_out_of_github))
+        .route("/v1/repos/check", operator(&post, proxy))
+        .route("/v1/repos/create", operator(&post, proxy))
+        .route("/v1/repos/login/{id}", operator(&delete, login))
+        .route("/v1/repos/login/{id}/events", operator(&get, login))
+        .route(
+            "/v1/connectors",
+            operator(&get, proxy).merge(operator(&post, proxy)),
+        )
+        .route("/v1/connectors/{id}", operator(&delete, connector))
+        .route("/v1/connectors/{id}/access", operator(&post, connector))
+        .route("/v1/connectors/{id}/logout", operator(&post, connector))
+        .route(
+            "/v1/connectors/{id}/sign-in",
+            operator(&post, connector).merge(operator(&delete, connector)),
+        )
+        .route(
+            "/v1/connectors/{id}/sign-in/complete",
+            operator(&post, connector),
+        )
+        .route(
+            "/v1/agents-file",
+            operator(&get, proxy).merge(operator(&put, proxy)),
+        )
+        .route("/v1/infisical/status", operator(&get, proxy))
+        .route("/v1/infisical/login", operator(&post, proxy))
+        .route("/v1/infisical/logout", operator(&post, proxy))
+        .route("/v1/provider-auth/resolve", pod(&post, for_workspace))
+        .route("/v1/provider-auth/catalog", pod(&post, for_workspace))
+        // Claude Code's shared login (TASK-90): an access token, never the
+        // refresh token. For bots too, because they run Claude.
+        .route("/v1/runtime/claude/credentials", pod(&post, for_workspace))
+        .route(
+            "/v1/runtime/connectors/catalog",
+            pod(&post, connector_catalog),
+        )
+        .route("/v1/runtime/connectors/token", pod(&post, connector_token))
+        .route("/v1/runtime/agents-file", pod(&get, agents_file))
+        // The cluster's GitHub login goes only to coding Pods (their git, gh
+        // and repositories sidecar share one Pod identity, TASK-111).
+        .route("/v1/runtime/repos/token", pod(&get, github_login))
+        .route("/v1/runtime/repos/rejected", pod(&post, github_login))
+        // The installation's Infisical machine identity (TASK-138): short-lived
+        // access tokens for coding Pods' shells; bots run no shells.
+        .route("/v1/runtime/infisical/token", pod(&get, infisical_token))
+}
+
+// --- For the operator -----------------------------------------------------------------
+
+fn proxy(call: &Call) -> Answer<Value> {
+    call.cli().check_lifecycle_fence()?;
+    pass_on(call)
+}
+
+/// A sign-in under way: only its ID may reach provider-auth's URL.
+fn login(call: &Call) -> Answer<Value> {
+    if uuid::Uuid::parse_str(call.id()).is_err() {
+        return Err(NoSuchPath.into());
+    }
+    proxy(call)
+}
+
+/// One connector: only a connector's name may reach provider-auth's URL.
+fn connector(call: &Call) -> Answer<Value> {
+    if crate::connectors::validate_connector_name(call.id()).is_err() {
+        return Err(NoSuchPath.into());
+    }
+    proxy(call)
+}
+
+fn log_out_of_github(call: &Call) -> Answer<Value> {
+    let (status, answer) = proxy(call)?;
+    if status == 200 {
+        crate::registry_pull::remove_registry_pull_secrets(call.cli())?;
+    }
+    Ok((status, answer))
+}
+
+// --- For a workspace's Pod ------------------------------------------------------------
+
+/// The workspace whose Pod is asking.
+fn running_caller(call: &Call, store: &WorkspaceStore) -> Result<Workspace> {
+    let caller = authorize_runtime_caller(call.cli(), store, call.authorization())?;
+    ensure!(
+        crate::workspace_power::has_running_pod(&caller.phase),
+        "workspace lifecycle is not active for provider requests"
+    );
+    Ok(caller)
+}
+
+/// The same, for what only coding workspaces get: `what`, with its verb.
+/// `runtime_http_error_status` finds the refusal's 403 by its words.
+pub(crate) fn coding_caller(call: &Call, store: &WorkspaceStore, what: &str) -> Result<Workspace> {
+    let caller = running_caller(call, store)?;
+    ensure!(
+        caller.role == "coding",
+        "{what} restricted to coding workspaces"
+    );
+    Ok(caller)
+}
+
+fn for_workspace(call: &Call) -> Answer<Value> {
+    call.cli().check_lifecycle_fence()?;
+    running_caller(call, &call.cli().store()?)?;
+    pass_on(call)
+}
+
+fn for_coding_workspace(call: &Call, what: &str) -> Answer<Value> {
+    call.cli().check_lifecycle_fence()?;
+    coding_caller(call, &call.cli().store()?, what)?;
+    pass_on(call)
+}
+
+fn agents_file(call: &Call) -> Answer<Value> {
+    for_coding_workspace(call, "shared agents file is")
+}
+
+fn github_login(call: &Call) -> Answer<Value> {
+    for_coding_workspace(call, "the GitHub login is")
+}
+
+fn infisical_token(call: &Call) -> Answer<Value> {
+    for_coding_workspace(call, "the Infisical login is")
+}
+
+// A workspace sees and gets tokens for only its own connectors (TASK-230); one
+// from before ADM-218 may have no list, which is all.
+
+fn connector_catalog(call: &Call) -> Answer<Value> {
+    call.cli().check_lifecycle_fence()?;
+    let caller = running_caller(call, &call.cli().store()?)?;
+    crate::connectors::restrict_runtime_catalog(&caller.connectors, pass_on(call)?)
+}
+
+/// Unknown fields are let through: a workspace keeps the runner it was made with.
+#[derive(Deserialize)]
+struct ConnectorTokenRequest {
+    name: String,
+}
+
+fn connector_token(call: &Call) -> Answer<Value> {
+    call.cli().check_lifecycle_fence()?;
+    let caller = running_caller(call, &call.cli().store()?)?;
+    if let Some(connectors) = &caller.connectors {
+        let ConnectorTokenRequest { name } = call.body()?;
+        crate::connectors::require_runtime_connector(connectors, &name)?;
+    }
+    pass_on(call)
+}
+
+// --- Asking provider-auth -------------------------------------------------------------
+
+#[derive(Debug)]
+pub(crate) struct ProviderAuthUnavailable;
+
+impl std::fmt::Display for ProviderAuthUnavailable {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("provider authentication authority is unavailable")
+    }
+}
+
+impl std::error::Error for ProviderAuthUnavailable {}
+
+/// Sends the request on as it came. Its body may hold a login, which only
+/// provider-auth reads.
+fn pass_on(call: &Call) -> Answer<Value> {
+    proxy_provider_auth(call.method(), call.path_as_sent(), call.body_as_sent())
+}
+
+pub(crate) fn proxy_provider_auth(method: &Method, path: &str, body: &[u8]) -> Answer<Value> {
+    // A login's events request waits for the user (device code, OAuth page),
+    // so it has no timeout; reqwest's default would end it at 30s.
+    let client = if path.ends_with("/events") {
+        reqwest::blocking::Client::builder().timeout(None).build()?
+    } else {
+        reqwest::blocking::Client::new()
+    };
+    let response = client
+        .request(
+            method.clone(),
+            format!(
+                "{}{path}",
+                std::env::var("ADM_PROVIDER_AUTH_URL")
+                    .unwrap_or_else(|_| "http://127.0.0.1:7434".to_owned())
+            ),
+        )
+        .body(body.to_vec())
+        .send()
+        .map_err(|_| anyhow::Error::new(ProviderAuthUnavailable))?;
+    let status = response.status().as_u16();
+    let bytes = response
+        .bytes()
+        .map_err(|_| anyhow::Error::new(ProviderAuthUnavailable))?;
+    if status >= 500 {
+        return Err(anyhow::Error::new(ProviderAuthUnavailable));
+    }
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).context("decode provider authentication response")?
+    };
+    Ok((status, value))
+}
