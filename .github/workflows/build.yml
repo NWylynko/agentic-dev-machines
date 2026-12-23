@@ -397,23 +397,38 @@ jobs:
           # 0 is the repository's default.
           retention-days: ${{ github.event_name == 'pull_request' && 1 || 0 }}
 
-  # This build's own release assets and sha- images, installed with install.sh
-  # on a throwaway single-node k3s + Longhorn cluster (tests/cluster/up.sh). A
-  # pull request's images come from its image job. It waits for verify too: it
-  # needs promote, which a pull request skips, but only once verify has ended.
+  # This build's own release assets and images, installed with install.sh on
+  # throwaway single-node clusters (tests/cluster/up.sh), one per part so they
+  # run side by side (ADM-243). The images come from the image job, not from
+  # promote, so this doesn't wait for verify. The job's result covers all parts.
   cluster:
     if: >-
       !cancelled() && needs.plan.outputs.cluster == 'true' &&
-      needs.image.result == 'success' && needs.binaries.result == 'success' &&
-      (github.event_name == 'pull_request' || needs.promote.result == 'success')
-    needs: [plan, image, promote, binaries]
+      needs.image.result == 'success' && needs.binaries.result == 'success'
+    needs: [plan, image, binaries]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: workspaces
+            tests: tests/cluster/cluster.test.mjs
+            storage: light
+          # Its own cluster: it installs Kueue, which the others run without (ADM-184).
+          - part: queue
+            tests: tests/cluster/agent-queue.test.mjs
+            storage: light
+          - part: storage
+            tests: tests/cluster/storage.test.mjs
+            storage: longhorn
+    name: cluster (${{ matrix.part }})
     runs-on: ubuntu-24.04
-    # A green run takes 33 to 40 minutes (December 2026), and a slow runner
-    # must not cut one off. ADM-243 is to shorten the job.
-    timeout-minutes: 60
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: read
+    env:
+      ADM_RELEASE_BASE_URL: http://127.0.0.1:8765
+      TESTS: ${{ matrix.tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -435,49 +450,47 @@ jobs:
           name: pull-request-images
           path: ${{ runner.temp }}
 
-      # k3s asks this registry before ghcr.io, where these images are not.
-      - name: Serve the pull request's images to the cluster as ghcr.io
-        if: github.event_name == 'pull_request'
+      - name: Serve this build's images on this runner
+        env:
+          DIGESTS: ${{ needs.image.outputs.digests }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
           mkdir "$RUNNER_TEMP/registry"
-          sudo tar -C "$RUNNER_TEMP/registry" -xf "$RUNNER_TEMP/images.tar"
-          rm "$RUNNER_TEMP/images.tar"
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            sudo tar -C "$RUNNER_TEMP/registry" -xf "$RUNNER_TEMP/images.tar"
+            rm "$RUNNER_TEMP/images.tar"
+          fi
           tests/cluster/registry.sh "$RUNNER_TEMP/registry"
+          # Anywhere else they are in GHCR by digest: only promote tags them,
+          # after verify. Here they get the tag this build's binaries name.
+          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+            repo=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+            for role in $(jq -r 'keys[]' <<<"$DIGESTS"); do
+              digest=$(jq -er --arg role "$role" '.[$role]' <<<"$DIGESTS")
+              docker buildx imagetools create --tag "localhost:5000/$repo/$role:sha-${GITHUB_SHA::12}" "ghcr.io/$repo/$role@$digest"
+            done
+          fi
+          # k3s asks this registry before ghcr.io, where these tags are not.
           sudo mkdir -p /etc/rancher/k3s
           printf 'mirrors:\n  ghcr.io:\n    endpoint: ["http://127.0.0.1:5000"]\n' | sudo tee /etc/rancher/k3s/registries.yaml
 
-      - name: Bring up k3s, Longhorn and ADM
+      - name: Bring up a cluster and ADM
         env:
           CLUSTER_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLUSTER_STORAGE: ${{ matrix.storage }}
         run: tests/cluster/up.sh --base-url http://127.0.0.1:8765
 
-      - name: Real workspaces
+      - name: Test
         env:
-          ADM_RELEASE_BASE_URL: http://127.0.0.1:8765
-        run: node --test --test-concurrency=1 tests/cluster/cluster.test.mjs
-
-      - name: Volumes that detach, attach again and are shared
-        env:
-          ADM_RELEASE_BASE_URL: http://127.0.0.1:8765
-        run: |
-          node --test --test-concurrency=1 tests/cluster/storage.test.mjs
-          # It ends with the lifecycle starting, which the next step needs.
-          kubectl -n adm-system rollout status deploy/adm-lifecycle --timeout=300s
-
-      # After the no-Kueue suites above: installs Kueue and checks agents queue
-      # for a slot, then removes the queue again (ADM-184).
-      - name: Coding agents queue through Kueue
-        env:
-          ADM_RELEASE_BASE_URL: http://127.0.0.1:8765
           KUEUE_QUEUE_RUNS: ${{ inputs.kueue-runs || '1' }}
-        run: node --test --test-concurrency=1 tests/cluster/agent-queue.test.mjs
+        run: node --test --test-concurrency=1 "$TESTS"
 
       # A manual run can repeat one test on the same cluster: every run must pass.
       - name: Repeat ${{ inputs.cluster-test }}
-        if: github.event_name == 'workflow_dispatch' && inputs.cluster-test != ''
+        if: github.event_name == 'workflow_dispatch' && inputs.cluster-test != '' && matrix.part != 'queue'
         env:
-          ADM_RELEASE_BASE_URL: http://127.0.0.1:8765
           PATTERN: ${{ inputs.cluster-test }}
           RUNS: ${{ inputs.cluster-test-runs }}
         run: |
@@ -490,7 +503,7 @@ jobs:
               sleep 2
             done
             echo "== run $run of $RUNS: $PATTERN"
-            node --test --test-concurrency=1 --test-name-pattern "$PATTERN" tests/cluster/cluster.test.mjs
+            node --test --test-concurrency=1 --test-name-pattern "$PATTERN" "$TESTS"
           done
 
       - name: Diagnose

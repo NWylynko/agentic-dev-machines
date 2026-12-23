@@ -744,6 +744,12 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - The `cluster` job's comment said a pull request's cluster tests don't wait for `verify`. They do, through `needs: promote`, which is skipped only once `verify` has ended.
 - `simultaneous recovery admits exactly one runner owner` spends its time loading the runner's modules in 24 processes, with no waits. On a 2-CPU Pod it took 21 s to over 50 s depending on how busy the node was, so its 30 s limit failed there with no bug involved. The limit is 120 s now, and 60 s (was 15 s) for `restored stale owner metadata cannot displace a live runner`: they only catch a hang. Still 4 rounds of 6; a shared compile cache saved too little to keep.
 
+## 2026-12-23 — the cluster tests in three parts, without waiting for verify (ADM-243)
+
+- One matrix job, not three jobs: its result is a success only when every part's is, so `tested`, the tested tree and `release` need nothing new. `fail-fast` is off, so one failure doesn't hide another.
+- Why it doesn't wait for `promote`: a push used to take its images from GHCR by their `sha-` tag, which only `promote` gives, after `verify`. Now each part copies them by the digest that this run's `image` job reported, into a registry on its own runner, under the tag the binaries name. Nothing is tagged in GHCR for that, so an untested image still has no tag there. A pull request's images still come from its own artifact and never reach GHCR.
+- `release` still needs `promote` (so `verify` or an already tested tree) and `cluster`.
+
 ## 2026-12-23 — a faster test cluster, and a light one (ADM-243)
 
 The `cluster` job took 35–38 minutes at 0.6–1.1 of 4 CPUs, so nearly all of it was waiting. What it was waiting for (medians of 12 green runs): deleting unused tools from the runner 117 s (the disk has 85 GB free without that, a run uses about 10), Longhorn 74 s, a lifecycle restart 48 s five times, `adm status` without Pods 60 s three times, and about 10 s of volume work in every create.

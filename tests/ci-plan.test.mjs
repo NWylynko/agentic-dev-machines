@@ -96,8 +96,10 @@ test("a job left out by plan doesn't hold up a release, and any other missing jo
 test("a pull request tests its own images on the cluster and publishes nothing", () => {
   const event_name = "pull_request", ref = "refs/pull/1/merge";
   const outputs = text(plan({ event: event_name, files: ["src/main.rs"] }));
-  assert.equal(runs("cluster", { event_name, ref, outputs, results: { promote: "skipped" } }), true);
-  assert.equal(runs("cluster", { event_name, ref, outputs, results: { promote: "skipped", image: "failure" } }), false);
+  assert.equal(runs("cluster", { event_name, ref, outputs, results: {} }), true);
+  for (const job of ["image", "binaries"])
+    for (const result of ["failure", "cancelled", "skipped"])
+      assert.equal(runs("cluster", { event_name, ref, outputs, results: { [job]: result } }), false, `${job} ${result}`);
   assert.equal(runs("promote", { event_name, ref, outputs, results: {} }), false);
   assert.equal(runs("release", { event_name, ref, outputs, results: {} }), false);
 
@@ -113,6 +115,25 @@ test("a pull request tests its own images on the cluster and publishes nothing",
     group: "build-${{ github.workflow }}-${{ github.ref }}",
     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
   });
+});
+
+// ADM-243: the parts are one matrix job, whose result is a success only when
+// every part's is, so tested, the tested tree and release need all of them.
+test("the cluster job runs every cluster test file once, without waiting for verify, and stops none early", async () => {
+  const { strategy, needs, steps } = jobs.cluster;
+  assert.deepEqual(needs, ["plan", "image", "binaries"]);
+  assert.equal(strategy["fail-fast"], false);
+  const files = [];
+  for (const name of await readdir("tests/cluster")) {
+    if (!name.endsWith(".test.mjs")) continue;
+    // The others test the helpers, with no cluster, and run in npm test.
+    if (/"\.local\/bin\/adm"|from "\.\/helpers\.mjs"/.test(await readFile(join("tests/cluster", name), "utf8"))) files.push(`tests/cluster/${name}`);
+  }
+  assert.ok(files.length >= 3, files.join(" "));
+  assert.deepEqual(strategy.matrix.include.map((part) => part.tests).sort(), files.sort());
+  assert.equal(strategy.matrix.include.find((part) => part.tests.endsWith("/storage.test.mjs")).storage, "longhorn");
+  assert.ok(steps.some((step) => step.run === 'node --test --test-concurrency=1 "$TESTS"'));
+  for (const step of steps) assert.equal(step["continue-on-error"], undefined);
 });
 
 test("the tested check passes only when every planned job passed, and always reports on a pull request", () => {
