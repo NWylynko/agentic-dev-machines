@@ -407,6 +407,9 @@ export class ClaudeRestart {
 
   /** Marks each turn Claude ends: an early Escape leaves no other trace. */
   async follow() {
+    // Until the last Claude's turn was looked at, an idle Claude says nothing
+    // about it: marking it here would hide that it was cut off.
+    if (!this.checked) return;
     const { status, backgroundShell } = await this.session.status();
     const idle = status === "idle" || backgroundShell;
     if (!idle && (status === "running" || status === "waiting")) {
@@ -464,9 +467,7 @@ export async function watchClaudeRestart(
   watcher.on("error", failed);
   // Not awaited: Claude boots after the runner serves.
   void whenDirectoryShows(sessions, async () =>
-    ["idle", "running", "waiting"].includes((await session.status()).status)
-      ? true
-      : undefined,
+    (await session.takesPrompts()) ? true : undefined,
   )
     .then(() =>
       admit(async () => {

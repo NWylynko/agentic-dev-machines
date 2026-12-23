@@ -25,6 +25,7 @@ import {
   CLAUDE_RESUME_LIMIT,
   CLAUDE_RESUME_PROMPT,
   ClaudeRestart,
+  watchClaudeRestart,
 } from "../src/claude-resume.ts";
 import { claudePod, until } from "./claude-pod.mjs";
 import { followDrain } from "./drain-stream.mjs";
@@ -105,7 +106,10 @@ async function agent(t, { role = "coding" } = {}) {
     until(async () => {
       const value = await activity();
       return test(value) ? value : undefined;
-    }, what);
+    }, what).catch((error) => {
+      console.log("The runner's log:", holder.runner.errors);
+      throw error;
+    });
   const input = (message, body = {}) =>
     holder.runner.request("/input", "POST", {
       message,
@@ -125,13 +129,13 @@ async function agent(t, { role = "coding" } = {}) {
     get runner() {
       return holder.runner;
     },
-    /** Claude ended a turn, or never had one, and its transcript says so. */
+    /** Claude ended its turn, and its transcript says so. */
     idle: () =>
       until(async () => {
         if ((await activity()).status !== "idle") return false;
         const { events } = (await holder.runner.request("/history?last=1"))
           .body;
-        return events.at(-1)?.kind !== "user";
+        return events.length > 0 && events.at(-1).kind !== "user";
       }, "Claude idle"),
     /** The model was asked something that has `text`. */
     asked: (text) =>
@@ -370,7 +374,7 @@ test(
   async (t) => {
     const a = await agent(t, { role: "bot" });
     await a.claude.admClaude(["start"]);
-    await a.idle();
+    await a.activityIs(({ status }) => status === "idle", "Claude is up");
     await a.input("EARLIER JOB");
     await a.asked("EARLIER JOB");
     await a.idle();
@@ -549,6 +553,41 @@ test("a turn the runner may not carry on shows in status and holds up no stop", 
     /was not carried on: Error: the lease moved to another. Prompt it to go on$/,
   );
   assert.deepEqual(await restart.unfinishedWork(), []);
+});
+
+test("a Claude that is busy as it starts is waited for, and its idle doesn't end the cut-off turn", async (t) => {
+  const state = await mkdtemp(join(tmpdir(), "adm-claude-restart-"));
+  t.after(() => rm(state, { recursive: true, maxRetries: 10 }));
+  const transcript = join(state, "conversation.jsonl");
+  const prompt = { type: "user", uuid: "1", message: { content: "job" } };
+  await writeFile(transcript, `${JSON.stringify(prompt)}\n`);
+  const sessions = join(state, "sessions");
+  let status = "running";
+  let looks = 0;
+  const typed = [];
+  const session = {
+    state,
+    configDir: state,
+    config: { id: "agent", name: "agent", role: "coding" },
+    pane: async () => undefined,
+    status: async () => (looks++, { status }),
+    takesPrompts: async () => (looks++, status === "idle"),
+    transcriptDirectory: () => state,
+    transcriptFile: async () => transcript,
+    transcriptTail: async () => [prompt],
+    promptCache: async () => ({ state: "warm", contextTokens: 1 }),
+    input: async (text) => typed.push(text),
+  };
+  await watchClaudeRestart(session, (resume) => resume());
+  await until(() => looks > 0, "the busy Claude is seen");
+  await writeFile(join(sessions, "1.json"), "busy");
+  await session.restart.follow();
+  assert.deepEqual(typed, []);
+  status = "idle";
+  await session.restart.follow();
+  await writeFile(join(sessions, "1.json"), "idle");
+  await until(() => typed.length, "the turn is carried on");
+  assert.deepEqual(typed, [CLAUDE_RESUME_PROMPT]);
 });
 
 test("claudeCutOff reads what a transcript ends with", () => {
