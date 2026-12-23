@@ -196,8 +196,9 @@ test(
       assert.equal(status.status, 200);
       // Coding Pod runtimes also report the built-in browser (TASK-115),
       // idle until the first browser call starts its server.
-      const { browser, ...rest } = status.body;
+      const { browser, idle, ...rest } = status.body;
       assert.deepEqual(browser, { status: "idle" });
+      assert.ok(idle.forSeconds < 60, JSON.stringify(idle));
       assert.deepEqual(rest, {
         activity: { status: "idle" },
         selectedModel: { provider: "anthropic", id: "claude-sonnet-4-5" },

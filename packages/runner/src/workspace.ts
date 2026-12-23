@@ -98,6 +98,7 @@ import {
 } from "./fresh-conversation.ts";
 import { coalesced } from "./coalesce.ts";
 import { shortReason } from "./drain.ts";
+import { IdleWatch } from "./idle.ts";
 import {
   ApiError,
   type RunnerEvent,
@@ -210,6 +211,16 @@ export class Workspace {
   >();
   closed = false;
   passive = false;
+  /** Since when the agent has been idle (ADM-198). */
+  readonly idle = new IdleWatch(this);
+  /** Open attach streams, and when work last began: what `idle` looks at. */
+  attached = 0;
+  lastWorkAt = 0;
+  /**
+   * Requests that may bring work, from before the lifecycle authorizes them
+   * until they are answered: `open` now, `seen` ever.
+   */
+  readonly workRequests = { open: 0, seen: 0 };
   lastError?: string;
   localEnv?: NodeExecutionEnv;
   kubeEnv?: KubernetesExecutionEnv;
@@ -951,6 +962,7 @@ export class Workspace {
     draft: SubmissionDraft,
     call: Context,
   ) {
+    this.lastWorkAt = Date.now();
     const fresh = await this.harness.snapshot(
       FreshConversationDocument,
       owner.id,
@@ -2352,6 +2364,31 @@ export class Workspace {
         ...goals.map((goal) => `the goal "${shortReason(goal.description)}"`),
       ];
     });
+  }
+
+  /**
+   * What keeps the agent from counting as idle (ADM-198): what a stop waits
+   * for, and the loops and wakeup it would only hold back.
+   */
+  async idleBlockers(): Promise<string[]> {
+    if (this.claudeCode) return this.claudeCode.idleBlockers();
+    const work = await this.unfinishedWork(false);
+    const { loops, wakeup } = publicSchedule(
+      await this.harness.snapshot(
+        scheduleDocument,
+        this.conversation.id,
+        context,
+      ),
+    );
+    return [
+      ...work,
+      ...loops
+        .filter((loop) => loop.status === "active")
+        .map((loop) => `the loop "${shortReason(loop.prompt)}"`),
+      ...(wakeup?.status === "pending"
+        ? [`its wakeup "${shortReason(wakeup.reason)}"`]
+        : []),
+    ];
   }
 
   private async withAdmission<T>(operation: () => Promise<T>): Promise<T> {
