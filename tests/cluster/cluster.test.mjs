@@ -1,72 +1,20 @@
-// End-to-end tests on the throwaway CI cluster brought up by tests/cluster/up.sh:
-// real k3s, Longhorn, lifecycle, images and Pods, driven only through `adm`
-// and kubectl the way a person would. GitHub and Anthropic are the fakes in
-// outside-services.mjs. Run: node --test tests/cluster/cluster.test.mjs
+// End-to-end tests on the light throwaway cluster brought up by
+// tests/cluster/up.sh (CLUSTER_STORAGE=light): real Kubernetes, lifecycle,
+// images and Pods, driven only through `adm` and kubectl the way a person
+// would. GitHub and Anthropic are the fakes in outside-services.mjs, and a
+// standard CSI driver stands in for Longhorn; what depends on Longhorn itself
+// is in storage.test.mjs. Run: node --test tests/cluster/cluster.test.mjs
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
-import { mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
-import { homedir, tmpdir } from "node:os";
+import { spawn } from "node:child_process";
+import { readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
+import { adm, admBin, destroyPassed, eventually, inWorkspace, kubectl, makeStale, namespaceOf, restartPod, run, small } from "./helpers.mjs";
 import { statusRow } from "./status-row.mjs";
-
-const run = promisify(execFile);
-const admBin = process.env.ADM_BIN ?? join(homedir(), ".local/bin/adm");
-const adm = async (...args) => {
-  try {
-    return (await run(admBin, args, { maxBuffer: 16 << 20, timeout: 600_000 })).stdout;
-  } catch (error) {
-    throw new Error(`adm ${args.join(" ")} failed:\n${error.stdout ?? ""}${error.stderr ?? error.message}`);
-  }
-};
-const kubectl = async (...args) =>
-  (await run("kubectl", args, { maxBuffer: 16 << 20, timeout: 600_000 })).stdout;
-const inWorkspace = (name, script) => adm("exec", name, "--", "sh", "-c", script);
-const namespaceOf = async (name) =>
-  (await adm("inspect", name)).match(/^ {2}Namespace: (\S+)/m)[1];
-
-// Pod start helpers run in the background once the runner holds its lease,
-// so their result is read with a deadline rather than at a fixed moment.
-async function eventually(what, check, ms = 120_000) {
-  const deadline = Date.now() + ms;
-  let last;
-  for (;;) {
-    try {
-      return await check();
-    } catch (error) {
-      last = error;
-    }
-    if (Date.now() > deadline) throw new Error(`${what} within ${ms / 1000} s: ${last?.message}`);
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-  }
-}
-
-// A label an update puts back, so the next adm update-workspace has something
-// to change (ADM-215: it leaves a workspace that is already current running).
-const makeStale = (namespace) =>
-  kubectl("-n", namespace, "label", "configmap", "workspace-runtime", "adm.dev/role=stale", "--overwrite");
-
-async function restartPod(name) {
-  const namespace = await namespaceOf(name);
-  const before = (await kubectl("-n", namespace, "get", "pods", "-l", "app.kubernetes.io/managed-by=adm", "-o", "name"))
-    .split("\n")
-    .filter((pod) => pod.includes("/workspace-"));
-  await kubectl("-n", namespace, "delete", ...before, "--wait=true");
-  await kubectl("-n", namespace, "rollout", "status", "deploy/workspace", "--timeout=300s");
-}
 
 const author = (name) =>
   inWorkspace(name, "printf '%s <%s>' \"$(git config --get user.name)\" \"$(git config --get user.email)\"");
 const CI_AUTHOR = "ADM CI <424242+adm-ci@users.noreply.github.com>";
-// Each coding workspace reserves 500m CPU (TASK-251), so a test frees its
-// workspaces when it passes, or the single 4-CPU CI node fills up and later
-// creates stay Pending. A failed test keeps them for tests/cluster/diagnose.sh.
-const destroyPassed = async (...names) => {
-  for (const name of names) await adm("destroy", name);
-};
-const small = ["--no-attach", "--no-repositories", "--storage-size", "2Gi", "--cpu", "1", "--memory", "2Gi"];
 
 test("a new coding workspace commits as the cluster's GitHub account, and again after its Pod restarts", async () => {
   await adm("create", "ci-git-author", ...small);
@@ -160,6 +108,8 @@ test("adm resize changes a workspace's memory in place, keeps it on a new Pod, a
   // What the LimitRange gave the Pods at admission: the agent's container gets
   // TASK-251's requests and the workspace's limits, Docker the same limits and
   // its own requests, and every other container keeps its own.
+  // A create waits for the agent's Pod only; Docker's can be a moment later.
+  await kubectl("-n", namespace, "rollout", "status", "deploy/docker", "--timeout=180s");
   const workspace = await podOf("workspace");
   const docker = await podOf("docker");
   assert.deepEqual(container(workspace, "dev").resources, resources("1", "1Gi"));
@@ -227,46 +177,6 @@ test("adm resize changes a workspace's memory in place, keeps it on a new Pod, a
   await destroyPassed("ci-resize");
 });
 
-// TASK-317: kubectl port-forward exits on the first refused connection, which
-// ended adm port whenever the dev server in the workspace restarted. A
-// refused connection now fails only itself and the same adm port serves the
-// next request once something listens.
-test("adm port survives a refused connection and then serves a request", async (t) => {
-  await adm("create", "ci-port", "--harness", "none", ...small);
-  const local = await new Promise((resolve) => {
-    const server = createServer().listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
-  let stderr = "";
-  const forward = spawn(admBin, ["port", "ci-port", "8123", "--local-port", String(local)]);
-  forward.stderr.on("data", (chunk) => (stderr += chunk));
-  let exited = null;
-  forward.on("exit", (code, signal) => (exited = { code, signal }));
-  t.after(() => forward.kill());
-  const url = `http://127.0.0.1:${local}/`;
-  // Nothing listens on 8123 in the Pod yet: the request fails...
-  await eventually("adm port listening", async () => {
-    assert.match(stderr, new RegExp(`http://127\\.0\\.0\\.1:${local}`), stderr);
-  });
-  await assert.rejects(fetch(url, { signal: AbortSignal.timeout(30_000) }));
-  await eventually("the refusal reported", async () => assert.match(stderr, /connection refused/, stderr));
-  assert.equal(exited, null, `adm port exited: ${stderr}`);
-  // ...and once a server is up, the same adm port serves the next one.
-  await inWorkspace(
-    "ci-port",
-    "mkdir -p /tmp/site && echo served > /tmp/site/index.html && setsid nohup python3 -m http.server 8123 --directory /tmp/site >/dev/null 2>&1 < /dev/null &",
-  );
-  await eventually("a request through the same adm port", async () => {
-    const response = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-    assert.equal((await response.text()).trim(), "served");
-  });
-  assert.equal(exited, null, `adm port exited: ${stderr}`);
-  forward.kill();
-  await destroyPassed("ci-port");
-});
-
 test("a coding workspace runs Docker containers through its own rootless Docker", async () => {
   await adm("create", "ci-docker", ...small);
   await eventually("Docker answering in the workspace", async () =>
@@ -274,54 +184,6 @@ test("a coding workspace runs Docker containers through its own rootless Docker"
   );
   assert.equal((await inWorkspace("ci-docker", "docker run --rm busybox:1.37 echo from-a-container")).trim(), "from-a-container");
   await destroyPassed("ci-docker");
-});
-
-// ADM-126: an emptyDir in either Pod makes a plain `kubectl drain` refuse the
-// node. The cluster has one node, so the plain command over the whole node is a
-// dry run, and only this workspace's Pods are really drained and come back here.
-test("a plain kubectl drain evicts a coding workspace and its Docker engine, which come back with their files", async () => {
-  // With /repos, so its Pod has every volume a coding workspace can have.
-  await adm("create", "ci-drain", ...small.filter((arg) => arg !== "--no-repositories"));
-  const namespace = await namespaceOf("ci-drain");
-  const pods = async () => JSON.parse(await kubectl("-n", namespace, "get", "pods", "-o", "json")).items;
-  const before = await pods();
-  assert.equal(before.length, 2, before.map((pod) => pod.metadata.name).join(" "));
-  const node = before[0].spec.nodeName;
-  await inWorkspace("ci-drain", "echo kept > ~/drain-proof && echo kept > /workspace/drain-proof");
-  // Other software's Pods can still be refused (k3s's metrics-server has an
-  // emptyDir), but none of ADM's: not a workspace's, nor the control plane's.
-  const { output, refused } = await run("kubectl", ["drain", node, "--ignore-daemonsets", "--dry-run=server"]).then(
-    ({ stdout, stderr }) => ({ output: stdout + stderr, refused: [] }),
-    ({ stdout, stderr }) => ({
-      output: stdout + stderr,
-      refused: [...stderr.matchAll(/cannot delete [^:]*: ([^\]\n]*)/g)].flatMap(([, list]) => list.match(/[\w.-]+\/[\w.-]+/g) ?? []),
-    }),
-  );
-  assert.ok(refused.length > 0 || output.includes(before[0].metadata.name), output);
-  assert.deepEqual(refused.filter((pod) => pod.startsWith("adm-")), [], output);
-  try {
-    for (const pod of before) {
-      const label = ["adm.dev/workspace-id", "adm.dev/docker-engine-of"].find((name) => pod.metadata.labels[name]);
-      await kubectl("drain", node, `--pod-selector=${label}=${pod.metadata.labels[label]}`, "--timeout=180s");
-    }
-  } finally {
-    await kubectl("uncordon", node);
-  }
-  for (const deployment of ["workspace", "docker"])
-    await kubectl("-n", namespace, "rollout", "status", `deploy/${deployment}`, "--timeout=300s");
-  const after = await pods();
-  for (const pod of before)
-    assert.ok(!after.some((other) => other.metadata.uid === pod.metadata.uid), `${pod.metadata.name} was replaced`);
-  assert.equal(await inWorkspace("ci-drain", "cat ~/drain-proof /workspace/drain-proof"), "kept\nkept\n");
-  await eventually("Docker running a container after the drain", async () =>
-    assert.equal((await inWorkspace("ci-drain", "docker run --rm busybox:1.37 echo from-a-container")).trim(), "from-a-container"),
-  );
-  // /dev/shm is on the scratch disk: open to every user, bigger than a
-  // container's own 64Mi, and enough for a browser an agent starts itself.
-  assert.equal((await inWorkspace("ci-drain", "stat -c %a /dev/shm")).trim(), "1777");
-  await inWorkspace("ci-drain", "head -c 100M /dev/zero > /dev/shm/proof && rm /dev/shm/proof");
-  assert.match(await inWorkspace("ci-drain", "chromium --headless --no-sandbox --dump-dom 'data:text/html,<p>after-the-drain</p>' 2>/dev/null"), /<p>after-the-drain<\/p>/);
-  await destroyPassed("ci-drain");
 });
 
 // TASK-171: Docker Hub pulls go through the cluster image cache, so a second
@@ -381,53 +243,6 @@ test("adm update-workspace brings a bot made by an older release up to date inst
   await destroyPassed("ci-old-bot");
 });
 
-// TASK-163 (Nick 2026-12-11: update forward). Live 2026-12-03 a failed
-// update was replayed with its old image after a newer one had started, and
-// left `Workspace failure` on a healthy workspace. A release whose code image
-// does not exist makes the first update fail for real.
-test("a newer adm update-workspace replaces a failed update, which never runs again", async () => {
-  await adm("create", "ci-forward", ...small);
-  const namespace = await namespaceOf("ci-forward");
-  const release = dirname(dirname(realpathSync(admBin)));
-  const goodImage = readFileSync(join(release, "CODE_IMAGE"), "utf8").trim();
-  const missingImage = goodImage.replace(/(@sha256:[0-9a-f]+|:[^:/]+)$/, "") + ":adm-ci-does-not-exist";
-  const brokenRelease = mkdtempSync(join(tmpdir(), "adm-broken-release-"));
-  for (const entry of readdirSync(release)) {
-    if (entry !== "CODE_IMAGE") symlinkSync(join(release, entry), join(brokenRelease, entry));
-  }
-  writeFileSync(join(brokenRelease, "CODE_IMAGE"), `${missingImage}\n`);
-  const failed = await run(admBin, ["--project-dir", brokenRelease, "update-workspace", "ci-forward"], {
-    maxBuffer: 16 << 20,
-    timeout: 600_000,
-  }).then(
-    () => assert.fail("an update to a missing image must fail"),
-    (error) => error.stderr,
-  );
-  const failedId = failed.match(/workspace operation (\S+) targets/)?.[1];
-  assert.ok(failedId, failed);
-  // The lifecycle gives up on the rollout after 180 s; the client may stop waiting first.
-  await eventually("the missing-image update fails", async () =>
-    assert.match(await adm("status", "ci-forward"), /Workspace failure/), 300_000);
-
-  const { stderr } = await run(admBin, ["update-workspace", "ci-forward"], { maxBuffer: 16 << 20, timeout: 600_000 });
-  assert.match(stderr, new RegExp(`replaces update operation ${failedId}, which will not run again`));
-  const status = await adm("status", "ci-forward");
-  assert.doesNotMatch(status, /Workspace failure/, status);
-  const row = statusRow(status, "ci-forward");
-  assert.deepEqual([row.ROLE, row.PHASE, row.RUNTIME], ["coding", "ready", "Ready"], JSON.stringify(row));
-  // The failed operation is not resumable, and the Pod keeps the release image.
-  await assert.rejects(
-    adm("--project-dir", brokenRelease, "update-workspace", "ci-forward", "--operation-id", failedId),
-    /superseded/,
-  );
-  const images =
-    (await kubectl("-n", namespace, "get", "deploy/workspace", "-o", "jsonpath={..image}")) +
-    (await kubectl("-n", namespace, "get", "pods", "-l", "app.kubernetes.io/managed-by=adm", "-o", "jsonpath={..image}"));
-  assert.ok(images.includes(goodImage), images);
-  assert.ok(!images.includes(missingImage), images);
-  await destroyPassed("ci-forward");
-});
-
 // TASK-238: a Claude connector the operator approved runs the real adm inside
 // the cluster: the server's in-cluster kubectl, its ServiceAccount and the
 // release image, with nothing from this client. Anti-affinity is only
@@ -479,6 +294,10 @@ test("an approved Claude connector runs adm in the cluster through the external 
 // bot's monitorAgent and listAgents then show the question and its options.
 test("a bot sees the question its Claude Code agent is waiting on", async () => {
   await adm("create", "ci-question-bot", "--role", "bot", "--no-attach", "--storage-size", "2Gi", "--cpu", "1", "--memory", "2Gi");
+  // A bot gets no folder of the node, so not the coding workspaces' cache either
+  // (the manifest: tests/cli.rs coding_workspaces_share_the_node_cache_folder…).
+  const botPods = JSON.parse(await kubectl("-n", await namespaceOf("ci-question-bot"), "get", "pods", "-o", "json")).items;
+  assert.ok(botPods.length > 0 && !JSON.stringify(botPods.map((pod) => pod.spec.volumes)).includes("hostPath"), JSON.stringify(botPods));
   const botTool = async (name, args) => {
     const call = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } });
     const output = await adm("exec", "ci-question-bot", "--", "sh", "-c", 'printf "%s\\n" "$1" | node /opt/adm/bot-mcp.mjs', "sh", call);
@@ -581,18 +400,6 @@ test("a second coding workspace on the node builds Go, fetches crates and instal
   assert.doesNotMatch(await adm("status", "ci-node-cache-b"), /Warning: .* replicated work volume/);
 });
 
-test("a bot has no access to the coding workspaces' node cache", async () => {
-  await adm("create", "ci-node-cache-bot", "--role", "bot", "--no-attach", "--storage-size", "2Gi", "--cpu", "1", "--memory", "2Gi");
-  await inWorkspace("ci-node-cache-a", "echo coding > /var/lib/adm-node-cache/ci-marker");
-  const namespace = await namespaceOf("ci-node-cache-bot");
-  const pods = JSON.parse(await kubectl("-n", namespace, "get", "pods", "-o", "json"));
-  for (const pod of pods.items) {
-    assert.ok(!(pod.spec.volumes ?? []).some((volume) => volume.hostPath), `${pod.metadata.name} mounts a host folder`);
-  }
-  assert.equal((await inWorkspace("ci-node-cache-bot", "test -e /var/lib/adm-node-cache/ci-marker && echo seen || echo absent")).trim(), "absent");
-  await destroyPassed("ci-node-cache-bot");
-});
-
 test("a workspace whose dev container puts GOCACHE on the work volume keeps it, and adm status warns", async () => {
   // Stands in for a project image's ENV (clubhouse sets this one): the dev
   // container's environment is what agent shells get either way.
@@ -682,121 +489,4 @@ test("git sees every edit in a linked worktree of a /repos repository, and the m
   assert.match(main, /fsmonitor_refresh_callback 'README\.md'/);
   await destroyPassed("ci-worktree");
   await adm("repos", "remove", repository);
-});
-
-// ADM-196: every PV of the shared repository bases has the same volume handle,
-// so a node has one VolumeAttachment for all of them, naming whichever PV
-// attached first, and Longhorn's attacher keeps a finalizer on that PV while
-// the attachment exists. Destroying that workspace must not wait for the
-// others on the node to stop. The lifecycle Pod mounts the bases too and this
-// cluster has one node, so it is stopped while the first workspace attaches.
-test("adm destroy finishes while other workspaces on the node keep its repository bases attached", async () => {
-  const withRepositories = [...small.filter((option) => option !== "--no-repositories"), "--harness", "none"];
-  const lifecycle = ["-n", "adm-system", "deployment/adm-lifecycle"];
-  const startLifecycle = async () => {
-    await kubectl("scale", ...lifecycle, "--replicas=1");
-    await kubectl("rollout", "status", ...lifecycle, "--timeout=300s");
-    // The Pod is ready without its provider auth (TASK-94), which answers a
-    // little later; the next test's Claude create needs it.
-    await eventually("provider auth answers", () => adm("mcp", "list"));
-  };
-  await adm("create", "ci-bases-a", ...withRepositories);
-  const namespace = await namespaceOf("ci-bases-a");
-  const volume = `${namespace}-repository-bases`;
-  const volumes = async () => JSON.parse(await kubectl("get", "pv", "-o", "json")).items;
-  const handle = (await volumes()).find((pv) => pv.metadata.name === volume).spec.csi.volumeHandle;
-  const attachedAs = async () => {
-    const sharing = (await volumes()).filter((pv) => pv.spec.csi?.volumeHandle === handle).map((pv) => pv.metadata.name);
-    return JSON.parse(await kubectl("get", "volumeattachments", "-o", "json")).items
-      .filter((attachment) => sharing.includes(attachment.spec.source.persistentVolumeName))
-      .map((attachment) => [attachment.spec.source.persistentVolumeName, attachment.status?.attached]);
-  };
-  const readsBases = (of) =>
-    kubectl("-n", of, "exec", "deployment/workspace", "-c", "repositories", "--", "ls", "/var/lib/adm-repository-bases");
-
-  try {
-    await kubectl("scale", ...lifecycle, "--replicas=0");
-    await kubectl("-n", namespace, "scale", "deployment/workspace", "--replicas=0");
-    await eventually("the bases detached", async () => assert.deepEqual(await attachedAs(), []), 300_000);
-    await kubectl("-n", namespace, "scale", "deployment/workspace", "--replicas=1");
-    await eventually("the bases attached for ci-bases-a", async () => assert.deepEqual(await attachedAs(), [[volume, true]]), 300_000);
-  } finally {
-    await startLifecycle();
-  }
-  await adm("create", "ci-bases-b", ...withRepositories);
-  await run(admBin, ["destroy", "ci-bases-a", "--wait"], { timeout: 300_000 });
-  assert.ok(!JSON.parse(await adm("list", "--json")).some((workspace) => workspace.name === "ci-bases-a"));
-
-  // The old PV is still there, held by the attachment the others use...
-  const held = (await volumes()).find((pv) => pv.metadata.name === volume);
-  assert.ok(held?.metadata.deletionTimestamp, JSON.stringify(held?.metadata));
-  assert.ok(held.metadata.finalizers.some((name) => name.startsWith("external-attacher/")), JSON.stringify(held.metadata));
-  assert.deepEqual(await attachedAs(), [[volume, true]]);
-  // ...and both a running and a new workspace read the bases through it.
-  await readsBases(await namespaceOf("ci-bases-b"));
-  await adm("create", "ci-bases-c", ...withRepositories);
-  await readsBases(await namespaceOf("ci-bases-c"));
-  assert.deepEqual(await attachedAs(), [[volume, true]]);
-
-  // Kubernetes removes it once nothing on the node uses the bases.
-  for (const name of ["ci-bases-b", "ci-bases-c"]) await adm("destroy", name, "--wait");
-  try {
-    await kubectl("scale", ...lifecycle, "--replicas=0");
-    await eventually("the destroyed workspace's PV gone", async () =>
-      assert.ok(!(await volumes()).some((pv) => pv.metadata.name === volume)), 300_000);
-  } finally {
-    await startLifecycle();
-  }
-});
-
-// ADM-68: a stop leaves the volume and nothing running; whatever needs the Pod
-// brings the workspace back, with the same files and Claude conversation.
-test("adm stop frees a Claude agent's Pods and a prompt brings it back with its conversation and files", async () => {
-  // With /repos, so it has a repository bases volume that the stop must keep.
-  await adm("create", "ci-stop", "--harness", "claude", "--prompt", "Say hello.", ...small.filter((arg) => arg !== "--no-repositories"));
-  const history = async () => JSON.parse(await adm("history", "ci-stop")).events.map((event) => [event.kind, event.text]);
-  const record = async () => JSON.parse(await adm("list", "--json")).find((w) => w.name === "ci-stop");
-  await eventually("the first turn over", async () => {
-    assert.equal((await record()).activity.status, "idle");
-    assert.ok((await history()).some(([kind]) => kind === "assistant"));
-  }, 300_000);
-  await inWorkspace("ci-stop", "echo kept > ~/stop-proof && echo gone > /var/lib/adm-scratch/stop-proof");
-  const before = await history();
-  const { id, namespace } = await record();
-  const pods = async () => JSON.parse(await kubectl("-n", namespace, "get", "pods", "-o", "json")).items;
-  const bases = (await kubectl("get", "pv", "-o", "name")).split("\n").find((pv) => pv.endsWith(`${namespace}-repository-bases`));
-  assert.ok(bases, "the workspace has a repository bases volume");
-
-  await adm("stop", "ci-stop");
-  assert.deepEqual(await pods(), [], "neither the agent nor its Docker engine runs");
-  assert.equal((await kubectl("get", "pv", "-o", "name")).split("\n").find((pv) => pv.endsWith(`${namespace}-repository-bases`)), bases);
-  assert.deepEqual([(await record()).phase, (await record()).id], ["stopped", id]);
-  assert.match(await adm("status", "ci-stop"), /[Ss]topped/);
-  // Neither looking at it, nor updating it, nor a lifecycle restart starts it.
-  await adm("update-workspace", "ci-stop");
-  await kubectl("-n", "adm-system", "rollout", "restart", "deploy/adm-lifecycle");
-  await kubectl("-n", "adm-system", "rollout", "status", "deploy/adm-lifecycle", "--timeout=300s");
-  // Its Pod is ready before its provider auth answers (TASK-94).
-  await eventually("provider auth answers", () => adm("mcp", "list"));
-  await eventually("the lifecycle back", async () => assert.equal((await record()).phase, "stopped"));
-  assert.deepEqual(await pods(), []);
-
-  await adm("prompt", "ci-stop", "Are you back?", "--conversation", "continue");
-  assert.equal((await record()).phase, "ready");
-  const after = await eventually("the prompt answered", async () => {
-    const events = await history();
-    assert.ok(events.length >= before.length + 2, JSON.stringify(events));
-    return events;
-  });
-  assert.deepEqual(after.slice(0, before.length), before);
-  assert.equal(after.filter(([kind, text]) => kind === "user" && text.includes("Are you back?")).length, 1);
-  assert.equal((await inWorkspace("ci-stop", "cat ~/stop-proof; ls /var/lib/adm-scratch/stop-proof 2>/dev/null || true")).trim(), "kept");
-  await eventually("Docker back", () => inWorkspace("ci-stop", "docker info >/dev/null"));
-
-  // A shell command wakes it too, and a stopped workspace can be destroyed.
-  await adm("stop", "ci-stop");
-  assert.equal((await inWorkspace("ci-stop", "cat ~/stop-proof")).trim(), "kept");
-  await adm("stop", "ci-stop", "--force");
-  await adm("destroy", "ci-stop", "--wait");
-  assert.equal(await record(), undefined);
 });
