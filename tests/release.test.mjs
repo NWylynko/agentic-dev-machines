@@ -260,6 +260,7 @@ case "$*" in
     printf '{"metadata":{"name":"adm-lifecycle","namespace":"adm-system"},"spec":{"selector":{"matchLabels":{"app.kubernetes.io/name":"adm-lifecycle"}},"template":{"spec":{"serviceAccountName":"adm-lifecycle","volumes":[{"name":"state","persistentVolumeClaim":{"claimName":"adm-lifecycle-state"}}],"initContainers":[{"image":"%s"}],"containers":[{"image":"%s"}]}}}}\\n' "$image" "$image"
     ;;
   *"get storageclass"*"--ignore-not-found"*) ;;
+  *"get cohorts.kueue.x-k8s.io"*) echo "error: the server doesn't have a resource type \\"cohorts\\"" >&2; exit 1 ;;
   *"get nodes.longhorn.io"*) printf '{"items":[{"metadata":{"name":"node-a"},"status":{"diskStatus":{}}}]}\\n' ;;
   *"get storageclass"*) printf '{"provisioner":"rook-ceph.rbd.csi.ceph.com"}\\n' ;;
   *"get configmap adm-external-mcp --ignore-not-found"*) ;;

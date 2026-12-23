@@ -96,6 +96,11 @@ elif args[:2]==['get','storageclass']:
  print(json.dumps({'metadata':{'name':args[2]},'provisioner':'driver.longhorn.io'}))
 elif args[:2]==['delete','storageclass']:
  del classes[args[2]]; classes_path.write_text(json.dumps(classes)); print('storageclass deleted')
+elif args[:3]==['get','cohorts.kueue.x-k8s.io','adm-coding-agents']:
+ if (root/'cohort.json').exists(): print((root/'cohort.json').read_text())
+elif args[:3]==['create','-f','-']: (root/'cohort.json').write_text(sys.stdin.read())
+elif args[:3]==['patch','cohorts.kueue.x-k8s.io','adm-coding-agents']:
+ with (root/'cohort-patches').open('a') as log: log.write(args[args.index('-p')+1]+'\n')
 elif args[:2]==['get','nodes.longhorn.io']:
  print(json.dumps({'items':[{'metadata':{'name':'node-'+str(i)},'status':{'diskStatus':{}}} for i in range(3)]}))
 elif args[:2]==['create','--dry-run=client']:
@@ -162,9 +167,10 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
     let token_path = root.path().join("controller-token");
     let server = FakeHttpServer::start(move |listener| {
-        // One list, and four setups that list workspaces and read whether the
-        // default timezone is set.
-        for _ in 0..9 {
+        // One list, and four setups that list workspaces, read whether the
+        // default timezone is set, and read the two settings of the agent
+        // slots' Cohort (ADM-250).
+        for _ in 0..17 {
             let (mut stream, request) = listener.accept();
             let token = fs::read_to_string(&token_path).unwrap();
             let settings = request.starts_with("GET /v1/settings ");
@@ -175,7 +181,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
             let (status, body) = if authorized && settings {
                 (
                     "200 OK",
-                    r#"{"revision":0,"settings":[{"key":"default-timezone","value":null}]}"#,
+                    r#"{"revision":0,"settings":[{"key":"default-timezone","value":null},{"key":"queue-slots-per-node","value":"3"},{"key":"queue-slot-resource","value":"claude-slots"}]}"#,
                 )
             } else if authorized {
                 ("200 OK", "[]")
@@ -260,6 +266,20 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
             .find(|item| item["kind"] == "PersistentVolumeClaim")
             .unwrap()["spec"]["storageClassName"],
         "replicated-work"
+    );
+    // ADM-250: setup makes the Cohort, not only an update: after a cluster is
+    // rebuilt the agents' queue has no slots without it.
+    let cohort: Value =
+        serde_json::from_slice(&fs::read(root.path().join("cohort.json")).unwrap()).unwrap();
+    assert_eq!(cohort["kind"], "Cohort");
+    assert_eq!(cohort["metadata"]["name"], "adm-coding-agents");
+    assert_eq!(
+        cohort["metadata"]["annotations"],
+        serde_json::json!({"adm.dev/slots-per-node":"3","adm.dev/slot-resource":"claude-slots"})
+    );
+    assert_eq!(
+        cohort["spec"]["resourceGroups"][0]["flavors"][0]["resources"][0],
+        serde_json::json!({"name":"claude-slots","nominalQuota":"0"})
     );
     // TASK-87: setup configures Longhorn for ADM's storage model.
     let storage: Value =

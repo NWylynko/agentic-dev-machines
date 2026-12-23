@@ -85,6 +85,8 @@ elif args[:2] == ['get', 'clusterqueues.kueue.x-k8s.io']:
 elif args[:2] == ['get', 'storageclass']:
     if '--ignore-not-found' not in args:
         print(json.dumps({'provisioner': 'driver.longhorn.io', 'metadata': {'name': args[2]}}))
+elif args[:2] == ['get', 'cohorts.kueue.x-k8s.io']:
+    print('error: the server doesn\'t have a resource type "cohorts"', file=sys.stderr); sys.exit(1)
 elif args[:2] == ['get', 'nodes.longhorn.io']:
     print(json.dumps({'items': [{'metadata': {'name': 'node-' + str(i)}, 'status': {'diskStatus': {'d': {'storageMaximum': 100 * 2**30, 'storageAvailable': 80 * 2**30}}}} for i in range(3)]}))
 elif args[:2] in (['get', 'volumes.longhorn.io'], ['get', 'replicas.longhorn.io']):
