@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { startWorkspace } from "./attach-harness.ts";
@@ -16,34 +16,33 @@ test(
   "a workspace's folder stays until its terminal has gone, also when script is gone already",
   { timeout: TERMINAL_TEST_TIMEOUT_MS },
   async (t) => {
-    const outside = await mkdtemp(join(tmpdir(), "adm-held-exit-"));
-    t.after(() => rm(outside, { recursive: true }));
-    const release = join(outside, "release");
-    const log = join(outside, "log");
-    assert.equal((await once(spawn("mkfifo", [release]), "exit"))[0], 0);
-    // The terminal's exit waits for `release`, then logs whether its home is there.
-    const hold = join(outside, "hold.mjs");
-    await writeFile(
-      hold,
-      `import { existsSync, readFileSync, writeFileSync } from "node:fs";
-process.on("exit", () => {
-  readFileSync(${JSON.stringify(release)});
-  writeFileSync(${JSON.stringify(log)}, existsSync(process.env.ADM_TEST_FOLDER) ? "kept" : "removed");
-});
-`,
-    );
     // The harness's own clean-up, run by this test instead of after it.
     const hooks: (() => Promise<void>)[] = [];
     const cleanUp = async () => {
       for (const hook of hooks.splice(0)) await hook();
     };
-    let released = false;
-    const releaseTerminal = async () => {
-      if (released) return;
-      released = true;
-      await writeFile(release, "go");
-    };
-    t.after(cleanUp);
+    const outside = await mkdtemp(join(tmpdir(), "adm-held-exit-"));
+    const release = join(outside, "release");
+    const log = join(outside, "log");
+    assert.equal((await once(spawn("mkfifo", [release]), "exit"))[0], 0);
+    // Open for both ends, so writing never waits for the terminal to read.
+    const releaseEnd = await open(release, "r+");
+    t.after(async () => {
+      await cleanUp();
+      await releaseEnd.close();
+      await rm(outside, { recursive: true });
+    });
+    // The terminal's exit waits for `release`, then logs whether its home is there.
+    const hold = join(outside, "hold.mjs");
+    await writeFile(
+      hold,
+      `import { existsSync, openSync, readSync, writeFileSync } from "node:fs";
+process.on("exit", () => {
+  readSync(openSync(${JSON.stringify(release)}, "r"), Buffer.alloc(1));
+  writeFileSync(${JSON.stringify(log)}, existsSync(process.env.ADM_TEST_FOLDER) ? "kept" : "removed");
+});
+`,
+    );
     const workspace = await startWorkspace(
       {
         after: (hook: () => Promise<void>) => void hooks.push(hook),
@@ -72,7 +71,7 @@ process.on("exit", () => {
     ]);
     clearTimeout(held!);
     const keptWhileHeld = existsSync(workspace.directory);
-    await releaseTerminal();
+    await releaseEnd.write("x");
     await cleaned;
     assert.ok(keptWhileHeld, "the folder was removed while the terminal ran");
     assert.equal(await readFile(log, "utf8"), "kept");
