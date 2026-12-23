@@ -151,6 +151,21 @@ async function agent(t, { role = "coding" } = {}) {
           ).includes(text),
         `${text} saved`,
       ),
+    /** The transcript has a command, which can start before that is written. */
+    savedCommand: () =>
+      until(async () => {
+        const projects = join(state, "config", "projects");
+        const files = await readdir(projects, { recursive: true }).catch(
+          () => [],
+        );
+        for (const file of files.filter((name) => name.endsWith(".jsonl")))
+          if (
+            (await readFile(join(projects, file), "utf8")).includes(
+              '"type":"tool_use"',
+            )
+          )
+            return true;
+      }, "the command is in the transcript"),
     /** This runner carried a turn on, and Claude has it in its transcript. */
     resumed: () =>
       until(
@@ -255,6 +270,7 @@ test(
       `TOOL:echo started >> ${ran}; sleep 300`,
     );
     await until(() => readFile(ran, "utf8").catch(() => ""), "command started");
+    await a.savedCommand();
     await a.die();
     await a.comeBack();
     await a.asked(RESTARTED);

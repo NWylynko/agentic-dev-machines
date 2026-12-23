@@ -1,0 +1,36 @@
+# Builds a branch's commit and runs the full cluster tests on it, before its
+# pull request exists (ADM-245). Start it with
+#   gh workflow run cluster-tests.yml --ref BRANCH
+# It publishes nothing and holds no secret; tests/cluster/run-on-throwaway-machine.test.mjs
+# fails if that changes.
+name: Cluster tests
+run-name: Cluster tests of ${{ github.sha }}
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cluster-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cluster-tests:
+    runs-on: ubuntu-24.04
+    # A green run takes about 45 minutes.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build this commit and run the cluster tests
+        env:
+          CLUSTER_GITHUB_TOKEN: ${{ github.token }}
+        run: tests/cluster/run-on-throwaway-machine.sh --throwaway-machine
+
+      - name: Diagnose
+        if: failure()
+        run: cat ~/adm-cluster-tests/logs/diagnose.log

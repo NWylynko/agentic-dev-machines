@@ -42,6 +42,7 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   // Rolls only workspaces to this release's images; the server keeps running.
   "update-workspace": "exposed",
   resize: "exposed",
+  rename: "exposed",
   completions: "blocked: local machine: it prints shell completions",
   login: "exposed",
   logout: "exposed",
