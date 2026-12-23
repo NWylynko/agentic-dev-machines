@@ -342,6 +342,7 @@ Found by stressing suites under CPU load (`yes` burners, `taskset -c 0,1`) and r
 - main rebuilds instead of releasing the PR's files, because the binaries and images carry the commit in their names and labels. The lockfiles and pinned bases are the same; Debian packages are whatever the rebuild gets.
 - GitHub's merge queue isn't available: its docs limit it to repositories owned by an organization (read 2026-12-22).
 - A skipped job counts as passed for a required check, and a workflow left out by a path filter never reports. That is why Markdown-only PRs still run `plan` and `tested`.
+- `adm-dev` gained jq: `tests/ci-plan.test.mjs` runs the `tested` job's own script, which needs it, and `npm run ci` must pass in that image (ADM-213).
 
 ## 2026-12-03 — adm update applies the whole workspace manifest
 
