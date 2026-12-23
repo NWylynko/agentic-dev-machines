@@ -2,7 +2,7 @@ mod support;
 use serde_json::{Value, json};
 use std::{
     fs,
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -62,6 +62,70 @@ impl ServiceProcess {
 
 fn service_log(root: &Path) -> String {
     fs::read_to_string(root.join("service.log")).unwrap_or_default()
+}
+
+/// One request a fake server read.
+struct FakeServerRequest {
+    first_line: String,
+    headers: String,
+    body: Vec<u8>,
+}
+
+/// Reads one request; `None` when the connection closed or broke before sending
+/// a whole one. A client that gives up (a timeout on a busy machine) does that,
+/// and it must not take the server down for the rest of the test (ADM-232).
+fn read_fake_server_request(stream: &mut TcpStream) -> Option<FakeServerRequest> {
+    use std::io::Read;
+    let mut request = Vec::new();
+    let mut chunk = [0; 4096];
+    let mut read_more = |request: &mut Vec<u8>| {
+        let count = stream.read(&mut chunk).ok().filter(|count| *count > 0)?;
+        request.extend_from_slice(&chunk[..count]);
+        Some(())
+    };
+    let header_end = loop {
+        if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+            break end + 4;
+        }
+        read_more(&mut request)?;
+    };
+    let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+    let length = headers
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|value| value.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(0);
+    while request.len() < header_end + length {
+        read_more(&mut request)?;
+    }
+    Some(FakeServerRequest {
+        first_line: headers.lines().next().unwrap_or_default().to_owned(),
+        headers,
+        body: request.split_off(header_end),
+    })
+}
+
+/// Answers with JSON. A client that gave up on its request is not the server's
+/// problem: the test that needed the answer fails on its own.
+fn answer_fake_server_request(stream: &mut TcpStream, status: &str, body: impl AsRef<str>) {
+    use std::io::Write;
+    let body = body.as_ref();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+}
+
+/// Opens connections to a fake server that close without a whole request.
+fn give_up_on_requests(port: u16) {
+    use std::io::Write;
+    drop(TcpStream::connect(("127.0.0.1", port)).unwrap());
+    let mut half = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    half.write_all(b"GET /v1/workspaces/half").unwrap();
 }
 
 /// A cluster with no GitHub login. Every test lifecycle asks it for image pull
@@ -152,43 +216,14 @@ fn start_service(root: &Path, port: u16) -> ServiceProcess {
 }
 
 fn start_runner_stub() -> (String, u16, thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let mut request = Vec::new();
-            let mut chunk = [0; 1024];
-            let header_end = loop {
-                let count = stream.read(&mut chunk).unwrap();
-                if count == 0 {
-                    break None;
-                }
-                request.extend_from_slice(&chunk[..count]);
-                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                    break Some(end + 4);
-                }
-            };
-            let Some(header_end) = header_end else {
+            let Some(FakeServerRequest { first_line, .. }) = read_fake_server_request(&mut stream)
+            else {
                 continue;
             };
-            let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
-            let content_length = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .and_then(|value| value.trim().parse::<usize>().ok())
-                })
-                .unwrap_or(0);
-            while request.len() < header_end + content_length {
-                let count = stream.read(&mut chunk).unwrap();
-                if count == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..count]);
-            }
-            let first_line = headers.lines().next().unwrap_or("");
             if first_line.starts_with("GET /shutdown ") {
                 break;
             }
@@ -201,7 +236,7 @@ fn start_runner_stub() -> (String, u16, thread::JoinHandle<()>) {
             } else {
                 ("404 Not Found", r#"{"error":{"code":"NOT_FOUND"}}"#)
             };
-            write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            answer_fake_server_request(&mut stream, status, body);
         }
     });
     (format!("http://127.0.0.1:{port}"), port, server)
@@ -218,26 +253,19 @@ fn stop_http_stub(port: u16, server: thread::JoinHandle<()>) {
 /// ID's own report, and while `root/runtime-status-down-ID` exists that
 /// workspace's runner answers like one that can't be reached.
 fn start_runtime_status_server(root: &Path) -> (u16, thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
+    use std::io::Read;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let root = root.to_path_buf();
     let hold_path = root.join("runtime-status-hold");
     let server = thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let mut request = Vec::new();
-            let mut chunk = [0; 1024];
-            loop {
-                let count = stream.read(&mut chunk).unwrap();
-                if count == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..count]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let request = String::from_utf8_lossy(&request);
+            let Some(FakeServerRequest {
+                headers: request, ..
+            }) = read_fake_server_request(&mut stream)
+            else {
+                continue;
+            };
             if request.starts_with("GET /shutdown ") {
                 break;
             }
@@ -250,7 +278,7 @@ fn start_runtime_status_server(root: &Path) -> (u16, thread::JoinHandle<()>) {
                 "{request}"
             );
             if hold_path.exists() {
-                while stream.read(&mut chunk).is_ok_and(|count| count > 0) {}
+                while stream.read(&mut [0; 1024]).is_ok_and(|count| count > 0) {}
                 continue;
             }
             let workspace_id = request
@@ -262,17 +290,17 @@ fn start_runtime_status_server(root: &Path) -> (u16, thread::JoinHandle<()>) {
                 .exists()
             {
                 let body = r#"{"error":{"code":"RUNTIME_UNAVAILABLE","message":"runner is not answering"}}"#;
-                write!(stream, "HTTP/1.1 503 Service Unavailable\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                answer_fake_server_request(&mut stream, "503 Service Unavailable", body);
                 continue;
             }
             if let Ok(body) =
                 fs::read_to_string(root.join(format!("runtime-status-{workspace_id}.json")))
             {
-                write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).unwrap();
+                answer_fake_server_request(&mut stream, "200 OK", body);
                 continue;
             }
             let body = r#"{"activity":{"status":"running"},"selectedModel":{"provider":"openai","id":"gpt-test"},"connectors":[{"name":"linear","status":"sign_in_required","error":"MCP connector linear needs sign-in: run adm mcp login linear"}],"browser":{"status":"idle"},"agentsFile":{"source":"installation","status":"current","revision":3}}"#;
-            write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            answer_fake_server_request(&mut stream, "200 OK", body);
         }
     });
     (port, server)
@@ -281,6 +309,36 @@ fn start_runtime_status_server(root: &Path) -> (u16, thread::JoinHandle<()>) {
 fn stop_runtime_status_server(port: u16, server: thread::JoinHandle<()>) {
     let _ = reqwest::blocking::get(format!("http://127.0.0.1:{port}/shutdown"));
     server.join().unwrap();
+}
+
+/// ADM-232: a client that gives up before it has sent its request used to panic
+/// the fake server, which failed the test at the end or left it unanswered.
+#[test]
+fn fake_servers_survive_connections_that_close_without_a_request() {
+    let root = tempfile::tempdir().unwrap();
+    let root = root.path();
+    fs::write(root.join("connectors.json"), "[]").unwrap();
+    let http = |(_, port, server): (String, u16, thread::JoinHandle<()>)| (port, server);
+    for (name, (port, server)) in [
+        ("runner", http(start_runner_stub())),
+        ("runtime status", start_runtime_status_server(root)),
+        ("public GitHub", http(start_public_github_authority())),
+        ("GitHub login", http(start_github_login_authority(root))),
+        (
+            "agent message bot",
+            start_agent_message_bot_stub(root, "http://127.0.0.1:1".into()),
+        ),
+        ("Claude login", http(start_claude_login_authority(root))),
+        ("connectors", http(start_connector_authority(root))),
+    ] {
+        give_up_on_requests(port);
+        let answer = reqwest::blocking::get(format!(
+            "http://127.0.0.1:{port}/v1/workspaces/w/runtime-status"
+        ));
+        assert!(answer.is_ok(), "{name}: {answer:?}");
+        let _ = reqwest::blocking::get(format!("http://127.0.0.1:{port}/shutdown"));
+        assert!(server.join().is_ok(), "{name} fake server panicked");
+    }
 }
 
 fn lifecycle_url() -> (String, u16) {
@@ -1185,14 +1243,10 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         let mut received = Vec::new();
         let mut recording = false;
         for mut stream in authority.incoming().flatten() {
-            let mut bytes = [0; 4096];
-            let mut request = Vec::new();
-            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
-                let count = stream.read(&mut bytes).unwrap();
-                assert!(count > 0);
-                request.extend_from_slice(&bytes[..count]);
-            }
-            let headers = String::from_utf8_lossy(&request).into_owned();
+            let Some(FakeServerRequest { headers, .. }) = read_fake_server_request(&mut stream)
+            else {
+                continue;
+            };
             if headers.starts_with("GET /stop ") {
                 break;
             }
@@ -1210,7 +1264,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
                         r#"{"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"not logged in"}}"#,
                     )
                 };
-                write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                answer_fake_server_request(&mut stream, status, body);
                 continue;
             }
             let body = if headers.starts_with("POST /v1/provider-auth/catalog ") {
@@ -1218,11 +1272,12 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             } else {
                 r#"{"auth":{"apiKey":"synthetic-shared-access"},"source":"OAuth"}"#
             };
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            answer_fake_server_request(&mut stream, "200 OK", body);
             received.push(headers);
         }
         received
     });
+    give_up_on_requests(authority_address.port());
     let (runner_url, runner_port, runner_server) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
     fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
@@ -4172,7 +4227,7 @@ fn is_background_kubectl(args: &[String]) -> bool {
 
 #[test]
 fn authenticated_runtime_requests_and_health_start_a_constant_number_of_kubectl_processes() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
@@ -4199,17 +4254,14 @@ fn authenticated_runtime_requests_and_health_start_a_constant_number_of_kubectl_
     .unwrap();
     let authority_thread = thread::spawn(move || {
         for mut stream in authority.incoming().flatten() {
-            let mut bytes = [0; 4096];
-            let mut request = Vec::new();
-            while !request.windows(4).any(|part| part == b"\r\n\r\n") {
-                let count = stream.read(&mut bytes).unwrap();
-                assert!(count > 0);
-                request.extend_from_slice(&bytes[..count]);
-            }
-            if request.starts_with(b"GET /stop ") {
+            let Some(FakeServerRequest { first_line, .. }) = read_fake_server_request(&mut stream)
+            else {
+                continue;
+            };
+            if first_line.starts_with("GET /stop ") {
                 break;
             }
-            let (status, body) = if request.starts_with(b"GET /v1/runtime/repos/token ") {
+            let (status, body) = if first_line.starts_with("GET /v1/runtime/repos/token ") {
                 (
                     "409 Conflict",
                     r#"{"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"not logged in"}}"#,
@@ -4217,9 +4269,10 @@ fn authenticated_runtime_requests_and_health_start_a_constant_number_of_kubectl_
             } else {
                 ("200 OK", r#"{"revision":1,"connectors":[]}"#)
             };
-            write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            answer_fake_server_request(&mut stream, status, body);
         }
     });
+    give_up_on_requests(authority_address.port());
     let (url, port) = lifecycle_url();
     fs::write(root.path().join("lifecycle-url"), &url).unwrap();
     let _service = start_service(root.path(), port);
@@ -6803,48 +6856,23 @@ fn adm_update_stops_waiting_when_the_window_only_leaves_time_for_the_rollout() {
 /// The provider-auth authority as the shared-base test needs it: every
 /// repository is reachable and public, and there is no GitHub login.
 fn start_public_github_authority() -> (String, u16, thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            let header_end = loop {
-                let count = stream.read(&mut chunk).unwrap();
-                if count == 0 {
-                    break None;
-                }
-                request.extend_from_slice(&chunk[..count]);
-                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                    break Some(end + 4);
-                }
-            };
-            let Some(header_end) = header_end else {
+            let Some(FakeServerRequest {
+                first_line,
+                body: sent,
+                ..
+            }) = read_fake_server_request(&mut stream)
+            else {
                 continue;
             };
-            let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
-            let length = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .and_then(|value| value.trim().parse::<usize>().ok())
-                })
-                .unwrap_or(0);
-            while request.len() < header_end + length {
-                let count = stream.read(&mut chunk).unwrap();
-                if count == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..count]);
-            }
-            let first_line = headers.lines().next().unwrap_or("").to_owned();
             if first_line.starts_with("GET /shutdown ") {
                 break;
             }
             let (status, body) = if first_line.starts_with("POST /v1/repos/check ") {
-                let checked: Value = serde_json::from_slice(&request[header_end..]).unwrap();
+                let checked: Value = serde_json::from_slice(&sent).unwrap();
                 (
                     "200 OK",
                     json!({"repo":checked["repo"],"ref":checked["ref"].as_str().unwrap_or("trunk")})
@@ -6862,7 +6890,7 @@ fn start_public_github_authority() -> (String, u16, thread::JoinHandle<()>) {
                     json!({"error":{"code":"NOT_FOUND"}}).to_string(),
                 )
             };
-            write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            answer_fake_server_request(&mut stream, status, body);
         }
     });
     (format!("http://127.0.0.1:{port}"), port, server)
@@ -7465,30 +7493,23 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
 // finish, through both the CLI and the lifecycle's forward to the authority.
 #[test]
 fn repository_login_survives_a_user_slower_than_thirty_seconds() {
-    use std::io::{Read, Write};
+    use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, _runner_port, _runner_server) = start_runner_stub();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let authority_url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let authority_port = listener.local_addr().unwrap().port();
+    let authority_url = format!("http://127.0.0.1:{authority_port}");
     thread::spawn(move || {
         let operation = "6f1c2f9e-3a52-4c55-9d43-1d5b0e7f2a10";
         let mut events = 0;
         for mut stream in listener.incoming().flatten() {
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let count = stream.read(&mut chunk).unwrap();
-                if count == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..count]);
-            }
-            let line = String::from_utf8_lossy(&request)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_owned();
+            let Some(FakeServerRequest {
+                first_line: line, ..
+            }) = read_fake_server_request(&mut stream)
+            else {
+                continue;
+            };
             let body = if line.starts_with("POST /v1/repos/login ") {
                 json!({"operationId": operation})
             } else if line.starts_with(&format!("GET /v1/repos/login/{operation}/events ")) {
@@ -7511,6 +7532,7 @@ fn repository_login_survives_a_user_slower_than_thirty_seconds() {
             );
         }
     });
+    give_up_on_requests(authority_port);
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
     fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
     fs::set_permissions(
@@ -7559,26 +7581,15 @@ fn repository_login_survives_a_user_slower_than_thirty_seconds() {
 /// A cluster GitHub login for `octo`, until `logged-out` exists in `root`;
 /// `POST /v1/repos/logout` creates it, like the real authority forgetting the token.
 fn start_github_login_authority(root: &Path) -> (String, u16, thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let logged_out = root.join("logged-out");
     let server = thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let count = stream.read(&mut chunk).unwrap();
-                if count == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..count]);
-            }
-            let first_line = String::from_utf8_lossy(&request)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_owned();
+            let Some(FakeServerRequest { first_line, .. }) = read_fake_server_request(&mut stream)
+            else {
+                continue;
+            };
             if first_line.starts_with("GET /shutdown ") {
                 break;
             }
@@ -7598,7 +7609,7 @@ fn start_github_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
                 ("404 Not Found", json!({"error":{"code":"NOT_FOUND"}}))
             };
             let body = body.to_string();
-            write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+            answer_fake_server_request(&mut stream, status, body);
         }
     });
     (format!("http://127.0.0.1:{port}"), port, server)
@@ -7786,28 +7797,19 @@ fn workspaces_pull_private_ghcr_images_with_the_cluster_github_login() {
 /// delivery with the bearer it was handed, and records that bearer in
 /// `root/agent-message-bearer` so the test can try to reuse it.
 fn start_agent_message_bot_stub(root: &Path, lifecycle: String) -> (u16, thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let root = root.to_owned();
     let server = thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            let header_end = loop {
-                let count = stream.read(&mut chunk).unwrap();
-                if count == 0 {
-                    break None;
-                }
-                request.extend_from_slice(&chunk[..count]);
-                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                    break Some(end + 4);
-                }
-            };
-            let Some(header_end) = header_end else {
+            let Some(FakeServerRequest {
+                first_line,
+                headers,
+                body: sent,
+            }) = read_fake_server_request(&mut stream)
+            else {
                 continue;
             };
-            let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
             let header = |name: &str| {
                 headers.lines().find_map(|line| {
                     let (key, value) = line.split_once(':')?;
@@ -7815,17 +7817,6 @@ fn start_agent_message_bot_stub(root: &Path, lifecycle: String) -> (u16, thread:
                         .then(|| value.trim().to_owned())
                 })
             };
-            let content_length = header("content-length")
-                .and_then(|value| value.parse::<usize>().ok())
-                .unwrap_or(0);
-            while request.len() < header_end + content_length {
-                let count = stream.read(&mut chunk).unwrap();
-                if count == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..count]);
-            }
-            let first_line = headers.lines().next().unwrap_or("").to_owned();
             if first_line.starts_with("GET /shutdown ") {
                 break;
             }
@@ -7853,7 +7844,7 @@ fn start_agent_message_bot_stub(root: &Path, lifecycle: String) -> (u16, thread:
                 .unwrap();
                 let authorized_status = authorized.status().as_u16();
                 let authorized: Value = authorized.json().unwrap();
-                let message: Value = serde_json::from_slice(&request[header_end..]).unwrap();
+                let message: Value = serde_json::from_slice(&sent).unwrap();
                 if authorized_status == 200 {
                     (
                         "202 Accepted",
@@ -7869,7 +7860,7 @@ fn start_agent_message_bot_stub(root: &Path, lifecycle: String) -> (u16, thread:
                 )
             };
             let body = body.to_string();
-            write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}", body.len(), body).unwrap();
+            answer_fake_server_request(&mut stream, status, body);
         }
     });
     (port, server)
@@ -8271,26 +8262,15 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
 /// in `root/claude-login` (authenticated, unauthenticated or login_expired);
 /// there is no GitHub login.
 fn start_claude_login_authority(root: &Path) -> (String, u16, thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let root = root.to_owned();
     let server = thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let count = stream.read(&mut chunk).unwrap();
-                if count == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..count]);
-            }
-            let first_line = String::from_utf8_lossy(&request)
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_owned();
+            let Some(FakeServerRequest { first_line, .. }) = read_fake_server_request(&mut stream)
+            else {
+                continue;
+            };
             if first_line.starts_with("GET /shutdown ") {
                 break;
             }
@@ -8318,7 +8298,7 @@ fn start_claude_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
                 ("404 Not Found", json!({"error":{"code":"NOT_FOUND"}}))
             };
             let body = body.to_string();
-            write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+            answer_fake_server_request(&mut stream, status, body);
         }
     });
     (format!("http://127.0.0.1:{port}"), port, server)
@@ -9759,44 +9739,20 @@ fn workspace_pods_cannot_reach_the_external_mcp_routes() {
 /// Connector `tracker` is served here too, at `/tracker/mcp`: its `get_item`
 /// answers the ticket's result from `tracker-answers.json`.
 fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()>) {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let root = root.to_owned();
     let server = thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            let header_end = loop {
-                let count = stream.read(&mut chunk).unwrap();
-                if count == 0 {
-                    break None;
-                }
-                request.extend_from_slice(&chunk[..count]);
-                if let Some(end) = request.windows(4).position(|window| window == b"\r\n\r\n") {
-                    break Some(end + 4);
-                }
-            };
-            let Some(header_end) = header_end else {
+            let Some(FakeServerRequest {
+                first_line,
+                headers,
+                body: sent,
+            }) = read_fake_server_request(&mut stream)
+            else {
                 continue;
             };
-            let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
-            let length = headers
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length:")
-                        .and_then(|value| value.trim().parse::<usize>().ok())
-                })
-                .unwrap_or(0);
-            while request.len() < header_end + length {
-                let count = stream.read(&mut chunk).unwrap();
-                if count == 0 {
-                    break;
-                }
-                request.extend_from_slice(&chunk[..count]);
-            }
-            let first_line = headers.lines().next().unwrap_or("").to_owned();
             if first_line.starts_with("GET /shutdown ") {
                 break;
             }
@@ -9821,7 +9777,7 @@ fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()
             {
                 ("200 OK", catalog)
             } else if first_line.starts_with("POST /v1/runtime/connectors/token ") {
-                let body: Value = serde_json::from_slice(&request[header_end..]).unwrap();
+                let body: Value = serde_json::from_slice(&sent).unwrap();
                 let name = body["name"].as_str().unwrap().to_owned();
                 let mut log = fs::OpenOptions::new()
                     .create(true)
@@ -9832,7 +9788,7 @@ fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()
                 ("200 OK", json!({"accessToken":format!("token-for-{name}")}))
             } else if first_line.starts_with("POST /tracker/mcp ") {
                 assert!(headers.contains("Bearer token-for-tracker"), "{headers}");
-                let message: Value = serde_json::from_slice(&request[header_end..]).unwrap();
+                let message: Value = serde_json::from_slice(&sent).unwrap();
                 let result = if message["method"] == "tools/call" {
                     assert_eq!(message["params"]["name"], "get_item");
                     let answers: Value = serde_json::from_str(
@@ -9856,7 +9812,7 @@ fn start_connector_authority(root: &Path) -> (String, u16, thread::JoinHandle<()
                 ("404 Not Found", json!({"error":{"code":"NOT_FOUND"}}))
             };
             let body = body.to_string();
-            write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+            answer_fake_server_request(&mut stream, status, body);
         }
     });
     (format!("http://127.0.0.1:{port}"), port, server)
@@ -13057,9 +13013,10 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     .unwrap();
     // Every Pod is this address; the workspace ID in the path tells them apart.
     let runners = TcpListener::bind("127.0.0.1:0").unwrap();
+    let runners_port = runners.local_addr().unwrap().port();
     fs::write(
         root.path().join("runtime-status-port"),
-        runners.local_addr().unwrap().port().to_string(),
+        runners_port.to_string(),
     )
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
@@ -13112,13 +13069,9 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
         let mut asked = Vec::new();
         while asked.len() < 3 {
             let (mut stream, _) = runners.accept().unwrap();
-            let mut request = Vec::new();
-            let mut chunk = [0; 1024];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                let count = stream.read(&mut chunk).unwrap();
-                request.extend_from_slice(&chunk[..count]);
+            if let Some(request) = read_fake_server_request(&mut stream) {
+                asked.push((request.headers, stream));
             }
-            asked.push((String::from_utf8(request).unwrap(), stream));
         }
         for (request, stream) in &mut asked {
             let id = request
@@ -13139,11 +13092,12 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
             } else {
                 ("200 OK", r#"{"written":true}"#)
             };
-            write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+            answer_fake_server_request(stream, status, body);
         }
         drop(asked);
         runners
     });
+    give_up_on_requests(runners_port);
     // provider-auth asks from the same Pod, without a token.
     let push = request(&url, "POST", "/v1/claude-login/push", None).unwrap();
     assert_eq!(push.status(), 200);
