@@ -638,6 +638,8 @@ elif args[:2] == ['get','nodes.longhorn.io']:
     else:
         disk=lambda: {'d':{'storageMaximum':100*2**30,'storageAvailable':80*2**30}}
         print(json.dumps({'items':[{'metadata':{'name':'node-'+str(i)},'status':{'diskStatus':disk()}} for i in range(3)]}))
+elif args[:2] == ['get','replicas.longhorn.io']:
+    print(json.dumps({'items':[]}))
 elif args[:2] == ['get','volumes.longhorn.io']:
     volumes=root/'longhorn-volumes.json'
     print(volumes.read_text() if volumes.exists() else json.dumps({'items':[]}))
@@ -13329,7 +13331,23 @@ fn stop_scales_an_idle_workspace_to_zero_and_start_brings_it_back() {
     let (list, _) = fixture.cli_ok(&["list"]);
     assert!(list.contains("stopped"), "{list}");
     assert!(!list.contains("Pod is missing"), "{list}");
+    // Nothing runs, so status asks no Pod: kubectl exec would wait a minute for
+    // one (ADM-243).
+    let execs = |fixture: &MaintenanceFixture| {
+        kubectl_invocations(fixture.root.path())
+            .iter()
+            .filter(|args| args.iter().any(|arg| arg == "exec"))
+            .count()
+    };
+    let before = execs(&fixture);
+    fs::write(
+        fixture.file("longhorn-volumes.json"),
+        json!({"items":[{"metadata":{"name":"v-work"},"status":{"kubernetesStatus":{"namespace":workspace["namespace"],"pvcName":"work"},"actualSize":1u64 << 30}}]}).to_string(),
+    )
+    .unwrap();
     let (status, _) = fixture.cli_ok(&["status", "idle-agent"]);
+    assert_eq!(execs(&fixture), before);
+    assert!(status.contains("Disk 1.0Gi\n"), "{status}");
     assert!(
         status.contains("Stopped") && status.contains("adm start idle-agent"),
         "{status}"
