@@ -266,21 +266,38 @@ export class ClaudeCodeSession {
   }
 
   async record(pid: number): Promise<ClaudeSessionRecord | undefined> {
-    let text: string;
-    try {
-      text = await readFile(
-        join(this.configDir, "sessions", `${pid}.json`),
-        "utf8",
-      );
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      throw error;
-    }
-    try {
-      return JSON.parse(text) as ClaudeSessionRecord;
-    } catch {
-      return undefined; // mid-write; the next read sees the whole record
-    }
+    const sessions = join(this.configDir, "sessions");
+    // null: no record. undefined: Claude rewrites it in place and this read
+    // caught half of it, which must not pass for a Claude that hasn't
+    // started (ADM-225).
+    const read = async () => {
+      let text: string;
+      try {
+        text = await readFile(join(sessions, `${pid}.json`), "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
+      try {
+        return JSON.parse(text) as ClaudeSessionRecord;
+      } catch {
+        return undefined;
+      }
+    };
+    const record = await read();
+    if (record !== undefined) return record ?? undefined;
+    const whole = await whenDirectoryShows(
+      sessions,
+      read,
+      async () =>
+        new ApiError(
+          504,
+          "CLAUDE_CODE_RECORD_CUT_OFF",
+          `Claude Code left its session record half written for ${CLAUDE_INPUT_DEADLINE_MS / 1000} s`,
+        ),
+      CLAUDE_INPUT_DEADLINE_MS,
+    );
+    return whole ?? undefined;
   }
 
   async screen() {
@@ -453,7 +470,7 @@ export class ClaudeCodeSession {
         "Claude Code is working on a turn; send with whenBusy steer or followUp to queue the prompt",
       );
     const transcript = clearedSession
-      ? join(this.transcriptDirectory(), `${clearedSession}.jsonl`)
+      ? this.transcriptOf(clearedSession)
       : await this.transcriptFile();
     const offset = transcript
       ? ((await stat(transcript).catch(() => undefined))?.size ?? 0)
@@ -546,6 +563,7 @@ export class ClaudeCodeSession {
     const result = {
       status: "admitted",
       queued: inTurn,
+      ...(clearedSession ? { clearedSession } : {}),
     };
     if (requestId) {
       this.deliveredInputs.set(requestId, result);
@@ -850,8 +868,11 @@ export class ClaudeCodeSession {
     };
   }
 
-  private async transcriptEntries() {
-    const file = await this.transcriptFile();
+  /** The current conversation's entries, or `sessionId`'s. */
+  private async transcriptEntries(sessionId?: string) {
+    const file = sessionId
+      ? this.transcriptOf(sessionId)
+      : await this.transcriptFile();
     return file ? parseTranscript(await readFile(file, "utf8")) : [];
   }
 
@@ -884,9 +905,13 @@ export class ClaudeCodeSession {
    * How the turn after history event `before` ended, or undefined while it
    * has not (TASK-244). Claude flips its session record to idle after it
    * writes the turn's last reply, so idle with a reply (or an interruption)
-   * after `before` is the end of the turn.
+   * after `before` is the end of the turn. `sessionId`: the turn's own
+   * conversation, whichever one Claude is on by now (ADM-225).
    */
-  private async turnOutcome(before: number): Promise<TurnOutcome | undefined> {
+  private async turnOutcome(
+    before: number,
+    sessionId?: string,
+  ): Promise<TurnOutcome | undefined> {
     const status = await this.status();
     if (status.status === "waiting")
       return {
@@ -898,7 +923,9 @@ export class ClaudeCodeSession {
     if (status.status === "error")
       return { status: "failed", seq: before, error: status.error ?? "" };
     if (status.status !== "idle") return undefined;
-    const events = claudeTranscriptHistory(await this.transcriptEntries());
+    const events = claudeTranscriptHistory(
+      await this.transcriptEntries(sessionId),
+    );
     const last = events.at(-1);
     if (events.length <= before || !last || last.kind === "user")
       return undefined;
@@ -925,8 +952,14 @@ export class ClaudeCodeSession {
    * Waits for the turn after history event `before` to end (`adm prompt
    * --wait`): re-checks whenever Claude rewrites its session record, never
    * on a timer. `waitMs` only bounds the wait; the turn keeps running.
+   * `clearedSession`: the conversation `input` started for this turn, so the
+   * reply can only be that conversation's (ADM-225).
    */
-  async waitForTurn(before: number, waitMs: number): Promise<TurnOutcome> {
+  async waitForTurn(
+    before: number,
+    waitMs: number,
+    clearedSession?: string,
+  ): Promise<TurnOutcome> {
     const pane = await this.pane();
     if (!pane)
       return {
@@ -945,7 +978,7 @@ export class ClaudeCodeSession {
     try {
       return await whenDirectoryShows(
         [sessions, transcripts],
-        () => this.turnOutcome(before),
+        () => this.turnOutcome(before, clearedSession),
         async () => stillRunning,
         waitMs,
         this.loginResumeEvents,
@@ -995,12 +1028,29 @@ export class ClaudeCodeSession {
     return join(this.configDir, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
   }
 
+  private transcriptOf(sessionId: string) {
+    return join(this.transcriptDirectory(), `${sessionId}.jsonl`);
+  }
+
   /**
-   * The current conversation: the newest transcript for the cwd, which is
-   * also the one `claude --continue` resumes after a Pod restart.
+   * The current conversation: the one the running Claude names in its session
+   * record. Not simply the newest file: Claude still writes to the old
+   * conversation after /clear (ADM-225). The newest is right when no Claude
+   * runs, and when the named one has no file: `claude --continue` first names
+   * a conversation it never writes, then the one it resumes.
    */
   async transcriptFile() {
     const directory = this.transcriptDirectory();
+    const pane = await this.pane();
+    const current = pane && (await this.record(pane.pid))?.sessionId;
+    if (current) {
+      const file = this.transcriptOf(current);
+      const written = await access(file).then(
+        () => true,
+        () => false,
+      );
+      if (written) return file;
+    }
     let names: string[];
     try {
       names = (await readdir(directory)).filter((name) =>
@@ -1021,7 +1071,7 @@ export class ClaudeCodeSession {
 
   private deliveredInputs = new Map<
     string,
-    { status: string; queued: boolean }
+    { status: string; queued: boolean; clearedSession?: string }
   >();
 }
 
