@@ -159,7 +159,7 @@ if (!enabled) {
 
   try {
     const first = json(
-      (await adm(state, ["create", label, "--role", "bot"])).stdout,
+      (await adm(state, ["create", "--json", label, "--role", "bot"])).stdout,
       "adm create bot",
     );
     created.push(first);
@@ -226,7 +226,7 @@ if (!enabled) {
     await expectNamespaceAbsent(first.namespace);
 
     const second = json(
-      (await adm(state, ["create", label, "--role", "bot"])).stdout,
+      (await adm(state, ["create", "--json", label, "--role", "bot"])).stdout,
       "adm recreate bot label",
     );
     created.push(second);
@@ -236,7 +236,7 @@ if (!enabled) {
     await assertOwnedNamespace(second);
 
     const destroyed = json(
-      (await adm(state, ["destroy", second.id])).stdout,
+      (await adm(state, ["destroy", second.id, "--json"])).stdout,
       "adm destroy recreated workspace",
     );
     assert.equal(destroyed.phase, "deleted");

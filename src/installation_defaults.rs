@@ -1,44 +1,54 @@
-//! The installation's defaults for new workspaces (TASK-241): the timezone
-//! chosen in `adm setup`. It belongs to the cluster, not to one client, so
-//! `adm setup`/`adm update` hand it to the lifecycle container
-//! (`ADM_DEFAULT_TIMEZONE`) and admission fills any create that does not
-//! choose its own. That covers the external MCP's in-Pod `adm` (no setup
-//! config, a UTC Pod), bots' `createAgent` and a second laptop alike.
+//! The installation's default timezone for new workspaces (TASK-241): the
+//! `default-timezone` setting (ADM-153, `adm settings`). It belongs to the
+//! cluster, not to one client, so admission fills any create that does not
+//! choose its own. That covers the external MCP's in-Pod `adm` (a UTC Pod),
+//! bots' `createAgent` and a second laptop alike.
 //!
-//! The default model used to travel the same way (`ADM_DEFAULT_MODEL`); it is
-//! a setting per harness now (TASK-255, `src/models.rs`), and setup/update
-//! move an installed lifecycle's `ADM_DEFAULT_MODEL` into `default-model-pi`
-//! once (`remember_model_to_move`, `move_default_model`).
+//! It and the default model used to be chosen in `adm setup` and handed to
+//! the lifecycle container as env vars. Setup/update move an installed
+//! lifecycle's values into the settings that replaced them once
+//! (`remember_defaults_to_move`, `move_defaults`).
 
-use crate::Cli;
+use crate::{Cli, workspaces::WorkspaceStore};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
 
-pub const TIMEZONE_ENV: &str = "ADM_DEFAULT_TIMEZONE";
-/// Only read from an installed lifecycle, to move it into `default-model-pi`.
-const RETIRED_MODEL_ENV: &str = "ADM_DEFAULT_MODEL";
+pub const DEFAULT_TIMEZONE: &str = "default-timezone";
 
-/// Writes the installing client's defaults into the lifecycle container's
-/// environment: the timezone chosen in setup (else that machine's, as
-/// `adm create` used to pick). An unset one is removed.
-pub fn set_lifecycle_defaults(env: &mut Vec<Value>, config: &crate::setup::Config) {
-    env.retain(|entry| entry["name"] != TIMEZONE_ENV && entry["name"] != RETIRED_MODEL_ENV);
-    if let Some(timezone) = crate::setup::workspace_timezone(config) {
-        env.push(json!({"name":TIMEZONE_ENV,"value":timezone}));
-    }
+/// An env var an older setup/update wrote into the lifecycle container, only
+/// read from an installed one, and the setting it moves into.
+struct RetiredDefault {
+    env: &'static str,
+    what: &'static str,
+    key: &'static str,
+    value: &'static str,
+    /// Where setup/update keep the value in the state directory between
+    /// reading it and storing it as the setting, so a run that stops after
+    /// replacing the lifecycle (which drops the env var) still moves it on
+    /// the next run.
+    file: &'static str,
 }
 
-/// Where setup/update keep an installed lifecycle's `ADM_DEFAULT_MODEL`
-/// between reading it and storing it as `default-model-pi`, so a run that
-/// stops after replacing the lifecycle (which drops the env var) still moves
-/// it on the next run.
-fn model_to_move_path(cli: &Cli) -> std::path::PathBuf {
-    cli.state_path().join("default-model-migration")
-}
+const RETIRED_DEFAULTS: [RetiredDefault; 2] = [
+    RetiredDefault {
+        env: "ADM_DEFAULT_MODEL",
+        what: "default model",
+        key: crate::models::DEFAULT_MODEL_PI,
+        value: "PROVIDER/MODEL_ID",
+        file: "default-model-migration",
+    },
+    RetiredDefault {
+        env: "ADM_DEFAULT_TIMEZONE",
+        what: "default timezone",
+        key: DEFAULT_TIMEZONE,
+        value: "ZONE",
+        file: "default-timezone-migration",
+    },
+];
 
-/// Before the lifecycle is replaced: keeps the installed lifecycle's
-/// `ADM_DEFAULT_MODEL`, if any, to move into `default-model-pi` afterwards.
-pub fn remember_model_to_move(cli: &Cli) -> Result<()> {
+/// Before the lifecycle is replaced: keeps the installed lifecycle's retired
+/// defaults, if any, to move into their settings afterwards.
+pub fn remember_defaults_to_move(cli: &Cli) -> Result<()> {
     let bytes = crate::workspaces::kubectl(
         cli,
         &[
@@ -53,132 +63,103 @@ pub fn remember_model_to_move(cli: &Cli) -> Result<()> {
         ],
         None,
     )
-    .context("read the installed lifecycle's default model")?;
+    .context("read the installed lifecycle's default model and timezone")?;
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(());
     }
     let deployment: Value =
         serde_json::from_slice(&bytes).context("decode the installed lifecycle Deployment")?;
-    let model = deployment["spec"]["template"]["spec"]["containers"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|container| container["name"] == "lifecycle")
-        .flat_map(|container| container["env"].as_array().into_iter().flatten())
-        .find(|entry| entry["name"] == RETIRED_MODEL_ENV)
-        .and_then(|entry| entry["value"].as_str())
-        .map(str::trim)
-        .filter(|model| !model.is_empty());
-    if let Some(model) = model {
-        let path = model_to_move_path(cli);
-        std::fs::create_dir_all(cli.state_path())?;
-        std::fs::write(&path, model).with_context(|| format!("write {}", path.display()))?;
+    for retired in &RETIRED_DEFAULTS {
+        let value = deployment["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|container| container["name"] == "lifecycle")
+            .flat_map(|container| container["env"].as_array().into_iter().flatten())
+            .find(|entry| entry["name"] == retired.env)
+            .and_then(|entry| entry["value"].as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(value) = value {
+            let path = cli.state_path().join(retired.file);
+            std::fs::create_dir_all(cli.state_path())?;
+            std::fs::write(&path, value).with_context(|| format!("write {}", path.display()))?;
+        }
     }
     Ok(())
 }
 
-/// After the new lifecycle answers: stores a remembered default model as
-/// `default-model-pi` unless that is already set. The lifecycle's answer is
-/// final either way (a refused model is reported with the command to set one);
-/// only an unreachable lifecycle keeps it for the next run.
-pub fn move_default_model(connected: &Cli) -> Result<()> {
-    let path = model_to_move_path(connected);
-    let model = match std::fs::read_to_string(&path) {
-        Ok(model) => model.trim().to_owned(),
+/// After the new lifecycle answers: stores each remembered default as its
+/// setting.
+pub fn move_defaults(connected: &Cli) -> Result<()> {
+    RETIRED_DEFAULTS
+        .iter()
+        .try_for_each(|retired| move_default(connected, retired))
+}
+
+/// Stores one remembered default unless its setting is already set. The
+/// lifecycle's answer is final either way (a refused value is reported with
+/// the command to set one); only an unreachable lifecycle keeps it for the
+/// next run.
+fn move_default(connected: &Cli, retired: &RetiredDefault) -> Result<()> {
+    let RetiredDefault { what, key, .. } = retired;
+    let path = connected.state_path().join(retired.file);
+    let value = match std::fs::read_to_string(&path) {
+        Ok(value) => value.trim().to_owned(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    let key = crate::models::DEFAULT_MODEL_PI;
     let settings = connected.request_lifecycle("GET", "/v1/settings", None)?;
     let current = settings["settings"]
         .as_array()
-        .and_then(|settings| settings.iter().find(|setting| setting["key"] == key))
+        .and_then(|settings| settings.iter().find(|setting| setting["key"] == *key))
         .with_context(|| format!("the updated lifecycle has no setting {key}"))?;
     if let Some(current) = current["value"].as_str() {
         eprintln!(
-            "adm: {key} is already {current}; the old installation default model {model} was not moved"
+            "adm: {key} is already {current}; the old installation {what} {value} was not moved"
         );
     } else {
         let saved = connected.request_lifecycle(
             "PUT",
             &format!("/v1/settings/{key}"),
-            Some(&json!({"value": model, "baseRevision": settings["revision"]})),
+            Some(&json!({"value": value, "baseRevision": settings["revision"]})),
         );
         match saved {
-            Ok(_) => eprintln!("adm: moved the default model {model} to setting {key}"),
+            Ok(_) => eprintln!("adm: moved the {what} {value} to setting {key}"),
             Err(error)
                 if error
                     .chain()
                     .any(|cause| cause.downcast_ref::<reqwest::Error>().is_some()) =>
             {
                 return Err(error.context(format!(
-                    "move the default model {model} to setting {key}; run this again to retry"
+                    "move the {what} {value} to setting {key}; run this again to retry"
                 )));
             }
             Err(error) => eprintln!(
-                "adm: the old installation default model {model} was not moved to setting {key}: {error:#}. Set one with adm settings set {key} PROVIDER/MODEL_ID"
+                "adm: the old installation {what} {value} was not moved to setting {key}: {error:#}. Set one with adm settings set {key} {}",
+                retired.value
             ),
         }
     }
     std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))
 }
 
-fn from_env(variable: &str) -> Option<String> {
-    std::env::var(variable)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-}
-
-fn default_timezone() -> Result<Option<String>> {
-    from_env(TIMEZONE_ENV)
-        .map(|timezone| {
-            crate::setup::validate_timezone(&timezone).with_context(|| {
-                format!("the lifecycle's {TIMEZONE_ENV} is invalid; run adm setup")
-            })?;
-            Ok(timezone)
-        })
-        .transpose()
-}
-
-fn unset(spec: &serde_json::Map<String, Value>, field: &str) -> bool {
-    spec.get(field).is_none_or(Value::is_null)
-}
-
-/// Fills a create spec's timezone from the installation's default when the
-/// caller chose none. Its model comes from the harness's default-model
-/// setting (`models::admit_create_model`).
-pub fn apply_to_create(spec: &mut Value) -> Result<()> {
-    let spec = spec
+/// Fills the timezone of a create, or of an image update, that names none
+/// from the `default-timezone` setting. A create's model comes from the
+/// harness's default-model setting (`models::admit_create_model`).
+pub fn apply_to_request(store: &WorkspaceStore, request: &mut Value) -> Result<()> {
+    let target = match request["kind"].as_str() {
+        Some("create") => &mut request["spec"],
+        Some("update") => request,
+        _ => return Ok(()),
+    };
+    let target = target
         .as_object_mut()
         .context("invalid lifecycle operation request: spec is not an object")?;
-    if unset(spec, "timezone")
-        && let Some(timezone) = default_timezone()?
+    if target.get("timezone").is_none_or(Value::is_null)
+        && let Some(timezone) = store.installation_settings()?.value(DEFAULT_TIMEZONE)?
     {
-        spec.insert("timezone".into(), timezone.into());
+        target.insert("timezone".into(), timezone.into());
     }
     Ok(())
-}
-
-/// An image update without a timezone gets the installation's, the same one a
-/// new workspace would get.
-pub fn apply_to_update(request: &mut Value) -> Result<()> {
-    let request = request
-        .as_object_mut()
-        .context("invalid lifecycle operation request: not an object")?;
-    if unset(request, "timezone")
-        && let Some(timezone) = default_timezone()?
-    {
-        request.insert("timezone".into(), timezone.into());
-    }
-    Ok(())
-}
-
-/// Applies the installation's defaults to an operation request of any kind.
-pub fn apply_to_request(value: &mut Value) -> Result<()> {
-    match value["kind"].as_str() {
-        Some("create") => apply_to_create(&mut value["spec"]),
-        Some("update") => apply_to_update(value),
-        _ => Ok(()),
-    }
 }

@@ -16,6 +16,7 @@
 use crate::{
     Cli,
     lifecycle::{OperationReceipt, OperationRequest, UpdateLocks, ensure_operation_current},
+    token_digest::TokenDigest,
     workspaces::{
         READINESS_STAGE, Workspace, WorkspaceStore, kubectl, lifecycle_receipt, lifecycle_stage,
     },
@@ -582,7 +583,7 @@ const LIFECYCLE_CALL_BEARER_PREFIX: &str = "adm-lifecycle-call.";
 
 /// Bearers of the lifecycle's own calls to runners, by workspace. A runner
 /// presents one to `runtime/authorize` like any caller's token.
-static LIFECYCLE_CALLS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
+static LIFECYCLE_CALLS: Mutex<BTreeMap<TokenDigest, String>> = Mutex::new(BTreeMap::new());
 
 struct LifecycleCall(String);
 
@@ -593,14 +594,14 @@ impl LifecycleCall {
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        locked(&LIFECYCLE_CALLS).insert(bearer.clone(), workspace.id.clone());
+        locked(&LIFECYCLE_CALLS).insert(TokenDigest::of(&bearer), workspace.id.clone());
         Self(bearer)
     }
 }
 
 impl Drop for LifecycleCall {
     fn drop(&mut self) {
-        locked(&LIFECYCLE_CALLS).remove(&self.0);
+        locked(&LIFECYCLE_CALLS).remove(&TokenDigest::of(&self.0));
     }
 }
 
@@ -614,7 +615,7 @@ pub(crate) fn authorize_lifecycle_call(
         .strip_prefix("Bearer ")
         .filter(|bearer| bearer.starts_with(LIFECYCLE_CALL_BEARER_PREFIX))?;
     let known = locked(&LIFECYCLE_CALLS)
-        .get(bearer)
+        .get(&TokenDigest::of(bearer))
         .is_some_and(|id| id == target_id);
     Some(if known && matches!(action, "lifecycle" | "prompt") {
         Ok(json!({"allowed":true}))
@@ -1382,7 +1383,7 @@ fn follow_operation(
 }
 
 /// `adm stop NAME [--force]`.
-pub fn run_stop(cli: &Cli, name: &str, force: bool) -> Result<()> {
+pub fn run_stop(cli: &Cli, name: &str, force: bool, json: bool) -> Result<()> {
     let w = cli.active_workspace(name)?;
     let receipt = submit(
         cli,
@@ -1394,17 +1395,22 @@ pub fn run_stop(cli: &Cli, name: &str, force: bool) -> Result<()> {
         },
     )?;
     let stopped = follow_operation(cli, "stop", &w, receipt.operation_id)?;
-    eprintln!(
-        "adm: {} is stopped; adm start {} brings it back",
-        w.name, w.name
-    );
-    crate::print_json(&stopped)
+    if json {
+        return crate::print_json(&stopped);
+    }
+    println!("{} is stopped; adm start {} brings it back", w.name, w.name);
+    Ok(())
 }
 
 /// `adm start NAME`.
-pub fn run_start(cli: &Cli, name: &str) -> Result<()> {
+pub fn run_start(cli: &Cli, name: &str, json: bool) -> Result<()> {
     let w = cli.active_workspace(name)?;
-    crate::print_json(&start_and_wait(cli, &w)?)
+    let started = start_and_wait(cli, &w)?;
+    if json {
+        return crate::print_json(&started);
+    }
+    println!("{} is {}", started.name, started.phase);
+    Ok(())
 }
 
 fn start_and_wait(cli: &Cli, w: &Workspace) -> Result<Workspace> {

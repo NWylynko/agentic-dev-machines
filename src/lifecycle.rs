@@ -1,5 +1,6 @@
 //! Durable lifecycle operation receipts shared by CLI, bots, and Herdr.
 
+use crate::token_digest::TokenDigest;
 use crate::workspaces::{Workspace, WorkspaceStore};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -598,8 +599,9 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
         .as_deref()
         .context("lifecycle service requires --lifecycle-token-file")?;
     let token = fs::read_to_string(token_file).context("read lifecycle bearer token")?;
-    let token = token.trim().to_owned();
+    let token = token.trim();
     ensure!(!token.is_empty(), "lifecycle bearer token file is empty");
+    let token = TokenDigest::of(token);
     let listener = TcpListener::bind((bind, port)).context("bind lifecycle service")?;
     // Port 0 lets the system pick one; the ready line below says which.
     let address = listener
@@ -652,13 +654,12 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
         let mut stream = incoming?;
         let request_cli = cli.clone_for_lifecycle();
         let request_wake = wake.clone();
-        let request_token = token.clone();
         let request_release = release.clone();
         thread::spawn(move || {
             if let Err(error) = handle_http(
                 &request_cli,
                 &request_wake,
-                &request_token,
+                &token,
                 request_release.as_deref(),
                 &mut stream,
             ) {
@@ -917,7 +918,7 @@ fn run_operation(cli: &crate::Cli, operation_id: &str) {
 fn handle_http(
     cli: &crate::Cli,
     wake: &mpsc::Sender<String>,
-    token: &str,
+    token: &TokenDigest,
     release: Option<&str>,
     stream: &mut TcpStream,
 ) -> Result<()> {
@@ -965,7 +966,9 @@ fn handle_http(
     // provider-auth, in this Pod (ADM-217).
     let claude_login_push = crate::claude_login::is_claude_login_push(method, path)
         && stream.peer_addr()?.ip().is_loopback();
-    let operator = authorization == format!("Bearer {token}");
+    let operator = authorization
+        .strip_prefix("Bearer ")
+        .is_some_and(|bearer| token.is_of(bearer));
     let other_release = (operator && !public_health)
         .then(|| {
             crate::client_release::reject_other_client_release(
@@ -1140,6 +1143,34 @@ pub fn request_wait(
         .map(|path| fs::read_to_string(path).context("read lifecycle bearer token file"))
         .transpose()?;
     request_with_token_wait(url, token.as_deref().map(str::trim), method, path, body)
+}
+
+/// How long one command reuses the token it read: most make several requests
+/// within a second (each read is a kubectl process), while `adm port` runs for
+/// hours and must notice a new token.
+const KUBERNETES_TOKEN_REUSE: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The operator token for a client's requests, read from its Secret.
+pub fn client_token(cli: &crate::Cli) -> Result<String> {
+    type Read = (std::time::Instant, [String; 3], String);
+    static LAST: std::sync::Mutex<Option<Read>> = std::sync::Mutex::new(None);
+    let source = [
+        cli.kubectl.clone(),
+        cli.kubeconfig_reference()?,
+        cli.lifecycle_namespace.clone(),
+    ];
+    let mut last = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((read_at, from, token)) = last.as_ref()
+        && read_at.elapsed() < KUBERNETES_TOKEN_REUSE
+        && *from == source
+    {
+        return Ok(token.clone());
+    }
+    let token = kubernetes_token(cli)?;
+    *last = Some((std::time::Instant::now(), source, token.clone()));
+    Ok(token)
 }
 
 pub fn kubernetes_token(cli: &crate::Cli) -> Result<String> {
@@ -1431,7 +1462,7 @@ fn route(
         return proxy_provider_auth(method, path, body);
     }
     // Claude Code's shared login (TASK-90): an access token, never the refresh
-    // token, and only for coding Pods; bots run no Claude.
+    // token. For any workspace's Pod, because bots run Claude too.
     if is_claude_credentials_route(method, path) {
         let caller = authorize_runtime_caller(cli, &store, authorization)?;
         ensure!(
@@ -1536,7 +1567,7 @@ fn route(
         );
         let mut value: Value = serde_json::from_slice(body)?;
         let defaulted = crate::settings::apply_default_harness(&store, &mut value)?;
-        crate::installation_defaults::apply_to_request(&mut value)?;
+        crate::installation_defaults::apply_to_request(&store, &mut value)?;
         crate::models::admit_create_model(&store, &mut value)?;
         crate::models::admit_create_effort(&store, &mut value)?;
         let size_warnings = crate::workspace_size::admit_create(cli, &value)?;
@@ -1616,7 +1647,7 @@ fn route(
         cli.check_lifecycle_fence()?;
         let mut value: Value = serde_json::from_slice(body)?;
         let defaulted = crate::settings::apply_default_harness(&store, &mut value)?;
-        crate::installation_defaults::apply_to_request(&mut value)?;
+        crate::installation_defaults::apply_to_request(&store, &mut value)?;
         crate::models::admit_create_model(&store, &mut value)?;
         crate::models::admit_create_effort(&store, &mut value)?;
         let size_warnings = crate::workspace_size::admit_create(cli, &value)?;
@@ -2642,22 +2673,15 @@ const RUNTIME_IDENTITY_CACHE_SECONDS: u64 = 60;
 /// labels; a Pod-bound token stops reviewing once that Pod is deleted.
 #[derive(Clone)]
 struct RuntimeIdentity {
-    token_digest: [u8; 32],
+    token_digest: TokenDigest,
     username: String,
     pod_uid: String,
     owner_pod_confirmed: bool,
 }
 
 /// Reviewed runtime identities by token SHA-256, each with its expiry.
-static RUNTIME_IDENTITY_CACHE: Mutex<BTreeMap<[u8; 32], (RuntimeIdentity, Instant)>> =
+static RUNTIME_IDENTITY_CACHE: Mutex<BTreeMap<TokenDigest, (RuntimeIdentity, Instant)>> =
     Mutex::new(BTreeMap::new());
-
-fn runtime_token_digest(token: &str) -> [u8; 32] {
-    ring::digest::digest(&ring::digest::SHA256, token.as_bytes())
-        .as_ref()
-        .try_into()
-        .expect("SHA-256 digest is 32 bytes")
-}
 
 /// The `exp` claim of a ServiceAccount JWT. TokenReview has already verified its
 /// signature by the time this is read.
@@ -2669,7 +2693,7 @@ fn runtime_token_expiry_unix(token: &str) -> Option<u64> {
     serde_json::from_slice::<Value>(&claims).ok()?["exp"].as_u64()
 }
 
-fn cached_runtime_identity(token_digest: &[u8; 32]) -> Option<RuntimeIdentity> {
+fn cached_runtime_identity(token_digest: &TokenDigest) -> Option<RuntimeIdentity> {
     let cache = RUNTIME_IDENTITY_CACHE
         .lock()
         .expect("runtime identity cache lock");
@@ -2698,7 +2722,7 @@ fn cache_runtime_identity(token: &str, identity: &RuntimeIdentity) {
     }
 }
 
-fn confirm_runtime_owner_pod(token_digest: &[u8; 32]) {
+fn confirm_runtime_owner_pod(token_digest: &TokenDigest) {
     if let Some((identity, _)) = RUNTIME_IDENTITY_CACHE
         .lock()
         .expect("runtime identity cache lock")
@@ -2716,7 +2740,7 @@ fn review_runtime_token(cli: &crate::Cli, authorization: &str) -> Result<Runtime
         !token.is_empty() && !token.contains('\n'),
         "invalid runtime bearer token"
     );
-    let token_digest = runtime_token_digest(token);
+    let token_digest = TokenDigest::of(token);
     if let Some(identity) = cached_runtime_identity(&token_digest) {
         return Ok(identity);
     }
@@ -3003,7 +3027,14 @@ mod provider_auth_wait_tests {
                 response
             });
             let (mut stream, _) = listener.accept().unwrap();
-            handle_http(&cli, &wake, "lifecycle-admin-secret", None, &mut stream).unwrap();
+            handle_http(
+                &cli,
+                &wake,
+                &TokenDigest::of("lifecycle-admin-secret"),
+                None,
+                &mut stream,
+            )
+            .unwrap();
             drop(stream);
             assert!(
                 client
