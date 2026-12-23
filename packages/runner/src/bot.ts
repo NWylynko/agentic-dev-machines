@@ -226,7 +226,7 @@ export function botExtension(
         description:
           "List live coding agents in this ADM installation, with immutable IDs, names, runtime phase, agent activity, the bot that manages each (manager, an ID; yours is " +
           config.id +
-          "), for a Claude Code agent waiting on its own question, pendingQuestions, for a stopped agent (status stopped) stoppedSince, and for an agent queued for a slot (status queued), estimatedPlaceInLine (1 is next) of waiting; it is an estimate, because a smaller agent can start ahead of a larger one.",
+          "), for a Claude Code agent waiting on its own question, pendingQuestions, for a stopped agent (status stopped, or stopped (idle) when ADM stopped it because it was idle; a prompt starts either again) stoppedSince, for an idle one idleSeconds, or notIdleBecause when something such as a background process keeps it from being stopped, and for an agent queued for a slot (status queued), estimatedPlaceInLine (1 is next) of waiting; it is an estimate, because a smaller agent can start ahead of a larger one.",
         parameters: obj({}),
         replay: "safe",
         execute: async (_args, _api, context) => {
@@ -242,7 +242,10 @@ export function botExtension(
                     name: agent.name,
                     harness: agent.harness ?? "pi",
                     status:
-                      agent.runtime_status?.activity?.status ?? agent.phase,
+                      agent.phase === "stopped" && agent.idle_stop
+                        ? "stopped (idle)"
+                        : (agent.runtime_status?.activity?.status ??
+                          agent.phase),
                     phase: agent.phase,
                     ready: agent.runtime_status?.ready ?? false,
                     manager: agent.manager ?? null,
@@ -252,6 +255,18 @@ export function botExtension(
                             agent.stopped_at * 1000,
                           ).toISOString(),
                         }
+                      : {}),
+                    // Not only status idle: needs_model and error do nothing
+                    // either (ADM-198).
+                    ...(agent.runtime_status?.idle &&
+                    !["running", "waiting"].includes(
+                      agent.runtime_status.activity?.status ?? "running",
+                    )
+                      ? agent.runtime_status.idle.blockedBy
+                        ? {
+                            notIdleBecause: agent.runtime_status.idle.blockedBy,
+                          }
+                        : { idleSeconds: agent.runtime_status.idle.forSeconds }
                       : {}),
                     ...(agent.runtime_status?.activity?.error
                       ? { error: agent.runtime_status.activity.error }
@@ -337,9 +352,14 @@ export function botExtension(
                     text: JSON.stringify({
                       id: agentId,
                       status: agent!.phase,
-                      stoppedSince: new Date(
-                        agent!.stopped_at! * 1000,
-                      ).toISOString(),
+                      // Not yet, while an idle agent is being stopped.
+                      ...(agent!.stopped_at
+                        ? {
+                            stoppedSince: new Date(
+                              agent!.stopped_at * 1000,
+                            ).toISOString(),
+                          }
+                        : {}),
                       waitingPrompts: agent!.waiting_prompts ?? 0,
                       note: "Its history needs the agent running: promptAgent or startAgent starts it, or monitorAgent with wake true.",
                     }),

@@ -654,6 +654,60 @@ export class ClaudeCodeSession {
   }
 
   /**
+   * What keeps Claude from counting as idle (ADM-198): what a stop waits for,
+   * a background task, which a stop would lose, and any state this can't read.
+   */
+  async idleBlockers(): Promise<string[]> {
+    const work = await this.unfinishedWork();
+    if (work.length) return work;
+    const status = await this.status();
+    if (status.backgroundShell)
+      return ["a background task Claude Code started"];
+    if (status.status !== "idle")
+      return [
+        `Claude Code's state (${shortReason(status.error ?? status.status)})`,
+      ];
+    const failure = await claudeLoginFailure(this);
+    return failure && !failure.aborted
+      ? ["a turn that waits for a newer Claude login"]
+      : [];
+  }
+
+  /** Claude's process, whether a terminal shows it, and its last activity. */
+  async presence() {
+    const pane = await this.pane();
+    const [attached = 0, lastAttached = 0] = pane
+      ? (
+          await this.tmux(
+            "display-message",
+            "-p",
+            "-t",
+            "=claude:",
+            "#{session_attached} #{session_last_attached}",
+          )
+        )
+          .trim()
+          .split(" ")
+          .map(Number)
+      : [];
+    const transcript = await this.transcriptFile();
+    const written = transcript
+      ? await stat(transcript).then(
+          ({ mtimeMs }) => mtimeMs,
+          (error) => {
+            if (error.code === "ENOENT") return 0;
+            throw error;
+          },
+        )
+      : 0;
+    return {
+      pid: pane?.pid,
+      attached: attached > 0,
+      lastSeenAt: Math.max(lastAttached * 1000, written),
+    };
+  }
+
+  /**
    * Resolves once Claude takes prompts, for a start (ADM-68): adm-claude boot
    * runs after the runner has its lease, so Claude comes up after the Pod is
    * ready. Fails at once with this Pod's boot failure.

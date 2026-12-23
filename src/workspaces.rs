@@ -155,6 +155,9 @@ pub struct Workspace {
     /// project and priority place the agent in Kueue's line (ADM-184).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<String>,
+    /// `adm create --skip-queue` (ADM-197): never waits in the agent queue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_queue: bool,
     /// What the agent asked Kueue for, when the cluster queues coding agents
     /// (`src/agent_queue.rs`); none when it started straight away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -169,6 +172,10 @@ pub struct Workspace {
     /// The stop has begun to scale it down: too late to cancel.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stop_scaling: bool,
+    /// The stop under way, or the last one, was the lifecycle's own, because
+    /// the agent was idle (ADM-198).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idle_stop: bool,
     /// Prompts waiting for it to start; filled in when it is listed.
     #[serde(default, skip_serializing_if = "crate::workspace_power::is_zero")]
     pub waiting_prompts: u64,
@@ -338,9 +345,15 @@ pub struct CreateOptions {
     #[arg(long, value_name = "TEXT")]
     pub prompt: Option<String>,
     /// The Tracker ticket this coding agent works on (e.g. ADM-184). When the cluster
-    /// queues coding agents through Kueue, its project and priority place the agent in line.
+    /// queues coding agents through Kueue, an agent with a ticket or a manager bot waits in
+    /// line for a slot, placed by the ticket's project and priority; any other workspace
+    /// starts straight away.
     #[arg(long, value_name = "KEY")]
     pub ticket: Option<String>,
+    /// Start straight away, outside the coding-agent queue, even with --ticket or --manager.
+    /// The workspace takes no agent slot.
+    #[arg(long)]
+    pub skip_queue: bool,
     /// Claude Code's effort level (low, medium, high, xhigh, max); harness claude only.
     /// Default: the installation's default-claude-effort (adm settings), medium unless set.
     /// Change it in the session with Claude's /effort.
@@ -572,10 +585,12 @@ impl CreateOptions {
             effort: self.effort.clone(),
             connectors: self.mcp.clone(),
             ticket: self.ticket.clone(),
+            skip_queue: self.skip_queue,
             queue: None,
             stopped_at: None,
             stop_operation_id: None,
             stop_scaling: false,
+            idle_stop: false,
             waiting_prompts: 0,
             created_at: now(),
             last_error: None,
@@ -873,13 +888,14 @@ impl WorkspaceStore {
             .to_owned();
         let now = now() as i64;
         match request {
-            OperationRequest::Stop { force, .. } => {
+            OperationRequest::Stop { force, idle, .. } => {
                 if let Some(pending) = crate::workspace_power::admit_stop(
                     &transaction,
                     self.fencing_token as i64,
                     operation_id,
                     &workspace_id,
                     *force,
+                    *idle,
                 )? {
                     let receipt = lifecycle_receipt(&transaction, &pending)?;
                     transaction.commit()?;
@@ -3355,6 +3371,7 @@ fn same_creation_spec(existing: &Workspace, requested: &Workspace) -> bool {
         && existing.effort == requested.effort
         && existing.connectors == requested.connectors
         && existing.ticket == requested.ticket
+        && existing.skip_queue == requested.skip_queue
 }
 
 pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {

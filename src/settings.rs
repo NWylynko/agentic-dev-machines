@@ -64,6 +64,12 @@ const SETTINGS: &[Setting] = &[
         default: None,
     },
     Setting {
+        key: crate::workspace_power::IDLE_STOP,
+        description: "how long a coding agent may sit idle, with nobody attached, before ADM stops it and frees its agent slot; a prompt starts it again. Such as 90m, 2h or 1d; off never stops one",
+        choices: &[],
+        default: Some("2h"),
+    },
+    Setting {
         key: crate::agent_queue::QUEUE_CLUSTER_QUEUE,
         description: "the Kueue ClusterQueue coding agents wait in for a slot; when the cluster has no such ClusterQueue (or no Kueue), agents start straight away",
         choices: &[],
@@ -110,6 +116,9 @@ fn validate(key: &str, value: &str) -> Result<String> {
             let value = value.trim();
             crate::setup::validate_timezone(value)?;
             return Ok(value.to_owned());
+        }
+        if key == crate::workspace_power::IDLE_STOP {
+            return crate::workspace_power::idle_stop_setting(value);
         }
         return crate::models::setting_value(key, value);
     }

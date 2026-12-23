@@ -57,6 +57,22 @@ Whatever needs the workspace starts it and prints `starting NAME…`: `adm NAME`
 
 A bot has `stopAgent` (with `force`) and `startAgent`. Its `promptAgent` starts a stopped agent and returns at once: the lifecycle keeps the prompt and delivers it once when the agent is ready, in the order the prompts came, also after waiting for a slot or a lifecycle restart (`adm status` counts the prompts that wait; destroying the agent drops them). For a stopped Claude Code agent it must choose `conversation` (`continue` or `clear`), since the prompt cache is usually cold by then and nobody would be there to answer that refusal later. Its other actions start it and wait, but fail with "waits in the queue" instead of hanging when no slot is free. `monitorAgent` on a stopped agent only says since when it is stopped, unless called with `wake: true`. An agent's report to its stopped manager bot starts the bot the same way.
 
+#### Idle agents stop by themselves
+
+A coding agent that has been idle for the whole `coding-agent-idle-stop` period (default `2h`; `adm settings set coding-agent-idle-stop 30m`, `off` never) is stopped like `adm stop` does, so its slot, CPU and memory go to the next agent. The same things are kept and lost, and any prompt starts it again and is delivered. `adm list` shows `idle 1h 20m` and then `stopped (idle)`; `adm status` also says when it will be stopped. Bots and workspaces with no agent (harness `none`) are never stopped for this.
+
+An agent is **not** idle, and the time starts again, while:
+
+- a turn, a shell command from the chat or a Claude Code background task runs, or Claude Code waits for an answer;
+- it has an active goal or loop, or a pending wakeup;
+- someone is attached to it (`adm NAME`) or has an `adm shell` open;
+- a process runs in the background: one an agent or shell left behind (a dev server, `nohup`), an `adm exec`, or something running in a detached shell;
+- a container runs in its Docker engine.
+
+`adm status` names what keeps an agent from being idle (`doesn't count as idle because of …`), so a forgotten dev server or container that holds a slot shows there. If ADM can't tell, or the workspace's runner doesn't answer, the agent is not stopped. An agent that waits for its CI or for its manager's answer looks idle and is stopped; the manager's prompt starts it again.
+
+ADM can't see: someone who has Claude's Remote Control open without prompting, an `adm port` with nothing else going on, whether a running process still does anything useful, or a terminal whose connection dropped without closing (it counts as attached until it goes). It looks every 10 seconds, so something shorter in between isn't noticed. A workspace from before this release is not stopped until `adm update-workspace`.
+
 `adm update` skips stopped workspaces. `adm update-workspace NAME` on one records the new images and leaves it stopped; its next start uses them. A workspace last updated before stopping existed can't say when its work ends: run `adm update-workspace` on it first, or stop it with `--force`.
 
 Kubernetes credentials stay on each client. `adm create` records the selected `KUBECONFIG` path list for each coding workspace so coding tools keep using the selected cluster after Pod replacement. Use `--kubeconfig PATHS` or `KUBECONFIG` to select a file or the normal colon-separated merge list; relative entries are made absolute. If neither is set, ADM uses `$HOME/.kube/config`. Kubeconfig contents never enter a workspace Pod. `adm reconnect NAME --kubeconfig PATHS` verifies namespace ownership and updates the coding-tool connection while preserving the workspace ID, files, and history.
@@ -341,6 +357,7 @@ adm settings set default-timezone America/Toronto   # clocks of workspaces creat
 | `default-model-claude` | `opus`, `sonnet`, `haiku` or a `claude-*` id (`claude/ID` and `anthropic/claude-*` are accepted and stored as the id) | not set | The model of every Claude Code agent created without `--model`. |
 | `default-claude-effort` | `low`, `medium`, `high`, `xhigh`, `max` (the pinned Claude Code's levels) | `medium` | Claude Code's effort level for every Claude agent created without `--effort`. |
 | `default-timezone` | an IANA zone name | not set (UTC) | The clock of every workspace created without `--timezone`. Existing ones keep theirs until `adm update-workspace`. |
+| `coding-agent-idle-stop` | a whole number with `s`, `m`, `h` or `d`; `off` or `0` | `2h` | How long a coding agent may be idle before it is stopped (see [Idle agents stop by themselves](#idle-agents-stop-by-themselves)). |
 | `queue-cluster-queue` | a Kueue ClusterQueue name | `coding-agents` | The ClusterQueue coding agents wait in for a slot (see Agent queue). No such ClusterQueue, or no Kueue: agents start straight away. |
 | `queue-slot-resource` | a Kubernetes resource name | `claude-slots` | The Kueue resource each queued agent takes one of, beside its CPU and memory. |
 | `queue-tracker-connector` | an MCP connector name | `tracker` | The connector a queued agent's `--ticket` priority is read from. `adm settings unset` puts a `queue-*` name back to its default. |
@@ -358,6 +375,8 @@ adm create fix-login --repo OWNER/REPO --ticket ADM-184   # may come back "queue
 adm list                                                  # ACTIVITY: queued ~2 of 5
 adm status fix-login                                      # Queued: … (estimated place 2 of 5 waiting); Queue: ticket, priority and why
 ```
+
+Who waits (ADM-197): a coding agent that a bot created, or that has a `--ticket`. Every other `adm create`, and every bot and harness `none` workspace, starts straight away however full the queue is and holds no slot; `adm status` then says `Agent queue: outside it`. `adm create --ticket KEY --skip-queue` starts an agent with a ticket at once too. Bots have no such option, and the lifecycle refuses it from them: it knows a bot by its Pod's identity, not by what the request says. The choice is kept for later starts.
 
 Each queued agent gets, in its own namespace, a LocalQueue named after its ticket's project (`agents` without a ticket) pointing at the ClusterQueue, and a Kueue Workload `agent` asking for one `claude-slots` (`queue-slot-resource`) plus its `--cpu` and `--memory`. Its Deployments stay at 0 replicas until Kueue admits the Workload, then it starts as usual. The slot is held until the agent is destroyed; a Pod restart or failover never puts a running agent back in line. Destroying a queued agent just removes it from the line.
 

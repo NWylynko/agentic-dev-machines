@@ -245,7 +245,7 @@ else: sys.exit(2)
                         {"id":"1","name":"fine","role":"bot","phase":"ready","runtime_status":{"ready":true,"podPhase":"Running"}},
                         {"id":"2","name":"crashing","role":"bot","phase":"ready","runtime_status":{"ready":false,"podPhase":"Running","containerReason":"CrashLoopBackOff"}},
                         {"id":"3","name":"broken","role":"bot","phase":"failed","last_error":"no node has room","runtime_status":null},
-                        {"id":"4","name":"resting","role":"bot","phase":"stopped","runtime_status":{"ready":false,"podPhase":"Stopped"}},
+                        {"id":"4","name":"resting","role":"coding","phase":"stopped","idle_stop":true,"runtime_status":{"ready":false,"podPhase":"Stopped"}},
                         {"id":"5","name":"gone","role":"bot","phase":"deleted","runtime_status":null},
                     ]);
                     let body = body.to_string();

@@ -1105,6 +1105,7 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 11] {
         },
         runtime_readiness,
         match activity["status"].as_str() {
+            _ if let Some(idle) = workspace_power::describe_idle(workspace, activity) => idle,
             Some(agent_queue::QUEUED) => agent_queue::describe_place(activity),
             Some(status) => status.to_owned(),
             None => "unavailable".to_owned(),

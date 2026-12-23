@@ -40,3 +40,27 @@ export function followDrain(t, workspaceUrl, force = false, headers = {}) {
     cancel: () => controller.abort(),
   };
 }
+
+/** The lifecycle's last question before it stops an idle agent (ADM-198). */
+export async function askIdle(workspaceUrl, idleSeconds, headers = {}) {
+  const controller = new AbortController();
+  const response = await fetch(`${workspaceUrl}/drain`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: JSON.stringify({ force: false, idleSeconds }),
+    signal: controller.signal,
+  });
+  assert.equal(response.status, 200, response.statusText);
+  let text = "";
+  for await (const chunk of response.body.pipeThrough(
+    new TextDecoderStream(),
+  )) {
+    text += chunk;
+    const line = text.split("\n").find(Boolean);
+    if (line && text.includes("\n")) {
+      controller.abort();
+      return JSON.parse(line);
+    }
+  }
+  assert.fail(`the drain ended with ${JSON.stringify(text)}`);
+}
