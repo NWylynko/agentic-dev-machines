@@ -40,7 +40,7 @@ pub fn until_ready(
     stage: &str,
     check: &[&str],
 ) -> Result<()> {
-    crate::lifecycle::without_worker(cli, || {
+    crate::lifecycle::without_worker(|| {
         let started = Instant::now();
         let timeout = format!("--timeout={}s", SLICE.as_secs());
         let mut arguments = check.to_vec();

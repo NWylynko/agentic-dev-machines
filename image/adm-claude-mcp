@@ -137,6 +137,9 @@
         throw new Error(
           `Message to manager bot ${manager} failed with HTTP ${response.status}: ${value.error?.message ?? "no detail"}`,
         );
+      // The lifecycle starts a stopped bot and keeps the message (ADM-68).
+      if (value.status === "waiting")
+        return `Manager bot ${manager} was stopped and is starting; your message is kept and delivered once when it is ready.`;
       return `Delivered to manager bot ${manager}.`;
     };
     const handle = async (request) => {

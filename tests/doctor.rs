@@ -71,7 +71,7 @@ else: sys.exit(2)
     assert!(output.status.success());
     let report = String::from_utf8_lossy(&output.stdout);
     assert!(report.contains(action), "{report}");
-    let output = invoke(&["start"]);
+    let output = invoke(&["start", "agent"]);
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(error.contains("adm doctor"), "{error}");

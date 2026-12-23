@@ -6,7 +6,7 @@ import {
   defineTool,
 } from "@earendil-works/pi-durable";
 import { randomUUID } from "node:crypto";
-import type { BotAgentManagement } from "./bot-management.ts";
+import { agentNeedsStart, type BotAgentManagement } from "./bot-management.ts";
 import { agentMessagesBotNote } from "./manager-messages.ts";
 import { admDocCheckpointWhen, type WorkspaceConfig } from "./types.ts";
 
@@ -112,6 +112,64 @@ function cutToFit(event: unknown, maxChars: number): unknown {
   return { seq, kind };
 }
 
+/** How long a tool call waits for an agent it started before saying so. */
+const AGENT_START_WAIT_MS = 240_000;
+
+type OperationReceipt = {
+  operationId: string;
+  status: string;
+  lastError?: string | null;
+};
+
+/**
+ * Before an action that needs the agent's Pod: starts a stopped agent and
+ * waits until it is ready (ADM-68). A full queue is no reason to hang: that
+ * is an error saying so, and the agent still starts by itself.
+ */
+async function awakeAgent(
+  agents: BotAgentManagement,
+  api: { memo<T>(key: string, value: T, context: Context): Promise<T> },
+  agentId: string,
+  context: Context,
+) {
+  const agent = (await agents.list(context.abortSignal)).find(
+    (entry) => entry.id === agentId,
+  );
+  if (!agentNeedsStart(agent)) return;
+  const operationId = await api.memo(
+    "start-agent-operation-id",
+    randomUUID(),
+    context,
+  );
+  let receipt = (await agents.startAgent(
+    operationId,
+    agentId,
+    undefined,
+    context.abortSignal,
+  )) as OperationReceipt;
+  const deadline = Date.now() + AGENT_START_WAIT_MS;
+  while (receipt.status !== "completed") {
+    if (receipt.status === "queued")
+      throw new Error(
+        `${agent?.name} was stopped and now waits in the queue for a slot; it starts by itself when one is free. Try this again then (listAgents shows estimatedPlaceInLine)`,
+      );
+    if (receipt.status === "failed" || receipt.status === "superseded")
+      throw new Error(
+        `${agent?.name} was stopped and could not be started: ${receipt.lastError ?? receipt.status}`,
+      );
+    if (Date.now() > deadline)
+      throw new Error(
+        `${agent?.name} is still starting; check operation ${operationId} with monitorAgentOperation`,
+      );
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    context.abortSignal?.throwIfAborted();
+    receipt = (await agents.operationStatus(
+      operationId,
+      context.abortSignal,
+    )) as OperationReceipt;
+  }
+}
+
 export function botExtension(
   config: WorkspaceConfig,
   assertActive: () => Promise<void>,
@@ -168,7 +226,7 @@ export function botExtension(
         description:
           "List live coding agents in this ADM installation, with immutable IDs, names, runtime phase, agent activity, the bot that manages each (manager, an ID; yours is " +
           config.id +
-          "), for a Claude Code agent waiting on its own question, pendingQuestions, and for an agent queued for a slot (status queued), estimatedPlaceInLine (1 is next) of waiting; it is an estimate, because a smaller agent can start ahead of a larger one.",
+          "), for a Claude Code agent waiting on its own question, pendingQuestions, for a stopped agent (status stopped) stoppedSince, and for an agent queued for a slot (status queued), estimatedPlaceInLine (1 is next) of waiting; it is an estimate, because a smaller agent can start ahead of a larger one.",
         parameters: obj({}),
         replay: "safe",
         execute: async (_args, _api, context) => {
@@ -188,6 +246,13 @@ export function botExtension(
                     phase: agent.phase,
                     ready: agent.runtime_status?.ready ?? false,
                     manager: agent.manager ?? null,
+                    ...(agent.phase === "stopped" && agent.stopped_at
+                      ? {
+                          stoppedSince: new Date(
+                            agent.stopped_at * 1000,
+                          ).toISOString(),
+                        }
+                      : {}),
                     ...(agent.runtime_status?.activity?.error
                       ? { error: agent.runtime_status.activity.error }
                       : {}),
@@ -243,21 +308,45 @@ export function botExtension(
       defineTool({
         name: "monitorAgent",
         description:
-          "Inspect a coding agent's status and its history, including tool activity (a Claude Code agent's history holds only prompts and final replies; status waiting means it asks its own question, shown as pendingQuestions: it is not a message to you, and a prompt is refused until a person answers it with adm NAME or it is aborted). A Claude Code agent's status has promptCache: warm or cold, contextTokens, expiresAt. By default returns the newest 20 events; last picks how many newest events. To read from the start, pass after (0 for the beginning) and limit, then continue with after=nextAfter while hasMore is true. maxChars (default 20000) caps the events' size: older events past it are left out (omittedEvents) and an event bigger than it is cut to its start, so ask only for what you need.",
+          "Inspect a coding agent's status and its history, including tool activity (a Claude Code agent's history holds only prompts and final replies; status waiting means it asks its own question, shown as pendingQuestions: it is not a message to you, and a prompt is refused until a person answers it with adm NAME or it is aborted). A Claude Code agent's status has promptCache: warm or cold, contextTokens, expiresAt. By default returns the newest 20 events; last picks how many newest events. To read from the start, pass after (0 for the beginning) and limit, then continue with after=nextAfter while hasMore is true. maxChars (default 20000) caps the events' size: older events past it are left out (omittedEvents) and an event bigger than it is cut to its start, so ask only for what you need. A stopped agent is not started: you get status stopped and since when; pass wake true to start it and read its history (it takes an agent slot again).",
         parameters: obj({
           agentId: str(),
           after: opt(int({ minimum: 0 })),
           limit: opt(int({ minimum: 1, maximum: 1000 })),
           last: opt(int({ minimum: 1, maximum: 1000 })),
           maxChars: opt(int({ minimum: 200, maximum: 1000000 })),
+          wake: opt(bool()),
         }),
         replay: "safe",
         execute: async (
-          { agentId, after, limit, last, maxChars },
-          _api,
+          { agentId, after, limit, last, maxChars, wake },
+          api,
           context,
         ) => {
           await assertActive();
+          if (wake) await awakeAgent(agents, api, agentId, context);
+          else {
+            const agent = (await agents.list(context.abortSignal)).find(
+              (entry) => entry.id === agentId,
+            );
+            if (agentNeedsStart(agent))
+              return {
+                output: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      id: agentId,
+                      status: agent!.phase,
+                      stoppedSince: new Date(
+                        agent!.stopped_at! * 1000,
+                      ).toISOString(),
+                      waitingPrompts: agent!.waiting_prompts ?? 0,
+                      note: "Its history needs the agent running: promptAgent or startAgent starts it, or monitorAgent with wake true.",
+                    }),
+                  },
+                ],
+              };
+          }
           if (
             last !== undefined &&
             (after !== undefined || limit !== undefined)
@@ -293,7 +382,7 @@ export function botExtension(
       defineTool({
         name: "promptAgent",
         description:
-          'Prompt a coding agent, steering its current turn or queuing a follow-up. Delivery is deduplicated after a lost acknowledgement. A Claude Code agent takes steer and followUp alike (Claude decides when it reads the text) and refuses any prompt while it waits on its own question: abort first. conversation "clear" starts the agent on a new, empty conversation with this prompt as its first (only while it is idle): its code, commits and files stay, so brief it on the task, its Linear ticket and what its last messages said. A Claude Code agent whose prompt cache went cold refuses a prompt that would reload a big conversation, saying what it costs: then choose conversation "clear" (usually: cheap) or "continue" (reload the whole history at full cost, only when the agent truly needs it).',
+          'Prompt a coding agent, steering its current turn or queuing a follow-up. Delivery is deduplicated after a lost acknowledgement. A Claude Code agent takes steer and followUp alike (Claude decides when it reads the text) and refuses any prompt while it waits on its own question: abort first. conversation "clear" starts the agent on a new, empty conversation with this prompt as its first (only while it is idle): its code, commits and files stay, so brief it on the task, its Linear ticket and what its last messages said. A Claude Code agent whose prompt cache went cold refuses a prompt that would reload a big conversation, saying what it costs: then choose conversation "clear" (usually: cheap) or "continue" (reload the whole history at full cost, only when the agent truly needs it). A stopped agent is started: the prompt is kept and delivered once when it is ready, in order with others that wait, also if it must queue for a slot first (the answer says so); a stopped Claude Code agent needs conversation chosen.',
         parameters: obj({
           agentId: str(),
           message: str({ minLength: 1, maxLength: 100000 }),
@@ -307,10 +396,44 @@ export function botExtension(
           context,
         ) => {
           await assertActive();
+          const requestId = `bot:${config.id}:${api.taskId}`;
+          const agent = (await agents.list(context.abortSignal)).find(
+            (entry) => entry.id === agentId,
+          );
+          if (agentNeedsStart(agent)) {
+            const operationId = await api.memo(
+              "start-agent-operation-id",
+              randomUUID(),
+              context,
+            );
+            const receipt = (await agents.startAgent(
+              operationId,
+              agentId,
+              {
+                message,
+                requestId,
+                whenBusy: whenBusy ?? "steer",
+                ...(conversation ? { conversation } : {}),
+              },
+              context.abortSignal,
+            )) as OperationReceipt;
+            return {
+              output: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    status: agent!.phase === "queued" ? "queued" : "starting",
+                    operationId: receipt.operationId,
+                    note: "The agent was not running. Your prompt is kept and delivered once when it is ready, also if it has to wait for a slot; don't send it again. monitorAgentOperation shows when it was delivered, or why not.",
+                  }),
+                },
+              ],
+            };
+          }
           const result = await agents.prompt(
             agentId,
             message,
-            `bot:${config.id}:${api.taskId}`,
+            requestId,
             whenBusy ?? "steer",
             conversation,
             context.abortSignal,
@@ -323,8 +446,9 @@ export function botExtension(
         description: "Resume a coding agent after a provider failure.",
         parameters: obj({ agentId: str() }),
         replay: "safe",
-        execute: async ({ agentId }, _api, context) => {
+        execute: async ({ agentId }, api, context) => {
           await assertActive();
+          await awakeAgent(agents, api, agentId, context);
           const result = await agents.resume(agentId, context.abortSignal);
           return { output: [{ type: "text", text: JSON.stringify(result) }] };
         },
@@ -337,8 +461,9 @@ export function botExtension(
           background: opt(bool()),
         }),
         replay: "safe",
-        execute: async ({ agentId, background }, _api, context) => {
+        execute: async ({ agentId, background }, api, context) => {
           await assertActive();
+          await awakeAgent(agents, api, agentId, context);
           const result = await agents.abort(
             agentId,
             background ?? false,
@@ -362,6 +487,7 @@ export function botExtension(
         replay: "safe",
         execute: async ({ agentId, goal }, api, context) => {
           await assertActive();
+          await awakeAgent(agents, api, agentId, context);
           const result = await agents.saveGoal(
             agentId,
             goal,
@@ -388,6 +514,7 @@ export function botExtension(
         replay: "safe",
         execute: async ({ agentId, loop }, api, context) => {
           await assertActive();
+          await awakeAgent(agents, api, agentId, context);
           const result = await agents.saveLoop(
             agentId,
             loop,
@@ -406,8 +533,9 @@ export function botExtension(
           modelId: str({ minLength: 1 }),
         }),
         replay: "safe",
-        execute: async ({ agentId, provider, modelId }, _api, context) => {
+        execute: async ({ agentId, provider, modelId }, api, context) => {
           await assertActive();
+          await awakeAgent(agents, api, agentId, context);
           const result = await agents.changeModel(
             agentId,
             provider,
@@ -581,6 +709,50 @@ export function botExtension(
         },
       }),
       defineTool({
+        name: "stopAgent",
+        description:
+          "Stop a coding agent and free its CPU, memory and slot, keeping its files, repositories, commits and history. A busy agent finishes first (its turn, running loop iteration and active goals) and takes no new work meanwhile: the receipt stays running, and monitorAgentOperation's stage says what it waits for. force true aborts its work and stops now. Lost either way: running processes and dev servers, caches, git-ignored files (node_modules, .env) and its containers, images, volumes and any database in them. promptAgent or startAgent starts it again; startAgent also cancels a stop that still waits.",
+        parameters: obj({ agentId: str(), force: opt(bool()) }),
+        replay: "safe",
+        execute: async ({ agentId, force }, api, context: Context) => {
+          await assertActive();
+          const operationId = await api.memo(
+            "stop-agent-operation-id",
+            randomUUID(),
+            context,
+          );
+          const result = await agents.stopAgent(
+            operationId,
+            agentId,
+            force ?? false,
+            context.abortSignal,
+          );
+          return { output: [{ type: "text", text: JSON.stringify(result) }] };
+        },
+      }),
+      defineTool({
+        name: "startAgent",
+        description:
+          "Start a stopped coding agent without prompting it (promptAgent starts one by itself). When no slot is free it queues and starts by itself later: the operation's status is then queued.",
+        parameters: obj({ agentId: str() }),
+        replay: "safe",
+        execute: async ({ agentId }, api, context: Context) => {
+          await assertActive();
+          const operationId = await api.memo(
+            "start-agent-operation-id",
+            randomUUID(),
+            context,
+          );
+          const result = await agents.startAgent(
+            operationId,
+            agentId,
+            undefined,
+            context.abortSignal,
+          );
+          return { output: [{ type: "text", text: JSON.stringify(result) }] };
+        },
+      }),
+      defineTool({
         name: "adoptAgent",
         description:
           "Become the manager of a coding agent whose manager bot was deleted: from then on its messageManager reports come to you instead of failing. Refused while its manager bot still exists.",
@@ -595,7 +767,7 @@ export function botExtension(
       defineTool({
         name: "monitorAgentOperation",
         description:
-          "Read the durable status, completion, or failure of a coding-agent create or destroy operation by its operation ID.",
+          "Read the durable status, completion, or failure of a coding-agent create, destroy, stop or start operation by its operation ID.",
         parameters: obj({ operationId: str() }),
         replay: "safe",
         execute: async ({ operationId }, _api, context) => {

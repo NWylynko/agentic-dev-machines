@@ -19,6 +19,7 @@ import { randomUUID } from "node:crypto";
 import { timingSafeEqual } from "node:crypto";
 import { parseArgs } from "node:util";
 import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { Workspace } from "./workspace.ts";
@@ -44,6 +45,10 @@ import {
   agentMessageInput,
   type AgentMessageAuthorization,
 } from "./manager-messages.ts";
+import {
+  refuseNewScheduleWhileStopping,
+  streamWorkspaceDrain,
+} from "./drain.ts";
 import { ApiError, workspaceIdPattern, type WorkspaceConfig } from "./types.ts";
 import {
   attachEntriesPage,
@@ -133,8 +138,11 @@ let runtimeLease:
       holder: string;
       fencingToken: number;
       expiresAt: number;
+      /** A start still delivers the prompts that waited for it (ADM-68). */
+      starting: boolean;
     }
   | undefined;
+const startOver = new EventEmitter();
 let runtimeLeaseError: Error | undefined;
 let fenceShutdown: Promise<void> | undefined;
 let leaseExpiryTimer: NodeJS.Timeout | undefined;
@@ -409,6 +417,7 @@ async function lifecycleRuntimeCall(
     holder?: string;
     expiresAt?: number;
     maintenanceId?: string | null;
+    starting?: boolean;
     valid?: boolean;
     acknowledged?: boolean;
     reason?: string;
@@ -433,6 +442,8 @@ function runtimeAction(method: string, pathname: string): string {
   if (method !== "POST") return "read";
   if (endpoint === "input") return "prompt";
   if (endpoint === "abort") return "abort";
+  // Only the lifecycle itself may drain (ADM-68).
+  if (endpoint === "drain" || endpoint === "agent-ready") return "lifecycle";
   if (endpoint === "resume" || endpoint === "retry") return "resume";
   if (endpoint === "goals") return "goal";
   if (endpoint === "loops" || endpoint === "wakeup") return "loop";
@@ -563,14 +574,16 @@ async function openWorkspace(
     connectorLifecycleFromEnvironment({ lifecycleUrl, tokenFile }),
   );
   workspaces.set(config.id, workspace);
-  // A turn the shared login's renewal stopped goes on by itself (ADM-217).
+  // A turn the shared login's renewal stopped goes on by itself (ADM-217),
+  // unless a prompt that waited for this start comes first (ADM-68).
   if (workspace.claudeCode && !passive)
-    await watchClaudeLogin(workspace.claudeCode, (resume) =>
-      serialized(async () => {
+    await watchClaudeLogin(workspace.claudeCode, async (resume) => {
+      if (runtimeLease?.starting) await once(startOver, "over");
+      await serialized(async () => {
         await assertActive(config.id);
         await resume();
-      }),
-    );
+      });
+    });
   return workspace;
 }
 if (values["workspace-config"]) {
@@ -713,6 +726,7 @@ async function acquireStartupRuntimeLease() {
       holder,
       fencingToken: acquired.fencingToken!,
       expiresAt: acquired.expiresAt!,
+      starting: acquired.starting === true,
     };
     runtimeLeaseWait = undefined;
     scheduleLeaseExpiry(runtimeLease.expiresAt);
@@ -740,6 +754,8 @@ function startRuntimeLeaseRenewal() {
           "Lifecycle returned an invalid renewed workspace lease",
         );
       runtimeLease.expiresAt = renewed.expiresAt!;
+      runtimeLease.starting = renewed.starting === true;
+      if (!runtimeLease.starting) startOver.emit("over");
       scheduleLeaseExpiry(runtimeLease.expiresAt);
       if (renewed.maintenanceId) {
         const acknowledgement = await lifecycleRuntimeCall(
@@ -1471,7 +1487,7 @@ const server = createServer(async (request, response) => {
         ),
       });
     const match =
-      /^\/v1\/workspaces\/([^/]+)(?:\/(input|agent-messages|abort|events|entries|history|notes|goals|loops|wakeup|resume|retry|kubernetes-connection|model|models|branches|branch|tree|new|import|compact|reset|settings|queue\/clear|queue|tools|resources\/reload|resources|trust|extensions(?:\/.*)?|bash(?:\/[^/]+(?:\/events|\/abort)?)?))?$/.exec(
+      /^\/v1\/workspaces\/([^/]+)(?:\/(input|agent-messages|agent-ready|drain|abort|events|entries|history|notes|goals|loops|wakeup|resume|retry|kubernetes-connection|model|models|branches|branch|tree|new|import|compact|reset|settings|queue\/clear|queue|tools|resources\/reload|resources|trust|extensions(?:\/.*)?|bash(?:\/[^/]+(?:\/events|\/abort)?)?))?$/.exec(
         url.pathname,
       );
     if (!match) throw new ApiError(404, "NOT_FOUND", "Unknown endpoint");
@@ -1523,6 +1539,28 @@ const server = createServer(async (request, response) => {
           await workspace.input(content, requestId, "followUp"),
         );
       });
+    }
+    if (request.method === "POST" && action === "drain") {
+      const data = await body(request);
+      const workspace = workspaces.get(id);
+      if (!workspace)
+        throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
+      return await streamWorkspaceDrain(
+        workspace,
+        data.force === true,
+        response,
+      );
+    }
+    if (request.method === "POST" && action === "agent-ready") {
+      await body(request);
+      const workspace = workspaces.get(id);
+      if (!workspace)
+        throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
+      return json(
+        response,
+        200,
+        (await workspace.claudeCode?.whenReady()) ?? { status: "ready" },
+      );
     }
     // A Claude Code agent (TASK-141/142): Claude in tmux answers status;
     // routes that would run Pi refuse.
@@ -2286,6 +2324,10 @@ const server = createServer(async (request, response) => {
       return json(response, 200, await workspace.status());
     if (request.method === "POST" && action === "goals") {
       const data = await body(request);
+      refuseNewScheduleWhileStopping(
+        authorization,
+        "value" in data ? data.value : data,
+      );
       return await serialized(async () => {
         await assertActive(id, requestSignal);
         return json(
@@ -2303,6 +2345,7 @@ const server = createServer(async (request, response) => {
     if (request.method === "POST" && action === "wakeup") {
       const data = await body(request);
       const wakeup = "value" in data ? data.value : data;
+      refuseNewScheduleWhileStopping(authorization, wakeup);
       if (
         workspace.claudeCode &&
         (wakeup as { stop?: unknown; target?: unknown } | null)?.stop !==
@@ -2324,6 +2367,10 @@ const server = createServer(async (request, response) => {
     }
     if (request.method === "POST" && action === "loops") {
       const data = await body(request);
+      refuseNewScheduleWhileStopping(
+        authorization,
+        "value" in data ? data.value : data,
+      );
       return await serialized(async () => {
         await assertActive(id, requestSignal);
         return json(
