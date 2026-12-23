@@ -36,6 +36,8 @@ use std::{
 pub const STOPPING: &str = "stopping";
 pub const STOPPED: &str = "stopped";
 pub const STARTING: &str = "starting";
+/// The setting that says how long an agent may be idle before it is stopped.
+pub const IDLE_STOP: &str = "coding-agent-idle-stop";
 
 /// No waiting prompts: left out of a workspace's JSON.
 pub fn is_zero(count: &u64) -> bool {
@@ -69,9 +71,14 @@ pub fn has_running_pod(phase: &str) -> bool {
     matches!(phase, "provisioning" | "ready" | STOPPING | STARTING)
 }
 
-/// Not up, but a start brings it back: a prompt for it waits.
+/// Not up, or going down only because it was idle, but a start brings it
+/// back: a prompt for it waits.
 pub fn needs_start(w: &Workspace) -> bool {
-    w.stopped_at.is_some() && w.phase != STOPPING && w.phase != "deleting" && w.phase != "deleted"
+    match w.phase.as_str() {
+        STOPPING => w.idle_stop,
+        "deleting" | "deleted" => false,
+        _ => w.stopped_at.is_some(),
+    }
 }
 
 pub fn is_power_operation(kind: &str) -> bool {
@@ -172,20 +179,28 @@ fn open_stop(
 }
 
 /// Returns the pending stop this request joins, if it does: only `--force`
-/// replaces a stop that still waits.
+/// replaces a stop that still waits, and any stop replaces the lifecycle's own
+/// of an idle agent, which new work would cancel.
 pub(crate) fn admit_stop(
     connection: &Connection,
     fence: i64,
     operation_id: &str,
     workspace_id: &str,
     force: bool,
+    idle: bool,
 ) -> Result<Option<String>> {
     let mut w = load(connection, workspace_id)?;
+    ensure!(
+        !idle || w.phase == "ready",
+        "workspace {} is {}, not idle",
+        w.name,
+        w.phase
+    );
     match w.phase.as_str() {
         STOPPED => return Ok(None),
         STOPPING => {
             if let Some((pending, status, forced)) = open_stop(connection, workspace_id)?
-                && (forced || !force || w.stop_scaling)
+                && (w.stop_scaling || (!w.idle_stop && (forced || !force)))
             {
                 if status == "failed" {
                     crate::workspaces::reaccept_operation(
@@ -216,6 +231,7 @@ pub(crate) fn admit_stop(
         "stop",
     )?;
     w.phase = STOPPING.into();
+    w.idle_stop = idle;
     w.stop_operation_id = Some(operation_id.to_owned());
     w.last_error = None;
     put(connection, fence, &w)?;
@@ -286,6 +302,7 @@ pub(crate) fn admit_start(
     }
     w.stop_operation_id = None;
     w.stop_scaling = false;
+    w.idle_stop = false;
     w.last_error = None;
     put(connection, fence, &w)
 }
@@ -310,6 +327,174 @@ pub(crate) fn admit_delete(
         [workspace_id],
     )?;
     Ok(())
+}
+
+// --- Idle agents (ADM-198) -------------------------------------------------------
+//
+// The runner watches its agent as it renews its lease (every 10 s,
+// packages/runner/src/idle.ts) and asks for the stop itself, so an agent the
+// lifecycle hears nothing from is never stopped, and nothing here polls. The
+// stop asks the runner once more before it scales anything down.
+
+/// Checks `coding-agent-idle-stop` and returns the form it is stored in.
+pub fn idle_stop_setting(value: &str) -> Result<String> {
+    let value = value.trim();
+    Ok(match idle_seconds(value)? {
+        None => "off".into(),
+        Some(_) => value.to_owned(),
+    })
+}
+
+fn idle_seconds(value: &str) -> Result<Option<u64>> {
+    if value == "off" || value == "0" {
+        return Ok(None);
+    }
+    let seconds = value.char_indices().last().and_then(|(at, unit)| {
+        let unit = match unit {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            _ => return None,
+        };
+        let count = &value[..at];
+        count
+            .bytes()
+            .all(|byte| byte.is_ascii_digit())
+            .then(|| count.parse::<u32>().ok())
+            .flatten()
+            .map(|count| u64::from(count) * unit)
+    });
+    match seconds {
+        Some(0) => Ok(None),
+        Some(seconds) => Ok(Some(seconds)),
+        None => bail!(
+            "{IDLE_STOP} must be a whole number with s, m, h or d, such as 90m or 2h, or off, not {value:?}"
+        ),
+    }
+}
+
+/// After how many idle seconds this workspace is stopped; `None` for never:
+/// bots, workspaces with no agent, and when the setting is off.
+pub fn idle_stop_limit(store: &WorkspaceStore, w: &Workspace) -> Result<Option<u64>> {
+    if w.role != "coding" || !w.agent_enabled {
+        return Ok(None);
+    }
+    let value = store
+        .installation_settings()?
+        .value(IDLE_STOP)?
+        .context("coding-agent-idle-stop has a default")?;
+    idle_seconds(&value)
+}
+
+/// Admits the stop of an agent its runner has seen idle for `idle_for`
+/// seconds; `None` when it is not due after all.
+pub fn admit_idle_stop(
+    store: &mut WorkspaceStore,
+    workspace_id: &str,
+    idle_for: u64,
+) -> Result<Option<String>> {
+    let w = store.find(workspace_id)?;
+    if w.phase != "ready" || idle_stop_limit(store, &w)?.is_none_or(|limit| idle_for < limit) {
+        return Ok(None);
+    }
+    let receipt = crate::lifecycle::admit(
+        store,
+        &OperationRequest::Stop {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: w.id.clone(),
+            force: false,
+            idle: true,
+        },
+    )?;
+    eprintln!(
+        "adm lifecycle: stopping {} ({}): idle for {}",
+        w.name,
+        w.id,
+        describe_duration(idle_for)
+    );
+    Ok(Some(receipt.operation_id))
+}
+
+/// New work reached an agent being stopped for idleness: cancels the stop
+/// with a start, unless its scale-down has begun. Returns the start.
+pub fn cancel_idle_stop(store: &mut WorkspaceStore, w: &Workspace) -> Result<Option<String>> {
+    if w.phase != STOPPING || !w.idle_stop || w.stop_scaling {
+        return Ok(None);
+    }
+    let receipt = crate::lifecycle::admit(
+        store,
+        &OperationRequest::Start {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            workspace_id: w.id.clone(),
+            prompt: None,
+        },
+    )?;
+    end_superseded_drain(store, &w.id)?;
+    // The scale-down may have begun in between: then the start waits for it,
+    // and this work is refused.
+    Ok((store.find(&w.id)?.phase == "ready").then_some(receipt.operation_id))
+}
+
+/// "45s", "12m", "2h 5m", "3d 4h".
+pub fn describe_duration(seconds: u64) -> String {
+    let (large, unit, small, small_unit) = match seconds {
+        0..60 => return format!("{seconds}s"),
+        60..3600 => return format!("{}m", seconds / 60),
+        3600..86400 => (seconds / 3600, "h", seconds % 3600 / 60, "m"),
+        _ => (seconds / 86400, "d", seconds % 86400 / 3600, "h"),
+    };
+    if small == 0 {
+        format!("{large}{unit}")
+    } else {
+        format!("{large}{unit} {small}{small_unit}")
+    }
+}
+
+/// `adm list`'s ACTIVITY for an idle or stopped agent: "idle 1h 5m",
+/// "stopped (idle)".
+pub fn describe_idle(workspace: &Value, activity: &Value) -> Option<String> {
+    match activity["status"].as_str()? {
+        STOPPED if workspace["idle_stop"] == true => Some("stopped (idle)".into()),
+        "idle" => workspace["runtime_status"]["idle"]["forSeconds"]
+            .as_u64()
+            .filter(|seconds| *seconds >= 60)
+            .map(|seconds| format!("idle {}", describe_duration(seconds))),
+        _ => None,
+    }
+}
+
+/// `adm status`: since when the agent is idle and what happens next, or why
+/// an agent with no turn going does not count as idle.
+fn idle_line(workspace: &Value) -> Option<String> {
+    let idle = &workspace["runtime_status"]["idle"];
+    if workspace["runtime_status"]["activity"]["status"] != "idle" {
+        return None;
+    }
+    let reasons = idle["blockedBy"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>();
+    if !reasons.is_empty() {
+        return Some(format!(
+            "Idle: no turn is running, but it doesn't count as idle because of {}",
+            reasons.join(" and ")
+        ));
+    }
+    let seconds = idle["forSeconds"].as_u64()?;
+    let next = match idle["stopsAfterSeconds"].as_u64() {
+        Some(limit) => format!(
+            "stopped by itself after {} idle, and a prompt starts it again",
+            describe_duration(limit)
+        ),
+        None => "never stopped for it".into(),
+    };
+    Some(format!(
+        "Idle: for {}; {next} (adm settings {IDLE_STOP})",
+        describe_duration(seconds)
+    ))
 }
 
 // --- Store steps -------------------------------------------------------------------
@@ -551,7 +736,7 @@ fn drain(cli: &Cli, w: &Workspace, operation_id: &str, force: bool) -> Result<Dr
         cli.check_lifecycle_fence()?;
         ensure_operation_current(cli)?;
         let since = *locked(&POWER_SIGNAL.0);
-        let Err(error) = drain_runner(cli, w, &hold, force) else {
+        let Err(error) = drain_runner(cli, w, &hold, force, None) else {
             return Ok(hold);
         };
         ensure_operation_current(cli)?;
@@ -567,6 +752,18 @@ fn drain(cli: &Cli, w: &Workspace, operation_id: &str, force: bool) -> Result<Dr
     }
 }
 
+/// Asks the runner of an agent being stopped for idleness whether it still is
+/// idle. No answer is a no: an agent nobody can vouch for is never stopped.
+fn drain_idle(cli: &Cli, w: &Workspace, operation_id: &str) -> Result<DrainHold> {
+    let hold = DrainHold::register(&w.id, operation_id);
+    cli.check_lifecycle_fence()?;
+    ensure_operation_current(cli)?;
+    let limit = idle_stop_limit(&cli.store()?, w)?
+        .with_context(|| format!("{IDLE_STOP} was turned off"))?;
+    drain_runner(cli, w, &hold, false, Some(limit))?;
+    Ok(hold)
+}
+
 /// A runner from before ADM-68 knows none of these routes.
 fn older_runner_hint(status: &str) -> &'static str {
     match status {
@@ -580,7 +777,13 @@ fn older_runner_hint(status: &str) -> &'static str {
 /// One `POST .../drain`: JSON lines, `{"waitingFor":[…]}` whenever that
 /// changes, a blank line every 15 s, then `{"drained":true}`. HTTP/1.0, so the
 /// answer is not chunked.
-fn drain_runner(cli: &Cli, w: &Workspace, hold: &DrainHold, force: bool) -> Result<()> {
+fn drain_runner(
+    cli: &Cli,
+    w: &Workspace,
+    hold: &DrainHold,
+    force: bool,
+    idle_seconds: Option<u64>,
+) -> Result<()> {
     let ip: IpAddr = crate::manager_messages::workspace_pod_ip(cli, w)?;
     let address = SocketAddr::new(ip, cli.runtime_status_port);
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
@@ -593,7 +796,11 @@ fn drain_runner(cli: &Cli, w: &Workspace, hold: &DrainHold, force: bool) -> Resu
     // could not end it.
     ensure_operation_current(cli)?;
     let call = LifecycleCall::to(w);
-    let body = json!({"force":force}).to_string();
+    let mut body = json!({"force":force});
+    if let Some(seconds) = idle_seconds {
+        body["idleSeconds"] = json!(seconds);
+    }
+    let body = body.to_string();
     write!(
         stream,
         "POST /v1/workspaces/{}/drain HTTP/1.0\r\nhost: {address}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
@@ -603,7 +810,8 @@ fn drain_runner(cli: &Cli, w: &Workspace, hold: &DrainHold, force: bool) -> Resu
     )?;
     let mut answer = BufReader::new(stream);
     let mut status = String::new();
-    answer.read_line(&mut status).context("read its answer")?;
+    let read = answer.read_line(&mut status).context("read its answer")?;
+    ensure!(read > 0, "the connection closed without an answer");
     let mut line = status.clone();
     while !line.trim().is_empty() {
         line.clear();
@@ -634,6 +842,9 @@ fn drain_runner(cli: &Cli, w: &Workspace, hold: &DrainHold, force: bool) -> Resu
         let progress: Value = serde_json::from_str(&line).context("decode its progress")?;
         if progress["drained"] == true {
             return Ok(());
+        }
+        if let Some(reason) = progress["notIdle"].as_str() {
+            bail!("it is not idle any more: {reason}");
         }
         if let Some(error) = progress["error"].as_str() {
             bail!("{error}");
@@ -666,10 +877,11 @@ fn power_operation_id(cli: &Cli) -> Result<String> {
         .context("stop and start need a durable operation ID")
 }
 
-pub fn stop_persisted(cli: &Cli, workspace_id: &str, force: bool) -> Result<Workspace> {
+pub fn stop_persisted(cli: &Cli, workspace_id: &str, force: bool, idle: bool) -> Result<Workspace> {
     let operation_id = power_operation_id(cli)?;
     let w = cli.store()?.find(workspace_id)?;
-    if w.phase == STOPPED {
+    // An idle stop cut short after it was cancelled has nothing left to do.
+    if w.phase == STOPPED || (idle && w.phase == "ready") {
         return Ok(w);
     }
     // A workspace whose start never finished took no work since its last stop.
@@ -678,6 +890,25 @@ pub fn stop_persisted(cli: &Cli, workspace_id: &str, force: bool) -> Result<Work
         || w.harness.as_deref() == Some(crate::claude_agents::NO_AGENT_HARNESS);
     let _hold = if no_work {
         None
+    } else if idle {
+        match drain_idle(cli, &w, &operation_id) {
+            Ok(hold) => Some(hold),
+            Err(error) => {
+                // Not a failure: the agent goes on, and its runner asks again
+                // once it has been idle long enough.
+                let (w, ()) = cli.store()?.step(workspace_id, &operation_id, |_, w| {
+                    w.phase = "ready".into();
+                    w.idle_stop = false;
+                    w.stop_operation_id = None;
+                    Ok(())
+                })?;
+                eprintln!(
+                    "adm lifecycle: {} ({}) keeps running: {error:#}",
+                    w.name, w.id
+                );
+                return Ok(w);
+            }
+        }
     } else {
         Some(drain(cli, &w, &operation_id, force)?)
     };
@@ -788,6 +1019,7 @@ pub fn start_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
             w.stopped_at.get_or_insert_with(crate::workspaces::now);
             w.stop_scaling = false;
             w.stop_operation_id = None;
+            w.idle_stop = false;
         }
         w.last_error = None;
         Ok(())
@@ -1014,7 +1246,12 @@ pub fn status_lines(workspace: &Value) -> Vec<String> {
     let mut lines = Vec::new();
     match workspace["phase"].as_str() {
         Some(STOPPED) => lines.push(format!(
-            "Stopped: since {}; its work volume is kept. adm start {name}, or any command that needs it, starts it",
+            "Stopped{}: since {}; its work volume is kept. adm start {name}, or any command that needs it, starts it",
+            if workspace["idle_stop"] == true {
+                " (idle)"
+            } else {
+                ""
+            },
             workspace["stopped_at"]
                 .as_u64()
                 .map_or("unknown".to_owned(), crate::external_mcp::utc)
@@ -1035,6 +1272,7 @@ pub fn status_lines(workspace: &Value) -> Vec<String> {
                 )
             });
         }
+        Some("ready") => lines.extend(idle_line(workspace)),
         _ => {}
     }
     if let Some(waiting @ 1..) = workspace["waiting_prompts"].as_u64() {
@@ -1141,6 +1379,7 @@ pub fn run_stop(cli: &Cli, name: &str, force: bool) -> Result<()> {
             operation_id: uuid::Uuid::new_v4().to_string(),
             workspace_id: w.id.clone(),
             force,
+            idle: false,
         },
     )?;
     let stopped = follow_operation(cli, "stop", &w, receipt.operation_id)?;

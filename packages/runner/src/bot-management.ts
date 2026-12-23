@@ -12,11 +12,15 @@ export type RuntimeWorkspace = {
   manager?: string | null;
   /** Since when it has been stopped, in Unix seconds (ADM-68). */
   stopped_at?: number | null;
+  /** Its stop is the lifecycle's own, for idleness (ADM-198). */
+  idle_stop?: boolean;
   /** Prompts delivered once it is ready. */
   waiting_prompts?: number;
   runtime_status?: {
     podIP?: string;
     ready?: boolean;
+    /** How long it has been idle, or why it doesn't count as idle. */
+    idle?: { forSeconds: number; blockedBy?: string[] };
     activity?: {
       status?: string;
       error?: string;
@@ -37,13 +41,13 @@ export type WaitingPrompt = {
   conversation?: "continue" | "clear";
 };
 
-/** Stopped, or on its way back up: a start operation takes its prompts. */
+/**
+ * Stopped, on its way back up, or going down only because it was idle: a
+ * start operation takes its prompts.
+ */
 export function agentNeedsStart(agent: RuntimeWorkspace | undefined) {
-  return (
-    !!agent?.stopped_at &&
-    agent.phase !== "stopping" &&
-    agent.phase !== "deleting"
-  );
+  if (agent?.phase === "stopping") return agent.idle_stop === true;
+  return !!agent?.stopped_at && agent.phase !== "deleting";
 }
 
 export type BotAgentManagement = {

@@ -22,7 +22,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
 import { startTuiFake } from "../../../image/claude-tui-fake-api.mjs";
-import { followDrain } from "./drain-stream.mjs";
+import { askIdle, followDrain } from "./drain-stream.mjs";
 import { startRunner } from "./http-fixture.mjs";
 import {
   claudeSessionRecords,
@@ -1317,6 +1317,13 @@ test(
     assert.equal((await c.within(ready, "Claude is ready")).status, 200);
     assert.equal((await c.activity()).status, "idle");
     await c.within(followDrain(t, url).drained(), "an idle Claude drains");
+    // Idle for a stop of its own too (ADM-198), but only since just now.
+    const idle = () => c.within(askIdle(url, 0), "an answer about idleness");
+    assert.deepEqual(await idle(), { drained: true });
+    assert.match(
+      (await c.within(askIdle(url, 3600), "an answer")).notIdle,
+      /^it worked \d+ s ago$/,
+    );
 
     // A turn.
     assert.equal(
@@ -1325,6 +1332,7 @@ test(
     );
     const turn = followDrain(t, url);
     await c.within(turn.waitsFor(["the current turn"]), "the turn is named");
+    assert.deepEqual(await idle(), { notIdle: "the current turn" });
     c.api.release();
     await c.within(turn.drained(), "drained after the turn");
 
@@ -1349,6 +1357,9 @@ test(
       "a background shell is left",
     );
     await c.within(followDrain(t, url).drained(), "the shell is no turn");
+    assert.deepEqual(await idle(), {
+      notIdle: "a background task Claude Code started",
+    });
     await writeFile(fifo, "done\n");
     await c.within(
       c.activityUntil((a) => a.status === "idle"),
@@ -1368,6 +1379,7 @@ test(
       })(),
       "the question is named",
     );
+    assert.match((await idle()).notIdle, /^an answer to Claude's question/);
     await c.within(followDrain(t, url, true).drained(), "force drains");
     await c.within(question.drained(), "the waiting stop sees it end");
     assert.equal((await c.activity()).status, "idle");

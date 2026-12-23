@@ -2,6 +2,8 @@
 // /v1/workspaces/ID/drain and keeps the answer open: JSON lines,
 // {"waitingFor":[...]} whenever that changes and {"drained":true} at the end,
 // with a blank line every 15 s so it can tell a quiet runner from a gone one.
+// For an idle agent's stop (ADM-198) the runner first looks whether the agent
+// still is idle, and answers {"notIdle":"why"} and ends if not.
 // While the connection is open no waiting loop or wakeup starts a turn (loops
 // still run for an active goal, which the stop waits for); closing it, by
 // `adm start` or a lifecycle restart, lets them run again.
@@ -22,6 +24,8 @@ export async function streamWorkspaceDrain(
   workspace: Workspace,
   force: boolean,
   response: ServerResponse,
+  /** An idle agent's stop (ADM-198): why it is not idle after all. */
+  notIdle?: () => Promise<string | undefined>,
 ) {
   const release = workspace.holdSchedules(force);
   const cleanups: (() => void)[] = [release];
@@ -36,6 +40,17 @@ export async function streamWorkspaceDrain(
   });
   response.flushHeaders();
   const send = (value: unknown) => response.write(`${JSON.stringify(value)}\n`);
+  if (notIdle) {
+    // Loops and wakeups are held from here on, and new prompts cancel the
+    // stop at the lifecycle, so an idle agent stays one.
+    const reason = await notIdle();
+    if (ended) return;
+    if (reason !== undefined) {
+      send({ notIdle: reason });
+      response.end();
+      return;
+    }
+  }
   let reported = "";
   let drained = false;
   const recheck = coalesced(

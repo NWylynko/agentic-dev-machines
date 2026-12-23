@@ -153,6 +153,12 @@ test(
     assert.match(view.note, /history needs the agent running/);
     const { agents } = await c.call("listAgents", {});
     assert.equal(agents[0].status, "stopped");
+    agent.idle_stop = true;
+    assert.equal(
+      (await c.call("listAgents", {})).agents[0].status,
+      "stopped (idle)",
+    );
+    delete agent.idle_stop;
 
     // A prompt travels on the start: the lifecycle keeps and delivers it.
     const prompted = await c.call("promptAgent", {
@@ -239,6 +245,28 @@ test(
       goal: { id: goal.id, status: "completed" },
     });
     assert.equal(ended.status, "completed");
+
+    // Going down only because it was idle: a prompt travels on a start, which
+    // cancels that stop (ADM-198).
+    c.agent.idle_stop = true;
+    const view = await c.call("monitorAgent", { agentId: "alpha" });
+    assert.equal(view.status, "stopping", JSON.stringify(view));
+    const prompted = await c.call("promptAgent", {
+      agentId: "alpha",
+      message: "One more thing.",
+    });
+    assert.equal(prompted.error, undefined);
+    assert.equal(c.operations().at(-1).prompt.message, "One more thing.");
+    delete c.agent.idle_stop;
+
+    c.agent.phase = "ready";
+    const listed = async () =>
+      (await c.call("listAgents", {})).agents.find(({ id }) => id === "alpha");
+    c.agent.runtime_status.idle = { forSeconds: 600, stopsAfterSeconds: 7200 };
+    assert.equal((await listed()).idleSeconds, 600);
+    c.agent.runtime_status.idle = { forSeconds: 0, blockedBy: ["a server"] };
+    assert.deepEqual((await listed()).notIdleBecause, ["a server"]);
+    assert.equal((await listed()).idleSeconds, undefined);
 
     stopped(c.agent);
     const abort = await c.call("abortAgent", { agentId: "alpha" });

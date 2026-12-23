@@ -418,6 +418,10 @@ async function lifecycleRuntimeCall(
     expiresAt?: number;
     maintenanceId?: string | null;
     starting?: boolean;
+    /** coding-agent-idle-stop (ADM-198); null when off or not for this one. */
+    idleStopAfterSeconds?: number | null;
+    /** The stop an idle-stop call began, if any. */
+    operationId?: string | null;
     valid?: boolean;
     acknowledged?: boolean;
     reason?: string;
@@ -776,6 +780,21 @@ function startRuntimeLeaseRenewal() {
           );
       }
       restoreLifecycleAvailability();
+      // Not awaited: a slow look at the agent never holds up a renewal.
+      const agent = workspaces.get(workspaceId);
+      if (agent?.config.role !== "coding") return;
+      void agent.idle.renewed(renewed.idleStopAfterSeconds, async (seconds) => {
+        const { operationId } = await lifecycleRuntimeCall(
+          workspaceId,
+          "idle-stop",
+          {
+            holder,
+            fencingToken: runtimeLease!.fencingToken,
+            idleSeconds: seconds,
+          },
+        );
+        return !!operationId;
+      });
     } catch (error) {
       // Only a rejection fences the runtime. An unreachable lifecycle leaves
       // the lease to run out on its own deadline (TASK-91).
@@ -1259,6 +1278,9 @@ async function claudeCodeEnabled(workspace: Workspace) {
 async function runtimeStatusReport(workspace: Workspace) {
   const wakeup = await runtimeWakeupReport(workspace);
   return {
+    ...(workspace.config.role === "coding"
+      ? { idle: workspace.idle.report() }
+      : {}),
     ...(await runtimeActivityReport(workspace)),
     ...((await claudeCodeEnabled(workspace)) ? { claudeCode: true } : {}),
     ...(wakeup ? { wakeup } : {}),
@@ -1549,6 +1571,13 @@ const server = createServer(async (request, response) => {
         workspace,
         data.force === true,
         response,
+        // After any prompt that is being taken right now.
+        typeof data.idleSeconds === "number"
+          ? () =>
+              serialized(async () =>
+                workspace.idle.notIdleFor(data.idleSeconds as number),
+              )
+          : undefined,
       );
     }
     if (request.method === "POST" && action === "agent-ready") {
@@ -2599,6 +2628,7 @@ const server = createServer(async (request, response) => {
       });
       response.flushHeaders();
       const streamOpenedAt = Date.now();
+      workspace.attached++;
       const eventsKeepalive = setInterval(() => {
         if (!response.destroyed) response.write(": keepalive\n\n");
       }, eventsKeepaliveMs);
@@ -2610,6 +2640,8 @@ const server = createServer(async (request, response) => {
       const close = (cause: "client" | "branch" | "workspace" | "watch") => {
         if (ended) return;
         ended = true;
+        workspace.attached--;
+        workspace.lastWorkAt = Date.now();
         clearInterval(eventsKeepalive);
         process.stderr.write(
           `${JSON.stringify({

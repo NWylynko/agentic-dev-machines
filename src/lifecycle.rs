@@ -71,6 +71,10 @@ pub enum OperationRequest {
         workspace_id: String,
         #[serde(default)]
         force: bool,
+        /// The lifecycle's own stop of an idle agent (ADM-198); never
+        /// accepted from a caller.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        idle: bool,
     },
     Start {
         #[serde(rename = "operationId")]
@@ -146,6 +150,10 @@ pub struct CreateIntent {
     /// place the agent in Kueue's line (ADM-184).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<String>,
+    /// Starts outside the agent queue (`adm create --skip-queue`, ADM-197);
+    /// refused from a bot.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub skip_queue: bool,
     #[serde(flatten, skip_serializing)]
     pub unknown_fields: serde_json::Map<String, Value>,
 }
@@ -184,6 +192,7 @@ impl CreateIntent {
             effort: workspace.effort.clone(),
             connectors: workspace.connectors.clone(),
             ticket: workspace.ticket.clone(),
+            skip_queue: workspace.skip_queue,
             unknown_fields: serde_json::Map::new(),
         }
     }
@@ -212,6 +221,10 @@ impl CreateIntent {
             );
             crate::agent_queue::validate_ticket(ticket)?;
         }
+        ensure!(
+            self.role == "coding" || !self.skip_queue,
+            "--skip-queue is only for coding workspaces; bots don't wait in the agent queue"
+        );
         if let Some(repository) = &self.repository {
             ensure!(
                 self.role == "coding",
@@ -343,10 +356,12 @@ impl CreateIntent {
             effort: self.effort,
             connectors: self.connectors,
             ticket: self.ticket,
+            skip_queue: self.skip_queue,
             queue: None,
             stopped_at: None,
             stop_operation_id: None,
             stop_scaling: false,
+            idle_stop: false,
             waiting_prompts: 0,
             created_at: crate::workspaces::now(),
             last_error: None,
@@ -422,6 +437,9 @@ struct RuntimeLeaseRequest {
     maintenance_id: Option<String>,
     #[serde(rename = "expiresAt")]
     expires_at: Option<u64>,
+    /// `idle-stop`: how long the runner has seen its agent idle (ADM-198).
+    #[serde(rename = "idleSeconds")]
+    idle_seconds: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -547,6 +565,10 @@ pub fn request_from_json(value: &Value) -> Result<OperationRequest> {
     {
         anyhow::bail!("invalid lifecycle operation request: unknown field `{field}` in spec");
     }
+    ensure!(
+        !matches!(request, OperationRequest::Stop { idle: true, .. }),
+        "only the lifecycle stops an agent for being idle"
+    );
     Ok(request)
 }
 
@@ -828,8 +850,9 @@ fn run_operation(cli: &crate::Cli, operation_id: &str) {
             OperationRequest::Stop {
                 workspace_id,
                 force,
+                idle,
                 ..
-            } => crate::workspace_power::stop_persisted(cli, &workspace_id, force)?,
+            } => crate::workspace_power::stop_persisted(cli, &workspace_id, force, idle)?,
             OperationRequest::Start { workspace_id, .. } => {
                 crate::workspace_power::start_persisted(cli, &workspace_id)?
             }
@@ -1071,7 +1094,7 @@ fn is_runtime_auth_route(method: &str, path: &str) -> bool {
                 .is_some_and(|(_, endpoint)| {
                     matches!(
                         endpoint,
-                        "authorize" | "lease" | "lease/renew" | "lease/ack" | "check"
+                        "authorize" | "lease" | "lease/renew" | "lease/ack" | "check" | "idle-stop"
                     )
                 }))
         || (method == "GET"
@@ -1483,6 +1506,7 @@ fn route(
                     "harness": workspace.harness.as_deref().unwrap_or("pi"),
                     "manager": workspace.manager,
                     "stopped_at": workspace.stopped_at,
+                    "idle_stop": workspace.idle_stop,
                     "waiting_prompts": workspace.waiting_prompts,
                     "runtime_status": workspace.runtime_status,
                 })
@@ -1514,6 +1538,12 @@ fn route(
                 ensure!(
                     spec.role == "coding",
                     "runtime caller is not authorized to create this workspace role"
+                );
+                // The caller is a bot, so its agent queues (ADM-197): the
+                // manager set above decides that, not anything it sent.
+                ensure!(
+                    !spec.skip_queue,
+                    "a bot's agents always wait in the agent queue; only adm create has --skip-queue"
                 );
                 crate::claude_agents::refuse_no_agent_from_bot(spec, defaulted)?;
                 // Nobody types to a bot's agent: its Claude starts on the task.
@@ -1697,7 +1727,19 @@ fn route(
             );
             let target =
                 authorize_workspace_action(cli, &store, id, &request.action, authorization)?;
-            let stopping = target.phase == crate::workspace_power::STOPPING;
+            let mut stopping = target.phase == crate::workspace_power::STOPPING;
+            // New work for an agent the lifecycle is stopping because it was
+            // idle: it isn't any more (ADM-198).
+            if stopping
+                && matches!(
+                    request.action.as_str(),
+                    "prompt" | "resume" | "bash" | "goal" | "loop"
+                )
+                && let Some(start) = crate::workspace_power::cancel_idle_stop(&mut store, &target)?
+            {
+                let _ = wake.send(start);
+                stopping = false;
+            }
             ensure!(
                 !stopping || !matches!(request.action.as_str(), "prompt" | "resume" | "bash"),
                 "workspace {} is stopping and takes no new work; adm start {} cancels a stop that still waits",
@@ -1749,9 +1791,11 @@ fn route(
                 )?;
                 let maintenance_id =
                     store.runtime_maintenance_for_lease(id, &request.holder, fencing_token)?;
+                let idle_stop_after =
+                    crate::workspace_power::idle_stop_limit(&store, &store.find(id)?)?;
                 notify_runtime_maintenance_changed();
                 crate::workspace_power::notify_power_changed();
-                serde_json::json!({"workspaceId":id,"holder":request.holder,"fencingToken":fencing_token,"expiresAt":expires_at,"maintenanceId":maintenance_id,"starting":is_starting(&store)?})
+                serde_json::json!({"workspaceId":id,"holder":request.holder,"fencingToken":fencing_token,"expiresAt":expires_at,"maintenanceId":maintenance_id,"idleStopAfterSeconds":idle_stop_after,"starting":is_starting(&store)?})
             }
             ("POST", "lease/ack") => {
                 let fencing_token = request
@@ -1783,6 +1827,29 @@ fn route(
                         serde_json::json!({"acknowledged":false,"reason":"window-ended"})
                     }
                 }
+            }
+            // ADM-198: the runner has seen its agent idle for the whole
+            // `coding-agent-idle-stop` period, on a lease renewal.
+            ("POST", "idle-stop") => {
+                let fencing_token = request
+                    .fencing_token
+                    .context("an idle stop needs fencingToken")?;
+                store.check_runtime_lease(id, &request.holder, fencing_token)?;
+                let idle_seconds = request
+                    .idle_seconds
+                    .context("an idle stop needs idleSeconds")?;
+                let maintenance = store
+                    .runtime_maintenance_for_lease(id, &request.holder, fencing_token)?
+                    .is_some();
+                let stop = if maintenance {
+                    None
+                } else {
+                    crate::workspace_power::admit_idle_stop(&mut store, id, idle_seconds)?
+                };
+                if let Some(operation_id) = &stop {
+                    let _ = wake.send(operation_id.clone());
+                }
+                serde_json::json!({"operationId":stop})
             }
             ("POST", "check") => {
                 let fencing_token = request
@@ -2222,6 +2289,9 @@ fn collect_runtime_status(
                         }
                         // The armed or failed wakeup (ADM-192); none clears it.
                         status["wakeup"] = report.get("wakeup").cloned().unwrap_or(Value::Null);
+                        if let Some(idle) = report.get("idle") {
+                            status["idle"] = idle.clone();
+                        }
                         // Claude Code runs here (the in-Pod marker, TASK-240).
                         if report["claudeCode"] == true {
                             status["claudeCode"] = Value::Bool(true);
@@ -2284,6 +2354,29 @@ fn valid_wakeup_report(wakeup: &Value) -> bool {
         })
 }
 
+/// How long a coding agent has been idle, or what keeps it from counting as
+/// idle (ADM-198, packages/runner/src/idle.ts).
+fn valid_idle_report(idle: &Value) -> bool {
+    idle.as_object().is_some_and(|object| {
+        object
+            .keys()
+            .all(|key| ["forSeconds", "blockedBy", "stopsAfterSeconds"].contains(&key.as_str()))
+    }) && idle["forSeconds"].as_u64().is_some()
+        && idle
+            .get("stopsAfterSeconds")
+            .is_none_or(|limit| limit.as_u64().is_some())
+        && idle.get("blockedBy").is_none_or(|reasons| {
+            reasons.as_array().is_some_and(|reasons| {
+                reasons.len() <= 16
+                    && reasons.iter().all(|reason| {
+                        reason
+                            .as_str()
+                            .is_some_and(|reason| reason.chars().count() <= 500)
+                    })
+            })
+        })
+}
+
 fn valid_runtime_status_report(report: &Value) -> bool {
     let activity = &report["activity"];
     let status = activity["status"].as_str();
@@ -2328,6 +2421,11 @@ fn valid_runtime_status_report(report: &Value) -> bool {
     }
     if let Some(wakeup) = report.get("wakeup")
         && !valid_wakeup_report(wakeup)
+    {
+        return false;
+    }
+    if let Some(idle) = report.get("idle")
+        && !valid_idle_report(idle)
     {
         return false;
     }
