@@ -992,8 +992,19 @@ fn handle_http(
     Ok(())
 }
 
+/// The lifecycle can't answer right now, whatever the request: it lost its
+/// ownership, or another write held its database past the busy timeout
+/// (ADM-229). Callers read a 4xx as final, and a runner as a lost fence.
+fn lifecycle_unavailable(error: &anyhow::Error) -> bool {
+    error.is::<crate::lease::LifecycleOwnershipLost>()
+        || error
+            .downcast_ref::<rusqlite::Error>()
+            .and_then(rusqlite::Error::sqlite_error_code)
+            == Some(rusqlite::ErrorCode::DatabaseBusy)
+}
+
 fn runtime_http_error_status(error: &anyhow::Error, message: &str) -> (u16, &'static str) {
-    if error.is::<crate::lease::LifecycleOwnershipLost>() {
+    if lifecycle_unavailable(error) {
         (503, "LIFECYCLE_UNAVAILABLE")
     } else if error.is::<ProviderAuthUnavailable>() {
         (503, "PROVIDER_AUTH_UNAVAILABLE")
@@ -1654,7 +1665,7 @@ fn route(
         let space = value["spaceId"].as_str();
         return match store.bind_herdr_space(id, space) {
             Ok(workspace) => Ok((200, serde_json::to_value(workspace)?)),
-            Err(error) if error.is::<crate::lease::LifecycleOwnershipLost>() => Err(error),
+            Err(error) if lifecycle_unavailable(&error) => Err(error),
             Err(error) => Ok((
                 404,
                 serde_json::json!({"error":{"code":"WORKSPACE_NOT_FOUND","message":format!("{error:#}")}}),
@@ -2813,6 +2824,27 @@ mod provider_auth_wait_tests {
             runtime_http_error_status(&error, &error.to_string()),
             (403, "RUNTIME_FORBIDDEN")
         );
+    }
+
+    #[test]
+    fn only_sqlites_busy_error_is_a_temporary_database_failure() {
+        let sqlite = |code| {
+            anyhow::Error::new(rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(code),
+                Some("database is locked".into()),
+            ))
+        };
+        let status = |error: anyhow::Error| runtime_http_error_status(&error, &error.to_string());
+        let unavailable = (503, "LIFECYCLE_UNAVAILABLE");
+        assert_eq!(status(sqlite(rusqlite::ffi::SQLITE_BUSY)), unavailable);
+        assert_eq!(
+            status(sqlite(rusqlite::ffi::SQLITE_BUSY_SNAPSHOT).context("approve")),
+            unavailable
+        );
+        // The type decides, never the text.
+        let refused = (400, "INVALID_REQUEST");
+        assert_eq!(status(sqlite(rusqlite::ffi::SQLITE_CONSTRAINT)), refused);
+        assert_eq!(status(anyhow::anyhow!("database is locked")), refused);
     }
 
     #[test]

@@ -107,6 +107,12 @@ function rateLimiter() {
   };
 }
 
+/** A 5xx says nothing about the request: the lifecycle can't answer right now (ADM-229). */
+function requireLifecycle(answer: { status: number }) {
+  if (answer.status >= 500)
+    throw new HttpError(503, "the ADM lifecycle is unavailable");
+}
+
 export function createExternalMcpServer(options: ExternalMcpOptions) {
   const { lifecycle, publicUrl } = options;
   const log =
@@ -465,6 +471,7 @@ export function createExternalMcpServer(options: ExternalMcpOptions) {
           : undefined,
       redirectUris: metadata?.redirect_uris,
     });
+    requireLifecycle(registered);
     if (registered.status !== 200)
       return oauthError(
         response,
@@ -538,6 +545,7 @@ pre{background:#f3f3f3;padding:.75rem;border-radius:6px;white-space:pre-wrap}</s
       codeChallenge: query.get("code_challenge"),
       state: query.get("state") ?? undefined,
     });
+    requireLifecycle(created);
     if (created.status !== 200)
       return refuse(created.body?.error?.message ?? "the request was refused");
     const approval = created.body;
@@ -561,7 +569,7 @@ pre{background:#f3f3f3;padding:.75rem;border-radius:6px;white-space:pre-wrap}</s
       `const main=document.querySelector("main"),status=document.getElementById("status");
 (async()=>{for(;;){let body;try{const r=await fetch("/authorize/wait?approval="+encodeURIComponent(main.dataset.approval));body=await r.json();}catch{await new Promise(r=>setTimeout(r,2000));continue;}
 if(body.status==="pending")continue;if(body.redirect){status.textContent="Approved. Returning to Claude…";location.replace(body.redirect);return;}
-status.textContent=body.message||"This sign-in can no longer be approved. Connect again from Claude.";return;}})();`,
+status.textContent=body.message||(body.error==="unavailable"&&"ADM is unavailable right now. Connect again from Claude.")||"This sign-in can no longer be approved. Connect again from Claude.";return;}})();`,
     );
   };
 
@@ -604,6 +612,7 @@ status.textContent=body.message||"This sign-in can no longer be approved. Connec
       `/v1/external-mcp/approvals/${approval}/code`,
       { codeHash: sha256(code) },
     );
+    requireLifecycle(issued);
     if (issued.status !== 200)
       return json(response, issued.status === 410 ? 410 : 409, {
         status: issued.status === 410 ? "expired" : "redeemed",
