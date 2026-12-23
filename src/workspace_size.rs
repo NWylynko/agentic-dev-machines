@@ -516,6 +516,14 @@ fn wait_until_applied(cli: &Cli, namespace: &str, governed: &[Governed]) -> Resu
     }
 }
 
+#[derive(serde::Serialize)]
+pub struct Resized {
+    workspace: Workspace,
+    /// The Pods whose limits changed.
+    pods: Vec<String>,
+    warnings: Vec<String>,
+}
+
 /// `adm resize` (TASK-310): the outcome, and any overcommit warning.
 pub fn resize(
     cli: &Cli,
@@ -523,7 +531,7 @@ pub fn resize(
     workspace_id: &str,
     cpu: Option<&str>,
     memory: Option<&str>,
-) -> Result<Value> {
+) -> Result<Resized> {
     ensure!(
         cpu.is_some() || memory.is_some(),
         "resize needs --cpu, --memory or both"
@@ -651,11 +659,11 @@ pub fn resize(
         );
     }
     let workspace = store.set_workspace_size(&before.id, &after.cpu, &after.memory)?;
-    Ok(json!({
-        "workspace": workspace,
-        "pods": governed.iter().map(|target| &target.pod).collect::<Vec<_>>(),
-        "warnings": warnings,
-    }))
+    Ok(Resized {
+        workspace,
+        pods: governed.into_iter().map(|target| target.pod).collect(),
+        warnings,
+    })
 }
 
 #[cfg(test)]

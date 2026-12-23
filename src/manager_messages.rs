@@ -17,9 +17,14 @@
 //! so a message naming the current manager or a previous one is delivered to
 //! the current manager.
 
-use crate::token_digest::TokenDigest;
-use crate::workspaces::WorkspaceStore;
+use crate::{
+    lifecycle_http::{Answer, Call, Refusal},
+    lifecycle_routes::{Authorized, SpeakingAgent},
+    token_digest::TokenDigest,
+    workspaces::WorkspaceStore,
+};
 use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io::Read, net::IpAddr, sync::Mutex, time::Duration};
 
@@ -51,16 +56,6 @@ impl Drop for AgentMessageDeliveryBearer {
     }
 }
 
-pub(crate) fn is_agent_message_route(method: &str, path: &str) -> bool {
-    method == "POST" && agent_message_manager_id(path).is_some()
-}
-
-fn agent_message_manager_id(path: &str) -> Option<&str> {
-    path.strip_prefix("/v1/workspaces/")?
-        .strip_suffix("/runtime/message")
-        .filter(|id| !id.is_empty() && !id.contains('/'))
-}
-
 /// Operator creates name the manager by bot name or ID; admission stores the
 /// live bot's immutable ID so a retry with either spelling replays.
 pub(crate) fn resolve_create_manager(store: &WorkspaceStore, operation: &mut Value) -> Result<()> {
@@ -85,22 +80,30 @@ pub(crate) fn resolve_create_manager(store: &WorkspaceStore, operation: &mut Val
     Ok(())
 }
 
-/// `POST /v1/workspaces/MANAGER/runtime/message`, from a coding Pod.
-pub(crate) fn deliver_agent_message(
-    cli: &crate::Cli,
-    wake: &std::sync::mpsc::Sender<String>,
-    path: &str,
-    body: &[u8],
-    authorization: &str,
-) -> Result<(u16, Value)> {
-    let manager_id = agent_message_manager_id(path).context("invalid agent message path")?;
-    let request: Value = serde_json::from_slice(body).context("agent message must be JSON")?;
-    let text = request["text"]
-        .as_str()
+/// Unknown fields are let through: a workspace keeps the runner it was made
+/// with, which may send one a later release has dropped.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentMessage {
+    text: Option<String>,
+    request_id: Option<String>,
+}
+
+/// `POST /v1/workspaces/MANAGER/runtime/message`, from a coding Pod. The answer
+/// is the bot runner's, unless the message has to start the bot first.
+pub(crate) fn deliver_agent_message(call: &Call) -> Answer<Value> {
+    let cli = call.cli();
+    cli.check_lifecycle_fence()?;
+    let (manager_id, authorization) = (call.id(), call.authorization());
+    let request: AgentMessage = call.body()?;
+    let text = request
+        .text
+        .as_deref()
         .filter(|text| !text.trim().is_empty())
         .context("agent message needs text")?;
-    let request_id = request["requestId"]
-        .as_str()
+    let request_id = request
+        .request_id
+        .as_deref()
         .filter(|id| !id.is_empty() && id.len() <= 128)
         .context("agent message needs a requestId of 1-128 characters")?;
     let mut store = cli.store()?;
@@ -164,7 +167,7 @@ pub(crate) fn deliver_agent_message(
             "adm lifecycle: agent {} ({}) message {request_id} starts manager bot {} ({}), operation {}",
             agent.name, agent.id, manager.name, manager.id, receipt.operation_id
         );
-        let _ = wake.send(receipt.operation_id.clone());
+        call.wake(&receipt.operation_id);
         return Ok((
             202,
             json!({"status":"waiting","operationId":receipt.operation_id}),
@@ -277,7 +280,7 @@ pub(crate) fn authorize_agent_message_delivery(
     authorization: &str,
     target_id: &str,
     action: &str,
-) -> Option<Result<Value>> {
+) -> Option<Result<Authorized>> {
     let bearer = authorization
         .strip_prefix("Bearer ")
         .filter(|bearer| bearer.starts_with(AGENT_MESSAGE_DELIVERY_BEARER_PREFIX))?;
@@ -287,7 +290,10 @@ pub(crate) fn authorize_agent_message_delivery(
         .remove(&TokenDigest::of(bearer));
     Some(match delivery {
         Some(delivery) if action == "message" && delivery.manager_id == target_id => {
-            Ok(json!({"allowed":true,"agent":{"id":delivery.agent_id,"name":delivery.agent_name}}))
+            Ok(Authorized::message_from(SpeakingAgent {
+                id: delivery.agent_id,
+                name: delivery.agent_name,
+            }))
         }
         _ => Err(anyhow::anyhow!(
             "runtime caller is not authorized for workspace {target_id}: unknown or used agent message delivery"
@@ -295,50 +301,46 @@ pub(crate) fn authorize_agent_message_delivery(
     })
 }
 
-pub(crate) fn is_adopt_agent_route(method: &str, path: &str) -> bool {
-    method == "POST" && adopted_agent_id(path).is_some()
-}
-
-fn adopted_agent_id(path: &str) -> Option<&str> {
-    path.strip_prefix("/v1/workspaces/")?
-        .strip_suffix("/runtime/adopt")
-        .filter(|id| !id.is_empty() && !id.contains('/'))
-}
-
 /// `POST /v1/workspaces/AGENT/runtime/adopt`, from a bot Pod (TASK-161): the
 /// bot becomes AGENT's manager if AGENT's manager bot is deleted.
-pub(crate) fn adopt_agent(
-    cli: &crate::Cli,
-    path: &str,
-    authorization: &str,
-) -> Result<(u16, Value)> {
-    let agent_id = adopted_agent_id(path).context("invalid adopt path")?;
-    let mut store = cli.store()?;
-    let bot = crate::lifecycle::authorize_runtime_caller(cli, &store, authorization)?;
+pub(crate) fn adopt_agent(call: &Call) -> Answer<AdoptedAgent> {
+    call.cli().check_lifecycle_fence()?;
+    let agent_id = call.id();
+    let mut store = call.cli().store()?;
+    let bot = crate::lifecycle::authorize_runtime_caller(call.cli(), &store, call.authorization())?;
     ensure!(
         bot.role == "bot",
         "runtime caller is not authorized for workspace {agent_id}: only bots adopt agents"
     );
-    Ok(match store.adopt_agent(agent_id, &bot.id)? {
+    match store.adopt_agent(agent_id, &bot.id)? {
         crate::workspaces::AgentAdoption::Adopted(agent) => {
             eprintln!(
                 "adm lifecycle: bot {} ({}) manages agent {} ({}); previous managers {:?}",
                 bot.name, bot.id, agent.name, agent.id, agent.previous_managers
             );
-            (
+            Ok((
                 200,
-                json!({
-                    "id": agent.id,
-                    "name": agent.name,
-                    "manager": agent.manager,
-                    "previousManagers": agent.previous_managers,
-                }),
-            )
+                AdoptedAgent {
+                    id: agent.id,
+                    name: agent.name,
+                    manager: agent.manager,
+                    previous_managers: agent.previous_managers,
+                },
+            ))
         }
         crate::workspaces::AgentAdoption::Refused {
             status,
             code,
             message,
-        } => (status, json!({"error":{"code":code,"message":message}})),
-    })
+        } => Err(Refusal::new(status, code).because(message).into()),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct AdoptedAgent {
+    id: String,
+    name: String,
+    manager: Option<String>,
+    previous_managers: Vec<String>,
 }
