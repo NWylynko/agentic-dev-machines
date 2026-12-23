@@ -241,7 +241,7 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
   /** The operator's own `adm`, on a client machine with its own state. */
   const client = async (
     args,
-    { input, state = join(root, "client"), env = {} } = {},
+    { state = join(root, "client"), env = {} } = {},
   ) => {
     const child = spawn(
       admBinary,
@@ -255,7 +255,7 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
         kubectl,
       ],
       {
-        stdio: ["pipe", "pipe", "pipe"],
+        stdio: ["ignore", "pipe", "pipe"],
         env: {
           PATH: process.env.PATH,
           HOME: state,
@@ -267,7 +267,6 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
         },
       },
     );
-    child.stdin.end(input ?? "");
     const output = capture(child);
     const [code] = await once(child, "exit");
     return { code, ...output };
