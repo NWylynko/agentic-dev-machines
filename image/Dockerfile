@@ -209,8 +209,8 @@ RUN rustup component add clippy rustfmt
 # It has everything `npm run ci` needs. Go's caches are in the shared node cache from adm-workspace's ENV;
 # CARGO_HOME is on the per-Pod scratch disk with its registry and git linked there (TASK-176).
 FROM adm-code AS adm-dev
-# The installer's tests run it on both awks; mawk stays the default, as on Debian and Ubuntu.
-RUN apt-get update && apt-get install -y --no-install-recommends gawk && update-alternatives --set awk /usr/bin/mawk \
+# The installer's tests run it on both awks; mawk stays the default, as on Debian and Ubuntu. jq: the tests of build.yml run its scripts.
+RUN apt-get update && apt-get install -y --no-install-recommends gawk jq && update-alternatives --set awk /usr/bin/mawk \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 COPY --from=rust-toolchain /usr/local/cargo/bin /usr/local/cargo/bin
