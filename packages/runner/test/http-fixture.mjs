@@ -178,7 +178,7 @@ async function startPodRunner(
 async function startBotLifecycle(
   directory,
   workspaces,
-  { holdDirectory = false, holdProviderCatalog = false } = {},
+  { holdDirectory = false, holdProviderCatalog = false, onOperation } = {},
   testContext,
 ) {
   await mkdir(directory, { recursive: true });
@@ -408,7 +408,7 @@ async function startBotLifecycle(
           .end(
             JSON.stringify(
               allowed
-                ? { allowed: true }
+                ? { allowed: true, stopping: target.phase === "stopping" }
                 : { error: { message: "not authorized" } },
             ),
           );
@@ -504,6 +504,7 @@ async function startBotLifecycle(
         workspaceId: value.workspaceId ?? `created-${value.operationId}`,
       };
       operations.set(value.operationId, { request: value, receipt });
+      if (!previous) onOperation?.(value, receipt);
       response.writeHead(202, headers).end(JSON.stringify(receipt));
       return;
     }

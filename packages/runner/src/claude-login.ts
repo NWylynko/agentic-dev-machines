@@ -84,6 +84,12 @@ export async function claudeLoginFailure(
   };
 }
 
+/** The turn is not over: `watchClaudeLogin` is about to resume it. */
+export const claudeLoginResumes = (
+  { loginResumeError }: ClaudeCodeSession,
+  failure: ClaudeLoginFailure,
+) => failure.newerLogin && !failure.aborted && loginResumeError === undefined;
+
 const abortedFile = (session: ClaudeCodeSession) =>
   join(session.state, "login-failure-aborted");
 

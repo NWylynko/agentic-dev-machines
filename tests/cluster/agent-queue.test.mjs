@@ -109,9 +109,6 @@ metadata: {name: project-high}
 value: 5
 `),
   );
-  await eventually("the visibility API serving", () =>
-    kubectl("get", "--raw", "/apis/visibility.kueue.x-k8s.io/v1beta2/clusterqueues/coding-agents/pendingworkloads"),
-  );
 });
 
 // KUEUE_QUEUE_RUNS repeats this test on the same Kueue (a manual CI run's
@@ -169,10 +166,10 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
   const line = await queue();
   assert.deepEqual([line["ci-q-urgent"].priority, line["ci-q-high"].priority, line["ci-q-weight"].priority], [1_000_000, 20, 5]);
   const status = await adm("status", "ci-q-high");
-  assert.match(status, /Queued: waiting for a slot in Kueue ClusterQueue coding-agents \(place 2 of 3 waiting\)/, status);
+  assert.match(status, /Queued: waiting for a slot in Kueue ClusterQueue coding-agents \(estimated place 2 of 3 waiting\)/, status);
   assert.match(status, /Queue: ticket HIGH-1, LocalQueue high, priority 20 \(HIGH-1 priority high \(×4\) × project weight 5 \(project-high\)\)/, status);
   assert.match(await adm("status", "ci-q-weight"), /priority 5 \(project weight 5 \(project-high\); Tracker unavailable: .*HIGH-2/);
-  assert.match(await adm("list"), /ci-q-urgent .*queued 1 of 3/);
+  assert.match(await adm("list"), /ci-q-urgent .*queued ~1 of 3/);
   // Nothing of a queued agent runs: no Pods, Deployments at 0.
   const waiting = await agent("ci-q-urgent");
   assert.deepEqual(await workspacePod(waiting.namespace), []);
@@ -253,6 +250,26 @@ test(`a full queue holds new agents in priority order, a freed slot admits the h
   await eventually("every queued agent's workspace gone", async () =>
     assert.deepEqual((await listed()).filter((w) => w.name.startsWith("ci-q-")), []),
   );
+});
+
+// ADM-68: a stopped agent holds no slot, and starting it queues like a create.
+test("stopping an agent admits the next in line, and starting it again waits for a slot", async () => {
+  for (const name of ["ci-q-stop-a", "ci-q-stop-b"])
+    assert.equal(JSON.parse(await adm("create", name, ...small)).phase, "ready");
+  assert.equal(JSON.parse(await adm("create", "ci-q-stop-c", ...small)).phase, "queued");
+  await adm("stop", "ci-q-stop-a");
+  const { namespace } = await agent("ci-q-stop-a");
+  await assert.rejects(kubectl("-n", namespace, "get", "workloads.kueue.x-k8s.io", "agent"), /NotFound/);
+  await eventually("the waiting agent took the slot", async () => assert.equal((await agent("ci-q-stop-c")).phase, "ready"));
+  assert.equal((await agent("ci-q-stop-a")).phase, "stopped");
+
+  const starting = adm("start", "ci-q-stop-a");
+  starting.catch(() => {}); // awaited below; a failed check first must not crash the run
+  await eventually("the started agent in line", async () => assert.equal((await agent("ci-q-stop-a")).phase, "queued"));
+  assert.deepEqual(await workspacePod(namespace), []);
+  await destroy("ci-q-stop-b");
+  assert.equal(JSON.parse(await starting).phase, "ready");
+  await destroy("ci-q-stop-a", "ci-q-stop-c");
 });
 
 test("with Kueue installed but no ClusterQueue for coding agents, agents start straight away again", async () => {

@@ -97,6 +97,7 @@ import {
   withFreshConversationNotice,
 } from "./fresh-conversation.ts";
 import { coalesced } from "./coalesce.ts";
+import { shortReason } from "./drain.ts";
 import {
   ApiError,
   type RunnerEvent,
@@ -254,7 +255,7 @@ export class Workspace {
   ) {
     this.config = config;
     if (config.harness === "claude")
-      this.claudeCode = new ClaudeCodeSession(config);
+      this.claudeCode = new ClaudeCodeSession(config, connectors);
     this.harness = harness;
     this.conversation = conversation;
     this.models = models;
@@ -490,7 +491,8 @@ export class Workspace {
         // Every agent, coding or bot, receives every installation connector.
         connectors = new WorkspaceConnectors(
           connectorLifecycle,
-          registry,
+          // Claude Code connects by itself; its runner only reads the catalog.
+          config.harness === "claude" ? undefined : registry,
           assertActive,
         );
         await connectors.reconcile();
@@ -834,8 +836,8 @@ export class Workspace {
     requestId?: string,
     whenBusy: "steer" | "followUp" | "reject" = "steer",
   ) {
-    // Connector changes reach running agents at their next turn.
-    await this.connectors?.reconcile();
+    // Connector changes reach running agents as a turn starts.
+    await this.connectors?.refresh();
     return this.withAdmission(async () => {
       if (!this.config.model)
         throw new ApiError(
@@ -1347,16 +1349,18 @@ export class Workspace {
     try {
       if (wakeup.target === "claude") {
         const claude = this.botClaude();
-        await claude.input(
-          wakeup.prompt,
-          requestId,
-          "followUp",
-          await claude.wakeupConversation(),
+        await this.admitScheduled(call, async () =>
+          claude.input(
+            wakeup.prompt,
+            requestId,
+            "followUp",
+            await claude.wakeupConversation(),
+          ),
         );
         return;
       }
-      await this.connectors?.reconcile();
-      await this.withAdmission(async () => {
+      await this.connectors?.refresh();
+      await this.admitScheduled(call, async () => {
         const schedule = await this.harness.snapshot(
           scheduleDocument,
           conversationId,
@@ -1399,8 +1403,8 @@ export class Workspace {
     conversationId: ConversationId,
     call: Context,
   ) {
-    await this.connectors?.reconcile();
-    return this.withAdmission(async () => {
+    await this.connectors?.refresh();
+    return this.admitScheduled(call, async () => {
       const schedule = await this.harness.snapshot(
         scheduleDocument,
         conversationId,
@@ -2244,6 +2248,110 @@ export class Workspace {
         "WORKSPACE_BUSY",
         "Wait for active workspace work to finish before changing the conversation",
       );
+  }
+
+  /** Open drains (ADM-68): each holds waiting loops and wakeups back. */
+  private drains = new Set<{ force: boolean }>();
+
+  holdSchedules(force: boolean) {
+    const drain = { force };
+    this.drains.add(drain);
+    return () => {
+      if (this.drains.delete(drain)) this.events.emit("drain-end");
+    };
+  }
+
+  private async activeGoals() {
+    const schedule = await this.harness.snapshot(
+      scheduleDocument,
+      this.conversation.id,
+      context,
+    );
+    return (schedule?.goals ?? []).filter((goal) => goal.status === "active");
+  }
+
+  /**
+   * Admits a loop occurrence or wakeup, but not while a stop drains the
+   * workspace: then it waits, still due, until the drain ends or the Pod
+   * goes. Loops keep running for an active goal, or the goal a stop waits
+   * for might never end.
+   */
+  private async admitScheduled<T>(call: Context, admit: () => Promise<T>) {
+    for (;;) {
+      const admitted = await this.withAdmission(async () => {
+        const held =
+          [...this.drains].some((drain) => drain.force) ||
+          (this.drains.size > 0 && !(await this.activeGoals()).length);
+        return held ? undefined : { value: await admit() };
+      });
+      if (admitted) return admitted.value;
+      await new Promise<void>((resolve, reject) => {
+        const signal = call.abortSignal;
+        const settle = (done: () => void) => () => {
+          this.events.off("drain-end", ended);
+          this.events.off("close", closed);
+          signal?.removeEventListener("abort", aborted);
+          done();
+        };
+        const ended = settle(resolve);
+        const closed = settle(() => reject(new Error("the workspace closed")));
+        const aborted = settle(() => reject(signal?.reason));
+        this.events.once("drain-end", ended);
+        this.events.once("close", closed);
+        signal?.addEventListener("abort", aborted, { once: true });
+        if (signal?.aborted) aborted();
+        else if (!this.drains.size) ended();
+      });
+    }
+  }
+
+  /** Calls `changed` whenever `unfinishedWork` may have a new answer. */
+  async whenWorkChanges(changed: () => void) {
+    this.events.on("commit", changed);
+    const unwatch = await this.claudeCode?.whenSessionChanges(changed);
+    return () => {
+      this.events.off("commit", changed);
+      unwatch?.();
+    };
+  }
+
+  /**
+   * What a stop still waits for (ADM-68): the turn, a user's shell command,
+   * active goals, Claude Code's own question. A loop or wakeup waiting for its
+   * time is none. With `force`, aborts it all first and leaves goals open.
+   */
+  async unfinishedWork(force: boolean): Promise<string[]> {
+    if (this.claudeCode)
+      return force
+        ? await this.claudeCode.abort().then(() => [])
+        : await this.claudeCode.unfinishedWork();
+    // Admitted work is in the harness once its admission is over.
+    return this.withAdmission(async () => {
+      const { tasks } = await this.harness.inspect(context);
+      const working = tasks.filter(
+        (task) =>
+          agentIsBusy(task) &&
+          task.record.kind !== "adm.loop" &&
+          task.record.kind !== "adm.wakeup",
+      );
+      const shells = working.filter(
+        (task) => task.record.kind === "adm.user-bash",
+      );
+      if (force && working.length) {
+        for (const shell of shells)
+          await this.harness.abortTask(shell.record.id, context);
+        await this.conversation.abort(context, { background: false });
+      }
+      const goals = force ? [] : await this.activeGoals();
+      return [
+        ...(working.length > shells.length ? ["the current turn"] : []),
+        ...shells.map(
+          (shell) =>
+            `the shell command ${shortReason((shell.record.input as BashInput).command)}`,
+        ),
+        ...goals.map((goal) => `the goal "${shortReason(goal.description)}"`),
+      ];
+    });
   }
 
   private async withAdmission<T>(operation: () => Promise<T>): Promise<T> {

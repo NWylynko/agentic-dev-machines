@@ -1,6 +1,6 @@
 # Installation and updates
 
-ADM installs on macOS x86_64/arm64 and Linux amd64/arm64 clients. Each client uses its existing Kubernetes access, including access over Tailscale, to connect to the same cluster workspaces.
+ADM installs on macOS x86_64/arm64 and Linux amd64/arm64 clients. Linux needs glibc 2.34 or newer, for example Debian 12 or Ubuntu 22.04. Each client uses its existing Kubernetes access, including access over Tailscale, to connect to the same cluster workspaces.
 
 The client needs Node.js 24+, `curl`, `tar`, a SHA-256 utility, and `kubectl` configured for the cluster. Installing or updating the cluster controller also needs permission to manage its namespace and RBAC plus a replicated [StorageClass](../deploy/storage.md). No systemd or launchd service is required. The installer does not install system packages or a storage backend. Repository discovery needs Git and authenticated `gh`.
 

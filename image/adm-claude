@@ -179,9 +179,10 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
     # (TASK-313, image/adm-claude-agents-file turn), so it reaches the model
     # on that turn, as Pi reads it per request. Logs to $state/agents-file.log.
     # The second hook gives the workspace notes Pi has as prompt sections
-    # (disk nearly full, Docker reset; TASK-314, image/adm-claude-notes) when
-    # their text changes; SessionStart (start, resume, /clear) makes a new
-    # conversation get them again. Logs to $state/notes.log.
+    # (disk nearly full, Docker reset, MCP connectors; TASK-314, ADM-177,
+    # image/adm-claude-notes) when their text changes; SessionStart (start,
+    # resume, /clear) makes a new conversation get them again. Logs to
+    # $state/notes.log.
     settings=$(node -e '
       const [home, state] = process.argv.slice(1);
       // Double quotes for the hook shell: ADM state paths have no $ or backquote.
@@ -252,9 +253,17 @@ if [ "$action" = start ] && [ "${2:-}" = --task ]; then
   cat > "$state/task.tmp"
   mv "$state/task.tmp" "$state/task"
 fi
-# Installation MCP connectors, refreshed on every start and attach. Tokens are
+# A pane that died but whose hook has not ended the session yet is gone too.
+if [ "$(tmux display-message -p -t =claude: '#{pane_dead}' 2>/dev/null)" = 1 ]; then
+  tmux kill-session -t =claude
+fi
+# Installation MCP connectors, written only when Claude is about to start: it
+# reads them only then, so mcp.json stays the list the running Claude loaded,
+# which the runner compares with the installation's (ADM-177). Tokens are
 # fetched per connection by its headersHelper; none are written here.
-adm-claude-mcp config "$state/mcp.json"
+if ! tmux has-session -t =claude 2>/dev/null; then
+  adm-claude-mcp config "$state/mcp.json"
+fi
 # The installation AGENTS.md as Claude's user-level CLAUDE.md (TASK-313),
 # coding workspaces only; an edit while Claude runs reaches it through the
 # UserPromptSubmit hook (adm-claude run). A failed read never stops Claude.
@@ -268,10 +277,6 @@ if ! tmux has-session -t =claude-credentials 2>/dev/null; then
   write_credentials > /dev/null
   tmux new-session -d -s claude-credentials \
     "exec adm-claude credentials-loop >> '$state/credentials.log' 2>&1"
-fi
-# A pane that died but whose hook has not ended the session yet is gone too.
-if [ "$(tmux display-message -p -t =claude: '#{pane_dead}' 2>/dev/null)" = 1 ]; then
-  tmux kill-session -t =claude
 fi
 if ! tmux has-session -t =claude 2>/dev/null; then
   name=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).name' "$config")
@@ -288,6 +293,10 @@ if ! tmux has-session -t =claude 2>/dev/null; then
     respawn-pane -k -t =claude: -c "$cwd" adm-claude run --remote-control "$name"
 fi
 if [ "$action" = attach ]; then
+  # Drawing the session wipes the hint adm printed, and Ctrl-C twice quits
+  # Claude: the status line keeps the way out in view (ADM-2).
+  tmux set-option -t =claude: status-right-length 60 \; \
+    set-option -t =claude: status-right '#{s/^C-/Ctrl-/:prefix} d detaches, Ctrl-C goes to Claude'
   # kubectl exec passes no TERM; tmux needs one to draw the client.
   TERM=xterm-256color exec tmux attach-session -t =claude
 fi

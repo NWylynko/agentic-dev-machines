@@ -1,0 +1,143 @@
+// Pull requests run the cluster tests, and main releases a tree that they
+// tested without testing it again (ADM-191).
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { readdir, readFile } from "node:fs/promises";
+import { dirname, join, normalize } from "node:path";
+import { test } from "node:test";
+import YAML from "yaml";
+import { needsBuild, needsCluster, plan, recordName, testedBy } from "../scripts/ci-plan.mjs";
+
+const { jobs, concurrency, on } = YAML.parse(await readFile(".github/workflows/build.yml", "utf8"));
+const main = { event: "push", ref: "refs/heads/main" };
+
+// GitHub's `if`, for the operators these jobs use.
+function runs(job, { event_name, ref = "refs/heads/main", outputs, results, cancelled = false }) {
+  const needs = Object.fromEntries(
+    [jobs[job].needs].flat().map((name) => [name, { result: results[name] ?? "success", outputs: name === "plan" ? outputs : {} }]),
+  );
+  const names = ["github", "needs", "cancelled", "always", "startsWith"];
+  const values = [{ event_name, ref }, needs, () => cancelled, () => true, (value, prefix) => value.startsWith(prefix)];
+  return new Function(...names, `return Boolean(${jobs[job].if});`)(...values);
+}
+const text = (outputs) => Object.fromEntries(Object.entries(outputs).map(([name, value]) => [name, String(value)]));
+
+test("a pull request runs what its changes can affect", () => {
+  const pull = (...files) => plan({ event: "pull_request", ref: "refs/pull/1/merge", files });
+  assert.deepEqual(pull("README.md", "docs/operations.md"), { build: false, verify: false, cluster: false });
+  assert.deepEqual(pull("tests/cli.rs", "image/browser.test.mjs", "packages/runner/test/x.test.mjs", "changes/A.md"), {
+    build: true, verify: true, cluster: false,
+  });
+  for (const path of [
+    "src/main.rs", "image/Dockerfile", "image/adm-claude", "packages/runner/src/a.ts", "deploy/lifecycle/a.yaml",
+    "tests/cluster/up.sh", ".github/workflows/build.yml", "package-lock.json", "something-new",
+  ])
+    assert.deepEqual(pull("tests/cli.rs", path), { build: true, verify: true, cluster: true }, path);
+  assert.equal(needsBuild(["docs/images/a.png"]), true);
+});
+
+test("everything the cluster tests import counts as a cluster change", async () => {
+  let imports = 0;
+  for (const name of await readdir("tests/cluster")) {
+    if (!name.endsWith(".mjs")) continue;
+    const source = await readFile(join("tests/cluster", name), "utf8");
+    for (const [, path] of source.matchAll(/(?:from |import\()"(\.[^"]+)"/g)) {
+      imports++;
+      assert.equal(needsCluster([normalize(join("tests/cluster", path))]), true, `${name} imports ${path}`);
+    }
+  }
+  assert.ok(imports >= 2, dirname("tests/cluster/x"));
+});
+
+test("main skips its tests only for a tree that a run of this repository tested", () => {
+  const url = "https://github.com/o/r/actions/runs/7";
+  const artifact = { name: recordName("abc"), expired: false, workflow_run: { id: 7, head_repository_id: 1 } };
+  const run = () => ({ path: ".github/workflows/build.yml", html_url: url });
+  assert.equal(testedBy("abc", 1, [artifact], run), url);
+  assert.equal(testedBy("abd", 1, [artifact], run), undefined, "another tree");
+  assert.equal(testedBy("abc", 1, [{ ...artifact, expired: true }], run), undefined, "expired");
+  assert.equal(testedBy("abc", 1, [{ ...artifact, workflow_run: { id: 7, head_repository_id: 2 } }], run), undefined, "a fork");
+  assert.equal(testedBy("abc", 1, [{ ...artifact, workflow_run: undefined }], run), undefined, "no run");
+  assert.equal(testedBy("abc", 1, [artifact], () => ({ path: ".github/workflows/other.yml" })), undefined, "another workflow");
+
+  assert.deepEqual(plan({ ...main, testedRun: url }), { build: true, verify: false, cluster: false });
+  assert.deepEqual(plan(main), { build: true, verify: true, cluster: true });
+  for (const other of [{ event: "push", ref: "refs/tags/v1.0.0" }, { event: "workflow_dispatch", ref: "refs/heads/main" }])
+    assert.deepEqual(plan({ ...other, testedRun: url }), { build: true, verify: true, cluster: true }, "always tests");
+});
+
+test("a job left out by plan doesn't hold up a release, and any other missing job does", () => {
+  const event_name = "push";
+  const fresh = text(plan(main)), known = text(plan({ ...main, testedRun: "x" }));
+  const skipped = { verify: "skipped", cluster: "skipped" };
+  assert.equal(runs("promote", { event_name, outputs: fresh, results: {} }), true);
+  assert.equal(runs("release", { event_name, outputs: fresh, results: {} }), true);
+  assert.equal(runs("cluster", { event_name, outputs: fresh, results: {} }), true);
+  assert.equal(runs("promote", { event_name, outputs: known, results: skipped }), true);
+  assert.equal(runs("release", { event_name, outputs: known, results: skipped }), true);
+  assert.equal(runs("cluster", { event_name, outputs: known, results: skipped }), false);
+  // A failed plan has no outputs.
+  for (const outputs of [fresh, {}]) {
+    assert.equal(runs("promote", { event_name, outputs, results: skipped }), false);
+    assert.equal(runs("release", { event_name, outputs, results: skipped }), false);
+  }
+  for (const result of ["failure", "cancelled", "skipped"]) {
+    assert.equal(runs("promote", { event_name, outputs: known, results: { ...skipped, image: result } }), false);
+    for (const job of ["promote", "binaries"])
+      assert.equal(runs("release", { event_name, outputs: known, results: { ...skipped, [job]: result } }), false);
+    if (result !== "skipped") {
+      assert.equal(runs("promote", { event_name, outputs: known, results: { verify: result } }), false);
+      assert.equal(runs("release", { event_name, outputs: known, results: { cluster: result } }), false);
+    }
+  }
+  assert.equal(runs("release", { event_name, outputs: fresh, results: {}, cancelled: true }), false);
+});
+
+test("a pull request tests its own images on the cluster and publishes nothing", () => {
+  const event_name = "pull_request", ref = "refs/pull/1/merge";
+  const outputs = text(plan({ event: event_name, files: ["src/main.rs"] }));
+  assert.equal(runs("cluster", { event_name, ref, outputs, results: { promote: "skipped" } }), true);
+  assert.equal(runs("cluster", { event_name, ref, outputs, results: { promote: "skipped", image: "failure" } }), false);
+  assert.equal(runs("promote", { event_name, ref, outputs, results: {} }), false);
+  assert.equal(runs("release", { event_name, ref, outputs, results: {} }), false);
+
+  const images = jobs.image.steps;
+  const login = images.find((step) => step.uses?.startsWith("docker/login-action@"));
+  assert.equal(login.if, "github.event_name != 'pull_request'", "a pull request never logs in to GHCR");
+  const repositories = images.filter((step) => step.run?.includes("IMAGE_REPO="));
+  assert.deepEqual(
+    repositories.map((step) => [step.if.startsWith("github.event_name != 'pull_request'"), /IMAGE_REPO=(\w+)/.exec(step.run)[1]]),
+    [[true, "ghcr"], [false, "localhost"]],
+  );
+  assert.deepEqual(concurrency, {
+    group: "build-${{ github.workflow }}-${{ github.ref }}",
+    "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+  });
+});
+
+test("the tested check passes only when every planned job passed, and always reports on a pull request", () => {
+  assert.equal(on.pull_request, null, "a path filter would leave a required check waiting for ever");
+  const { steps } = jobs.tested;
+  const script = steps.find((step) => step.name === "Require every planned job").run;
+  const check = (outputs, results, event = "pull_request") => {
+    const needs = Object.fromEntries(jobs.tested.needs.map((name) => [name, { result: results[name] ?? "success", outputs: {} }]));
+    needs.plan.outputs = text(outputs);
+    return spawnSync("bash", ["-e", "-c", script], { env: { PATH: process.env.PATH, NEEDS: JSON.stringify(needs), EVENT: event } }).status === 0;
+  };
+  const all = plan({ event: "pull_request", files: ["src/main.rs"] });
+  const documents = plan({ event: "pull_request", files: ["README.md"] });
+  const tests = plan({ event: "pull_request", files: ["tests/cli.rs"] });
+  const skip = (...names) => Object.fromEntries(names.map((name) => [name, "skipped"]));
+  assert.equal(check(all, {}), true);
+  assert.equal(check(documents, skip("verify", "image", "change-note", "binaries", "cluster")), true);
+  assert.equal(check(tests, skip("cluster")), true);
+  assert.equal(check(all, skip("change-note"), "workflow_dispatch"), true);
+  assert.equal(check({}, { plan: "failure", ...skip("verify", "image", "change-note", "binaries", "cluster") }), false);
+  for (const name of ["verify", "image", "change-note", "binaries", "cluster"])
+    for (const result of ["failure", "cancelled", "skipped"]) assert.equal(check(all, { [name]: result }), false, `${name} ${result}`);
+
+  // Only a run that passed the cluster tests records its tree, after that check.
+  const record = steps.findIndex((step) => step.with?.name === "tested-tree-${{ env.TREE }}");
+  assert.ok(record > steps.findIndex((step) => step.name === "Require every planned job"));
+  assert.equal(steps[record].if, "needs.cluster.result == 'success'");
+});

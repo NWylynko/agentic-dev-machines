@@ -87,6 +87,7 @@ pub(crate) fn resolve_create_manager(store: &WorkspaceStore, operation: &mut Val
 /// `POST /v1/workspaces/MANAGER/runtime/message`, from a coding Pod.
 pub(crate) fn deliver_agent_message(
     cli: &crate::Cli,
+    wake: &std::sync::mpsc::Sender<String>,
     path: &str,
     body: &[u8],
     authorization: &str,
@@ -101,7 +102,7 @@ pub(crate) fn deliver_agent_message(
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 128)
         .context("agent message needs a requestId of 1-128 characters")?;
-    let store = cli.store()?;
+    let mut store = cli.store()?;
     let agent = crate::lifecycle::authorize_runtime_caller(cli, &store, authorization)?;
     ensure!(
         agent.role == "coding"
@@ -125,8 +126,50 @@ pub(crate) fn deliver_agent_message(
             manager.id
         );
     }
+    ensure!(
+        manager.phase != crate::workspace_power::STOPPING,
+        "manager bot {} is stopping and takes no new work; send this again in a while (once it has stopped, a message starts it)",
+        manager.name
+    );
+    // The report starts a stopped bot and waits for it (ADM-68).
+    if crate::workspace_power::needs_start(&manager) {
+        let conversation = (manager.harness.as_deref()
+            == Some(crate::claude_agents::CLAUDE_HARNESS))
+        .then(|| {
+            // Its cache is cold after a stop, and nobody could answer the
+            // question what to do about that: a new conversation, as for a
+            // bot's wakeup. Later reports join it.
+            if store.waiting_prompts(&manager.id)? == 0 {
+                anyhow::Ok("clear".to_owned())
+            } else {
+                anyhow::Ok("continue".to_owned())
+            }
+        })
+        .transpose()?;
+        let receipt = crate::lifecycle::admit(
+            &mut store,
+            &crate::lifecycle::OperationRequest::Start {
+                operation_id: uuid::Uuid::new_v4().to_string(),
+                workspace_id: manager.id.clone(),
+                prompt: Some(crate::workspace_power::WaitingPrompt {
+                    message: format!("[agent {} {}] {text}", agent.name, agent.id),
+                    request_id: format!("agent-message:{}:{request_id}", agent.id),
+                    when_busy: Some("followUp".into()),
+                    conversation,
+                }),
+            },
+        )?;
+        eprintln!(
+            "adm lifecycle: agent {} ({}) message {request_id} starts manager bot {} ({}), operation {}",
+            agent.name, agent.id, manager.name, manager.id, receipt.operation_id
+        );
+        let _ = wake.send(receipt.operation_id.clone());
+        return Ok((
+            202,
+            json!({"status":"waiting","operationId":receipt.operation_id}),
+        ));
+    }
     drop(store);
-    let ip = manager_pod_ip(cli, &manager)?;
     let bearer = format!(
         "{AGENT_MESSAGE_DELIVERY_BEARER_PREFIX}{}{}",
         uuid::Uuid::new_v4().simple(),
@@ -144,16 +187,17 @@ pub(crate) fn deliver_agent_message(
             },
         );
     let _bearer = AgentMessageDeliveryBearer(bearer.clone());
-    let host = match ip {
-        IpAddr::V4(ip) => ip.to_string(),
-        IpAddr::V6(ip) => format!("[{ip}]"),
-    };
     let not_running = |cause: String| {
         anyhow::anyhow!(
             "manager bot {} ({}) is not running: {cause}",
             manager.name,
             manager.id
         )
+    };
+    let ip = workspace_pod_ip(cli, &manager).map_err(|error| not_running(format!("{error:#}")))?;
+    let host = match ip {
+        IpAddr::V4(ip) => ip.to_string(),
+        IpAddr::V6(ip) => format!("[{ip}]"),
     };
     let response = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(2))
@@ -190,14 +234,18 @@ pub(crate) fn deliver_agent_message(
     Ok((status, reply))
 }
 
-fn manager_pod_ip(cli: &crate::Cli, manager: &crate::workspaces::Workspace) -> Result<IpAddr> {
+/// The address of a workspace's one Pod.
+pub(crate) fn workspace_pod_ip(
+    cli: &crate::Cli,
+    workspace: &crate::workspaces::Workspace,
+) -> Result<IpAddr> {
     let pods: Value = serde_json::from_slice(&crate::workspaces::kubectl(
         cli,
         &[
             "get",
             "pods",
             "-n",
-            &manager.namespace,
+            &workspace.namespace,
             "-l",
             "app.kubernetes.io/managed-by=adm",
             "-o",
@@ -205,26 +253,18 @@ fn manager_pod_ip(cli: &crate::Cli, manager: &crate::workspaces::Workspace) -> R
         ],
         None,
     )?)
-    .context("decode manager bot Pod list")?;
+    .context("decode workspace Pod list")?;
     let ips = pods["items"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|pod| pod["metadata"]["labels"]["adm.dev/workspace-id"] == manager.id.as_str())
+        .filter(|pod| pod["metadata"]["labels"]["adm.dev/workspace-id"] == workspace.id.as_str())
         .filter_map(|pod| pod["status"]["podIP"].as_str()?.parse::<IpAddr>().ok())
         .collect::<Vec<_>>();
     match ips.as_slice() {
         [ip] => Ok(*ip),
-        [] => anyhow::bail!(
-            "manager bot {} ({}) is not running: its workspace Pod is missing or has no IP",
-            manager.name,
-            manager.id
-        ),
-        _ => anyhow::bail!(
-            "manager bot {} ({}) is not running: multiple Pods match its workspace ID",
-            manager.name,
-            manager.id
-        ),
+        [] => anyhow::bail!("its workspace Pod is missing or has no IP"),
+        _ => anyhow::bail!("multiple Pods match its workspace ID"),
     }
 }
 

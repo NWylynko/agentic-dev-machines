@@ -42,11 +42,13 @@ pub(crate) fn push_claude_login(cli: &crate::Cli) -> Result<(u16, Value)> {
         None,
     )?)
     .context("decode workspace Pod list")?;
-    // A workspace without a running Pod fetches the login when it starts.
+    // A workspace without a running Pod (a stopped one, ADM-68) fetches the
+    // login when it starts, before Claude does; so does a Pod's successor.
     let targets: Vec<(&str, &str, IpAddr)> = pods["items"]
         .as_array()
         .into_iter()
         .flatten()
+        .filter(|pod| pod["metadata"]["deletionTimestamp"].is_null())
         .filter_map(|pod| {
             let id = pod["metadata"]["labels"]["adm.dev/workspace-id"].as_str()?;
             let workspace = workspaces.iter().find(|workspace| workspace.id == id)?;

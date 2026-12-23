@@ -12,7 +12,7 @@ export const OUTPUT_LIMIT_BYTES = 256 * 1024;
 
 /**
  * The environment adm runs with: only what points it at the cluster it runs
- * in (in-cluster kubeconfig, private state on the Pod's emptyDir, the
+ * in (in-cluster kubeconfig, private state in the container's /tmp, the
  * release's VERSION and images). Nothing else from the server leaks in, so
  * the CLI never sees the server's lifecycle token file or a lifecycle URL.
  */

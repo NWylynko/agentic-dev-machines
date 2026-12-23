@@ -59,6 +59,68 @@ export const assistantText = (entry: EntryRecord) => {
     : undefined;
 };
 
+/**
+ * `command` in a PTY of `columns` x `rows`, through `script`. `stop` resolves
+ * once the terminal itself is gone, not only `script`: it can outlive `script`,
+ * and writes to its home until it exits (ADM-230).
+ *
+ * `script` passes the fourth pipe on to the terminal, so "close" fires when
+ * neither holds it any more. The terminal's PID, equal to the shell's that
+ * execs it, is the pipe's only line.
+ */
+export function startTerminal(
+  command: string[],
+  { columns, rows }: { columns: number; rows: number },
+  env: NodeJS.ProcessEnv,
+) {
+  const quote = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
+  const child = spawn(
+    "script",
+    [
+      "--quiet",
+      "--return",
+      "--command",
+      `echo $$ >&3 && stty cols ${columns} rows ${rows} && exec ${command.map(quote).join(" ")}`,
+      "/dev/null",
+    ],
+    { stdio: ["pipe", "pipe", "pipe", "pipe"], detached: true, env },
+  );
+  let terminalPid = "";
+  child.stdio[3]!.on("data", (chunk) => (terminalPid += chunk));
+  let open = true;
+  const closed = once(child, "close").then(() => {
+    open = false;
+  });
+  // While the pipe is open its holders run, so their PIDs are still theirs.
+  const signal = (pid: number, name: NodeJS.Signals) => {
+    if (!open) return;
+    try {
+      process.kill(pid, name);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+    }
+  };
+  const scriptRuns = () => child.exitCode === null && child.signalCode === null;
+  const stop = async () => {
+    // `script` sends its SIGTERM on to the terminal.
+    if (scriptRuns()) signal(-child.pid!, "SIGTERM");
+    else if (terminalPid) signal(Number(terminalPid), "SIGTERM");
+    let stuck = false;
+    const limit = setTimeout(() => {
+      stuck = true;
+      if (terminalPid) signal(Number(terminalPid), "SIGKILL");
+      if (scriptRuns()) signal(-child.pid!, "SIGKILL");
+    }, TERMINAL_WAIT_MS);
+    await closed;
+    clearTimeout(limit);
+    if (stuck)
+      throw new Error(
+        `The terminal was still running ${TERMINAL_WAIT_MS} ms after SIGTERM and was killed`,
+      );
+  };
+  return { child, stop };
+}
+
 type EventStreamThroughProxy = {
   incoming: IncomingMessage;
   response: ServerResponse;
@@ -106,13 +168,21 @@ export async function startWorkspace(
   const cleanups: (() => Promise<void> | void)[] = [];
   t.after(async () => {
     watchController.abort();
-    for (const cleanup of cleanups.reverse()) await cleanup();
+    // One that fails must not leave the others' processes running.
+    const failures: unknown[] = [];
+    for (const cleanup of cleanups.reverse())
+      try {
+        await cleanup();
+      } catch (error) {
+        failures.push(error);
+      }
     if (runner.exitCode === null && runner.signalCode === null) {
       runner.kill("SIGTERM");
       await runnerExit;
     }
     runnerLines.close();
     await rm(directory, { recursive: true });
+    if (failures.length) throw failures[0];
   });
   const runnerUrl = await new Promise<string>((resolve, reject) => {
     runner.once("error", reject);
@@ -250,8 +320,8 @@ export async function startWorkspace(
   const attach = async ({
     diagnostics = false,
     terminalArgs = [] as string[],
+    env = {} as NodeJS.ProcessEnv,
   } = {}) => {
-    const quote = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
     const args = [
       process.execPath,
       "--import",
@@ -266,35 +336,18 @@ export async function startWorkspace(
     ];
     const client = join(directory, `client-${++terminals}`);
     const stateHome = join(client, "state");
-    const child = spawn(
-      "script",
-      [
-        "--quiet",
-        "--return",
-        "--command",
-        `stty cols 120 rows 200 && exec ${args.map(quote).join(" ")}`,
-        "/dev/null",
-      ],
+    const { child, stop } = startTerminal(
+      args,
+      { columns: 120, rows: 200 },
       {
-        stdio: ["pipe", "pipe", "pipe"],
-        detached: true,
-        env: {
-          ...process.env,
-          HOME: client,
-          XDG_CONFIG_HOME: join(client, "config"),
-          XDG_STATE_HOME: stateHome,
-        },
+        ...process.env,
+        HOME: client,
+        XDG_CONFIG_HOME: join(client, "config"),
+        XDG_STATE_HOME: stateHome,
+        ...env,
       },
     );
-    cleanups.push(() => {
-      if (child.exitCode !== null || child.signalCode !== null || !child.pid)
-        return;
-      try {
-        process.kill(-child.pid, "SIGTERM");
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-      }
-    });
+    cleanups.push(stop);
     let output = "";
     let exited: number | null | undefined;
     const exit = once(child, "exit").then(([code]) => code as number | null);

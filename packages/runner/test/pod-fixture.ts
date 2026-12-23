@@ -25,10 +25,16 @@ export async function startPodLifecycle({
   const connectorRequests: { sourceId: string; path: string }[] = [];
   const agentsFileRequests: { sourceId: string; path: string }[] = [];
   let failAgentsFile = false;
+  /** Every connector request answers 503. */
+  let failConnectors = false;
+  /** Connector requests get no answer until it resolves: a slow lifecycle. */
+  let holdConnectors: Promise<void> | undefined;
   /** Pods' Claude login requests wait for it: a login that arrives late. */
   let holdClaudeLogin: Promise<void> | undefined;
   /** Refuses the lease checks runners make before each admission. */
   let rejectLeaseChecks = false;
+  /** The workspaces' phase is `starting`: prompts may wait (ADM-68). */
+  let starting = false;
   const server = createServer(async (request, response) => {
     const headers = { "content-type": "application/json" };
     const source = identities.get(
@@ -80,6 +86,11 @@ export async function startPodLifecycle({
       requestUrl.startsWith("/v1/runtime/connectors/")
     ) {
       connectorRequests.push({ sourceId, path: requestUrl });
+      await holdConnectors;
+      if (failConnectors)
+        return response
+          .writeHead(503, headers)
+          .end(JSON.stringify({ error: { message: "connectors are down" } }));
       const upstream = await fetch(authorityUrl + requestUrl, {
         method: "POST",
         headers,
@@ -104,13 +115,11 @@ export async function startPodLifecycle({
           .writeHead(403, headers)
           .end(JSON.stringify({ error: { message: "not authorized" } }));
       if (runtime[2] === "check" && rejectLeaseChecks)
-        return response
-          .writeHead(403, headers)
-          .end(
-            JSON.stringify({
-              error: { message: "the lease moved to another" },
-            }),
-          );
+        return response.writeHead(403, headers).end(
+          JSON.stringify({
+            error: { message: "the lease moved to another" },
+          }),
+        );
       return response.writeHead(200, headers).end(
         JSON.stringify({
           workspaceId: sourceId,
@@ -118,6 +127,7 @@ export async function startPodLifecycle({
           fencingToken: 1,
           expiresAt: Math.floor(Date.now() / 1000) + 60,
           valid: true,
+          starting,
         }),
       );
     }
@@ -139,11 +149,20 @@ export async function startPodLifecycle({
     set failAgentsFile(value: boolean) {
       failAgentsFile = value;
     },
+    set failConnectors(value: boolean) {
+      failConnectors = value;
+    },
+    set holdConnectors(value: Promise<void> | undefined) {
+      holdConnectors = value;
+    },
     set holdClaudeLogin(value: Promise<void> | undefined) {
       holdClaudeLogin = value;
     },
     set rejectLeaseChecks(value: boolean) {
       rejectLeaseChecks = value;
+    },
+    set starting(value: boolean) {
+      starting = value;
     },
     async close() {
       server.closeAllConnections();

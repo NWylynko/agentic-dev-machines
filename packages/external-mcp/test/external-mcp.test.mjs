@@ -304,7 +304,9 @@ test("a workspace Claude creates follows the installation's default-harness and 
     'return await adm(["settings","set","default-harness","claude"])',
   );
   assert.equal(set.exitCode, 0, set.stderr);
-  const got = await call('return await adm(["settings","get","default-harness"])');
+  const got = await call(
+    'return await adm(["settings","get","default-harness"])',
+  );
   assert.equal(got.stdout.trim(), "claude");
 
   const untasked = await call('return await adm(["create","no-task"])');
@@ -318,7 +320,9 @@ test("a workspace Claude creates follows the installation's default-harness and 
   assert.equal(created.exitCode, 0, created.stderr);
   assert.equal(JSON.parse(created.stdout).harness, "claude");
 
-  const pi = await call('return await adm(["create","pi-agent","--harness","pi"])');
+  const pi = await call(
+    'return await adm(["create","pi-agent","--harness","pi"])',
+  );
   assert.equal(pi.exitCode, 0, pi.stderr);
   assert.equal(JSON.parse(pi.stdout).harness ?? null, null);
 
@@ -368,9 +372,159 @@ test("adm prompt --conversation clear through MCP reaches the agent", async (t) 
   );
   assert.equal(cleared.exitCode, 0, cleared.stderr);
   assert.equal(JSON.parse(cleared.stdout).conversation, "clear");
-  const shorthand = await call('return await adm(["prompt","fresh","brief","--clear"])');
+  const shorthand = await call(
+    'return await adm(["prompt","fresh","brief","--clear"])',
+  );
   assert.equal(shorthand.exitCode, 0, shorthand.stderr);
   assert.equal(JSON.parse(shorthand.stdout).conversation, "clear");
+});
+
+// ADM-131: an agent's own schedule, from the operator's terminal and through
+// MCP: the real adm and lifecycle, a stand-in runner holding the schedule.
+test("adm loops lists an agent's goals, loops and wakeup and stops them, from a terminal and through MCP", async (t) => {
+  const cluster = await startCluster(t);
+  const adm = (...args) => cluster.client(args, { env: { TZ: "UTC" } });
+  const created = await adm("create", "busy", "--no-attach");
+  assert.equal(created.code, 0, created.stderr);
+  const { id } = JSON.parse(created.stdout);
+
+  const none = await adm("loops", "list", "busy");
+  assert.equal(none.stdout, "busy has no active goals, loops or wakeup\n");
+
+  const at = Date.UTC(2027, 0, 2, 15, 4);
+  const longPrompt = `look at every open ticket\n${"and its PR ".repeat(40)}`;
+  const loop = (id, prompt, status = "active") => ({
+    id,
+    prompt,
+    intervalMs: 3_600_000,
+    nextAt: at,
+    status,
+  });
+  const schedule = {
+    goals: [
+      { id: "goal-1", description: "ship it", status: "active", createdAt: 1 },
+      { id: "goal-0", description: "old", status: "completed", createdAt: 0 },
+    ],
+    loops: [
+      loop("loop-1", "check CI"),
+      loop("loop-2", longPrompt),
+      loop("loop-0", "gone", "cancelled"),
+    ],
+    wakeup: {
+      id: "5b8f",
+      prompt: "see if the review came",
+      reason: "waiting on a review",
+      at: at + 60_000,
+      target: "claude",
+      status: "pending",
+    },
+  };
+  cluster.schedules.set(id, schedule);
+
+  const listed = await adm("loops", "list", "busy");
+  assert.equal(listed.code, 0, listed.stderr);
+  const lines = listed.stdout.trimEnd().split("\n");
+  assert.deepEqual(
+    lines.map((line) => line.trim().split(/ {2,}/)).slice(0, 3),
+    [
+      ["KIND", "ID", "STATUS", "NEXT", "PROMPT"],
+      ["goal", "goal-1", "active", "-", "ship it"],
+      ["loop", "loop-1", "active", "2027-01-02 15:04 UTC", "check CI"],
+    ],
+  );
+  assert.match(
+    lines[3],
+    /^loop +loop-2 .* look at every open ticket and its PR .*…$/,
+  );
+  assert.ok(lines[3].length <= 160, lines[3]);
+  assert.deepEqual(
+    lines.slice(4).map((line) => line.trim().split(/ {2,}/)),
+    [
+      [
+        "wakeup",
+        "wakeup",
+        "pending",
+        "2027-01-02 15:05 UTC",
+        "see if the review came",
+      ],
+      ["reason: waiting on a review"],
+      ["target: claude"],
+    ],
+  );
+  const everything = await adm("loops", "list", "busy", "--all");
+  assert.match(everything.stdout, /goal-0 +completed +- +old/);
+  assert.match(everything.stdout, /loop-0 +cancelled +- +gone/);
+  const json = JSON.parse(
+    (await adm("loops", "list", "busy", "--json")).stdout,
+  );
+  assert.deepEqual(
+    json.map(({ kind, id }) => [kind, id]),
+    [
+      ["goal", "goal-1"],
+      ["loop", "loop-1"],
+      ["loop", "loop-2"],
+      ["wakeup", "wakeup"],
+    ],
+  );
+  assert.equal(json[2].prompt, longPrompt);
+
+  // An ID that isn't active, a cancelled one included, changes nothing.
+  for (const unknown of ["nope", "loop-0"]) {
+    const refused = await adm("loops", "stop", "busy", unknown);
+    assert.equal(refused.code, 1);
+    assert.match(
+      refused.stderr,
+      new RegExp(
+        `no active goal, loop or wakeup ${unknown}; it has: goal goal-1, loop loop-1, loop loop-2, wakeup`,
+      ),
+    );
+  }
+  // Neither does a stop that doesn't say what.
+  assert.equal((await adm("loops", "stop", "busy")).code, 2);
+  assert.deepEqual(cluster.scheduleChanges, []);
+
+  // Through MCP, as Claude does it.
+  const { replicas } = await cluster.startServers();
+  const session = await connect(cluster, new URL(replicas[0].url).origin);
+  const call = async (code) =>
+    (await execute(replicas[0].url, session.access_token, code)).value;
+  const seen = await call('return await adm(["loops","list","busy","--json"])');
+  assert.equal(JSON.parse(seen.stdout).length, 4, seen.stderr);
+  const one = await call('return await adm(["loops","stop","busy","loop-1"])');
+  assert.equal(one.stdout, "Stopped loop loop-1\n", one.stderr);
+  const wakeup = await call(
+    'return await adm(["loops","stop","busy","wakeup"])',
+  );
+  assert.equal(wakeup.stdout, "Stopped the wakeup\n", wakeup.stderr);
+  assert.deepEqual(cluster.scheduleChanges.splice(0), [
+    ["loops", { id: "loop-1", status: "cancelled" }],
+    ["wakeup", { stop: true }],
+  ]);
+
+  // The delivery that failed stays listed, with why, and can be stopped.
+  schedule.wakeup = {
+    ...json[3],
+    status: "failed",
+    error: "Claude Code is waiting on a question",
+  };
+  const failed = await adm("loops", "list", "busy");
+  assert.match(failed.stdout, /wakeup +wakeup +failed +- /);
+  assert.match(failed.stdout, /error: Claude Code is waiting on a question/);
+
+  const rest = await adm("loops", "stop", "busy", "--all");
+  assert.equal(
+    rest.stdout,
+    "Stopped goal goal-1\nStopped loop loop-2\nStopped the wakeup\n",
+    rest.stderr,
+  );
+  assert.deepEqual(cluster.scheduleChanges, [
+    ["goals", { id: "goal-1", status: "cancelled" }],
+    ["loops", { id: "loop-2", status: "cancelled" }],
+    ["wakeup", { stop: true }],
+  ]);
+  const again = await adm("loops", "stop", "busy", "--all");
+  assert.equal(again.stdout, "busy has nothing to stop\n");
+  assert.equal(again.code, 0);
 });
 
 // TASK-245: screenshots and files come back as MCP content blocks, so Claude

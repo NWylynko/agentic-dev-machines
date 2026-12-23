@@ -37,25 +37,6 @@ impl Drop for TestFixture {
 }
 
 #[test]
-fn start_rejects_host_agent_execution() {
-    let root = tempfile::tempdir().unwrap();
-    let output = adm_command()
-        .arg("--state-dir")
-        .arg(root.path())
-        .arg("--runner-url")
-        .arg("http://127.0.0.1:9")
-        .arg("start")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("workspace Pods"),
-        "start must direct the operator to workspace-Pod execution"
-    );
-    assert!(!root.path().join("runner/owner.json").exists());
-}
-
-#[test]
 fn prompt_omits_absent_request_id_and_preserves_explicit_id_deduplication() {
     let output = without_host_adm_environment(&mut Command::new("node"))
         .arg("tests/bot-prompt.test.mjs")
@@ -424,6 +405,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
         "prompt",
         "abort",
         "history",
+        "loops",
         "browser",
         "manifest",
         "setup",
@@ -441,6 +423,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
         "stop",
         "doctor",
         "storage",
+        "nodes",
         "images",
         "system-log",
         "herdr",
@@ -522,6 +505,70 @@ fn adm_in_herdr(root: &Path, arguments: &[&str], socket: &Path) -> Output {
         .args(arguments)
         .output()
         .expect("run CLI in fixture Herdr session")
+}
+
+/// A fake Herdr on `socket`, answering whatever `script` accepts, for a command
+/// that connects to it. Start it, run the command, then `finish` with the
+/// command's output: that ends an `accept` the command never answered, so a
+/// command that fails early fails the test with its own error instead of
+/// leaving it waiting forever (ADM-228).
+struct FakeHerdr<T> {
+    socket: PathBuf,
+    server: std::thread::JoinHandle<T>,
+}
+
+/// What `finish` sends to the socket: the command is over, stop accepting.
+const HERDR_COMMAND_ENDED: &str = "the command under test has ended";
+
+/// The connections a fake Herdr's script takes, each with its first request.
+struct HerdrListener(UnixListener);
+
+impl HerdrListener {
+    fn accept(&self) -> (std::io::BufReader<std::os::unix::net::UnixStream>, Value) {
+        use std::io::BufRead;
+        let (stream, _) = self.0.accept().unwrap();
+        let mut reader = std::io::BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(
+            line.trim_end() != HERDR_COMMAND_ENDED,
+            "the command never sent the request the fake Herdr waits for"
+        );
+        let request = serde_json::from_str(&line)
+            .unwrap_or_else(|error| panic!("not a Herdr request ({error}): {line:?}"));
+        (reader, request)
+    }
+}
+
+impl<T: Send + 'static> FakeHerdr<T> {
+    fn start(socket: &Path, script: impl FnOnce(HerdrListener) -> T + Send + 'static) -> Self {
+        let listener = HerdrListener(UnixListener::bind(socket).unwrap());
+        Self {
+            socket: socket.to_owned(),
+            server: std::thread::spawn(move || script(listener)),
+        }
+    }
+
+    /// The script's result, once the command it served has ended with `output`.
+    fn finish(self, output: &Output) -> T {
+        // Refused when the script is done and its listener is gone.
+        if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&self.socket) {
+            let _ = writeln!(stream, "{HERDR_COMMAND_ENDED}");
+        }
+        self.server.join().unwrap_or_else(|panic| {
+            let reason = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("it panicked");
+            panic!(
+                "fake Herdr: {reason}\nthe command ended with {}\nstdout={}\nstderr={}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })
+    }
 }
 
 fn adm_in_herdr_with_input(root: &Path, arguments: &[&str], input: &str, socket: &Path) -> Output {
@@ -608,6 +655,13 @@ if args[:2] == ['get','pods']:
 # every 5 s) from those of the adm command under test.
 with open(pathlib.Path(__file__).parent / 'kubectl-all-calls', 'a') as calls: calls.write(json.dumps({'caller':os.getppid(),'args':args})+'\n')
 # Nodes with no allocatable: the lifecycle's size check (TASK-310) has nothing to judge by.
+# A test may give nodes, the Pods on them and their metrics (ADM-173).
+for resource, name in [('nodes','nodes.json'),('nodes.metrics.k8s.io','node-metrics.json'),('pods','node-pods.json')]:
+    given = pathlib.Path(__file__).parent / name
+    if args[:2] == ['get',resource] and given.exists() and (resource != 'pods' or '-A' in args):
+        print(given.read_text()); sys.exit(0)
+if args[:2] == ['get','nodes.metrics.k8s.io']:
+    print('error: the server doesn\'t have a resource type "nodes"',file=sys.stderr); sys.exit(1)
 if args[:2] == ['get','nodes']:
     print(json.dumps({'kind':'NodeList','items':[]})); sys.exit(0)
 def wait_for_release(stage):
@@ -2232,19 +2286,12 @@ fn interactive_create_attaches_once_to_the_created_workspace() {
 
 #[test]
 fn create_herdr_opens_and_attaches_by_explicit_ids_without_focusing_other_spaces() {
-    use std::io::BufRead;
-
     let root = fixture();
     let socket = root.path().join("herdr-create-attach.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
     let root_path = root.path().to_owned();
     let local_cwd = std::env::current_dir().unwrap();
-    let server = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let create: Value = serde_json::from_str(&line).unwrap();
+    let herdr = FakeHerdr::start(&socket, move |listener| {
+        let (mut reader, create) = listener.accept();
         assert_eq!(create["method"], "workspace.create");
         assert_eq!(create["params"]["focus"], false);
         assert_eq!(create["params"]["env"]["ADM_HERDR_INITIAL_PANE"], "local");
@@ -2274,11 +2321,7 @@ fn create_herdr_opens_and_attaches_by_explicit_ids_without_focusing_other_spaces
         )
         .unwrap();
 
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        line.clear();
-        reader.read_line(&mut line).unwrap();
-        let send: Value = serde_json::from_str(&line).unwrap();
+        let (mut reader, send) = listener.accept();
         assert_eq!(send["method"], "pane.send_input");
         assert_eq!(send["params"]["pane_id"], "pane-8");
         let text = send["params"]["text"].as_str().unwrap();
@@ -2314,7 +2357,7 @@ fn create_herdr_opens_and_attaches_by_explicit_ids_without_focusing_other_spaces
         &["create", "herdr-project", "--no-repositories", "--herdr"],
         &socket,
     );
-    let workspace_id = server.join().unwrap();
+    let workspace_id = herdr.finish(&output);
     assert!(
         output.status.success(),
         "stdout={} stderr={}",
@@ -2386,21 +2429,39 @@ fn create_herdr_rejects_no_attach_and_explicit_space_selection() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used with"));
 }
 
+/// ADM-228: `adm create --herdr` that fails before it reaches Herdr used to
+/// leave the test that ran it waiting forever.
+#[test]
+fn a_fake_herdr_that_is_never_reached_fails_with_the_commands_own_error() {
+    let root = fixture();
+    fs::write(root.path().join("missing-storage"), "fail provision").unwrap();
+    let socket = root.path().join("herdr-never-reached.sock");
+    let herdr = FakeHerdr::start(&socket, |listener| {
+        listener.accept();
+    });
+    let output = adm_in_herdr(
+        root.path(),
+        &["create", "fails-early", "--no-repositories", "--herdr"],
+        &socket,
+    );
+    assert!(!output.status.success());
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| herdr.finish(&output)))
+        .expect_err("the fake Herdr got no request");
+    let message = panic.downcast_ref::<String>().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!error.trim().is_empty());
+    assert!(message.contains("never sent the request"), "{message}");
+    assert!(message.contains(error.as_ref()), "{message}");
+}
+
 #[test]
 fn create_herdr_rename_failure_reports_both_immutable_ids_and_workspace_recovery() {
-    use std::io::BufRead;
-
     let root = fixture();
     fs::write(root.path().join("herdr-bin/fail-rename"), "fail").unwrap();
     let socket = root.path().join("herdr-rename-failure.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
     let root_path = root.path().to_owned();
-    let server = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let request: Value = serde_json::from_str(&line).unwrap();
+    let herdr = FakeHerdr::start(&socket, move |listener| {
+        let (mut reader, request) = listener.accept();
         assert_eq!(request["method"], "workspace.create");
         let created = assert_ok(adm(&root_path, &["list", "--json"]));
         assert!(
@@ -2426,7 +2487,7 @@ fn create_herdr_rename_failure_reports_both_immutable_ids_and_workspace_recovery
         &["create", "rename-fails", "--no-repositories", "--herdr"],
         &socket,
     );
-    server.join().unwrap();
+    herdr.finish(&output);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     let workspaces = assert_ok(adm(root.path(), &["list", "--json"]));
@@ -3812,16 +3873,10 @@ fn herdr_watch_only_destroys_on_an_explicit_workspace_closed_event() {
         &root.path().join("different-session.sock"),
     ));
     let socket = root.path().join("herdr.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
     let expected_workspace = workspace["id"].as_str().unwrap().to_owned();
-    let server = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        let mut writer = stream;
-        let mut line = String::new();
-
-        reader.read_line(&mut line).unwrap();
-        let subscribe: Value = serde_json::from_str(&line).unwrap();
+    let herdr = FakeHerdr::start(&socket, move |listener| {
+        let (mut reader, subscribe) = listener.accept();
+        let mut writer = reader.get_ref().try_clone().unwrap();
         assert_eq!(subscribe["method"], "events.subscribe");
         assert_eq!(
             subscribe["params"]["subscriptions"][0]["type"],
@@ -3880,7 +3935,7 @@ fn herdr_watch_only_destroys_on_an_explicit_workspace_closed_event() {
             .get_mut()
             .set_read_timeout(Some(std::time::Duration::from_millis(500)))
             .unwrap();
-        line.clear();
+        let mut line = String::new();
         match reader.read_line(&mut line) {
             Ok(0) => {}
             Ok(_) => panic!("watcher sent an unexpected request: {line}"),
@@ -3909,7 +3964,7 @@ fn herdr_watch_only_destroys_on_an_explicit_workspace_closed_event() {
         .env("HERDR_SOCKET_PATH", &socket);
     configure_lifecycle(&mut watcher, root.path());
     let output = watcher.output().expect("run public Herdr watcher");
-    let expected_workspace = server.join().unwrap();
+    let expected_workspace = herdr.finish(&output);
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("\"status\":\"watching\""), "{stdout}");
     assert!(
@@ -3954,8 +4009,6 @@ fn herdr_watch_only_destroys_on_an_explicit_workspace_closed_event() {
 
 #[test]
 fn herdr_watch_replays_a_received_close_after_cleanup_failure() {
-    use std::io::BufRead;
-
     fn receipt_path(root: &Path, workspace_id: &str) -> PathBuf {
         let hash = workspace_id
             .bytes()
@@ -3966,15 +4019,10 @@ fn herdr_watch_replays_a_received_close_after_cleanup_failure() {
             .join(format!("herdr-closed-{hash:016x}.json"))
     }
 
-    fn fake_socket(path: &Path, close_space: Option<&'static str>) -> std::thread::JoinHandle<()> {
-        let listener = UnixListener::bind(path).unwrap();
-        std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-            let mut writer = stream;
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            let subscribe: Value = serde_json::from_str(&line).unwrap();
+    fn fake_socket(path: &Path, close_space: Option<&'static str>) -> FakeHerdr<()> {
+        FakeHerdr::start(path, move |listener| {
+            let (mut reader, subscribe) = listener.accept();
+            let writer = reader.get_mut();
             assert_eq!(subscribe["method"], "events.subscribe");
             let _ = writeln!(
                 writer,
@@ -4041,7 +4089,7 @@ fn herdr_watch_replays_a_received_close_after_cleanup_failure() {
     let first_socket = root.path().join("herdr-first.sock");
     let first_server = fake_socket(&first_socket, Some("space-journal"));
     let failed_cleanup = watch(root.path(), &first_socket);
-    first_server.join().unwrap();
+    first_server.finish(&failed_cleanup);
     assert!(!failed_cleanup.status.success());
     assert!(
         String::from_utf8_lossy(&failed_cleanup.stderr).contains("lifecycle service unavailable")
@@ -4072,7 +4120,7 @@ fn herdr_watch_replays_a_received_close_after_cleanup_failure() {
     let retry_socket = root.path().join("herdr-retry.sock");
     let retry_server = fake_socket(&retry_socket, None);
     let recovered_cleanup = watch(root.path(), &retry_socket);
-    retry_server.join().unwrap();
+    retry_server.finish(&recovered_cleanup);
     let stdout = String::from_utf8_lossy(&recovered_cleanup.stdout);
     assert!(stdout.contains("\"status\":\"accepted\""), "{stdout}");
     assert!(!first_receipt.exists());
@@ -4560,20 +4608,13 @@ fn herdr_bind_renames_the_explicit_space_and_scopes_ownership_to_its_session() {
 
 #[test]
 fn herdr_open_returns_ids_from_a_stock_protocol_workspace_create_response() {
-    use std::io::BufRead;
-
     let root = fixture();
     let local_cwd = root.path().join("local-project");
     fs::create_dir_all(&local_cwd).unwrap();
     let expected_cwd = local_cwd.clone();
     let socket = root.path().join("herdr-create.sock");
-    let listener = UnixListener::bind(&socket).unwrap();
-    let server = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
-        let mut line = String::new();
-        reader.read_line(&mut line).unwrap();
-        let request: Value = serde_json::from_str(&line).unwrap();
+    let herdr = FakeHerdr::start(&socket, move |listener| {
+        let (mut reader, request) = listener.accept();
         assert_eq!(request["method"], "workspace.create");
         assert_eq!(request["params"]["label"], "api-project");
         assert_eq!(
@@ -4616,7 +4657,7 @@ fn herdr_open_returns_ids_from_a_stock_protocol_workspace_create_response() {
         ],
         &socket,
     );
-    server.join().unwrap();
+    herdr.finish(&output);
     assert!(
         output.status.success(),
         "stdout={} stderr={}",
@@ -4732,14 +4773,9 @@ fn herdr_status_only_reports_event_delivery_when_watcher_and_socket_are_live() {
             .contains("no live watcher control socket")
     );
 
-    let listener = UnixListener::bind(&socket).unwrap();
     let (ready_tx, ready_rx) = mpsc::channel();
-    let server = std::thread::spawn(move || {
-        let (watch_stream, _) = listener.accept().unwrap();
-        let mut watch_reader = std::io::BufReader::new(watch_stream.try_clone().unwrap());
-        let mut line = String::new();
-        watch_reader.read_line(&mut line).unwrap();
-        let watch_request: Value = serde_json::from_str(&line).unwrap();
+    let herdr = FakeHerdr::start(&socket, move |listener| {
+        let (mut watch_reader, watch_request) = listener.accept();
         assert_eq!(watch_request["method"], "events.subscribe");
         writeln!(
             watch_reader.get_mut(),
@@ -4752,7 +4788,6 @@ fn herdr_status_only_reports_event_delivery_when_watcher_and_socket_are_live() {
         ready_tx.send(()).unwrap();
         let mut line = String::new();
         let _ = watch_reader.read_line(&mut line);
-        drop(watch_stream);
     });
 
     let mut watcher = adm_command();
@@ -4770,9 +4805,11 @@ fn herdr_status_only_reports_event_delivery_when_watcher_and_socket_are_live() {
         .stderr(Stdio::piped());
     configure_lifecycle(&mut watcher, root.path());
     let mut watcher = watcher.spawn().unwrap();
-    ready_rx
-        .recv_timeout(std::time::Duration::from_secs(3))
-        .unwrap();
+    if let Err(error) = ready_rx.recv_timeout(std::time::Duration::from_secs(3)) {
+        let _ = watcher.kill();
+        herdr.finish(&watcher.wait_with_output().unwrap());
+        panic!("the watcher subscribed too late: {error}");
+    }
     let mut watcher_stdout = std::io::BufReader::new(watcher.stdout.take().unwrap());
     let mut line = String::new();
     watcher_stdout.read_line(&mut line).unwrap();
@@ -4806,10 +4843,11 @@ fn herdr_status_only_reports_event_delivery_when_watcher_and_socket_are_live() {
             String::from_utf8_lossy(&disabled.stderr)
         );
     }
-    server.join().unwrap();
     let mut rest = String::new();
     watcher_stdout.read_to_string(&mut rest).unwrap();
-    assert!(watcher.wait().unwrap().success(), "{rest}");
+    let output = watcher.wait_with_output().unwrap();
+    herdr.finish(&output);
+    assert!(output.status.success(), "{rest}");
 }
 
 #[test]
@@ -4966,7 +5004,7 @@ fn manifest_exposes_the_workspace_security_profile_and_isolated_storage() {
     assert!(items.iter().any(|item| item["kind"] == "NetworkPolicy"));
     assert_eq!(deployment["spec"]["strategy"]["type"], "Recreate");
     assert!(pod["containers"].as_array().unwrap().len() == 1);
-    assert_eq!(pod["initContainers"][0]["command"][1], "plain");
+    assert_eq!(init_mode(pod), "plain");
     assert_eq!(pod["initContainers"][0]["securityContext"]["runAsUser"], 0);
 }
 
@@ -5067,6 +5105,71 @@ fn home_directory_lives_on_the_work_volume_seeded_once_from_the_image() {
     .unwrap();
     assert_eq!(bot_runtime["cwd"], "/home/node");
     assert_eq!(bot_runtime["localRoot"], "/workspace");
+}
+
+/// The mode the Pod's `initialize` container runs adm-init-workspace in.
+fn init_mode(pod: &Value) -> &str {
+    pod["initContainers"][0]["command"][2]
+        .as_str()
+        .unwrap()
+        .rsplit_once("exec /usr/local/bin/adm-init-workspace ")
+        .expect("the init container runs adm-init-workspace")
+        .1
+}
+
+/// ADM-126: `kubectl drain` refuses a node while a Pod on it has an emptyDir
+/// of any kind, so no ADM Pod may have one.
+#[test]
+fn no_pod_has_an_empty_dir_that_would_stop_kubectl_drain() {
+    let root = tempfile::tempdir().unwrap();
+    let no_empty_dir = |pod: &Value, what: &str| {
+        for volume in pod["volumes"].as_array().unwrap() {
+            assert!(volume["emptyDir"].is_null(), "{what}: {volume}");
+        }
+    };
+    for role in ["coding", "bot"] {
+        let manifest = assert_ok(adm(
+            root.path(),
+            &["manifest", &format!("drain-{role}"), "--role", role],
+        ));
+        let mut pods = 0;
+        for item in manifest["items"].as_array().unwrap() {
+            if item["kind"] != "Deployment" {
+                continue;
+            }
+            pods += 1;
+            let pod = &item["spec"]["template"]["spec"];
+            no_empty_dir(pod, &format!("{role} {}", item["metadata"]["name"]));
+            if item["metadata"]["name"] == "workspace" {
+                // Browsers an agent starts itself need more than the 64Mi a
+                // container has by default, without using its memory.
+                assert!(
+                    pod["containers"][0]["volumeMounts"]
+                        .as_array()
+                        .unwrap()
+                        .contains(
+                            &json!({"name":"scratch","mountPath":"/dev/shm","subPath":"shm"})
+                        ),
+                    "{role}: {pod}"
+                );
+                // Made by the manifest itself: a workspace started after an
+                // update still runs its older adm-workspace image, whose
+                // script knows no shm folder.
+                assert!(
+                    pod["initContainers"][0]["command"][2]
+                        .as_str()
+                        .unwrap()
+                        .starts_with(
+                            "mkdir -p /var/lib/adm-scratch/shm && chmod 1777 /var/lib/adm-scratch/shm && "
+                        ),
+                    "{role}: {pod}"
+                );
+            }
+        }
+        assert_eq!(pods, if role == "coding" { 2 } else { 1 });
+    }
+    let control_plane = include_str!("../deploy/lifecycle/control-plane.yaml");
+    assert!(!control_plane.contains("emptyDir"));
 }
 
 #[test]
@@ -5207,8 +5310,7 @@ fn repository_sidecar_runs_as_the_development_user_and_catalog_is_the_repos_view
         "a coding workspace needs no GH_TOKEN Secret"
     );
     let init = &pod["initContainers"][0];
-    assert_eq!(init["command"][0], "/usr/local/bin/adm-init-workspace");
-    assert_eq!(init["command"][1], "repositories");
+    assert_eq!(init_mode(pod), "repositories");
     assert_eq!(init["securityContext"]["runAsUser"], 0);
 }
 
@@ -5589,23 +5691,6 @@ fn repository_options_must_match_the_workspace_role() {
 }
 
 #[test]
-fn start_rejects_a_checkout_without_the_runner() {
-    let root = tempfile::tempdir().unwrap();
-    let output = adm_command()
-        .arg("--state-dir")
-        .arg(root.path())
-        .arg("--project-dir")
-        .arg(root.path())
-        .arg("--runner-url")
-        .arg("http://127.0.0.1:9")
-        .arg("start")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("workspace Pods"));
-}
-
-#[test]
 fn missing_replicated_storage_points_at_the_deploy_note() {
     let root = fixture();
     fs::write(root.path().join("missing-storage"), "missing").unwrap();
@@ -5791,7 +5876,7 @@ fn manifest_gives_the_workspace_unattended_container_administration() {
     assert!(items.iter().any(|item| item["kind"] == "NetworkPolicy"));
     assert_eq!(deployment["spec"]["strategy"]["type"], "Recreate");
     assert!(pod["containers"].as_array().unwrap().len() == 1);
-    assert_eq!(pod["initContainers"][0]["command"][1], "plain");
+    assert_eq!(init_mode(pod), "plain");
 }
 
 /// Docker for coding workspaces: a rootless dockerd in its own
@@ -6907,6 +6992,150 @@ fn storage_shows_each_nodes_room_what_uses_it_and_what_can_be_removed() {
     );
 }
 
+/// ADM-173: `adm nodes` shows what each node has, uses now and has given to
+/// workspaces, and warns by the rule `adm create` and `adm resize` warn by.
+#[test]
+fn nodes_shows_each_nodes_headroom_and_warns_when_limits_exceed_it() {
+    let root = fixture();
+    let node = |name: &str, ready: &str| {
+        json!({"metadata":{"name":name},"spec":{},"status":{
+            "conditions":[{"type":"Ready","status":ready}],
+            "capacity":{"cpu":"6","memory":"12Gi"},
+            "allocatable":{"cpu":"5500m","memory":"11Gi"}}})
+    };
+    fs::write(
+        root.path().join("nodes.json"),
+        json!({"items":[node("node-a", "True"), node("node-b", "True"), node("node-c", "False")]})
+            .to_string(),
+    )
+    .unwrap();
+    let container = |requests: [&str; 2], limits: [&str; 2]| {
+        json!({"resources":{
+            "requests":{"cpu":requests[0],"memory":requests[1]},
+            "limits":{"cpu":limits[0],"memory":limits[1]}}})
+    };
+    let pod = |node: &str, phase: &str, labels: Value, containers: Vec<Value>| {
+        json!({"metadata":{"labels":labels},"spec":{"nodeName":node,"containers":containers},
+            "status":{"phase":phase}})
+    };
+    let agent = || container(["500m", "1Gi"], ["2", "4Gi"]);
+    let docker = || container(["50m", "128Mi"], ["2", "4Gi"]);
+    let repos = || container(["10m", "64Mi"], ["2", "512Mi"]);
+    fs::write(
+        root.path().join("node-pods.json"),
+        json!({"items":[
+            // Two coding workspaces on node-a, one with its Docker engine.
+            pod("node-a", "Running", json!({"adm.dev/workspace-id":"one"}), vec![agent(), repos()]),
+            pod("node-a", "Running", json!({"adm.dev/docker-engine-of":"one"}), vec![docker()]),
+            pod("node-a", "Running", json!({"adm.dev/workspace-id":"two"}), vec![agent()]),
+            // A Pod that ended holds nothing.
+            pod("node-a", "Failed", json!({"adm.dev/workspace-id":"two"}), vec![agent()]),
+            // A bot on node-b.
+            pod("node-b", "Running", json!({"adm.dev/workspace-id":"three"}),
+                vec![container(["100m", "128Mi"], ["500m", "1Gi"])]),
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    // metrics-server knows node-a only.
+    fs::write(
+        root.path().join("node-metrics.json"),
+        json!({"items":[{"metadata":{"name":"node-a"},
+            "usage":{"cpu":"1250000000n","memory":"5767168Ki"}}]})
+        .to_string(),
+    )
+    .unwrap();
+    fs::remove_file(root.path().join("kubectl-all-calls")).ok();
+
+    let text = assert_ok_text(adm(root.path(), &["nodes"]));
+    let rows: Vec<Vec<&str>> = text
+        .lines()
+        .take(7)
+        .map(|line| {
+            line.split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect()
+        })
+        .collect();
+    let none = "metrics unavailable";
+    assert_eq!(
+        rows,
+        [
+            vec![
+                "NODE",
+                "WORKSPACES",
+                "CAPACITY",
+                "ALLOCATABLE",
+                "USED",
+                "REQUESTED",
+                "LIMITS"
+            ],
+            vec![
+                "node-a", "2", "memory", "12Gi", "11Gi", "5.5Gi", "2.2Gi", "12.5Gi"
+            ],
+            vec!["cpu", "6", "5.5", "1.3", "1.1", "8"],
+            vec![
+                "node-b", "1", "memory", "12Gi", "11Gi", none, "128Mi", "1Gi"
+            ],
+            vec!["cpu", "6", "5.5", none, "100m", "500m"],
+            vec![
+                "node-c (not ready)",
+                "0",
+                "memory",
+                "12Gi",
+                "11Gi",
+                none,
+                "0Mi",
+                "0Mi"
+            ],
+            vec!["cpu", "6", "5.5", none, "0m", "0m"],
+        ],
+        "{text}"
+    );
+    assert!(
+        text.contains("Warning: node-a is overcommitted: its memory limits add up to 12.5Gi, and it has 11Gi allocatable.")
+            && text.contains("Warning: node-a is overcommitted: its cpu limits add up to 8, and it has 5.5 allocatable."),
+        "{text}"
+    );
+    assert_eq!(text.matches("Warning:").count(), 2, "{text}");
+
+    let report = assert_ok(adm(root.path(), &["nodes", "--json"]));
+    let gib = (1u64 << 30) as f64;
+    let a = &report["nodes"][0];
+    assert_eq!(a["workspaces"], 2);
+    assert_eq!(a["memory"]["used"], json!(5.5 * gib));
+    assert_eq!(a["memory"]["limits"], json!(12.5 * gib));
+    assert_eq!(a["memory"]["overcommitted"], true);
+    assert_eq!(a["cpu"]["limits"], json!(8.0));
+    let b = &report["nodes"][1];
+    assert_eq!(b["memory"]["used"], Value::Null);
+    assert_eq!(b["memory"]["overcommitted"], false);
+    assert_eq!(report["nodes"][2]["problem"], "not ready");
+    assert_eq!(report["metricsError"], Value::Null);
+    assert_eq!(report["warnings"].as_array().unwrap().len(), 2);
+
+    // Without metrics-server the rest still shows, with why.
+    fs::remove_file(root.path().join("node-metrics.json")).unwrap();
+    let text = assert_ok_text(adm(root.path(), &["nodes"]));
+    assert_eq!(text.matches(none).count(), 6, "{text}");
+    assert!(
+        text.contains("Current use is unavailable: ") && text.contains("have a resource type"),
+        "{text}"
+    );
+
+    // It only reads. The lifecycle fixture's own Lease renewals don't count.
+    let lifecycle = root.lifecycle.id();
+    let calls = fs::read_to_string(root.path().join("kubectl-all-calls")).unwrap();
+    let own: Vec<Value> = calls
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|entry| entry["caller"] != lifecycle)
+        .collect();
+    assert!(!own.is_empty(), "{calls}");
+    assert!(own.iter().all(|entry| entry["args"][0] == "get"), "{own:?}");
+}
+
 fn human_bytes(bytes: u64) -> String {
     match bytes {
         b if b >= 1 << 30 => format!("{:.1}Gi", b as f64 / (1u64 << 30) as f64),
@@ -7109,7 +7338,7 @@ fn create_defaults_to_the_repository_sidecar_and_the_registry_is_the_repos_view(
             .any(|item| item["metadata"]["name"] == "repositories"),
         "no per-workspace catalog ConfigMap"
     );
-    assert_eq!(pod["initContainers"][0]["command"][1], "repositories");
+    assert_eq!(init_mode(pod), "repositories");
 
     let created = assert_ok(adm(root.path(), &["create", "with-view"]));
     assert_eq!(created["repositories"], true);
@@ -7391,8 +7620,20 @@ fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
         let exec = exec_command(root.path());
         assert!(exec.contains(&"-it".to_owned()), "{exec:?}");
         assert_eq!(exec[exec.len() - 2..], ["adm-claude", "attach"]);
+        // ADM-2: how to leave without quitting Claude.
+        assert!(
+            stderr.contains("Ctrl-b d detaches and leaves it running; Ctrl-C goes to Claude Code"),
+            "{command:?}: {stderr}"
+        );
         let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
         assert_eq!(attached.lines().count(), 1, "{command:?}: {attached}");
+    }
+    for help in [&["--help"][..], &["attach", "--help"]] {
+        let text = String::from_utf8(adm(root.path(), help).stdout).unwrap();
+        assert!(
+            text.contains("Ctrl-b d") && text.contains("Ctrl-C goes to"),
+            "{help:?}: {text}"
+        );
     }
     // Pi's chat options mean nothing to Claude.
     let (status, stderr) = interactive_cli(root.path(), &project, &["attach", "clauded", "--new"]);

@@ -20,7 +20,10 @@ import {
   abortClaudeLoginFailure,
   claudeLoginFailure,
   claudeLoginFailureText,
+  claudeLoginResumes,
 } from "./claude-login.ts";
+import type { WorkspaceConnectors } from "./connectors.ts";
+import { shortReason } from "./drain.ts";
 import { diskFullNote } from "./disk-full.ts";
 import { dockerResetNote } from "./docker-reset.ts";
 import {
@@ -148,7 +151,7 @@ export class ClaudeCodeSession {
   // and under the same conditions (packages/runner/src/workspace.ts).
   private readonly noteSources: [string, () => Promise<string | undefined>][];
 
-  constructor(config: WorkspaceConfig) {
+  constructor(config: WorkspaceConfig, connectors?: WorkspaceConnectors) {
     this.config = config;
     if (!config.localRoot)
       throw new Error(
@@ -157,6 +160,13 @@ export class ClaudeCodeSession {
     this.state = claudeStateDirectory(config);
     this.configDir = join(this.state, "config");
     this.noteSources = [];
+    // Every agent, coding or bot, as Pi's section (ADM-177).
+    if (connectors)
+      this.noteSources.push([
+        "mcp-connectors",
+        async () =>
+          connectors.claudeNote(await this.loadedConnectors(), config.name),
+      ]);
     if (config.environment === "pod") {
       this.noteSources.push(["disk-full", diskFullNote()]);
       if (config.role === "coding" && process.env.DOCKER_HOST)
@@ -180,6 +190,29 @@ export class ClaudeCodeSession {
       if (text) notes[key] = text;
     }
     return notes;
+  }
+
+  /**
+   * The connectors the running Claude loaded, name to URL: adm-claude writes
+   * mcp.json only when it starts Claude, and Claude reads it only then.
+   */
+  private async loadedConnectors() {
+    let text: string;
+    try {
+      text = await readFile(join(this.state, "mcp.json"), "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return new Map();
+      throw error;
+    }
+    const { mcpServers } = JSON.parse(text) as {
+      mcpServers: Record<string, { type: string; url?: string }>;
+    };
+    // The stdio servers (browser, bot, manager) are ADM's own.
+    return new Map(
+      Object.entries(mcpServers).flatMap(([name, { type, url }]) =>
+        type === "http" && url ? [[name, url] as const] : [],
+      ),
+    );
   }
 
   /** tmux, on the Pod's (or TMUX_TMPDIR's) default server. */
@@ -264,21 +297,38 @@ export class ClaudeCodeSession {
   }
 
   async record(pid: number): Promise<ClaudeSessionRecord | undefined> {
-    let text: string;
-    try {
-      text = await readFile(
-        join(this.configDir, "sessions", `${pid}.json`),
-        "utf8",
-      );
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
-      throw error;
-    }
-    try {
-      return JSON.parse(text) as ClaudeSessionRecord;
-    } catch {
-      return undefined; // mid-write; the next read sees the whole record
-    }
+    const sessions = join(this.configDir, "sessions");
+    // null: no record. undefined: Claude rewrites it in place and this read
+    // caught half of it, which must not pass for a Claude that hasn't
+    // started (ADM-225).
+    const read = async () => {
+      let text: string;
+      try {
+        text = await readFile(join(sessions, `${pid}.json`), "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+        throw error;
+      }
+      try {
+        return JSON.parse(text) as ClaudeSessionRecord;
+      } catch {
+        return undefined;
+      }
+    };
+    const record = await read();
+    if (record !== undefined) return record ?? undefined;
+    const whole = await whenDirectoryShows(
+      sessions,
+      read,
+      async () =>
+        new ApiError(
+          504,
+          "CLAUDE_CODE_RECORD_CUT_OFF",
+          `Claude Code left its session record half written for ${CLAUDE_INPUT_DEADLINE_MS / 1000} s`,
+        ),
+      CLAUDE_INPUT_DEADLINE_MS,
+    );
+    return whole ?? undefined;
   }
 
   async screen() {
@@ -451,7 +501,7 @@ export class ClaudeCodeSession {
         "Claude Code is working on a turn; send with whenBusy steer or followUp to queue the prompt",
       );
     const transcript = clearedSession
-      ? join(this.transcriptDirectory(), `${clearedSession}.jsonl`)
+      ? this.transcriptOf(clearedSession)
       : await this.transcriptFile();
     const offset = transcript
       ? ((await stat(transcript).catch(() => undefined))?.size ?? 0)
@@ -544,6 +594,7 @@ export class ClaudeCodeSession {
     const result = {
       status: "admitted",
       queued: inTurn,
+      ...(clearedSession ? { clearedSession } : {}),
     };
     if (requestId) {
       this.deliveredInputs.set(requestId, result);
@@ -552,6 +603,92 @@ export class ClaudeCodeSession {
         this.deliveredInputs.delete(this.deliveredInputs.keys().next().value!);
     }
     return result;
+  }
+
+  /** Calls `changed` whenever `unfinishedWork` may have a new answer. */
+  async whenSessionChanges(changed: () => void) {
+    const sessions = join(this.configDir, "sessions");
+    await mkdir(sessions, { recursive: true });
+    const watcher = watch(sessions, changed);
+    // The caller's own recheck interval still notices a change.
+    watcher.on("error", (error) => {
+      process.stderr.write(
+        `${JSON.stringify({ level: "error", event: "claude_session_watch_failed", workspace: this.config.id, error: String(error) })}\n`,
+      );
+    });
+    this.loginResumeEvents.on("change", changed);
+    return () => {
+      this.loginResumeEvents.off("change", changed);
+      watcher.close();
+    };
+  }
+
+  /**
+   * What a stop waits for (ADM-68). A background shell is no turn: like any
+   * running process, it is lost on a stop. A turn its login ended counts only
+   * once the newer login is here (ADM-217): one may never come, and a start
+   * resumes the turn too.
+   */
+  async unfinishedWork(): Promise<string[]> {
+    const status = await this.status();
+    if (status.status === "waiting") {
+      const question = (
+        status.pendingQuestions?.[0] as { question?: unknown } | undefined
+      )?.question;
+      return [
+        `an answer to Claude's question${typeof question === "string" ? ` "${shortReason(question)}"` : ""} (adm ${this.config.name})`,
+      ];
+    }
+    if (status.status === "running" && !status.backgroundShell)
+      return ["the current turn"];
+    if (status.status === "unavailable" && (await this.pane()))
+      return ["Claude Code to finish starting"];
+    // A Claude that is not up resumes nothing.
+    const loginFailure =
+      status.status === "idle" || status.backgroundShell
+        ? await claudeLoginFailure(this)
+        : undefined;
+    if (loginFailure && claudeLoginResumes(this, loginFailure))
+      return ["the current turn, about to resume on the renewed Claude login"];
+    return [];
+  }
+
+  /**
+   * Resolves once Claude takes prompts, for a start (ADM-68): adm-claude boot
+   * runs after the runner has its lease, so Claude comes up after the Pod is
+   * ready. Fails at once with this Pod's boot failure.
+   */
+  async whenReady() {
+    const sessions = join(this.configDir, "sessions");
+    await mkdir(sessions, { recursive: true });
+    return whenDirectoryShows(
+      [sessions, this.state],
+      async () => {
+        const status = await this.status();
+        if (["idle", "running", "waiting"].includes(status.status))
+          return status;
+        const failure = await stat(join(this.state, "boot-failed.json")).catch(
+          () => undefined,
+        );
+        if (failure && failure.mtimeMs > performance.timeOrigin)
+          throw new ApiError(
+            409,
+            "CLAUDE_CODE_NOT_READY",
+            (await this.bootFailure()) ?? "adm-claude boot failed",
+          );
+        return undefined;
+      },
+      async () => {
+        const status = await this.status();
+        return new ApiError(
+          409,
+          "CLAUDE_CODE_NOT_READY",
+          status.error ??
+            `Claude Code did not start within ${CLAUDE_READY_DEADLINE_MS / 1000} s`,
+        );
+      },
+      CLAUDE_READY_DEADLINE_MS,
+    );
   }
 
   /** Escape to Claude, as a person would: ends the turn or Claude's question. */
@@ -762,8 +899,11 @@ export class ClaudeCodeSession {
     };
   }
 
-  private async transcriptEntries() {
-    const file = await this.transcriptFile();
+  /** The current conversation's entries, or `sessionId`'s. */
+  private async transcriptEntries(sessionId?: string) {
+    const file = sessionId
+      ? this.transcriptOf(sessionId)
+      : await this.transcriptFile();
     return file ? parseTranscript(await readFile(file, "utf8")) : [];
   }
 
@@ -796,9 +936,13 @@ export class ClaudeCodeSession {
    * How the turn after history event `before` ended, or undefined while it
    * has not (TASK-244). Claude flips its session record to idle after it
    * writes the turn's last reply, so idle with a reply (or an interruption)
-   * after `before` is the end of the turn.
+   * after `before` is the end of the turn. `sessionId`: the turn's own
+   * conversation, whichever one Claude is on by now (ADM-225).
    */
-  private async turnOutcome(before: number): Promise<TurnOutcome | undefined> {
+  private async turnOutcome(
+    before: number,
+    sessionId?: string,
+  ): Promise<TurnOutcome | undefined> {
     const status = await this.status();
     if (status.status === "waiting")
       return {
@@ -810,19 +954,16 @@ export class ClaudeCodeSession {
     if (status.status === "error")
       return { status: "failed", seq: before, error: status.error ?? "" };
     if (status.status !== "idle") return undefined;
-    const events = claudeTranscriptHistory(await this.transcriptEntries());
+    const events = claudeTranscriptHistory(
+      await this.transcriptEntries(sessionId),
+    );
     const last = events.at(-1);
     if (events.length <= before || !last || last.kind === "user")
       return undefined;
     const loginFailure = await claudeLoginFailure(this);
     if (loginFailure) {
       // About to be resumed: the turn goes on.
-      if (
-        loginFailure.newerLogin &&
-        !loginFailure.aborted &&
-        this.loginResumeError === undefined
-      )
-        return undefined;
+      if (claudeLoginResumes(this, loginFailure)) return undefined;
       return {
         status: "failed",
         seq: events.length,
@@ -842,8 +983,14 @@ export class ClaudeCodeSession {
    * Waits for the turn after history event `before` to end (`adm prompt
    * --wait`): re-checks whenever Claude rewrites its session record, never
    * on a timer. `waitMs` only bounds the wait; the turn keeps running.
+   * `clearedSession`: the conversation `input` started for this turn, so the
+   * reply can only be that conversation's (ADM-225).
    */
-  async waitForTurn(before: number, waitMs: number): Promise<TurnOutcome> {
+  async waitForTurn(
+    before: number,
+    waitMs: number,
+    clearedSession?: string,
+  ): Promise<TurnOutcome> {
     const pane = await this.pane();
     if (!pane)
       return {
@@ -862,7 +1009,7 @@ export class ClaudeCodeSession {
     try {
       return await whenDirectoryShows(
         [sessions, transcripts],
-        () => this.turnOutcome(before),
+        () => this.turnOutcome(before, clearedSession),
         async () => stillRunning,
         waitMs,
         this.loginResumeEvents,
@@ -912,12 +1059,29 @@ export class ClaudeCodeSession {
     return join(this.configDir, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
   }
 
+  private transcriptOf(sessionId: string) {
+    return join(this.transcriptDirectory(), `${sessionId}.jsonl`);
+  }
+
   /**
-   * The current conversation: the newest transcript for the cwd, which is
-   * also the one `claude --continue` resumes after a Pod restart.
+   * The current conversation: the one the running Claude names in its session
+   * record. Not simply the newest file: Claude still writes to the old
+   * conversation after /clear (ADM-225). The newest is right when no Claude
+   * runs, and when the named one has no file: `claude --continue` first names
+   * a conversation it never writes, then the one it resumes.
    */
   async transcriptFile() {
     const directory = this.transcriptDirectory();
+    const pane = await this.pane();
+    const current = pane && (await this.record(pane.pid))?.sessionId;
+    if (current) {
+      const file = this.transcriptOf(current);
+      const written = await access(file).then(
+        () => true,
+        () => false,
+      );
+      if (written) return file;
+    }
     let names: string[];
     try {
       names = (await readdir(directory)).filter((name) =>
@@ -938,7 +1102,7 @@ export class ClaudeCodeSession {
 
   private deliveredInputs = new Map<
     string,
-    { status: string; queued: boolean }
+    { status: string; queued: boolean; clearedSession?: string }
   >();
 }
 

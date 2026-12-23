@@ -6,7 +6,7 @@ package main
 // on the replicated workspace volume: an npm install there took 55x as long as
 // on plain disk. Ignored paths (node_modules, build output, .env, local
 // databases) can be regenerated, so each repository gets a second backing
-// root, Config.Ignored/OWNER/REPO, on an emptyDir, and the catalog serves an
+// root, Config.Ignored/OWNER/REPO, on the Pod's scratch disk, and the catalog serves an
 // ignored path from it instead. That root mirrors the checkout's layout: an
 // ignored path keeps its relative path there, and a folder that only exists to
 // hold ignored paths (local/packages/x for packages/x/node_modules) is a
@@ -41,10 +41,11 @@ import (
 // ignoredPaths answers whether git ignores a path in one checkout, reading
 // .git/info/exclude and every .gitignore from the checkout's root down.
 type ignoredPaths struct {
-	checkout, gitDir string
-	mu               sync.Mutex
-	patterns         map[string]ignoreFile
-	tracked          trackedPaths
+	// git is Config.gitExecutable: the workspace can change gitDir.
+	checkout, gitDir, git string
+	mu                    sync.Mutex
+	patterns              map[string]ignoreFile
+	tracked               trackedPaths
 }
 
 type ignoreFile struct {
@@ -114,7 +115,8 @@ func (paths *ignoredPaths) isTracked(rel string) bool {
 	paths.mu.Lock()
 	defer paths.mu.Unlock()
 	if paths.tracked.paths == nil || paths.tracked.modified != stat.Mtim.Nano() || paths.tracked.size != stat.Size {
-		listed, err := exec.Command("git", "--git-dir", paths.gitDir, "ls-files", "-z", "--cached").Output()
+		// Only the index is wanted, so git needn't ask a file system monitor.
+		listed, err := exec.Command(paths.git, "--git-dir", paths.gitDir, "-c", "core.fsmonitor=false", "ls-files", "-z", "--cached").Output()
 		if err != nil {
 			// Unknown means durable: keep the path in the ArtifactFS layer.
 			return true

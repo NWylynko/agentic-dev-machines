@@ -31,6 +31,10 @@ const admBinary =
     "adm",
   );
 
+// These tests change a connector and prompt at once, many times over; the
+// cadence itself is connector-freshness.test.mjs.
+const everyTurn = { ADM_CONNECTOR_CHECK_INTERVAL_MS: "0" };
+
 const plan = (calls, answer = "Connector step complete.") =>
   `/faux ${JSON.stringify({ calls, answer })}`;
 
@@ -102,11 +106,13 @@ test(
       id: "coding-agent",
       name: "coding agent",
       role: "coding",
+      env: everyTurn,
     });
     const bot = await startPodRunner(directory, lifecycle, {
       id: "bot-agent",
       name: "supervisor",
       role: "bot",
+      env: everyTurn,
     });
     t.after(async () => {
       await coding.stop();
@@ -517,11 +523,13 @@ test(
       id: "coding-agent",
       name: "coding agent",
       role: "coding",
+      env: everyTurn,
     });
     const bot = await startPodRunner(world.directory, world.lifecycle, {
       id: "bot-agent",
       name: "supervisor",
       role: "bot",
+      env: everyTurn,
     });
     world.runners.push(coding, bot);
     const mcpTools = async (agent) =>
@@ -630,6 +638,7 @@ test(
       id: "coding-agent",
       name: "coding agent",
       role: "coding",
+      env: everyTurn,
     });
     t.after(async () => {
       await coding.stop();

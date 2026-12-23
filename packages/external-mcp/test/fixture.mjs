@@ -56,6 +56,10 @@ async function freePort() {
  */
 async function startRunnerStub() {
   const prompts = new Map();
+  // By workspace ID: goals, loops and wakeup of GET /v1/workspaces/ID, and
+  // every change asked for (adm loops, ADM-131).
+  const schedules = new Map();
+  const scheduleChanges = [];
   const server = createServer(async (request, response) => {
     let raw = "";
     for await (const chunk of request) raw += chunk;
@@ -100,6 +104,27 @@ async function startRunnerStub() {
       // adm prompt --conversation (ADM-188) is echoed back.
       return reply(200, { accepted: true, queued: false, conversation });
     }
+    const schedule = schedules.get(match?.[1]);
+    if (schedule && match[2] === "wakeup") {
+      const body = JSON.parse(raw);
+      scheduleChanges.push([match[2], body]);
+      if (body.stop) schedule.wakeup = null;
+      return reply(200, { wakeup: null });
+    }
+    if (schedule && ["goals", "loops"].includes(match[2])) {
+      const body = JSON.parse(raw);
+      scheduleChanges.push([match[2], body]);
+      const record = schedule[match[2]].find((item) => item.id === body.id);
+      record.status = body.status;
+      return reply(200, record);
+    }
+    const whole = /^\/v1\/workspaces\/([^/]+)$/.exec(path);
+    if (
+      whole &&
+      request.method === "GET" &&
+      request.headers.authorization === "Bearer fixture-pod-token"
+    )
+      return reply(200, { id: whole[1], ...schedules.get(whole[1]) });
     if (match && match[2] === "history")
       return reply(200, {
         events: (prompts.get(match[1]) ?? []).map((text, index) => ({
@@ -115,6 +140,8 @@ async function startRunnerStub() {
   return {
     url: `http://127.0.0.1:${server.address().port}`,
     port: server.address().port,
+    schedules,
+    scheduleChanges,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
@@ -212,7 +239,10 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
   }
 
   /** The operator's own `adm`, on a client machine with its own state. */
-  const client = async (args, { input, state = join(root, "client") } = {}) => {
+  const client = async (
+    args,
+    { input, state = join(root, "client"), env = {} } = {},
+  ) => {
     const child = spawn(
       admBinary,
       [
@@ -233,6 +263,7 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
           XDG_DATA_HOME: join(state, "data"),
           XDG_STATE_HOME: join(state, "state"),
           ADM_STATE_DIR: join(state, "adm"),
+          ...env,
         },
       },
     );
@@ -310,6 +341,8 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
   return {
     root,
     kubectl,
+    schedules: runner.schedules,
+    scheduleChanges: runner.scheduleChanges,
     lifecycleUrl,
     lifecycleLog,
     token,

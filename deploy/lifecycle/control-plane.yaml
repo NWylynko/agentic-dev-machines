@@ -27,6 +27,11 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
+  # What a Pod that isn't ready yet is doing, such as pulling its image
+  # (ADM-221, src/pod_wait.rs). Read-only.
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["get", "list"]
   # adm resize (TASK-310): a running Pod's resources change in place through
   # the resize subresource (kubectl patch reads it first); the Pod itself
   # stays read-only.
@@ -73,17 +78,15 @@ rules:
     verbs: ["get", "list", "create", "update", "patch", "delete"]
   # Coding agents wait in line for a slot when the cluster has Kueue
   # (ADM-184, src/agent_queue.rs): read the ClusterQueue and project weights,
-  # own each agent's LocalQueue and Workload, read its place in line. None of
-  # these exist without Kueue, and ADM then starts agents straight away.
+  # own each agent's LocalQueue and Workload, list them all for its place in
+  # line. None of these exist without Kueue, and ADM then starts agents
+  # straight away.
   - apiGroups: ["kueue.x-k8s.io"]
     resources: ["clusterqueues", "workloadpriorityclasses"]
     verbs: ["get", "list"]
   - apiGroups: ["kueue.x-k8s.io"]
     resources: ["localqueues", "workloads"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["visibility.kueue.x-k8s.io"]
-    resources: ["clusterqueues/pendingworkloads"]
-    verbs: ["get"]
   - apiGroups: ["coordination.k8s.io"]
     resources: ["leases"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
@@ -387,6 +390,15 @@ metadata:
   namespace: adm-system
 spec:
   replicas: 2
+  # A rollout replaces both Pods at once (ADM-183). An old Pod keeps a new one
+  # off its node, so replacing them one at a time needs a node without a
+  # failover Pod: with one node, the old Pod would stay on its release for
+  # good. The gap is far below the 180 s a node must be down to be acted on.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: adm-failover
@@ -686,23 +698,23 @@ spec:
                   fieldPath: metadata.namespace
             # What the in-Pod adm uses: in-cluster kubectl as this Pod's
             # ServiceAccount, the release's VERSION and images, and private state
-            # on the Pod's emptyDir. Nothing from a client machine.
+            # in the container's own /tmp. Nothing from a client machine.
             - name: KUBECONFIG
               value: /etc/adm/config
             - name: ADM_PROJECT_DIR
               value: /opt/adm/release
             - name: HOME
-              value: /var/lib/adm-external-mcp/home
+              value: /tmp/adm-external-mcp/home
             - name: ADM_STATE_DIR
-              value: /var/lib/adm-external-mcp/state
+              value: /tmp/adm-external-mcp/state
             - name: XDG_CONFIG_HOME
-              value: /var/lib/adm-external-mcp/config
+              value: /tmp/adm-external-mcp/config
             - name: XDG_DATA_HOME
-              value: /var/lib/adm-external-mcp/data
+              value: /tmp/adm-external-mcp/data
             - name: XDG_STATE_HOME
-              value: /var/lib/adm-external-mcp/xdg-state
+              value: /tmp/adm-external-mcp/xdg-state
             - name: XDG_CACHE_HOME
-              value: /var/lib/adm-external-mcp/cache
+              value: /tmp/adm-external-mcp/cache
           ports:
             - name: http
               containerPort: 8080
@@ -742,8 +754,6 @@ spec:
             - name: release
               mountPath: /opt/adm/release
               readOnly: true
-            - name: state
-              mountPath: /var/lib/adm-external-mcp
       volumes:
         # Same in-cluster kubeconfig as the lifecycle; it reads this Pod's own
         # ServiceAccount token.
@@ -759,8 +769,6 @@ spec:
         - name: release
           configMap:
             name: adm-external-mcp-release
-        - name: state
-          emptyDir: {}
 ---
 # Plain HTTP inside the cluster; the operator's tunnel provides HTTPS.
 apiVersion: v1

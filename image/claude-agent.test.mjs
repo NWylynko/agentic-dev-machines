@@ -142,7 +142,11 @@ test(
     };
     const screen = () => tmuxIn("capture-pane", "-p", "-t", "=claude:");
     // Claude's own record of the running session (research/claude-code/tui-driving.md).
-    const sessionRecord = async (status) => {
+    // With sessionId, only a record of that conversation counts: a --continue
+    // start first writes a fresh sessionId and switches to the resumed one
+    // about 50 ms later (Claude Code 2.1.337), so its first idle record can
+    // still carry the fresh one on a slow machine (main 5c3c865, CI run 49889638184).
+    const sessionRecord = async (status, sessionId) => {
       const pid = (await tmuxIn("display-message", "-p", "-t", "=claude:", "#{pane_pid}")).trim();
       const file = join(config, "sessions", `${pid}.json`);
       await mkdir(join(config, "sessions"), { recursive: true });
@@ -150,7 +154,8 @@ test(
         const watcher = watch(join(config, "sessions"));
         const check = async () => {
           const record = await claudeSessionRecord(file);
-          if (record?.status === status) watcher.close(), resolve(record);
+          if (record?.status === status && (sessionId === undefined || record.sessionId === sessionId))
+            watcher.close(), resolve(record);
         };
         watcher.on("change", check);
         check();
@@ -185,7 +190,12 @@ test(
     await tmuxIn("kill-server");
     await run("tail", ["--pid", String(first.pid), "-f", "/dev/null"]);
     await admClaude(["boot"]);
-    const resumed = await within(sessionRecord("idle"), 30000, "Claude idle after the restart");
+    // Times out if boot never resumes the same conversation.
+    const resumed = await within(
+      sessionRecord("idle", first.sessionId),
+      30000,
+      "Claude idle on the same conversation after the restart",
+    );
     assert.notEqual(resumed.pid, first.pid);
     assert.equal(resumed.sessionId, first.sessionId, "boot continues the same conversation");
     assert.equal(api.requests.length, requestsBefore, "the task is never sent again");
@@ -227,6 +237,38 @@ test(
     const waiting = await within(statusBecomes("waiting"), 30000, "Claude asks");
     assert.equal(waiting.waitingFor, "input needed");
     assert.equal((await claudeCode.abort()).status, "idle");
+
+    // A person attaches (ADM-2). Drawing Claude's screen wipes whatever adm
+    // printed before it, so the way out is on the session's status line. That
+    // key leaves Claude running, and it takes prompts afterwards.
+    const person = (...args) => tmuxIn("-L", "person", ...args);
+    const pidBefore = (await tmuxIn("display-message", "-p", "-t", "=claude:", "#{pane_pid}")).trim();
+    await person(
+      ...["new-session", "-d", "-s", "terminal", "-x", "100", "-y", "40"],
+      "env -u TMUX adm-claude attach; tmux wait-for -S detached; exec sleep 86400",
+    );
+    t.after(() => person("kill-server").catch(() => {}));
+    const shown = await within(
+      (async () => {
+        for (;;) {
+          const seen = await person("capture-pane", "-p", "-t", "=terminal:");
+          if (/detaches/.test(seen)) return seen;
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      })(),
+      30000,
+      "the status line says how to detach",
+    );
+    assert.match(shown, /Ctrl-b d detaches, Ctrl-C goes to Claude/, shown);
+    assert.match(shown, /hold on HOLD/, "Claude's own screen is above it");
+    const detached = person("wait-for", "detached");
+    await person("send-keys", "-t", "=terminal:", "C-b", "d");
+    await within(detached, 30000, "Ctrl-b d detaches");
+    assert.equal(
+      (await tmuxIn("display-message", "-p", "-t", "=claude:", "#{pane_pid} #{session_attached}")).trim(),
+      `${pidBefore} 0`,
+      "the same Claude runs on with nobody attached",
+    );
     await claudeCode.input("last one", "r3", "reject");
     await within(api.waitFor((line) => line.text?.includes("last one")), 30000, "the last prompt");
     await within(statusBecomes("idle"), 30000, "idle at the end");

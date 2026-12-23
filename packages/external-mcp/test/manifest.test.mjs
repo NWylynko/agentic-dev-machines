@@ -76,7 +76,8 @@ test("the control plane manifest serves the external MCP from two replicas sprea
       variable.value ?? variable.valueFrom,
     ]),
   );
-  // In-cluster kubectl as its own ServiceAccount, private state on an emptyDir.
+  // In-cluster kubectl as its own ServiceAccount, private state in its own
+  // /tmp: an emptyDir would stop `kubectl drain` (ADM-126).
   assert.equal(env.KUBECONFIG, "/etc/adm/config");
   assert.deepEqual(env.ADM_EXTERNAL_MCP_URL, {
     configMapKeyRef: { name: "adm-external-mcp", key: "url", optional: true },
@@ -90,13 +91,13 @@ test("the control plane manifest serves the external MCP from two replicas sprea
     "XDG_STATE_HOME",
     "XDG_CACHE_HOME",
   ])
-    assert.match(env[name], /^\/var\/lib\/adm-external-mcp\//, name);
+    assert.match(env[name], /^\/tmp\/adm-external-mcp\//, name);
   assert.equal(env.ADM_LIFECYCLE_URL, undefined);
   assert.equal(env.ADM_LIFECYCLE_TOKEN_FILE, undefined);
   const volumes = Object.fromEntries(
     pod.volumes.map((volume) => [volume.name, volume]),
   );
-  assert.deepEqual(volumes.state.emptyDir, {});
+  assert.equal(volumes.state, undefined);
   assert.equal(volumes.kubeconfig.configMap.name, "adm-lifecycle-kubeconfig");
   assert.equal(volumes.release.configMap.name, "adm-external-mcp-release");
   assert.equal(volumes.token.secret.secretName, "adm-lifecycle-token");
