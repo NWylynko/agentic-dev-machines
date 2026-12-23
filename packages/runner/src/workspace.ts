@@ -836,8 +836,10 @@ export class Workspace {
     requestId?: string,
     whenBusy: "steer" | "followUp" | "reject" = "steer",
   ) {
-    // Before anything slower, so a prompt that can't run fails at once.
-    this.requireModel();
+    // Before the connector refresh, so a prompt that can't run fails at once,
+    // but admitted, so a runner that lost the workspace says that instead.
+    if (!this.config.model)
+      await this.withAdmission(async () => this.requireModel());
     // Connector changes reach running agents as a turn starts.
     await this.connectors?.refresh();
     return this.withAdmission(async () => {
