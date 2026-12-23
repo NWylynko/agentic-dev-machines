@@ -657,6 +657,33 @@ test("adm-failover moves to its new release when no other node is free", async (
   );
 });
 
+// ADM-255: ArtifactFS's fsmonitor hook answers for the main checkout only, and
+// git believed it in linked worktrees too, so commits left edits out. Here the
+// sidecar's real hook runs the agent image's artifact-fs.
+test("git sees every edit in a linked worktree of a /repos repository, and the main checkout keeps its hook", async () => {
+  const repository = "NWylynko/agentic-dev-machines";
+  await adm("repos", "clone", repository);
+  await adm("create", "ci-worktree", "--harness", "none", ...small.filter((arg) => arg !== "--no-repositories"));
+  const checkout = `/repos/${repository}`;
+  const inWorktree = (script) => inWorkspace("ci-worktree", `cd ~/wt/linked && ${script}`);
+  await inWorkspace("ci-worktree", `git -C ${checkout} worktree add -b linked ~/wt/linked && git -C ~/wt/linked status`);
+  await inWorktree("echo edited >> README.md && echo new > new.txt && rm install.sh");
+  assert.equal(await inWorktree("git status --short"), " M README.md\n D install.sh\n?? new.txt\n");
+  await inWorktree("git -c user.name=ci -c user.email=ci@adm.invalid commit -qam linked");
+  assert.equal(await inWorktree("git show --format= --name-status HEAD"), "M\tREADME.md\nD\tinstall.sh\n");
+
+  // Git's own trace says that it used the hook, and that ArtifactFS named the file.
+  const main = await inWorkspace(
+    "ci-worktree",
+    `cd ${checkout} && echo edited >> README.md && git status --short && GIT_TRACE_FSMONITOR=1 git status 2>&1 >/dev/null`,
+  );
+  assert.match(main, /^ M README\.md\n/);
+  assert.match(main, /fsmonitor process '.*artifact-fs-fsmonitor' returned success/);
+  assert.match(main, /fsmonitor_refresh_callback 'README\.md'/);
+  await destroyPassed("ci-worktree");
+  await adm("repos", "remove", repository);
+});
+
 // ADM-196: every PV of the shared repository bases has the same volume handle,
 // so a node has one VolumeAttachment for all of them, naming whichever PV
 // attached first, and Longhorn's attacher keeps a finalizer on that PV while

@@ -40,6 +40,7 @@ import {
   claudeStateDirectory,
 } from "./claude-agent.ts";
 import { pullClaudeLogin, watchClaudeLogin } from "./claude-login.ts";
+import { watchClaudeRestart } from "./claude-resume.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
 import {
   agentMessageInput,
@@ -420,6 +421,8 @@ async function lifecycleRuntimeCall(
     starting?: boolean;
     /** coding-agent-idle-stop (ADM-198); null when off or not for this one. */
     idleStopAfterSeconds?: number | null;
+    /** The workspace's name now: adm rename changes it (ADM-86). */
+    name?: string;
     /** The stop an idle-stop call began, if any. */
     operationId?: string | null;
     valid?: boolean;
@@ -578,6 +581,15 @@ async function openWorkspace(
     connectorLifecycleFromEnvironment({ lifecycleUrl, tokenFile }),
   );
   workspaces.set(config.id, workspace);
+  // A turn its Pod's end cut off goes on by itself (ADM-180), before any
+  // prompt: `input` carries it on first too.
+  if (workspace.claudeCode && !passive)
+    await watchClaudeRestart(workspace.claudeCode, (resume) =>
+      serialized(async () => {
+        await assertActive(config.id);
+        await resume();
+      }),
+    );
   // A turn the shared login's renewal stopped goes on by itself (ADM-217),
   // unless a prompt that waited for this start comes first (ADM-68).
   if (workspace.claudeCode && !passive)
@@ -782,6 +794,7 @@ function startRuntimeLeaseRenewal() {
       restoreLifecycleAvailability();
       // Not awaited: a slow look at the agent never holds up a renewal.
       const agent = workspaces.get(workspaceId);
+      if (renewed.name) agent?.renamed(renewed.name);
       if (agent?.config.role !== "coding") return;
       void agent.idle.renewed(renewed.idleStopAfterSeconds, async (seconds) => {
         const { operationId } = await lifecycleRuntimeCall(
