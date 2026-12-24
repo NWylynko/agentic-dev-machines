@@ -1165,17 +1165,20 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
     // Real bytes on disk per workspace (work + scratch, per copy) from
     // Longhorn, and the CPU and memory in use from metrics-server, read
     // alongside the Pods and runtimes (TASK-87, TASK-114, ADM-265).
-    let (reads, disk, usage) = thread::scope(|scope| {
+    let (reads, disk, without_longhorn, usage) = thread::scope(|scope| {
+        let without_longhorn =
+            scope.spawn(|| crate::longhorn_storage::runs_without_longhorn_bounded(cli));
         let disk =
             scope.spawn(|| timed(|| crate::longhorn_storage::namespace_disk_use_bounded(cli)));
         let usage = scope.spawn(|| timed(|| namespace_usage(cli)));
         let reads = enrich_pods_and_runtimes(cli, workspaces);
-        (reads, disk.join(), usage.join())
+        (reads, disk.join(), without_longhorn.join(), usage.join())
     });
     let (disk, disk_took) = disk.unwrap_or_else(|_| {
         let error = anyhow::anyhow!("Longhorn disk read panicked");
         (Err(error), Duration::ZERO)
     });
+    let without_longhorn = without_longhorn.unwrap_or(false);
     let (usage, usage_took) = usage.unwrap_or_else(|_| {
         let error = anyhow::anyhow!("metrics read panicked");
         (Err(error), Duration::ZERO)
@@ -1196,6 +1199,10 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
             status["operation"] = serde_json::json!({"kind":kind,"stage":stage});
         }
         match &disk {
+            _ if without_longhorn => {
+                status["diskUnavailable"] =
+                    serde_json::json!(crate::longhorn_storage::NEEDS_LONGHORN);
+            }
             Ok(totals) => {
                 status["diskBytes"] = serde_json::json!(
                     totals
@@ -1517,6 +1524,14 @@ fn collect_runtime_status(
                             .get("connectors")
                             .cloned()
                             .unwrap_or_else(|| Value::Array(Vec::new()));
+                        // The Claude limits (ADM-320). Wrong numbers are only
+                        // left out: they say nothing about the agent.
+                        if let Some(usage) = report
+                            .get("claudeUsage")
+                            .and_then(crate::claude_usage::checked)
+                        {
+                            status["claudeUsage"] = usage;
+                        }
                         if let Some(browser) = report.get("browser") {
                             status["browser"] = browser.clone();
                         }
@@ -1818,7 +1833,7 @@ fn pod_runtime_status(pod: &Value) -> Value {
             .or_else(|| status["state"]["terminated"]["reason"].as_str())
     });
     let failed = pod["status"]["phase"] == "Failed";
-    serde_json::json!({
+    let mut status = serde_json::json!({
         "podName":pod["metadata"]["name"],
         "podIP":pod["status"]["podIP"],
         "nodeName":pod["spec"]["nodeName"],
@@ -1826,7 +1841,11 @@ fn pod_runtime_status(pod: &Value) -> Value {
         "ready":ready,
         "containerReason":container_reason,
         "error":if failed { pod["status"]["message"].as_str().or(pod["status"]["reason"].as_str()) } else { None },
-    })
+    });
+    if let Some(restart) = crate::last_restart::of_pod(pod) {
+        status["lastRestart"] = restart;
+    }
+    status
 }
 
 /// TASK-91: a workspace whose lease holder Pod no longer exists has moved

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
-import { cleanEnvironment, clusterSuites } from "../scripts/ci.mjs";
+import { cleanEnvironment, jobSuites } from "../scripts/ci.mjs";
 
 const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 const workflow = YAML.parse(await read(".github/workflows/build.yml"));
@@ -18,7 +18,12 @@ const [checkout, ask, , , give, ci, say] = verify.steps;
 const argument = (name) => dockerfile.match(new RegExp(`^ARG ${name}=(\\S+)$`, "m"))?.[1];
 
 test("verify asks Déjà vu, then runs only npm run ci, as a workspace's user in a pinned adm-dev image, and installs no tools", () => {
-  assert.match(verify.container.image, /^ghcr\.io\/nwylynko\/agentic-dev-machines\/adm-dev:sha-[0-9a-f]{12}@sha256:[0-9a-f]{64}$/);
+  // The image .dev-image names, through plan, and DEV_IMAGE says the same (ADM-303).
+  assert.equal(workflow.jobs.plan.outputs["dev-image"], "${{ steps.plan.outputs.dev-image }}");
+  assert.equal(verify.container.image, "${{ needs.plan.outputs.dev-image }}");
+  assert.deepEqual(verify.container.env, { DEV_IMAGE: verify.container.image });
+  assert.doesNotMatch(JSON.stringify(verify.steps), /dev-image/, "a shell gets it only as DEV_IMAGE");
+  assert.deepEqual(verify.needs, "plan");
   // Any other step belongs in scripts/ci.mjs or, for a tool, in image/Dockerfile.
   assert.deepEqual(
     verify.steps.map((step) => step.run ?? step.uses.split("@")[0]),
@@ -43,7 +48,7 @@ test("verify asks Déjà vu, then runs only npm run ci, as a workspace's user in
     assert.equal(step["continue-on-error"], undefined);
     assert.equal(step.if, step === ask ? "needs.plan.outputs.dejavu == 'true'" : undefined);
   }
-  assert.deepEqual(ask.with.suites.split(","), Object.keys(JSON.parse(dejavu).suites).filter((name) => !clusterSuites.includes(name)));
+  assert.deepEqual(ask.with.suites.split(","), Object.keys(JSON.parse(dejavu).suites).filter((name) => !jobSuites.includes(name)));
   // Pull requests run it on a public repository: read access and Déjà vu's login, no secrets.
   assert.deepEqual(verify.permissions, { contents: "read", "id-token": "write" });
   assert.doesNotMatch(JSON.stringify(verify), /secrets\.|github\.token/);
