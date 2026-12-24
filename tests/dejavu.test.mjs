@@ -381,9 +381,9 @@ test("dejavu.json names the versions that the images and CI use", async () => {
   }
 });
 
-// ADM-304: every test goes through Déjà vu. An exception needs a reason here and in
+// ADM-304: CI's tests go through Déjà vu. An exception needs a reason here and in
 // AGENTS.md ("What Déjà vu doesn't cover"), and Nick decides about it.
-const notInCi = {
+const exceptions = {
   "test:runner": "the runner's part of the suite `node`",
   "test:release": "runs in the job binaries, which builds what is released and gets no login",
   "test:repositories": "the suite `repositories`, without CI's image",
@@ -425,8 +425,8 @@ test("CI has no test command outside dejavu.json", async () => {
 
   const { scripts } = JSON.parse(await read("package.json"));
   for (const [name, command] of Object.entries(scripts))
-    if (/^test\b/.test(name)) assert.notEqual(/run-suites\.mjs [a-z -]+$/.test(command), name in notInCi, `package.json: ${name} is a suite, or an exception with a reason`);
-  for (const name of Object.keys(notInCi)) assert.ok(scripts[name], `${name} is gone`);
+    if (/^test\b/.test(name)) assert.notEqual(/run-suites\.mjs [a-z -]+$/.test(command), name in exceptions, `package.json: ${name} is a suite, or an exception with a reason`);
+  for (const name of Object.keys(exceptions)) assert.ok(scripts[name], `${name} is gone`);
 
   // Each suite of a job is run by a job, under its own name.
   const { jobs } = YAML.parse(await read(".github/workflows/build.yml"));
@@ -434,7 +434,7 @@ test("CI has no test command outside dejavu.json", async () => {
   for (const name of builtSuites) assert.equal(commands.filter((run) => run === `node scripts/run-cluster-suite.mjs ${name} $NO_SKIP`).length, 1, name);
 });
 
-test("every test file belongs to one suite", async () => {
+test("every test file belongs to one suite, or is a named exception", async () => {
   const files = execFileSync("git", ["ls-files", "*.test.*"], { cwd: repository, encoding: "utf8" }).trim().split("\n");
   const patterns = Object.entries(suites).flatMap(([name, { command }]) => command.filter((word) => word.includes(".test.")).map((pattern) => ({ name, pattern })));
   // tests/cli.rs runs these two.
@@ -443,6 +443,7 @@ test("every test file belongs to one suite", async () => {
   for (const file of files) {
     const found = patterns.filter(({ pattern }) => matchesGlob(file, pattern)).map(({ name }) => name);
     if (inRust.includes(file)) assert.ok(cli.includes(`"${file}"`), file);
+    else if (file === "tests/release.test.mjs") assert.deepEqual([found, "test:release" in exceptions], [[], true], file);
     else assert.equal(found.length, 1, `${file} is in: ${found.join(", ") || "no suite of dejavu.json"}`);
   }
 });
