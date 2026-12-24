@@ -22,7 +22,7 @@ const admBinary =
   );
 
 /** One connector of an installation, signed in, and what a Pod holds of it. */
-async function signedIn(t, options) {
+async function signedIn(t, { connectorLogoutWaitMs, ...options }) {
   const directory = await mkdtemp(join(tmpdir(), "adm-connector-logout-"));
   const holder = {};
   t.after(async () => {
@@ -35,6 +35,7 @@ async function signedIn(t, options) {
   holder.authority = await createProviderAuthAuthority({
     authPath: join(directory, "authority", "auth.json"),
     log: (line) => logs.push(line),
+    connectorLogoutWaitMs,
   });
   await new Promise((resolve) =>
     holder.authority.server.listen(0, "127.0.0.1", resolve),
@@ -66,6 +67,17 @@ async function signedIn(t, options) {
   return {
     server,
     podToken,
+    signIn: () => signInConnector(url, server, "linear"),
+    /** Starts a refresh; its answer comes only once `release` is called. */
+    async slowRefresh(token) {
+      let release;
+      server.holdRefresh = new Promise((resolve) => (release = resolve));
+      t.after(() => release());
+      const answer = podToken(token);
+      while (!server.events.some(({ type }) => type === "refresh"))
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      return { answer, release };
+    },
     held: (await podToken()).body.accessToken,
     /** Whether the server still takes an agent's call with this token. */
     accepts: async (token) =>
@@ -148,7 +160,7 @@ for (const [kind, options, remains] of [
   ],
   [
     "never answers",
-    { revocation: "hangs" },
+    { revocation: "hangs", connectorLogoutWaitMs: 500 },
     /within 60 min: its server didn't answer in time\.\n$/,
   ],
   [
@@ -169,19 +181,50 @@ for (const [kind, options, remains] of [
 
 test("logout during a token refresh ends the refreshed login too", async (t) => {
   const connector = await signedIn(t, { revocation: "works" });
-  let release;
-  connector.server.holdRefresh = new Promise((resolve) => (release = resolve));
-  t.after(() => release());
-  const refreshing = connector.podToken(connector.held);
-  while (!connector.server.events.some(({ type }) => type === "refresh"))
-    await new Promise((resolve) => setTimeout(resolve, 10));
+  const refresh = await connector.slowRefresh(connector.held);
   const logout = connector.logout();
   // Long enough for adm to have asked; the refresh is answered only now.
   await new Promise((resolve) => setTimeout(resolve, 1000));
-  release();
+  refresh.release();
   assert.equal(await logout, gone);
-  const refreshed = (await refreshing).body.accessToken;
+  const refreshed = (await refresh.answer).body.accessToken;
   assert.ok(refreshed && refreshed !== connector.held);
   assert.equal(await connector.accepts(refreshed), false);
   assert.equal(connector.server.refreshTokens.size, 0);
+});
+
+test("a refresh that outlasts the logout leaves the connector signed out, and its tokens are revoked", async (t) => {
+  const connector = await signedIn(t, {
+    revocation: "works",
+    connectorLogoutWaitMs: 500,
+  });
+  const refresh = await connector.slowRefresh(connector.held);
+  assert.match(
+    await connector.logout(),
+    /its server didn't answer in time\.\n$/,
+  );
+  refresh.release();
+  const answer = await refresh.answer;
+  assert.equal(answer.status, 401);
+  assert.equal(answer.body.error.code, "CONNECTOR_SIGN_IN_REQUIRED");
+  assert.equal((await connector.podToken()).status, 401);
+  const [late] = connector.server.issuedTokens.slice(-2);
+  while (await connector.accepts(late))
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(connector.server.refreshTokens.size, 0);
+});
+
+test("a refresh that outlasts a logout doesn't replace the sign-in after it", async (t) => {
+  const connector = await signedIn(t, {
+    revocation: "works",
+    connectorLogoutWaitMs: 500,
+  });
+  const refresh = await connector.slowRefresh(connector.held);
+  await connector.logout();
+  await connector.signIn();
+  const { accessToken } = (await connector.podToken()).body;
+  refresh.release();
+  assert.equal((await refresh.answer).body.accessToken, accessToken);
+  assert.equal((await connector.podToken()).body.accessToken, accessToken);
+  assert.ok(await connector.accepts(accessToken));
 });

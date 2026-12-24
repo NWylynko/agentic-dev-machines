@@ -6,7 +6,7 @@
 use crate::Cli;
 use crate::workspaces::{Workspace, kubectl};
 use anyhow::{Context, Result, bail};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -48,7 +48,7 @@ pub fn until_ready(
         let mut shown = String::new();
         loop {
             let doing = match kubectl(cli, &arguments, None) {
-                Ok(_) => return Ok(()),
+                Ok(_) => return record_split(cli, operation, w),
                 Err(error) if timed_out(&error) => match look(cli, w) {
                     Ok(Pod::Waiting(doing)) => doing,
                     Ok(Pod::Broken(reason)) => bail!(reason),
@@ -127,7 +127,167 @@ fn with_storage_reason(cli: &Cli, w: &Workspace, error: anyhow::Error) -> anyhow
     }
 }
 
-fn look(cli: &Cli, w: &Workspace) -> Result<Pod> {
+/// Keeps where the wait went, for a create that was slow (ADM-100): one last
+/// look at the Pod, now that it is ready. The workspace works without it, so a
+/// look that fails is only logged.
+fn record_split(cli: &Cli, operation: &str, w: &Workspace) -> Result<()> {
+    let Some(operation_id) = &cli.lifecycle_operation_id else {
+        return Ok(());
+    };
+    let split = match pod_and_events(cli, w) {
+        Ok(objects) => split(
+            &objects,
+            &w.id,
+            crate::workspaces::workspace_container_name(&w.role),
+        ),
+        Err(error) => {
+            eprintln!(
+                "adm: {operation} {}: the parts of its Pod's wait are unknown: {error:#}",
+                w.name
+            );
+            return Ok(());
+        }
+    };
+    if !split.is_null() {
+        cli.store()?.record_pod_wait(operation_id, &split)?;
+    }
+    Ok(())
+}
+
+/// The parts of a ready Pod's wait, one after the other, and the image pulls
+/// inside them. `name` is the agent's container. The Pod's own times are whole
+/// seconds. A part without both its times is left out; null when nothing is known.
+fn split(objects: &[Value], workspace_id: &str, name: &str) -> Value {
+    let Some(pod) = current_pod(objects, workspace_id) else {
+        return Value::Null;
+    };
+    let reached = |kind: &str| {
+        let condition = pod["status"]["conditions"]
+            .as_array()?
+            .iter()
+            .find(|condition| condition["type"] == kind && condition["status"] == "True")?;
+        unix_seconds(condition["lastTransitionTime"].as_str()?)
+    };
+    let created = pod["metadata"]["creationTimestamp"]
+        .as_str()
+        .and_then(unix_seconds);
+    let container = pod["status"]["containerStatuses"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|container| container["name"] == name);
+    // After a restart this is the start of the last try, not of the first.
+    let started = container
+        .filter(|container| container["restartCount"] == 0)
+        .and_then(|container| container["state"]["running"]["startedAt"].as_str())
+        .and_then(unix_seconds);
+    let (scheduled, volumes, initialized, ready) = (
+        reached("PodScheduled"),
+        reached("PodReadyToStartContainers"),
+        reached("Initialized"),
+        reached("Ready"),
+    );
+    let parts: Vec<Value> = [
+        (
+            "making its volumes and choosing a node".to_owned(),
+            created,
+            scheduled,
+        ),
+        ("attaching its volumes".to_owned(), scheduled, volumes),
+        (
+            "init containers and their images".to_owned(),
+            volumes,
+            initialized,
+        ),
+        (format!("starting container {name}"), initialized, started),
+        (format!("waiting for {name} to be ready"), started, ready),
+    ]
+    .into_iter()
+    .filter_map(|(part, from, to)| Some(json!({"part":part,"seconds":to?.checked_sub(from?)?})))
+    .collect();
+    let pulls: Vec<Value> = events_of(objects, pod)
+        .into_iter()
+        .filter(|event| event["reason"] == "Pulled")
+        .filter_map(|event| pulled(event["message"].as_str()?))
+        .map(|(image, seconds)| json!({"image":image,"seconds":seconds}))
+        .collect();
+    if parts.is_empty() && pulls.is_empty() {
+        return Value::Null;
+    }
+    json!({"parts":parts,"pulls":pulls})
+}
+
+/// `Successfully pulled image "IMAGE" in 1m2.5s (… including waiting)`; an
+/// image that was already on the node has another message.
+fn pulled(message: &str) -> Option<(&str, f64)> {
+    let (image, rest) = message
+        .strip_prefix("Successfully pulled image \"")?
+        .split_once("\" in ")?;
+    Some((image, go_seconds(rest.split_whitespace().next()?)?))
+}
+
+/// Seconds of a Go duration such as `850ms` or `1m2.5s`.
+fn go_seconds(mut text: &str) -> Option<f64> {
+    let mut seconds = 0.0;
+    while !text.is_empty() {
+        let unit = text.find(|c: char| c.is_ascii_alphabetic())?;
+        let next = text[unit..]
+            .find(|c: char| c.is_ascii_digit())
+            .map_or(text.len(), |digit| unit + digit);
+        let number: f64 = text[..unit].parse().ok()?;
+        seconds += number
+            * match &text[unit..next] {
+                "h" => 3600.0,
+                "m" => 60.0,
+                "s" => 1.0,
+                "ms" => 0.001,
+                _ => return None,
+            };
+        text = &text[next..];
+    }
+    Some(seconds)
+}
+
+/// The Kubernetes API's times: UTC, in whole seconds.
+fn unix_seconds(time: &str) -> Option<u64> {
+    let numbers: Vec<i32> = time
+        .strip_suffix('Z')?
+        .split(['-', 'T', ':'])
+        .map(|number| number.parse().ok())
+        .collect::<Option<_>>()?;
+    let [year, month, day, hour, minute, second] = numbers[..] else {
+        return None;
+    };
+    let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+    (tm.tm_year, tm.tm_mon, tm.tm_mday) = (year - 1900, month - 1, day);
+    (tm.tm_hour, tm.tm_min, tm.tm_sec) = (hour, minute, second);
+    u64::try_from(unsafe { libc::timegm(&mut tm) }).ok()
+}
+
+/// The recorded parts as one line for a person.
+pub fn describe_split(split: &Value) -> Option<String> {
+    let list = |key: &str, line: &dyn Fn(&Value) -> Option<String>| -> String {
+        let items = split[key].as_array().into_iter().flatten();
+        items.filter_map(line).collect::<Vec<_>>().join(", ")
+    };
+    let parts = list("parts", &|part| {
+        Some(format!("{} {}s", part["part"].as_str()?, part["seconds"]))
+    });
+    let pulls = list("pulls", &|pull| {
+        let seconds = pull["seconds"].as_f64()?;
+        Some(format!(
+            "pulled {} in {seconds:.1}s",
+            pull["image"].as_str()?
+        ))
+    });
+    let known: Vec<String> = [parts, pulls]
+        .into_iter()
+        .filter(|text| !text.is_empty())
+        .collect();
+    (!known.is_empty()).then(|| known.join("; "))
+}
+
+fn pod_and_events(cli: &Cli, w: &Workspace) -> Result<Vec<Value>> {
     let bytes = kubectl(
         cli,
         &[
@@ -141,10 +301,16 @@ fn look(cli: &Cli, w: &Workspace) -> Result<Pod> {
         ],
         None,
     )?;
-    let list: Value =
+    let mut list: Value =
         serde_json::from_slice(&bytes).context("decode the workspace's Pods and events")?;
-    let objects = list["items"].as_array().map_or(&[][..], Vec::as_slice);
-    let pod = state(objects, &w.id);
+    match list["items"].take() {
+        Value::Array(objects) => Ok(objects),
+        _ => Ok(Vec::new()),
+    }
+}
+
+fn look(cli: &Cli, w: &Workspace) -> Result<Pod> {
+    let pod = state(&pod_and_events(cli, w)?, &w.id);
     // Longhorn's reason counts only once the Pod is stuck on its volumes.
     if let Pod::Waiting(doing) = &pod
         && doing.starts_with(ATTACHING_FAILED)
@@ -157,31 +323,39 @@ fn look(cli: &Cli, w: &Workspace) -> Result<Pod> {
 
 const ATTACHING_FAILED: &str = "attaching its volumes, which failed and is retried";
 
+fn is_pod_of(object: &Value, workspace_id: &str) -> bool {
+    object["kind"] == "Pod" && object["metadata"]["labels"]["adm.dev/workspace-id"] == workspace_id
+}
+
+/// The workspace's newest Pod that isn't being deleted.
+fn current_pod<'a>(objects: &'a [Value], workspace_id: &str) -> Option<&'a Value> {
+    objects
+        .iter()
+        .filter(|object| is_pod_of(object, workspace_id))
+        .filter(|pod| pod["metadata"]["deletionTimestamp"].is_null())
+        .max_by_key(|pod| pod["metadata"]["creationTimestamp"].as_str())
+}
+
+fn events_of<'a>(objects: &'a [Value], pod: &Value) -> Vec<&'a Value> {
+    objects
+        .iter()
+        .filter(|object| {
+            object["kind"] == "Event" && object["involvedObject"]["uid"] == pod["metadata"]["uid"]
+        })
+        .collect()
+}
+
 /// What the workspace's Pod is doing, from its status and events.
 fn state(objects: &[Value], workspace_id: &str) -> Pod {
     let waiting = |doing: &str| Pod::Waiting(doing.to_owned());
-    let mine = |object: &&Value| {
-        object["kind"] == "Pod"
-            && object["metadata"]["labels"]["adm.dev/workspace-id"] == workspace_id
-    };
-    let Some(pod) = objects
-        .iter()
-        .filter(mine)
-        .filter(|pod| pod["metadata"]["deletionTimestamp"].is_null())
-        .max_by_key(|pod| pod["metadata"]["creationTimestamp"].as_str())
-    else {
-        return if objects.iter().any(|object| mine(&object)) {
+    let Some(pod) = current_pod(objects, workspace_id) else {
+        return if objects.iter().any(|object| is_pod_of(object, workspace_id)) {
             waiting("stopping its previous Pod")
         } else {
             waiting("creating its Pod")
         };
     };
-    let events: Vec<&Value> = objects
-        .iter()
-        .filter(|object| {
-            object["kind"] == "Event" && object["involvedObject"]["uid"] == pod["metadata"]["uid"]
-        })
-        .collect();
+    let events = events_of(objects, pod);
     let messages = |reason: &str| {
         events
             .iter()

@@ -186,7 +186,6 @@ export async function startMcpOAuthServer({
         grant = issued.clientId!;
       } else if (form.get("grant_type") === "refresh_token") {
         events.push({ type: "refresh" });
-        await holdRefresh;
         grant = refreshTokens.get(form.get("refresh_token") ?? "");
         refreshTokens.delete(form.get("refresh_token") ?? "");
         if (!grant) return json(400, { error: "invalid_grant" });
@@ -196,6 +195,7 @@ export async function startMcpOAuthServer({
       issuedTokens.push(access, refresh);
       accessTokens.set(access, grant);
       refreshTokens.set(refresh, grant);
+      if (form.get("grant_type") === "refresh_token") await holdRefresh;
       events.push({ type: "token", grant: form.get("grant_type") });
       return json(200, {
         access_token: access,
@@ -315,7 +315,7 @@ export async function startMcpOAuthServer({
     set holdSessions(value: Promise<void> | undefined) {
       holdSessions = value;
     },
-    /** Token refreshes get no answer until it resolves. */
+    /** Token refreshes get no answer until it resolves; the new tokens work. */
     set holdRefresh(value: Promise<void> | undefined) {
       holdRefresh = value;
     },
