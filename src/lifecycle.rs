@@ -157,6 +157,10 @@ pub struct CreateIntent {
     /// changed is still the same request.
     #[serde(skip)]
     pub admitted_connectors: Option<Vec<String>>,
+    /// The bot whose Pod sent this create (`admit_bot_operation`, ADM-264).
+    /// Never part of the request: a spec that names it is refused as unknown.
+    #[serde(skip)]
+    pub created_by_bot: Option<String>,
     /// The template admission fills this create from (`src/templates.rs`, ADM-84).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -210,6 +214,7 @@ impl CreateIntent {
             connectors: workspace.connectors.clone(),
             with_connectors: None,
             admitted_connectors: None,
+            created_by_bot: None,
             template: workspace.template.clone(),
             hidden_tools: workspace.hidden_tools.clone(),
             ticket: workspace.ticket.clone(),
@@ -375,6 +380,7 @@ impl CreateIntent {
             herdr_space: self.herdr_space,
             manager: self.manager,
             previous_managers: Vec::new(),
+            created_by_bot: self.created_by_bot,
             harness,
             prompt: self.prompt,
             effort: self.effort,

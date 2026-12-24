@@ -6,6 +6,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
+import YAML from "yaml";
 
 const text = await readFile(new URL("../image/Dockerfile", import.meta.url), "utf8");
 const stages = new Map();
@@ -40,3 +41,32 @@ for (const role of ["adm-workspace", "adm-bot", "adm-code", "adm-dev"])
     assert.ok(lines.length > 0 && copies(lines).length === lines.length, `${role} may only copy: a tool goes in ${base}`);
     for (const { line, link, from } of copies(lines)) assert.ok(link && from, `${line} needs --link and --from`);
   });
+
+// ADM-276: CI gives the build a new week, and the packages are installed again.
+const weekly = "ARG ADM_PACKAGES_WEEK";
+const isWeekly = (name) => {
+  const found = stages.get(name);
+  return Boolean(found) && (found.lines.includes(weekly) || isWeekly(found.base));
+};
+
+test("a new week renews Chromium and the Debian packages, and nothing else big", () => {
+  for (const role of ["adm-bot", "adm-code", "adm-dev"]) assert.ok(isWeekly(role), `${role} has no weekly packages`);
+  const holders = [...stages].filter(([, { lines }]) => lines.includes(weekly)).map(([name]) => name);
+  assert.deepEqual(holders, ["agent-tools"], "the stages on top are new with it");
+  const { lines } = stages.get("agent-tools");
+  const after = lines.slice(lines.indexOf(weekly) + 1);
+  assert.match(after[0], /^RUN apt-get update && .*apt-get upgrade -y/);
+  assert.equal(after.length, 1, "whatever isn't a package goes above the week, or nodes download it again every week");
+  for (const [name, { base, lines }] of stages)
+    if (isWeekly(base)) for (const { line, link } of copies(lines)) assert.ok(link, `${name}: ${line} needs --link, or nodes download it again every week`);
+});
+
+test("CI works out the week once, for both builds of the images", async () => {
+  const { steps } = YAML.parse(await readFile(new URL("../.github/workflows/build.yml", import.meta.url), "utf8")).jobs.image;
+  const sets = steps.filter((step) => step.run?.includes("ADM_PACKAGES_WEEK="));
+  assert.deepEqual(sets.map((step) => step.run), ['echo "ADM_PACKAGES_WEEK=$(date -u +%G-W%V)" >> "$GITHUB_ENV"']);
+  const bakes = steps.filter((step) => step.uses?.startsWith("docker/bake-action@"));
+  assert.equal(bakes.length, 2);
+  assert.ok(steps.indexOf(sets[0]) < steps.indexOf(bakes[0]));
+  for (const { env, with: options } of bakes) assert.doesNotMatch(JSON.stringify([env, options]), /ADM_PACKAGES_WEEK/);
+});
