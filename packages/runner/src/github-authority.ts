@@ -10,6 +10,7 @@ import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdtemp, open, readFile, rename, rm, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { jsonBodyReader } from "./http-body.ts";
 
 const LOGIN_TIMEOUT_MS = 15 * 60_000;
 /** `adm status` waits for this answer, so an unreachable GitHub must not hold it. */
@@ -477,17 +478,10 @@ function send(response: ServerResponse, status: number, value: unknown) {
   return true;
 }
 
-async function body(request: IncomingMessage): Promise<any> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > 4096) throw new GithubError(400, "INVALID_REQUEST", "request body too large");
-    chunks.push(Buffer.from(chunk));
-  }
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-  } catch {
-    throw new GithubError(400, "INVALID_REQUEST", "request body must be JSON");
-  }
-}
+const body = jsonBodyReader(
+  {
+    tooLarge: () => new GithubError(413, "INVALID_REQUEST", "request body too large"),
+    notJson: () => new GithubError(400, "INVALID_REQUEST", "request body must be JSON"),
+  },
+  4096,
+);

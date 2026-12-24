@@ -1,21 +1,12 @@
-import {
-  createServer,
-  type IncomingMessage,
-  type Server,
-  type ServerResponse,
-} from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type {
-  AuthCheck,
-  AuthEvent,
-  AuthPrompt,
-  AuthType,
-} from "@earendil-works/pi-ai";
+import type { AuthCheck, AuthEvent, AuthPrompt } from "@earendil-works/pi-ai";
 import { createAgentsFileAuthority } from "./agents-file-authority.ts";
 import { createConnectorAuthority } from "./connector-authority.ts";
 import { createGithubAuthority } from "./github-authority.ts";
+import { jsonBodyReader } from "./http-body.ts";
 import { createInfisicalAuthority } from "./infisical-authority.ts";
 
 export type SharedProviderCatalog = Record<
@@ -279,17 +270,16 @@ function send(response: ServerResponse, status: number, value?: unknown) {
   response.end(value === undefined ? undefined : JSON.stringify(value));
 }
 
-async function body(request: IncomingMessage): Promise<any> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request) {
-    const bytes = Buffer.from(chunk);
-    size += bytes.length;
-    if (size > 64 * 1024) throw new Error("request body too large");
-    chunks.push(bytes);
-  }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-}
+class BodyTooLargeError extends Error {}
+
+const body = jsonBodyReader(
+  {
+    tooLarge: () => new BodyTooLargeError("request body too large"),
+    notJson: () => new Error("request body must be JSON"),
+    emptyIsObject: false,
+  },
+  64 * 1024,
+);
 
 function cleanPrompt(prompt: AuthPrompt): Omit<AuthPrompt, "signal"> {
   const { signal: _signal, ...safe } = prompt;
@@ -1186,7 +1176,7 @@ export async function createProviderAuthAuthority({
         if (
           typeof value.provider !== "string" ||
           !value.provider ||
-          !["api_key", "oauth"].includes(value.type)
+          (value.type !== "api_key" && value.type !== "oauth")
         )
           return send(response, 400, {
             error: {
@@ -1202,11 +1192,11 @@ export async function createProviderAuthAuthority({
           prompts: new Map(),
         };
         operations.set(id, operation);
-        const provider = value.provider as string;
+        const provider = value.provider;
         const loginStartedAt = Date.now();
         log("info", "login_started", { provider, type: value.type });
         void runtime
-          .login(value.provider, value.type as AuthType, {
+          .login(value.provider, value.type, {
             signal: operation.controller.signal,
             prompt: async (prompt: AuthPrompt) => {
               const promptId = randomUUID();
@@ -1315,14 +1305,15 @@ export async function createProviderAuthAuthority({
     } catch (error) {
       const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
       const cause = providerAuthCauseChain(error);
+      const status = error instanceof BodyTooLargeError ? 413 : 400;
       log("error", "request_failed", {
         method: request.method,
         path,
-        status: 400,
+        status,
         cause,
       });
       if (!response.headersSent)
-        send(response, 400, {
+        send(response, status, {
           error: {
             code: "PROVIDER_AUTH_ERROR",
             message:

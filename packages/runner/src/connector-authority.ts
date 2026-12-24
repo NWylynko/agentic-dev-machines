@@ -15,6 +15,7 @@ import {
   type McpOAuthStateStore,
 } from "@earendil-works/pi-mcp/oauth";
 import { revokeConnectorLogin } from "./connector-revocation.ts";
+import { jsonBodyReader } from "./http-body.ts";
 
 /** Whether a new workspace gets the connector without asking (ADM-218). */
 type ConnectorAccess = "default" | "opt-in";
@@ -569,19 +570,20 @@ export async function createConnectorAuthority({
             "INVALID_CONNECTOR",
             "Connector names use 1-32 lowercase letters, digits or hyphens and start with a letter",
           );
+        const { name } = value;
         const connectorUrl = validConnectorUrl(value.url);
         const client = validConnectorClient(value);
         const access =
           value.access === undefined
             ? undefined
             : validConnectorAccess(value.access);
-        const existing = state.connectors[value.name];
+        const existing = state.connectors[name];
         if (existing) {
           if (existing.url !== connectorUrl)
             throw new ConnectorError(
               409,
               "CONNECTOR_EXISTS",
-              `MCP connector ${value.name} already uses ${existing.url}; remove it first`,
+              `MCP connector ${name} already uses ${existing.url}; remove it first`,
             );
           // Adding again with a client replaces it; a grant belongs to the
           // client that obtained it, so a different client signs in afresh.
@@ -590,7 +592,7 @@ export async function createConnectorAuthority({
             JSON.stringify(client) !== JSON.stringify(existing.client)
           )
             await persist((draft) => {
-              const target = draft.connectors[value.name]!;
+              const target = draft.connectors[name]!;
               target.client = client;
               delete target.oauth;
               delete target.error;
@@ -598,26 +600,26 @@ export async function createConnectorAuthority({
           // Adding again without an access keeps the one it has.
           if (access && access !== existing.access)
             await persist((draft) => {
-              draft.connectors[value.name]!.access = access;
+              draft.connectors[name]!.access = access;
             });
           return send(
             response,
             200,
-            publicConnector(value.name, state.connectors[value.name]!),
+            publicConnector(name, state.connectors[name]!),
           );
         }
-        const prefix = connectorToolPrefix(value.name);
+        const prefix = connectorToolPrefix(name);
         const clash = Object.keys(state.connectors).find(
-          (name) => connectorToolPrefix(name) === prefix,
+          (other) => connectorToolPrefix(other) === prefix,
         );
         if (clash)
           throw new ConnectorError(
             409,
             "CONNECTOR_EXISTS",
-            `MCP connector ${value.name} would share tool names with ${clash}`,
+            `MCP connector ${name} would share tool names with ${clash}`,
           );
         await persist((draft) => {
-          draft.connectors[value.name] = {
+          draft.connectors[name] = {
             url: connectorUrl,
             access: access ?? "default",
             addedAt: Date.now(),
@@ -628,7 +630,7 @@ export async function createConnectorAuthority({
         return send(
           response,
           201,
-          publicConnector(value.name, state.connectors[value.name]!),
+          publicConnector(name, state.connectors[name]!),
         );
       }
       const match =
@@ -709,26 +711,12 @@ function send(response: ServerResponse, status: number, value: unknown) {
   return true;
 }
 
-async function body(request: IncomingMessage): Promise<any> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > 64 * 1024)
-      throw new ConnectorError(
-        400,
-        "INVALID_REQUEST",
-        "request body too large",
-      );
-    chunks.push(Buffer.from(chunk));
-  }
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-  } catch {
-    throw new ConnectorError(
-      400,
-      "INVALID_REQUEST",
-      "request body must be JSON",
-    );
-  }
-}
+const body = jsonBodyReader(
+  {
+    tooLarge: () =>
+      new ConnectorError(413, "INVALID_REQUEST", "request body too large"),
+    notJson: () =>
+      new ConnectorError(400, "INVALID_REQUEST", "request body must be JSON"),
+  },
+  64 * 1024,
+);

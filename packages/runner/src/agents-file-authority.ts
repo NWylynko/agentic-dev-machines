@@ -5,6 +5,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, open, readFile, rename } from "node:fs/promises";
 import { dirname } from "node:path";
+import { jsonBodyReader } from "./http-body.ts";
 
 const MAX_AGENTS_FILE_BYTES = 256 * 1024;
 
@@ -210,26 +211,20 @@ function send(response: ServerResponse, status: number, value: unknown) {
   return true;
 }
 
-async function body(request: IncomingMessage): Promise<any> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > MAX_AGENTS_FILE_BYTES + 1024)
-      throw new AgentsFileError(
-        400,
+const body = jsonBodyReader(
+  {
+    tooLarge: () =>
+      new AgentsFileError(
+        413,
         "INVALID_AGENTS_FILE",
         "shared agents file is limited to 256 KiB",
-      );
-    chunks.push(Buffer.from(chunk));
-  }
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-  } catch {
-    throw new AgentsFileError(
-      400,
-      "INVALID_AGENTS_FILE",
-      "request body must be JSON",
-    );
-  }
-}
+      ),
+    notJson: () =>
+      new AgentsFileError(
+        400,
+        "INVALID_AGENTS_FILE",
+        "request body must be JSON",
+      ),
+  },
+  MAX_AGENTS_FILE_BYTES + 1024,
+);
