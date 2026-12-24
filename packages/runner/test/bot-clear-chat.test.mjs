@@ -333,5 +333,12 @@ test(
     const refused = await runner.request(`${coding}/clear`, "POST", {});
     assert.equal(refused.status, 409, JSON.stringify(refused.body));
     assert.equal(refused.body.error.code, "NOT_A_BOT");
+    // Nor the way a bot asks for it itself (ADM-211), done after its turn.
+    const asked = await runner.request(`${coding}/clear`, "POST", {
+      value: { reason: "a new job", continueWith: "nothing" },
+    });
+    assert.equal(asked.status, 409, JSON.stringify(asked.body));
+    assert.equal(asked.body.error.code, "NOT_A_BOT");
+    assert.deepEqual((await runner.request(coding)).body.loops, []);
   },
 );

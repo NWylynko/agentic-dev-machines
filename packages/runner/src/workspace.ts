@@ -1099,12 +1099,7 @@ export class Workspace {
    * Refuses while the bot has unfinished work.
    */
   async clearChat(by: ChatClear["by"]) {
-    if (this.config.role !== "bot")
-      throw new ApiError(
-        409,
-        "NOT_A_BOT",
-        `${this.config.name ?? this.config.id} is a coding agent: only a bot's chat can be cleared. Start its next task in a new chat with adm prompt ${this.config.name ?? "NAME"} TEXT --clear`,
-      );
+    this.requireBotChat();
     const cleared = this.claudeCode
       ? // Admitted, so no wakeup is typed into the clear.
         await this.withAdmission(() => this.claudeCode!.clearChat(by))
@@ -1117,6 +1112,15 @@ export class Workspace {
       ...(by === "idle" && lastMessage ? { lastMessage } : {}),
     });
     return { cleared: true };
+  }
+
+  private requireBotChat() {
+    if (this.config.role !== "bot")
+      throw new ApiError(
+        409,
+        "NOT_A_BOT",
+        `${this.config.name ?? this.config.id} is a coding agent: only a bot's chat can be cleared. Start its next task in a new chat with adm prompt ${this.config.name ?? "NAME"} TEXT --clear`,
+      );
   }
 
   private async chatCleared(clear: Omit<ChatClear, "at">) {
@@ -1139,6 +1143,7 @@ export class Workspace {
    * it is working on, or empty. Done by `admitLoopInput` once the turn is over.
    */
   async askNewChat(input: unknown) {
+    this.requireBotChat();
     const { reason, withMessage } = checkClearChat(input);
     const message = withMessage ? await this.newestMessage() : "";
     await this.withAdmission(() =>
