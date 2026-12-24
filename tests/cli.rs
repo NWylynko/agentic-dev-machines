@@ -671,21 +671,7 @@ def wait_for_release(stage):
     entered.write_text('waiting')
     while not release.exists():
         __import__('time').sleep(0.01)
-if args[:2] == ['get','lease']:
-    lease=pathlib.Path(__file__).parent / 'lease.json'
-    if not lease.exists(): print('Error from server (NotFound): leases not found',file=sys.stderr);sys.exit(1)
-    print(lease.read_text())
-elif args[:2] == ['create','-f']:
-    lease=json.load(sys.stdin); lease['metadata']['resourceVersion']='1'
-    put(pathlib.Path(__file__).parent / 'lease.json', json.dumps(lease));print(json.dumps(lease))
-elif args[:2] == ['replace','-f']:
-    lease=json.load(sys.stdin); leasepath=pathlib.Path(__file__).parent / 'lease.json'
-    current=json.loads(leasepath.read_text())
-    if lease['metadata'].get('resourceVersion') != current['metadata']['resourceVersion']:
-        print('Error from server (Conflict): resourceVersion conflict',file=sys.stderr);sys.exit(1)
-    lease['metadata']['resourceVersion']=str(int(current['metadata']['resourceVersion'])+1)
-    put(leasepath, json.dumps(lease));print(json.dumps(lease))
-elif args[:2] == ['get','pods'] and '-n' in args:
+if args[:2] == ['get','pods'] and '-n' in args:
     ready = (pathlib.Path(__file__).parent / 'ready-pod').exists()
     init_waiting = (pathlib.Path(__file__).parent / 'init-waiting').exists()
     condition = {'type':'Ready','status':'True' if ready else 'False','reason':'ContainersNotReady'}
@@ -929,6 +915,8 @@ else: print('unexpected kubectl arguments: '+repr(args),file=sys.stderr);sys.exi
         .arg(root.path().join("lifecycle-state"))
         .args(["--kubectl"])
         .arg(root.path().join("kubectl"))
+        .arg("--kubeconfig")
+        .arg(support::lease_stub::serve(root.path()))
         .args(["--runner-url", runner_url])
         .args(["--lifecycle-token-file"])
         .arg(root.path().join("lifecycle-token"))
@@ -5374,6 +5362,15 @@ fn no_pod_has_an_empty_dir_that_would_stop_kubectl_drain() {
             let pod = &item["spec"]["template"]["spec"];
             no_empty_dir(pod, &format!("{role} {}", item["metadata"]["name"]));
             if item["metadata"]["name"] == "workspace" {
+                // ADM-303: only coding workspaces run a repo's tests.
+                assert_eq!(
+                    pod["containers"][0]["env"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|entry| entry["name"] == "DEV_IMAGE"),
+                    role == "coding"
+                );
                 // Browsers an agent starts itself need more than the 64Mi a
                 // container has by default, without using its memory.
                 assert!(
@@ -6311,6 +6308,8 @@ fn manifest_runs_docker_in_a_separate_user_namespaced_engine_pod() {
         "unix:///workspace/.adm/docker/docker.sock"
     );
     assert_eq!(value("TESTCONTAINERS_HOST_OVERRIDE"), "docker");
+    // ADM-303: the workspace knows the image build it runs.
+    assert_eq!(value("DEV_IMAGE"), dev["image"]);
 
     // Published ports answer at docker:PORT from the dev container.
     let service = find("Service", "docker");
