@@ -5,6 +5,7 @@
 //   cluster   false for the same main commit, and for a pull request that can't
 //             change what the cluster tests see (needsCluster)
 //   dejavu    the switch below
+//   dev-image the image verify runs in, as .dev-image names it (ADM-303)
 //
 // A run that passed everything, cluster tests included, leaves an artifact
 // named after the Git tree it tested. A pull request's run has the merge of the
@@ -14,13 +15,21 @@
 // passed, or whose branch isn't up to date with main: verify tests the branch's
 // own commit (ADM-242).
 import { execFileSync } from "node:child_process";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 // The one switch for Déjà vu (ADM-242). false: nothing asks it or tells it anything,
 // in CI or in a workspace, whatever tokens there are, so every test runs. verify then
 // tests a pull request's merge with main. adm-dev, the bot that merges, decides on it.
 export const useDejavu = false;
+
+// The one line of .dev-image: this repository's own image, by digest. A pull request
+// can change the file, so nothing else gets through, and an error doesn't quote it.
+export function readDevImage(text) {
+  if (!/^ghcr\.io\/nwylynko\/agentic-dev-machines\/adm-dev:sha-[0-9a-f]{12}@sha256:[0-9a-f]{64}\n?$/.test(text))
+    throw new Error(".dev-image must be one line: ghcr.io/nwylynko/agentic-dev-machines/adm-dev:sha-COMMIT@sha256:DIGEST, with the whole digest");
+  return text.trimEnd();
+}
 
 export const recordName = (tree) => `tested-tree-${tree}`;
 
@@ -74,6 +83,19 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     }
   }
   const outputs = { tree, ...plan({ event, ref, files, testedRun }), dejavu: useDejavu };
+  if (outputs.verify) {
+    // From the commit that verify checks out: with Déjà vu, the branch's own.
+    const ownCommit = useDejavu && event === "pull_request";
+    let text;
+    try {
+      text = ownCommit
+        ? execFileSync("git", ["show", "HEAD^2:.dev-image"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] })
+        : readFileSync(".dev-image", "utf8");
+    } catch {
+      throw new Error(`There is no .dev-image in the commit that verify tests${ownCommit ? ". If the branch is older than that file, merge main into it" : ""}`);
+    }
+    outputs["dev-image"] = readDevImage(text);
+  }
   const lines = Object.entries(outputs).map(([name, value]) => `${name}=${value}`);
   console.log([...lines, testedRun ? `Tree tested by ${testedRun}` : `No earlier test of tree ${tree} is used`].join("\n"));
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join("\n")}\n`);

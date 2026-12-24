@@ -2,13 +2,13 @@
 // tested without testing it again (ADM-191).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
 import { clusterSuites } from "../scripts/ci.mjs";
-import { useDejavu, needsBuild, needsCluster, plan, recordName, testedBy } from "../scripts/ci-plan.mjs";
+import { useDejavu, needsBuild, needsCluster, plan, readDevImage, recordName, testedBy } from "../scripts/ci-plan.mjs";
 
 const { jobs, concurrency, on } = YAML.parse(await readFile(".github/workflows/build.yml", "utf8"));
 const main = { event: "push", ref: "refs/heads/main" };
@@ -56,6 +56,76 @@ test("every workflow gets the Déjà vu switch from scripts/ci-plan.mjs", async 
     assert.equal(status, 0, stderr);
     assert.match(await readFile(output, "utf8"), new RegExp(`^dejavu=${useDejavu}$`, "m"));
     if (job) assert.equal(job.outputs.dejavu, `\${{ steps.${id}.outputs.dejavu }}`);
+  }
+});
+
+const pinned = (character) => `ghcr.io/nwylynko/agentic-dev-machines/adm-dev:sha-${character.repeat(12)}@sha256:${character.repeat(64)}`;
+
+test(".dev-image is one line that names this repository's adm-dev by its whole digest", async () => {
+  assert.equal(readDevImage(await readFile(".dev-image", "utf8")), (await readFile(".dev-image", "utf8")).trimEnd());
+  assert.equal(readDevImage(pinned("a")), pinned("a"));
+  for (const text of [
+    "", "\n", `${pinned("a")}\n\n`, `${pinned("a")}\n${pinned("b")}\n`, `\n${pinned("a")}\n`, `# the image\n${pinned("a")}\n`,
+    ` ${pinned("a")}`, `${pinned("a")} `, `${pinned("a")}\r\n`, pinned("a").slice(0, -1), `${pinned("a")}a`, pinned("a").split("@")[0],
+    pinned("a").replace("/adm-dev", "/adm-code"), pinned("a").replace("ghcr.io/", "ghcr.io.example.com/"), pinned("a").replace("nwylynko", "someone"),
+    pinned("a").replace(":sha-aaaaaaaaaaaa", ""), pinned("a").replace("sha-", "$(id)"), `x\ndejavu=true\n${pinned("a")}`,
+  ])
+    assert.throws(() => readDevImage(text), (error) => /must be one line/.test(error.message) && !error.message.includes("\n"), JSON.stringify(text));
+});
+
+test("plan names the image of the commit that verify checks out, and fails without a usable one", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "adm-dev-image-"));
+  t.after(() => rm(folder, { recursive: true }));
+  const source = await readFile("scripts/ci-plan.mjs", "utf8");
+  let made = 0;
+  // As GitHub does it: a branch, main, and their trial merge, detached.
+  const project = async ({ dejavu, main, branch }) => {
+    const at = join(folder, String(made++));
+    await mkdir(join(at, "scripts"), { recursive: true });
+    const git = (...args) => {
+      const { status, stdout, stderr } = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: at, encoding: "utf8" });
+      assert.equal(status, 0, stderr);
+      return stdout.trim();
+    };
+    const commit = async (name, files) => {
+      for (const [path, text] of Object.entries(files)) if (text !== undefined) await writeFile(join(at, path), text);
+      git("add", "-A");
+      git("commit", "-q", "--allow-empty", "-m", name);
+    };
+    git("init", "-q", "-b", "main");
+    await commit("start", { "scripts/ci-plan.mjs": source.replace(/^export const useDejavu = .*;$/m, `export const useDejavu = ${dejavu};`) });
+    git("switch", "-q", "-c", "agent/x");
+    await commit("branch", { "a.rs": "", ".dev-image": branch });
+    git("switch", "-q", "main");
+    await commit("main", { "b.rs": "", ".dev-image": main });
+    git("switch", "-q", "--detach");
+    git("merge", "-q", "--no-edit", "-X", "ours", "agent/x");
+    return at;
+  };
+  const run = async (at, event) => {
+    const output = join(at, ".git/output");
+    await writeFile(output, "");
+    const { status, stderr } = spawnSync(process.execPath, ["scripts/ci-plan.mjs"], {
+      cwd: at, encoding: "utf8", env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_EVENT_NAME: event, GITHUB_REF: "refs/pull/1/merge" },
+    });
+    return { status, stderr, image: /^dev-image=(.*)$/m.exec(await readFile(output, "utf8"))?.[1] };
+  };
+  const [ours, theirs] = [`${pinned("a")}\n`, `${pinned("b")}\n`];
+  for (const [dejavu, event, image] of [
+    [true, "pull_request", pinned("b")], [false, "pull_request", pinned("a")],
+    [true, "workflow_dispatch", pinned("a")], [false, "workflow_dispatch", pinned("a")],
+  ]) {
+    const result = await run(await project({ dejavu, main: ours, branch: theirs }), event);
+    assert.deepEqual([result.status, result.image], [0, image], `${dejavu} ${event} ${result.stderr}`);
+  }
+  for (const [dejavu, main, branch, says] of [
+    [true, ours, undefined, /merge main into it/], [true, ours, "secret-text\n", /must be one line/],
+    [false, undefined, undefined, /no \.dev-image/], [false, "secret-text\n", undefined, /must be one line/],
+  ]) {
+    const { status, stderr, image } = await run(await project({ dejavu, main, branch }), "pull_request");
+    assert.deepEqual([status, image], [1, undefined], stderr);
+    assert.match(stderr, says);
+    assert.doesNotMatch(stderr, /secret-text/);
   }
 });
 
