@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { serveLease } from "../../../tests/support/lease-stub.mjs";
+import { unusedFixedPort } from "../../runner/test/fixed-port.mjs";
 
 // The CLI under test: CI's `cargo test` builds it before `npm test`.
 export const admBinary =
@@ -164,31 +165,6 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
     for (const close of closers) await close();
     await rm(root, { recursive: true, force: true });
   });
-  /**
-   * A port for a server whose URL is known before it starts. Another test's
-   * server can't get it first, because a process holds it, without listening,
-   * until the test ends (ADM-321). Node can't bind without listening, hence
-   * Python; Node's servers share it, since they bind with SO_REUSEADDR too.
-   * macOS lets no server on a held port, so there it is only free now.
-   */
-  const holdPort = async () => {
-    const holder = spawn(
-      "python3",
-      [
-        "-c",
-        `import socket, sys
-held = socket.socket()
-held.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-held.bind(("127.0.0.1", 0))
-print(held.getsockname()[1], flush=True)
-if sys.platform == "linux": sys.stdin.read()`,
-      ],
-      { stdio: ["pipe", "pipe", "inherit"] },
-    );
-    processes.push(holder);
-    const [port] = await once(holder.stdout, "data");
-    return Number(port);
-  };
   const kubectl = join(root, "kubectl");
   await copyFile(new URL("./fake-kubectl.py", import.meta.url), kubectl);
   await copyFile(
@@ -355,7 +331,7 @@ if sys.platform == "linux": sys.stdin.read()`,
 
   /** The first replica; its own address is the public URL Claude knows. */
   const startServers = async (count = 1) => {
-    const port = await holdPort();
+    const port = await unusedFixedPort();
     const publicUrl = `http://127.0.0.1:${port}/mcp`;
     const replicas = [];
     for (let index = 0; index < count; index++)
@@ -377,7 +353,6 @@ if sys.platform == "linux": sys.stdin.read()`,
     lifecycleLog,
     token,
     client,
-    holdPort,
     startServer,
     startServers,
     stopLifecycle: async () => {

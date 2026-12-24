@@ -28,6 +28,7 @@ import {
   startCluster,
   token,
 } from "./fixture.mjs";
+import { unusedFixedPort } from "../../runner/test/fixed-port.mjs";
 
 const repository = new URL("../../../", import.meta.url).pathname;
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
@@ -56,7 +57,7 @@ before(async () => {
 after(() => rm(built, { recursive: true, force: true }));
 
 async function startBundle(t, cluster) {
-  const port = await cluster.holdPort();
+  const port = await unusedFixedPort();
   const publicUrl = `http://127.0.0.1:${port}/mcp`;
   const home = join(cluster.root, "bundle-home");
   const child = spawn(process.execPath, [bundle], {
