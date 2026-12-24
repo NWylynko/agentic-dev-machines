@@ -133,6 +133,12 @@ pub struct Workspace {
     /// them in its messageManager path; the lifecycle delivers to `manager`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_managers: Vec<String>,
+    /// The bot (immutable ID) whose createAgent made this workspace, from its
+    /// Pod's identity at admission (ADM-264). Never from a request, and nothing
+    /// changes it: unlike `manager`, neither `adopt_agent` nor `--manager`. None
+    /// for a person's workspace and for one from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_bot: Option<String>,
     /// `claude` when Claude Code works here instead of Pi; none is Pi
     /// (TASK-141, `src/claude_agents.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -597,6 +603,7 @@ impl CreateOptions {
             herdr_space: self.herdr_space.clone(),
             manager: self.manager.clone(),
             previous_managers: Vec::new(),
+            created_by_bot: None,
             // Pi is the default and stored as none, like a bot's createAgent.
             // An explicit --harness pi is sent as pi, so the lifecycle does
             // not apply the installation's default-harness (TASK-255).
@@ -3764,6 +3771,24 @@ mod resource_request_tests {
         assert_eq!(capped_request("1Gi", "2G"), "1Gi");
         assert_eq!(capped_request("500m", "0.5"), "500m");
         assert_eq!(capped_request("500m", "lots"), "500m");
+    }
+
+    /// After an update is taken back, this release reads workspaces that a
+    /// newer one stored, with fields it doesn't know (ADM-264).
+    #[test]
+    fn a_workspace_stored_by_a_newer_release_still_loads() {
+        let mut stored = json!({
+            "id":"e39f7d2667d64ca8a75c9c926611991d", "name":"emails-131",
+            "role":"coding", "namespace":"adm-e39f7d2667d64ca8",
+            "phase":"ready", "image":"adm-code:test", "storage_class":"adm-replicated",
+            "storage_size":"8Gi", "cpu":"3", "memory":"6Gi", "agent_enabled":true,
+            "repositories":true, "cwd":"/repos", "model":null,
+            "credential_env":[], "herdr_space":null, "created_at":1, "last_error":null
+        });
+        serde_json::from_value::<Workspace>(stored.clone()).unwrap();
+        stored["created_by_bot"] = json!("0c8a1f7e5d3b49aa9a1be2f3c4d5e6f7");
+        stored["a_field_of_a_newer_release"] = json!({"any":"value"});
+        serde_json::from_value::<Workspace>(stored).unwrap();
     }
 
     /// TASK-310: a namespace's LimitRange gives limits to every container

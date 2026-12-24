@@ -8175,6 +8175,43 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
     assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
     let agent = completed_workspace(agent_operation);
     assert_eq!(agent["manager"], json!(boss_id), "{agent}");
+    // ADM-264: the bot that made it, from its Pod's identity.
+    assert_eq!(agent["created_by_bot"], json!(boss_id), "{agent}");
+    assert!(loner.get("created_by_bot").is_none(), "{loner}");
+    let mut managed_spec = workspace_spec("managed");
+    managed_spec["manager"] = json!(boss_id);
+    let managed = create("6f1c0a52-58f4-4a39-9d55-0b7f4a1f3b10", managed_spec);
+    assert_eq!(managed["manager"], json!(boss_id), "{managed}");
+    assert!(
+        managed.get("created_by_bot").is_none(),
+        "--manager says who it reports to, not who made it: {managed}"
+    );
+    for (path, token, claimed) in [
+        ("/v1/runtime/operations", "bot-token", &other_bot_id),
+        ("/v1/runtime/operations", "bot-token", &boss_id),
+        ("/v1/operations", "synthetic-lifecycle-token", &boss_id),
+    ] {
+        let mut spec = workspace_spec("claimed");
+        spec["created_by_bot"] = json!(claimed);
+        let refused = request_with_token(
+            &url,
+            "POST",
+            path,
+            Some(
+                &json!({"operationId":"6f1c0a52-58f4-4a39-9d55-0b7f4a1f3b11","kind":"create","spec":spec}),
+            ),
+            Some(token),
+        )
+        .unwrap();
+        assert_eq!(refused.status(), 400, "{path}");
+        let refused = refused.text().unwrap();
+        assert!(
+            refused.contains("unknown field `created_by_bot`"),
+            "{path}: {refused}"
+        );
+    }
+    let listed = operator("GET", "/v1/workspaces", None).text().unwrap();
+    assert!(!listed.contains("claimed"), "{listed}");
     let agent_token = coding_token(&agent);
 
     let delivered = request_with_token(
@@ -8450,6 +8487,11 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
             shown["createdByName"]
         ]),
         json!([other_bot_id, "other-bot", boss_id, "first-bot"])
+    );
+    assert_eq!(
+        shown["created_by_bot"],
+        json!(boss_id),
+        "adopting an agent doesn't change who made it: {shown}"
     );
     // The agent's Pod still names the manager it started with; the lifecycle
     // delivers to the one that adopted it.
