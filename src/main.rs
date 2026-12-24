@@ -20,6 +20,7 @@ mod image_builds;
 mod images;
 mod infisical;
 mod installation_defaults;
+mod last_restart;
 mod lease;
 mod lifecycle;
 mod lifecycle_http;
@@ -46,6 +47,7 @@ mod setup;
 mod setup_connection;
 mod setup_control_plane;
 mod shell_sessions;
+mod storage_classes;
 mod storage_report;
 mod system_log;
 mod templates;
@@ -435,7 +437,7 @@ pub enum Action {
         follow: bool,
     },
     /// Configure workspace defaults and optionally install the cluster controller.
-    Setup,
+    Setup(storage_classes::StorageOptions),
     /// Connect this client to an already-installed cluster without changing it.
     Connect,
     /// Update the managed CLI and the cluster's controller; workspaces keep their images.
@@ -1485,6 +1487,9 @@ fn print_status(status: &Value) {
         && kind != "stop"
     {
         println!("In progress: {kind}, {stage}");
+    }
+    if let Some(line) = last_restart::status_line(&status["workspace"]) {
+        println!("{line}");
     }
     for line in agent_queue::status_lines(&status["workspace"], &status["activity"]) {
         println!("{line}");
@@ -2679,7 +2684,7 @@ fn run(cli: &Cli) -> Result<()> {
             since,
             follow,
         } => system_log::run(cli, service.as_deref(), since, *follow),
-        Action::Setup => setup::run(cli),
+        Action::Setup(options) => setup::run(cli, options),
         Action::Connect => setup::connect(cli),
         Action::Update {
             version,
@@ -3232,7 +3237,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
         || !matches!(
             cli.command,
             Action::Completions { .. }
-                | Action::Setup
+                | Action::Setup(_)
                 | Action::Update { .. }
                 | Action::UpdateServices { .. }
                 | Action::LifecycleServe { .. }

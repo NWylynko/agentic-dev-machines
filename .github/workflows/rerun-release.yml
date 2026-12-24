@@ -16,7 +16,8 @@ permissions: {}
 jobs:
   rerun:
     # A release run is a scheduled one, or a manual one that build.yml's run-name
-    # calls "Urgent release: REASON". The last line: starting this job again gives
+    # calls "Urgent release: REASON", also one whose reason plan refused: it only
+    # refuses it again. The last line: starting this job again gives
     # the release no third try.
     if: >-
       github.event.workflow_run.path == '.github/workflows/build.yml' &&

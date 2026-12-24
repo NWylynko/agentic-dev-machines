@@ -31,6 +31,11 @@ pub enum McpAction {
         /// not to every new one.
         #[arg(long)]
         opt_in: bool,
+        /// Ask for only this access when signing in, not for everything the
+        /// server lists. Repeat it, or separate scopes with spaces. The
+        /// connector keeps them for later sign-ins; changing them signs it out.
+        #[arg(long)]
+        scope: Vec<String>,
     },
     /// Choose whether new workspaces get a connector by default; existing ones keep theirs.
     Set {
@@ -61,6 +66,7 @@ pub fn run(cli: &Cli, action: &McpAction) -> Result<()> {
             url,
             client_id,
             opt_in,
+            scope,
         } => {
             validate_connector_name(name)?;
             let mut body = json!({"name":name,"url":url});
@@ -71,11 +77,19 @@ pub fn run(cli: &Cli, action: &McpAction) -> Result<()> {
             if *opt_in {
                 body["access"] = json!("opt-in");
             }
+            if !scope.is_empty() {
+                body["scope"] = Value::String(scope.join(" "));
+            }
             let added = cli.request_lifecycle("POST", "/v1/connectors", Some(&body))?;
             println!(
                 "Added MCP connector {name} ({}): {}",
                 connector_access(&added)?,
                 who_gets_it(name, connector_access(&added)?)
+            );
+            // A lifecycle from before --scope ignores it.
+            ensure!(
+                scope.is_empty() || added["scope"].is_string(),
+                "this ADM installation can't limit a sign-in with --scope yet, so {name} was added but not signed in. Run `adm update`, then this command again"
             );
             sign_in(cli, name)
         }
