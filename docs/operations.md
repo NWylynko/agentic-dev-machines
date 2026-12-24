@@ -789,4 +789,30 @@ tests/cluster/run-on-throwaway-machine.sh --throwaway-machine --part storage
 
 It installs a cluster as root and doesn't clean up, so delete the machine afterwards. It refuses to run in an ADM workspace or where it finds a cluster. `--help` lists what the machine needs and the exit codes.
 
+### Try a release on a throwaway cluster
+
+`.github/workflows/throwaway-cluster.yml` installs a published release on a single-node cluster on a GitHub machine, runs your bash script on it and ends (ADM-262). Use it to break ADM on purpose, which the live cluster is no place for. **The script and everything it prints are public: never put anything private in it.**
+
+Write the script to a file, then start a run and find it:
+
+```sh
+gh api -X POST repos/NWylynko/agentic-dev-machines/actions/workflows/throwaway-cluster.yml/dispatches \
+  -f ref=main -f 'inputs[release]=sha-0123456789ab' -F 'inputs[script]=@script.sh'
+gh api 'repos/NWylynko/agentic-dev-machines/actions/workflows/throwaway-cluster.yml/runs?per_page=5' \
+  --jq '.workflow_runs[] | [.id, .status, .conclusion, .display_title, .created_at] | @tsv'
+```
+
+Read its log once the run has ended:
+
+```sh
+job=$(gh api repos/NWylynko/agentic-dev-machines/actions/runs/RUN_ID/jobs --jq '.jobs[0].id')
+gh api "repos/NWylynko/agentic-dev-machines/actions/jobs/$job/logs"
+```
+
+- **The result:** the run is green when the script exits 0. Bash carries on after a failed command, so use `set -e` or an `exit` of your own. The script's output comes after the line `==> The script starts`. A red run without that line says nothing about ADM: the release name, the script's syntax or the cluster was the problem, and the log says which.
+- **What the script has:** `adm` and `kubectl`, both connected to the cluster as its owner, `sudo`, and this repository's files in the current folder. `sudo systemctl stop k3s` takes the Kubernetes API away and leaves the Pods running, `sudo systemctl start k3s` brings it back. `sudo k3s crictl` shows the containers and images. `tests/cluster/diagnose.sh` prints the state of the whole cluster.
+- **What is real:** ADM, all of it from the published release. The log names the release it installed on the lines `adm --version:` and `in the cluster:`. GitHub's API and Anthropic are fakes, so there are no real logins and Claude gives made-up answers. ghcr.io and github.com are real.
+- **Storage** is a light stand-in for Longhorn. For anything about volumes, add `-f 'inputs[storage]=longhorn'`.
+- **Limits:** one node with 4 CPUs, and 60 minutes for everything. The cluster is ready after about 2 minutes, or 3 with Longhorn. Create workspaces with `--no-attach --cpu 1 --memory 2Gi`, or only a few fit.
+
 On 2026-10-16, an isolated Kubernetes permission check verified the lifecycle role against a Pod using an older cached image: target Pod-bound `adm-runtime` TokenRequest succeeded, TokenReview confirmed the namespace, ServiceAccount, Pod UID, and audience, an unrelated audience was rejected, another ServiceAccount name and TokenRequest from the workspace ServiceAccount were forbidden, Pod exec ran as UID 1000, and a namespace apply retry succeeded. The temporary namespaces, ClusterRole, and binding were removed. This validates those API permissions only; it does not validate the new workspace image, full runtime startup, provider access, or persistence across a real Pod replacement.

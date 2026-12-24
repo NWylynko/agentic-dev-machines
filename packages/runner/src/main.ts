@@ -36,8 +36,6 @@ import {
 } from "./lifecycle-availability.ts";
 import { botAgentManagementFromEnvironment } from "./bot-management.ts";
 import {
-  claudeAgentUnsupported,
-  claudeAgentUnsupportedActions,
   claudeStateDirectory,
 } from "./claude-agent.ts";
 import { pullClaudeLogin, watchClaudeLogin } from "./claude-login.ts";
@@ -48,13 +46,21 @@ import {
   type AgentMessageAuthorization,
 } from "./manager-messages.ts";
 import { chatClears } from "./chat-clear.ts";
-import { answer, createApp, serveApp } from "./http-app.ts";
-import { jsonBodyReader } from "./http-body.ts";
+import { createApp, serveApp } from "./http-app.ts";
 import {
-  refuseNewScheduleWhileStopping,
   streamWorkspaceDrain,
 } from "./drain.ts";
 import { ApiError, workspaceIdPattern, type WorkspaceConfig } from "./types.ts";
+import { scheduleRoutes } from "./routes/schedule.ts";
+import { settingsRoutes } from "./routes/settings.ts";
+import {
+  agentWorkspaceId,
+  body,
+  refuseClaudeUnsupported,
+  reply,
+  type Runner,
+  type RunnerVariables,
+} from "./routes/workspace-route.ts";
 import {
   attachEntriesPage,
   attachWindow,
@@ -559,13 +565,6 @@ async function authorizeRuntimeRequest(
 function hasNoAgent(id: string) {
   return configs.get(id)?.harness === "none";
 }
-function noAgentError() {
-  return new ApiError(
-    409,
-    "NO_AGENT",
-    "This workspace has no agent (harness none); use adm shell or adm exec",
-  );
-}
 async function openWorkspace(
   config: WorkspaceConfig,
   passive = false,
@@ -1030,22 +1029,6 @@ function validateConfig(id: string, input: unknown): WorkspaceConfig {
     config.model = { provider: values.provider, id: values.model ?? "faux-1" };
   return config;
 }
-const body = jsonBodyReader(
-  {
-    tooLarge: () =>
-      new ApiError(
-        413,
-        "BODY_TOO_LARGE",
-        "Request body exceeds the route limit",
-      ),
-    notJson: () =>
-      new ApiError(400, "INVALID_JSON", "Request body must be JSON"),
-    notAnObject: () =>
-      new ApiError(400, "INVALID_BODY", "Request body must be a JSON object"),
-  },
-  1024 * 1024,
-);
-
 function importedPiMessages(value: unknown): Message[] {
   if (!Array.isArray(value) || value.length < 1 || value.length > 1000)
     throw new ApiError(
@@ -1540,15 +1523,7 @@ function countWorkRequest(request: IncomingMessage, pathname: string) {
   };
 }
 
-const app = createApp<{
-  signal: AbortSignal;
-  authorization: AgentMessageAuthorization | undefined;
-}>();
-
-const reply = (c: Context, status: number, value: unknown) => {
-  c.header("cache-control", "no-store");
-  return answer(c, status, value);
-};
+const app = createApp<RunnerVariables>();
 
 // The order below is who may ask what: a route is open to everyone until the
 // one `app.use` that authorizes.
@@ -1677,6 +1652,10 @@ app.get("/v1/workspaces", async (c) =>
   }),
 );
 
+const runner: Runner = { configs, workspaces, assertActive, serialized };
+for (const routes of [settingsRoutes(runner), scheduleRoutes(runner)])
+  app.route("/v1/workspaces/:id", routes);
+
 app.all("*", async (c) => {
   await workspaceRoute(
     c.env.incoming,
@@ -1700,22 +1679,10 @@ async function workspaceRoute(
       url.pathname,
     );
   if (!match) throw new ApiError(404, "NOT_FOUND", "Unknown endpoint");
-  let id: string;
-  try {
-    id = decodeURIComponent(match[1]!);
-  } catch {
-    throw new ApiError(
-      400,
-      "INVALID_ID",
-      "Workspace ID must use valid URL encoding",
-    );
-  }
+  const id = agentWorkspaceId(match[1]!, configs);
   const action = match[2];
   const extensionOperationRoute =
     /^extensions\/commands\/([^/]+)\/(events|ui|cancel)$/.exec(action ?? "");
-  if (!workspaceIdPattern.test(id))
-    throw new ApiError(400, "INVALID_ID", "Invalid immutable workspace ID");
-  if (hasNoAgent(id)) throw noAgentError();
   // A message to this bot from an agent it manages (TASK-140) or another
   // bot (ADM-185): a follow-up turn after the current one, never a steer.
   if (action === "agent-messages" && request.method === "POST") {
@@ -1800,15 +1767,8 @@ async function workspaceRoute(
       return json(response, 200, await workspace.clearChat("person"));
     });
   }
+  if (action) refuseClaudeUnsupported(workspaces.get(id), action);
   if (claudeCode) {
-    // A Claude bot keeps its wakeups (TASK-225), armed by its Claude
-    // through the bot MCP server (target claude, checked below).
-    // Its loops too (ADM-202).
-    const botSchedule =
-      (action === "wakeup" || action === "loops") &&
-      claudeCode.config.role === "bot";
-    if (action && claudeAgentUnsupportedActions.has(action) && !botSchedule)
-      throw claudeAgentUnsupported(action);
     if (request.method === "GET" && !action)
       return json(response, 200, {
         id,
@@ -2122,8 +2082,6 @@ async function workspaceRoute(
     );
   }
   await assertActive(id, requestSignal);
-  if (request.method === "GET" && action === "tools")
-    return json(response, 200, await workspace.toolMetadata());
   if (request.method === "GET" && action === "branches")
     return json(response, 200, await workspace.branches());
   if (request.method === "POST" && action === "new") {
@@ -2468,8 +2426,6 @@ async function workspaceRoute(
         return json(response, 200, await workspace.reloadResources());
       });
   }
-  if (request.method === "GET" && action === "settings")
-    return json(response, 200, await workspace.settings());
   if (request.method === "GET" && action === "queue")
     return json(response, 200, await workspace.inputQueue());
   if (request.method === "POST" && action === "queue/clear") {
@@ -2479,132 +2435,8 @@ async function workspaceRoute(
       return json(response, 200, await workspace.clearInputQueue());
     });
   }
-  if (request.method === "PUT" && action === "settings") {
-    const data = await body(request);
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(response, 200, await workspace.changeSettings(data));
-    });
-  }
-  if (request.method === "GET" && action === "models") {
-    const controller = new AbortController();
-    let deadlineReached = false;
-    const deadline = setTimeout(() => {
-      deadlineReached = true;
-      controller.abort();
-    }, 15_000);
-    request.once("aborted", () => controller.abort());
-    response.once("close", () => {
-      if (!response.writableEnded) controller.abort();
-    });
-    try {
-      return json(
-        response,
-        200,
-        await workspace.modelCatalog(
-          controller.signal,
-          url.searchParams.get("refresh") === "true",
-        ),
-      );
-    } catch (error) {
-      if (!deadlineReached || response.writableEnded) throw error;
-      return json(response, 200, {
-        models: [],
-        providers: [],
-        providerErrors: [],
-        error: "Model catalog timed out",
-      });
-    } finally {
-      clearTimeout(deadline);
-    }
-  }
-  if (request.method === "PUT" && action === "model") {
-    const data = await body(request);
-    if (
-      typeof data.provider !== "string" ||
-      !data.provider ||
-      typeof data.modelId !== "string" ||
-      !data.modelId
-    )
-      throw new ApiError(
-        400,
-        "INVALID_MODEL",
-        "Model selection requires provider and modelId",
-      );
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(
-        response,
-        200,
-        await workspace.changeModel(
-          data.provider as string,
-          data.modelId as string,
-        ),
-      );
-    });
-  }
   if (request.method === "GET" && !action)
     return json(response, 200, await workspace.status());
-  if (request.method === "POST" && action === "goals") {
-    const data = await body(request);
-    refuseNewScheduleWhileStopping(
-      authorization,
-      "value" in data ? data.value : data,
-    );
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(
-        response,
-        200,
-        await workspace.saveGoal(
-          "value" in data ? data.value : data,
-          typeof data.requestId === "string" ? data.requestId : undefined,
-        ),
-      );
-    });
-  }
-  // A bot's own next check-in (TASK-225), also armed by its Claude Code
-  // through the bot MCP server with target claude.
-  if (request.method === "POST" && action === "wakeup") {
-    const data = await body(request);
-    const wakeup = "value" in data ? data.value : data;
-    refuseNewScheduleWhileStopping(authorization, wakeup);
-    if (
-      workspace.claudeCode &&
-      (wakeup as { stop?: unknown; target?: unknown } | null)?.stop !== true &&
-      (wakeup as { target?: unknown } | null)?.target !== "claude"
-    )
-      throw claudeAgentUnsupported("a Pi wakeup");
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(
-        response,
-        200,
-        await workspace.saveWakeup(
-          "value" in data ? data.value : data,
-          typeof data.requestId === "string" ? data.requestId : undefined,
-        ),
-      );
-    });
-  }
-  if (request.method === "POST" && action === "loops") {
-    const data = await body(request);
-    refuseNewScheduleWhileStopping(
-      authorization,
-      "value" in data ? data.value : data,
-    );
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(
-        response,
-        200,
-        await workspace.saveLoop(
-          "value" in data ? data.value : data,
-          typeof data.requestId === "string" ? data.requestId : undefined,
-        ),
-      );
-    });
-  }
   if (request.method === "POST" && action === "input") {
     const data = await body(request, 6 * 1024 * 1024);
     const message = data.message,
