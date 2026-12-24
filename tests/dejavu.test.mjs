@@ -7,10 +7,10 @@ import { accessSync, constants, existsSync, readFileSync } from "node:fs";
 import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { delimiter, join, matchesGlob, resolve } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
-import { clusterSuites, steps } from "../scripts/ci.mjs";
+import { builtSuites, clusterSuites, jobSuites, steps } from "../scripts/ci.mjs";
 
 const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 const { suites } = JSON.parse(await read("dejavu.json"));
@@ -75,6 +75,8 @@ async function startProject(t, { useDejavu = true } = {}) {
   await mkdir(join(project, "scripts"), { recursive: true });
   for (const path of ["ci.mjs", "ci-plan.mjs", "run-suites.mjs", "run-cluster-suite.mjs", "dejavu", "dejavu-verdict"])
     await cp(join(repository, "scripts", path), join(project, "scripts", path), { recursive: true });
+  await mkdir(join(project, "tests/cluster"), { recursive: true });
+  await cp(join(repository, "tests/cluster/one-start.mjs"), join(project, "tests/cluster/one-start.mjs"));
   const switchLine = /^export const useDejavu = (true|false);$/m;
   const planner = await readFile(join(project, "scripts/ci-plan.mjs"), "utf8");
   assert.match(planner, switchLine);
@@ -83,7 +85,7 @@ async function startProject(t, { useDejavu = true } = {}) {
   await writeFile(join(project, "step.mjs"), `${write}see("step");\n`);
   await writeFile(
     join(project, "a.test.mjs"),
-    `${write}import { existsSync } from "node:fs";\nimport { test } from "node:test";\ntest("one", () => see("one"));\ntest("two", () => { see("two"); if (existsSync(${JSON.stringify(join(folder, "break"))})) throw new Error("broken"); });\n`,
+    `import "./tests/cluster/one-start.mjs";\n${write}import { existsSync } from "node:fs";\nimport { test } from "node:test";\ntest("one", () => see("one"));\ntest("two", () => { see("two"); if (existsSync(${JSON.stringify(join(folder, "break"))})) throw new Error("broken"); });\n`,
   );
   await writeFile(join(project, ".gitignore"), "/target/\n");
   await writeFile(join(project, "package.json"), JSON.stringify({ type: "module", scripts: { suite: "node scripts/run-suites.mjs small" } }));
@@ -91,7 +93,7 @@ async function startProject(t, { useDejavu = true } = {}) {
   const cluster = { command, language, max_age_hours: 24 };
   await writeFile(
     join(project, "dejavu.json"),
-    JSON.stringify({ suites: { small: { command, language }, workspaces: cluster, queue: { ...cluster, one_result: true }, storage: cluster } }),
+    JSON.stringify({ suites: { small: { command, language }, workspaces: cluster, queue: { ...cluster, one_result: true }, storage: cluster, ...Object.fromEntries(builtSuites.map((name) => [name, cluster])) } }),
   );
   await writeFile(
     join(project, "run.mjs"),
@@ -150,7 +152,17 @@ test("without the dejavu command, npm run ci runs every test, and none sees the 
     assert.equal(status, 0, output);
     assert.deepEqual(ran, all);
     assert.equal(everyTestRan, project.tree);
+    assert.match(output, /nothing is recorded/);
   }
+});
+
+test("with dejavu but no login, npm run ci runs every test and says that nothing is recorded", { skip: dejavuFolder ? false : "dejavu is not on PATH" }, async (t) => {
+  const project = await startProject(t);
+  const { status, output, ran, everyTestRan } = await project.ci({ path: `${dejavuFolder}${delimiter}${pathWithoutDejavu}` });
+  assert.equal(status, 0, output);
+  assert.deepEqual(ran, all);
+  assert.equal(everyTestRan, project.tree);
+  assert.match(output, /no DEJAVU_TOKEN[^]*nothing is recorded/);
 });
 
 for (const [kind, login] of Object.entries(logins))
@@ -274,6 +286,23 @@ for (const [part, oneResult] of [["queue", true], ["storage", false]])
     assert.deepEqual([down.status, down.ran, down.handedOn], [0, tests, full], down.output);
   });
 
+// On another machine the image could be an old build (ADM-304).
+test("a suite that tests something built is asked about and recorded by a workflow only", { skip: dejavuFolder ? false : "dejavu is not on PATH" }, async (t) => {
+  for (const suite of builtSuites) {
+    const service = await startService(t), project = await startProject(t);
+    const here = await project.part(suite, { path: withDejavu, env: logins["a token"](service.url) });
+    assert.deepEqual([here.status, here.ran, here.handedOn, service.requests], [0, tests, "", 0], here.output);
+
+    const run = (args = []) => project.part(suite, { path: withDejavu, args, env: github(service.url) });
+    const first = await run();
+    assert.deepEqual([first.status, first.ran, first.handedOn], [0, tests, `${suite}=${project.tree}\n`], first.output);
+    const second = await run();
+    assert.deepEqual([second.status, second.ran, second.handedOn], [0, [], ""], second.output);
+    const main = await run(["--no-skip"]);
+    assert.deepEqual([main.status, main.ran, main.handedOn], [0, tests, `${suite}=${project.tree}\n`], main.output);
+  }
+});
+
 test("a cluster part runs in full without Déjà vu, and with the switch off never asks or tells it", async (t) => {
   const service = await startService(t);
   for (const useDejavu of [true, false]) {
@@ -287,22 +316,65 @@ test("a cluster part runs in full without Déjà vu, and with the switch off nev
     await writeFile(join(project.folder, "break"), "");
     const failed = await project.part("queue", { path: pathWithoutDejavu, env: github(service.url) });
     assert.deepEqual([failed.status, failed.handedOn], [1, ""], failed.output);
-    assert.equal((await project.part("small", { path: pathWithoutDejavu, env: {} })).status, 1, "only a cluster suite");
+    assert.equal((await project.part("small", { path: pathWithoutDejavu, env: {} })).status, 1, "only a job's suite");
   }
   assert.equal(service.requests, 0);
 });
 
-test("npm run ci runs every suite of dejavu.json but the cluster's once, and gives no other step the login", async () => {
+// What the tests of a part leave on its cluster would fail them the second time.
+test("a cluster part never runs twice on one cluster, whatever dejavu does", async (t) => {
+  const project = await startProject(t);
+  // Stands in for a `dejavu` that breaks: \$tests is the command it was given.
+  const broken = async (script) => {
+    const folder = await mkdtemp(join(project.folder, "broken-"));
+    const starts = join(folder, "starts");
+    await writeFile(
+      join(folder, "dejavu"),
+      `#!/bin/bash\nwhile [ "$1" != -- ]; do shift; done; shift\ntests() { echo x >> ${starts}; "$@"; }\n${script}\n`,
+      { mode: 0o755 },
+    );
+    const part = await project.part("storage", { path: `${folder}${delimiter}${pathWithoutDejavu}` });
+    return { ...part, starts: existsSync(starts) ? readFileSync(starts, "utf8").length / 2 : 0 };
+  };
+  const message = /::error::storage: its tests had already started on this cluster.*Re-run failed jobs/;
+
+  // Nothing had started, so the plain command is the first to run.
+  const early = await broken("exit 3");
+  assert.deepEqual([early.status, early.ran, early.handedOn, early.starts], [0, tests, "", 0], early.output);
+  assert.doesNotMatch(early.output, message);
+
+  for (const [what, script] of [
+    ["no verdict, so scripts/dejavu runs the tests again", 'tests "$@"; exit 3'],
+    ["killed while the tests run", 'tests "$@"; kill -9 $$'],
+    ["it runs them again itself, and its verdict counts", 'tests "$@"; tests "$@"; s=$?; [ $s = 0 ] && w=passed || w=failed; echo "dejavu-verdict-1 $w exit=$s ran=1 skipped=0" > "$DEJAVU_REPORT_DIR/verdict"; exit $s'],
+  ]) {
+    const late = await broken(script);
+    assert.deepEqual([late.status, late.handedOn], [1, ""], `${what}\n${late.output}`);
+    assert.match(late.output, message, what);
+    assert.equal(late.output.match(/✔ two/g).length, 1, `${what}\n${late.output}`);
+  }
+
+  // The next one has a cluster of its own.
+  assert.equal((await project.part("storage", { path: pathWithoutDejavu })).status, 0);
+});
+
+test("every cluster suite notes that it started", async () => {
+  assert.match(await read("tests/cluster/helpers.mjs"), /^import "\.\/one-start\.mjs";$/m);
+  for (const { command } of ["workspaces", "queue", "storage"].map((name) => suites[name]))
+    assert.match(await read(command.at(-1)), /^import .* from "\.\/helpers\.mjs";$/m, command.at(-1));
+});
+
+test("npm run ci runs every suite of dejavu.json but the jobs' own once, and gives no other step the login", async () => {
   const { scripts } = JSON.parse(await read("package.json"));
   const ran = [];
   for (const { run, dejavu } of steps) {
     const script = /^npm (?:run )?(\S+)$/.exec(run)?.[1];
-    const [, names] = /run-suites\.mjs ([a-z ]+)$/.exec(scripts[script] ?? "") ?? [];
+    const [, names] = /run-suites\.mjs ([a-z -]+)$/.exec(scripts[script] ?? "") ?? [];
     assert.equal(Boolean(names), Boolean(dejavu), run);
     if (names) ran.push(...names.split(" "));
   }
-  // The cluster suites take over a machine, so only the workflows run them.
-  assert.deepEqual([...ran, ...clusterSuites].sort(), Object.keys(suites).sort());
+  // The others take over a machine, or test what a job has built.
+  assert.deepEqual([...ran, ...jobSuites].sort(), Object.keys(suites).sort());
   // The Node tests start target/debug/adm, which Déjà vu does not build when every Rust test has passed.
   const position = (step) => steps.findIndex(({ run }) => run === step);
   assert.ok(position("cargo build") !== -1 && position("cargo build") < position("npm test"));
@@ -319,6 +391,80 @@ test("dejavu.json names the versions that the images and CI use", async () => {
   }
 });
 
+// ADM-304: CI's tests go through Déjà vu. An exception needs a reason here and in
+// AGENTS.md ("What Déjà vu doesn't cover"), and Nick decides about it.
+const exceptions = {
+  "test:runner": "the runner's part of the suite `node`",
+  "test:release": "runs in the job binaries, which builds what is released and gets no login",
+  "test:repositories": "the suite `repositories`, without CI's image",
+  "test:image": "one role of the suite `images`",
+  "test:image:full": "out of date",
+  "test:cluster": "needs a live installation",
+  "test:cluster-contract": "needs a live installation",
+};
+// How a workflow or a script may start tests. A suite's own command is in dejavu.json.
+const allowed = [
+  /^run: npm run ci( \$\{\{[^}]*\}\})?$/,
+  /^(run: )?node scripts\/run-cluster-suite\.mjs ("\$SUITE"|"\$part"|[a-z]+)( \$NO_SKIP)?$/,
+  /^run: tests\/cluster\/run-on-throwaway-machine\.sh --throwaway-machine --(part "\$PART"|release "\$RELEASE")$/, // --release runs no test
+  // An exception: the job builds what is released and gets no login.
+  /^run: npm run test:release$/,
+  // Repeats of a manual run, to find a flaky test.
+  /^node --test --test-concurrency=1 --test-name-pattern "\$PATTERN" "\$TESTS"$/,
+  /^run: docker run --rm --init --privileged --device \/dev\/fuse --user 1000:1000 repositories-test:ci "\$RUNS"$/,
+];
+const startsTests =
+  /\b(npm (t|tst|test)\b|npm (run|run-script) (ci|test)\b|(npx|pnpm|yarn)\b.*\btest|node\b.*--test\b|cargo (test|nextest)\b|go test\b|vitest|playwright test|pytest|python3? -m unittest)|run-(cluster-)?suites?\.mjs|run-on-throwaway-machine\.sh --|repositories-test:|\S*\.test\.[cm]?[jt]s\b|smoke[\w-]*\.(mjs|sh)|test-[\w-]+\.mjs|packages\/repositories\/test\.sh/;
+const unknownTestCommands = (text) =>
+  text
+    .replace(/\\\n\s*/g, "")
+    .split("\n")
+    .map((line) => line.trim().replace(/^- /, ""))
+    .filter((line) => !line.startsWith("#") && !/^echo "[^"$`]*"( >&2)?$/.test(line) && !/^(name|tests|description|usage):/.test(line) && startsTests.test(line) && !allowed.some((form) => form.test(line)));
+
+test("CI has no test command outside dejavu.json", async () => {
+  // It finds one, however it is written.
+  for (const line of ["run: npm test", "- run: npm run test:new", "npm run test:image -- x y", "node --import tsx --test a.test.ts", "cargo test --locked", "go test ./...", "run: node image/role-smoke.mjs a b", "npx vitest", "node \\\n  --test x", "run: npm run ci && npm test", "node scripts/run-cluster-suite.mjs images; npm test"])
+    assert.equal(unknownTestCommands(line).length, 1, line);
+
+  const files = execFileSync("git", ["ls-files", ".github/**/*.yml", ".github/**/*.yaml", "*.sh"], { cwd: repository, encoding: "utf8" }).trim().split("\n");
+  // Not CI's: the scripts that are a suite's command, or that one runs.
+  const own = ["image/smoke-every-role.sh", "packages/repositories/test.sh"];
+  for (const file of files.filter((name) => !own.includes(name))) assert.deepEqual(unknownTestCommands(await read(file)), [], file);
+  for (const { run, dejavu } of steps) if (startsTests.test(run)) assert.ok(dejavu, `scripts/ci.mjs: ${run}`);
+
+  const { scripts } = JSON.parse(await read("package.json"));
+  for (const [name, command] of Object.entries(scripts))
+    if (/^test\b/.test(name)) assert.notEqual(/run-suites\.mjs [a-z -]+$/.test(command), name in exceptions, `package.json: ${name} is a suite, or an exception with a reason`);
+  for (const name of Object.keys(exceptions)) assert.ok(scripts[name], `${name} is gone`);
+
+  // Each suite of a job is run by a job, under its own name.
+  const { jobs } = YAML.parse(await read(".github/workflows/build.yml"));
+  const commands = Object.values(jobs).flatMap((job) => job.steps.map(({ run }) => run ?? ""));
+  for (const name of builtSuites) assert.equal(commands.filter((run) => run === `node scripts/run-cluster-suite.mjs ${name} $NO_SKIP`).length, 1, name);
+});
+
+test("every test file belongs to one suite, or is a named exception", async () => {
+  const files = execFileSync("git", ["ls-files", "*.test.*"], { cwd: repository, encoding: "utf8" }).trim().split("\n");
+  const patterns = Object.entries(suites).flatMap(([name, { command }]) => command.filter((word) => word.includes(".test.")).map((pattern) => ({ name, pattern })));
+  // tests/cli.rs runs these two.
+  const inRust = ["tests/bot-prompt.test.mjs", "tests/shell-management.test.mjs"];
+  const cli = await read("tests/cli.rs");
+  for (const file of files) {
+    const found = patterns.filter(({ pattern }) => matchesGlob(file, pattern)).map(({ name }) => name);
+    if (inRust.includes(file)) assert.ok(cli.includes(`"${file}"`), file);
+    else if (file === "tests/release.test.mjs") assert.deepEqual([found, "test:release" in exceptions], [[], true], file);
+    else assert.equal(found.length, 1, `${file} is in: ${found.join(", ") || "no suite of dejavu.json"}`);
+  }
+});
+
+// The images' packages, and what a build downloads, are not in the commit.
+test("a pass of tests on something built counts for a day", () => {
+  for (const name of [...clusterSuites, ...builtSuites]) assert.equal(suites[name].max_age_hours, 24, name);
+  // `dejavu` sees one command there, and one skipped test in it would go unnoticed.
+  assert.deepEqual(builtSuites.filter((name) => suites[name].one_result), builtSuites);
+});
+
 // cargo-nextest runs no doc tests. A program has none; a library would.
 test("the Rust suite runs all that cargo test would", () => {
   const { packages } = JSON.parse(execFileSync("cargo", ["metadata", "--no-deps", "--format-version=1"], { encoding: "utf8" }));
@@ -333,6 +479,16 @@ test("one commit of deja-vu is used everywhere", async () => {
   const uses = [];
   for (const file of await readdir(new URL("../.github/workflows/", import.meta.url)))
     uses.push(...(await read(`.github/workflows/${file}`)).matchAll(/NWylynko\/deja-vu(\/[a-z-]+)?@(\S+)/gi));
-  assert.deepEqual(uses.map(([, action]) => action).sort(), ["/deleted-branch", undefined, undefined, undefined].sort());
+  assert.deepEqual(uses.map(([, action]) => action).sort(), ["/deleted-branch", ...Array(5).fill(undefined)].sort());
   for (const [use, , commit] of uses) assert.equal(commit, copied, use);
+});
+
+// ADM-318: the command that agents have is the one that CI's action installs.
+test("adm-dev has the dejavu release that scripts/dejavu and the workflows name", async () => {
+  const [, version] = /^# Copied from .* \(dejavu ([\d.]+)\)\.$/m.exec(await read("scripts/dejavu")) ?? [];
+  assert.ok(version, "scripts/dejavu names its release");
+  assert.equal(/^ARG DEJAVU_VERSION=(\S+)$/m.exec(await read("image/Dockerfile"))?.[1], version);
+  for (const file of await readdir(new URL("../.github/workflows/", import.meta.url)))
+    for (const [use, named] of (await read(`.github/workflows/${file}`)).matchAll(/NWylynko\/deja-vu\S*@\S+ # dejavu v(\S+)/gi))
+      assert.equal(named, version, `${file}: ${use}`);
 });

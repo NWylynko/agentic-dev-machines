@@ -35,38 +35,35 @@ import {
   waitForLifecycleAvailability,
 } from "./lifecycle-availability.ts";
 import { botAgentManagementFromEnvironment } from "./bot-management.ts";
-import {
-  claudeAgentUnsupported,
-  claudeAgentUnsupportedActions,
-  claudeStateDirectory,
-} from "./claude-agent.ts";
+import { claudeStateDirectory } from "./claude-agent.ts";
 import { pullClaudeLogin, watchClaudeLogin } from "./claude-login.ts";
 import { watchClaudeRestart } from "./claude-resume.ts";
+import { claudeUsageReport } from "./claude-usage.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
+import { KeptMessages } from "./kept-messages.ts";
 import {
   agentMessageInput,
   type AgentMessageAuthorization,
 } from "./manager-messages.ts";
 import { chatClears } from "./chat-clear.ts";
-import { answer, createApp, serveApp } from "./http-app.ts";
-import { jsonBodyReader } from "./http-body.ts";
-import {
-  refuseNewScheduleWhileStopping,
-  streamWorkspaceDrain,
-} from "./drain.ts";
+import { createApp, serveApp } from "./http-app.ts";
 import { ApiError, workspaceIdPattern, type WorkspaceConfig } from "./types.ts";
+import { bashRoutes } from "./routes/bash.ts";
+import { scheduleRoutes } from "./routes/schedule.ts";
+import { settingsRoutes } from "./routes/settings.ts";
+import { lifecycleRoutes } from "./routes/lifecycle.ts";
+import { viewRoutes } from "./routes/view.ts";
 import {
-  attachEntriesPage,
-  attachWindow,
-  publicBotView,
-} from "./attach-view.ts";
+  agentWorkspaceId,
+  body,
+  refuseClaudeUnsupported,
+  reply,
+  type Runner,
+  type RunnerVariables,
+} from "./routes/workspace-route.ts";
 import { RESPONSE_ALREADY_SENT } from "@hono/node-server/utils/response";
 import type { Context } from "hono";
 import type { Message } from "@earendil-works/pi-ai";
-import {
-  BACKGROUND_CONTEXT,
-  withAbortSignal,
-} from "@earendil-works/chord/context";
 
 const { values } = parseArgs({
   options: {
@@ -559,13 +556,6 @@ async function authorizeRuntimeRequest(
 function hasNoAgent(id: string) {
   return configs.get(id)?.harness === "none";
 }
-function noAgentError() {
-  return new ApiError(
-    409,
-    "NO_AGENT",
-    "This workspace has no agent (harness none); use adm shell or adm exec",
-  );
-}
 async function openWorkspace(
   config: WorkspaceConfig,
   passive = false,
@@ -598,6 +588,19 @@ async function openWorkspace(
         await resume();
       }),
     );
+  // Messages kept while Claude started (ADM-260), also by an earlier runner;
+  // a prompt that waited for this start comes first (ADM-68).
+  if (workspace.claudeCode && config.role === "bot" && !passive) {
+    const kept = await KeptMessages.open(workspace.claudeCode, async (type) => {
+      if (runtimeLease?.starting) await once(startOver, "over");
+      await serialized(async () => {
+        await assertActive(config.id);
+        await type();
+      });
+    });
+    workspace.claudeCode.kept = kept;
+    workspace.events.on("look-again", () => void kept.deliver());
+  }
   // A turn the shared login's renewal stopped goes on by itself (ADM-217),
   // unless a prompt that waited for this start comes first (ADM-68).
   if (workspace.claudeCode && !passive)
@@ -1030,22 +1033,6 @@ function validateConfig(id: string, input: unknown): WorkspaceConfig {
     config.model = { provider: values.provider, id: values.model ?? "faux-1" };
   return config;
 }
-const body = jsonBodyReader(
-  {
-    tooLarge: () =>
-      new ApiError(
-        413,
-        "BODY_TOO_LARGE",
-        "Request body exceeds the route limit",
-      ),
-    notJson: () =>
-      new ApiError(400, "INVALID_JSON", "Request body must be JSON"),
-    notAnObject: () =>
-      new ApiError(400, "INVALID_BODY", "Request body must be a JSON object"),
-  },
-  1024 * 1024,
-);
-
 function importedPiMessages(value: unknown): Message[] {
   if (!Array.isArray(value) || value.length < 1 || value.length > 1000)
     throw new ApiError(
@@ -1331,6 +1318,7 @@ async function runtimeStatusReport(workspace: Workspace) {
     workspace.config.role === "bot"
       ? (await chatClears(workspace.config)).slice(-3)
       : [];
+  const claudeUsage = await claudeUsageReport(workspace.config);
   return {
     ...(workspace.config.role === "coding"
       ? { idle: workspace.idle.report() }
@@ -1342,6 +1330,7 @@ async function runtimeStatusReport(workspace: Workspace) {
     ...((await claudeCodeEnabled(workspace)) ? { claudeCode: true } : {}),
     ...(wakeup ? { wakeup } : {}),
     ...(loops.length ? { loops } : {}),
+    ...(claudeUsage ? { claudeUsage } : {}),
     // The last times ADM emptied a bot's chat, for adm status (ADM-201).
     ...(clears.length
       ? {
@@ -1540,15 +1529,7 @@ function countWorkRequest(request: IncomingMessage, pathname: string) {
   };
 }
 
-const app = createApp<{
-  signal: AbortSignal;
-  authorization: AgentMessageAuthorization | undefined;
-}>();
-
-const reply = (c: Context, status: number, value: unknown) => {
-  c.header("cache-control", "no-store");
-  return answer(c, status, value);
-};
+const app = createApp<RunnerVariables>();
 
 // The order below is who may ask what: a route is open to everyone until the
 // one `app.use` that authorizes.
@@ -1677,6 +1658,22 @@ app.get("/v1/workspaces", async (c) =>
   }),
 );
 
+const runner: Runner = {
+  configs,
+  workspaces,
+  eventsKeepaliveMs,
+  assertActive,
+  serialized,
+};
+for (const routes of [
+  lifecycleRoutes,
+  bashRoutes,
+  viewRoutes,
+  settingsRoutes,
+  scheduleRoutes,
+])
+  app.route("/v1/workspaces/:id", routes(runner));
+
 app.all("*", async (c) => {
   await workspaceRoute(
     c.env.incoming,
@@ -1700,22 +1697,10 @@ async function workspaceRoute(
       url.pathname,
     );
   if (!match) throw new ApiError(404, "NOT_FOUND", "Unknown endpoint");
-  let id: string;
-  try {
-    id = decodeURIComponent(match[1]!);
-  } catch {
-    throw new ApiError(
-      400,
-      "INVALID_ID",
-      "Workspace ID must use valid URL encoding",
-    );
-  }
+  const id = agentWorkspaceId(match[1]!, configs);
   const action = match[2];
   const extensionOperationRoute =
     /^extensions\/commands\/([^/]+)\/(events|ui|cancel)$/.exec(action ?? "");
-  if (!workspaceIdPattern.test(id))
-    throw new ApiError(400, "INVALID_ID", "Invalid immutable workspace ID");
-  if (hasNoAgent(id)) throw noAgentError();
   // A message to this bot from an agent it manages (TASK-140) or another
   // bot (ADM-185): a follow-up turn after the current one, never a steer.
   if (action === "agent-messages" && request.method === "POST") {
@@ -1730,6 +1715,12 @@ async function workspaceRoute(
     const { content, requestId } = agentMessageInput(authorization, data);
     // One harness per workspace (TASK-255): a Claude bot gets every
     // report typed into its Claude session, a Pi bot as a follow-up turn.
+    // Before `serialized`, which a prompt may hold until Claude is up.
+    if (workspace.claudeCode?.kept) {
+      await assertActive(id, requestSignal);
+      if (await workspace.claudeCode.kept.keep(content, requestId))
+        return json(response, 202, { status: "waiting" });
+    }
     return await serialized(async () => {
       await assertActive(id, requestSignal);
       if (workspace.claudeCode) {
@@ -1745,35 +1736,6 @@ async function workspaceRoute(
         await workspace.input(content, requestId, "followUp"),
       );
     });
-  }
-  if (request.method === "POST" && action === "drain") {
-    const data = await body(request);
-    const workspace = workspaces.get(id);
-    if (!workspace)
-      throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
-    return await streamWorkspaceDrain(
-      workspace,
-      data.force === true,
-      response,
-      // After any prompt that is being taken right now.
-      typeof data.idleSeconds === "number"
-        ? () =>
-            serialized(async () =>
-              workspace.idle.notIdleFor(data.idleSeconds as number),
-            )
-        : undefined,
-    );
-  }
-  if (request.method === "POST" && action === "agent-ready") {
-    await body(request);
-    const workspace = workspaces.get(id);
-    if (!workspace)
-      throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
-    return json(
-      response,
-      200,
-      (await workspace.claudeCode?.whenReady()) ?? { status: "ready" },
-    );
   }
   // A Claude Code agent (TASK-141/142): Claude in tmux answers status;
   // routes that would run Pi refuse.
@@ -1800,15 +1762,8 @@ async function workspaceRoute(
       return json(response, 200, await workspace.clearChat("person"));
     });
   }
+  if (action) refuseClaudeUnsupported(workspaces.get(id), action);
   if (claudeCode) {
-    // A Claude bot keeps its wakeups (TASK-225), armed by its Claude
-    // through the bot MCP server (target claude, checked below).
-    // Its loops too (ADM-202).
-    const botSchedule =
-      (action === "wakeup" || action === "loops") &&
-      claudeCode.config.role === "bot";
-    if (action && claudeAgentUnsupportedActions.has(action) && !botSchedule)
-      throw claudeAgentUnsupported(action);
     if (request.method === "GET" && !action)
       return json(response, 200, {
         id,
@@ -1828,12 +1783,6 @@ async function workspaceRoute(
     // UserPromptSubmit hook (TASK-314, image/adm-claude-notes).
     if (request.method === "GET" && action === "notes")
       return json(response, 200, { notes: await claudeCode.notes() });
-    if (request.method === "GET" && action === "history")
-      return json(
-        response,
-        200,
-        await claudeCode.history(historyPageQuery(url)),
-      );
     if (request.method === "POST" && action === "input") {
       const data = await body(request);
       if (typeof data.message !== "string" || data.images !== undefined)
@@ -1887,104 +1836,6 @@ async function workspaceRoute(
           ...(await claudeCode.abort()),
         });
       });
-    }
-  }
-  if (action === "bash" && request.method === "POST") {
-    const data = await body(request);
-    if (
-      typeof data.command !== "string" ||
-      typeof data.requestId !== "string" ||
-      (data.excludeFromContext !== undefined &&
-        typeof data.excludeFromContext !== "boolean")
-    )
-      throw new ApiError(
-        400,
-        "INVALID_BASH",
-        "Bash requires command, requestId, and an optional boolean excludeFromContext",
-      );
-    const workspace = workspaces.get(id);
-    if (!workspace)
-      throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Workspace was not found");
-    return json(
-      response,
-      202,
-      await workspace.startBash(
-        data.command,
-        data.requestId,
-        data.excludeFromContext === true,
-      ),
-    );
-  }
-  const bashOperation = /^bash\/([^/]+)(?:\/(events|abort))?$/.exec(
-    action ?? "",
-  );
-  if (bashOperation && bashOperation[1]) {
-    const operationId = decodeURIComponent(bashOperation[1]);
-    const workspace = workspaces.get(id);
-    if (!workspace)
-      throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Workspace was not found");
-    if (bashOperation[2] === "abort" && request.method === "POST")
-      return json(response, 200, await workspace.abortBash(operationId));
-    if (bashOperation[2] === "events" && request.method === "GET") {
-      response.writeHead(200, {
-        "content-type": "text/event-stream",
-        "cache-control": "no-store",
-        connection: "keep-alive",
-      });
-      response.flushHeaders();
-      let closed = false;
-      let cursor = Number(url.searchParams.get("after") ?? 0);
-      const sendChunk = (chunk: {
-        operationId: string;
-        sequence: number;
-        text: string;
-        stream: "stdout" | "stderr";
-      }) => {
-        if (
-          chunk.operationId !== operationId ||
-          chunk.sequence <= cursor ||
-          closed
-        )
-          return;
-        cursor = chunk.sequence;
-        response.write(
-          `id: ${cursor}\nevent: output\ndata: ${JSON.stringify(chunk)}\n\n`,
-        );
-      };
-      const onOutput = (chunk: {
-        operationId: string;
-        text: string;
-        stream: "stdout" | "stderr";
-      }) => {
-        sendChunk(chunk as typeof chunk & { sequence: number });
-      };
-      const waiting = new AbortController();
-      workspace.events.on("bash", onOutput);
-      response.once("close", () => {
-        closed = true;
-        waiting.abort();
-        workspace.events.off("bash", onOutput);
-      });
-      const replay = await workspace.bashReplay(operationId, cursor);
-      for (const chunk of replay.chunks) sendChunk(chunk);
-      const result =
-        replay.result ??
-        (await workspace.waitForBash(operationId, waiting.signal));
-      if (closed) return;
-      closed = true;
-      workspace.events.off("bash", onOutput);
-      if (!result)
-        throw new ApiError(
-          404,
-          "BASH_NOT_FOUND",
-          "No bash operation with this ID ran in this conversation",
-        );
-      if (result.output && cursor === 0)
-        response.write(
-          `event: output\ndata: ${JSON.stringify({ operationId, text: result.output, stream: "stdout" })}\n\n`,
-        );
-      response.end(`event: result\ndata: ${JSON.stringify(result)}\n\n`);
-      return;
     }
   }
   if (request.method === "PUT" && !action) {
@@ -2110,20 +1961,7 @@ async function workspaceRoute(
       );
     });
   }
-  if (request.method === "GET" && action === "history") {
-    const diagnostics = url.searchParams.get("diagnostics") === "true";
-    const page = historyPageQuery(url);
-    return json(
-      response,
-      200,
-      "last" in page
-        ? await workspace.newestHistory(page.last, diagnostics)
-        : await workspace.history(page.after, page.limit, diagnostics),
-    );
-  }
   await assertActive(id, requestSignal);
-  if (request.method === "GET" && action === "tools")
-    return json(response, 200, await workspace.toolMetadata());
   if (request.method === "GET" && action === "branches")
     return json(response, 200, await workspace.branches());
   if (request.method === "POST" && action === "new") {
@@ -2468,8 +2306,6 @@ async function workspaceRoute(
         return json(response, 200, await workspace.reloadResources());
       });
   }
-  if (request.method === "GET" && action === "settings")
-    return json(response, 200, await workspace.settings());
   if (request.method === "GET" && action === "queue")
     return json(response, 200, await workspace.inputQueue());
   if (request.method === "POST" && action === "queue/clear") {
@@ -2479,132 +2315,8 @@ async function workspaceRoute(
       return json(response, 200, await workspace.clearInputQueue());
     });
   }
-  if (request.method === "PUT" && action === "settings") {
-    const data = await body(request);
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(response, 200, await workspace.changeSettings(data));
-    });
-  }
-  if (request.method === "GET" && action === "models") {
-    const controller = new AbortController();
-    let deadlineReached = false;
-    const deadline = setTimeout(() => {
-      deadlineReached = true;
-      controller.abort();
-    }, 15_000);
-    request.once("aborted", () => controller.abort());
-    response.once("close", () => {
-      if (!response.writableEnded) controller.abort();
-    });
-    try {
-      return json(
-        response,
-        200,
-        await workspace.modelCatalog(
-          controller.signal,
-          url.searchParams.get("refresh") === "true",
-        ),
-      );
-    } catch (error) {
-      if (!deadlineReached || response.writableEnded) throw error;
-      return json(response, 200, {
-        models: [],
-        providers: [],
-        providerErrors: [],
-        error: "Model catalog timed out",
-      });
-    } finally {
-      clearTimeout(deadline);
-    }
-  }
-  if (request.method === "PUT" && action === "model") {
-    const data = await body(request);
-    if (
-      typeof data.provider !== "string" ||
-      !data.provider ||
-      typeof data.modelId !== "string" ||
-      !data.modelId
-    )
-      throw new ApiError(
-        400,
-        "INVALID_MODEL",
-        "Model selection requires provider and modelId",
-      );
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(
-        response,
-        200,
-        await workspace.changeModel(
-          data.provider as string,
-          data.modelId as string,
-        ),
-      );
-    });
-  }
   if (request.method === "GET" && !action)
     return json(response, 200, await workspace.status());
-  if (request.method === "POST" && action === "goals") {
-    const data = await body(request);
-    refuseNewScheduleWhileStopping(
-      authorization,
-      "value" in data ? data.value : data,
-    );
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(
-        response,
-        200,
-        await workspace.saveGoal(
-          "value" in data ? data.value : data,
-          typeof data.requestId === "string" ? data.requestId : undefined,
-        ),
-      );
-    });
-  }
-  // A bot's own next check-in (TASK-225), also armed by its Claude Code
-  // through the bot MCP server with target claude.
-  if (request.method === "POST" && action === "wakeup") {
-    const data = await body(request);
-    const wakeup = "value" in data ? data.value : data;
-    refuseNewScheduleWhileStopping(authorization, wakeup);
-    if (
-      workspace.claudeCode &&
-      (wakeup as { stop?: unknown; target?: unknown } | null)?.stop !== true &&
-      (wakeup as { target?: unknown } | null)?.target !== "claude"
-    )
-      throw claudeAgentUnsupported("a Pi wakeup");
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(
-        response,
-        200,
-        await workspace.saveWakeup(
-          "value" in data ? data.value : data,
-          typeof data.requestId === "string" ? data.requestId : undefined,
-        ),
-      );
-    });
-  }
-  if (request.method === "POST" && action === "loops") {
-    const data = await body(request);
-    refuseNewScheduleWhileStopping(
-      authorization,
-      "value" in data ? data.value : data,
-    );
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(
-        response,
-        200,
-        await workspace.saveLoop(
-          "value" in data ? data.value : data,
-          typeof data.requestId === "string" ? data.requestId : undefined,
-        ),
-      );
-    });
-  }
   if (request.method === "POST" && action === "input") {
     const data = await body(request, 6 * 1024 * 1024);
     const message = data.message,
@@ -2762,124 +2474,6 @@ async function workspaceRoute(
       return json(response, 202, await workspace.resume());
     });
   }
-  if (request.method === "GET" && action === "entries")
-    return json(
-      response,
-      200,
-      await attachEntriesPage(
-        workspace.conversation,
-        url,
-        workspace.config.role === "bot" &&
-          url.searchParams.get("diagnostics") !== "true",
-      ),
-    );
-  // Attach: the selected conversation's Durable view, then the Chord ops of
-  // every commit that changes it. A bot's users get only its public view.
-  if (request.method === "GET" && action === "events") {
-    const diagnostics = url.searchParams.get("diagnostics") === "true";
-    const publicOnly = workspace.config.role === "bot" && !diagnostics;
-    const window = attachWindow(url);
-    const conversationIdParam = url.searchParams.get("conversationId");
-    const requestedConversationId = Number(conversationIdParam ?? 0);
-    if (
-      conversationIdParam !== null &&
-      (!Number.isSafeInteger(requestedConversationId) ||
-        requestedConversationId < 1)
-    )
-      throw new ApiError(
-        400,
-        "INVALID_CONVERSATION_ID",
-        "conversationId must be a positive Durable conversation ID",
-      );
-    const streamConversation = workspace.conversation;
-    if (
-      requestedConversationId &&
-      requestedConversationId !== Number(streamConversation.id)
-    )
-      throw new ApiError(
-        409,
-        "WORKSPACE_SESSION_CHANGED",
-        "The selected workspace session changed; reconnect to load it",
-      );
-    const watching = new AbortController();
-    const watch = await streamConversation.watch(
-      withAbortSignal(watching.signal, BACKGROUND_CONTEXT),
-      window,
-    );
-    response.writeHead(200, {
-      "content-type": "text/event-stream",
-      "cache-control": "no-cache",
-      connection: "keep-alive",
-      "x-adm-events-keepalive-ms": String(eventsKeepaliveMs),
-    });
-    response.flushHeaders();
-    const streamOpenedAt = Date.now();
-    workspace.attached++;
-    const eventsKeepalive = setInterval(() => {
-      if (!response.destroyed) response.write(": keepalive\n\n");
-    }, eventsKeepaliveMs);
-    let ended = false;
-    const send = (event: "view" | "ops" | "error", data: unknown) => {
-      if (!ended && !response.destroyed)
-        response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    };
-    const close = (cause: "client" | "branch" | "workspace" | "watch") => {
-      if (ended) return;
-      ended = true;
-      workspace.attached--;
-      workspace.lastWorkAt = Date.now();
-      clearInterval(eventsKeepalive);
-      process.stderr.write(
-        `${JSON.stringify({
-          event: "workspace_events_closed",
-          workspaceId: id,
-          conversationId: Number(streamConversation.id),
-          cause,
-          upMs: Date.now() - streamOpenedAt,
-        })}\n`,
-      );
-      watching.abort();
-      void watch.stop();
-      workspace.events.off("branch", closeOnBranch);
-      workspace.events.off("close", closeOnWorkspace);
-      response.end();
-    };
-    const closeOnBranch = () => close("branch"),
-      closeOnWorkspace = () => close("workspace");
-    workspace.events.once("branch", closeOnBranch);
-    workspace.events.once("close", closeOnWorkspace);
-    response.once("close", () => close("client"));
-    let shown = publicOnly ? publicBotView(watch.value) : watch.value;
-    send("view", {
-      workspaceId: id,
-      conversationId: Number(streamConversation.id),
-      value: shown,
-    });
-    watch.start(async (call) => {
-      if (call.kind !== "value") return;
-      if (!publicOnly) return send("ops", { ops: call.ops });
-      const next = publicBotView(call.value);
-      if (JSON.stringify(next) === JSON.stringify(shown)) return;
-      shown = next;
-      send("ops", { ops: [["r", next]] });
-    });
-    void watch.closed.then((end) => {
-      if (ended) return;
-      if (end.kind === "failed" || end.kind === "listener_error") {
-        process.stderr.write(
-          `${JSON.stringify({
-            event: "workspace_events_failed",
-            workspaceId: id,
-            end: end.kind,
-            error: String(end.error).slice(0, 2000),
-          })}\n`,
-        );
-        send("error", { error: "The workspace conversation view failed" });
-      }
-      close("watch");
-    });
-    return;
-  }
   throw new ApiError(404, "NOT_FOUND", "Endpoint is not implemented");
 }
 
@@ -2986,43 +2580,6 @@ if (!stopping) {
         pid: process.pid,
       }),
     );
-}
-
-/**
- * A history page: `after`/`limit` pages forward from a cursor; `last` is the
- * newest N events, for a bot catching up without reading everything.
- */
-function historyPageQuery(
-  url: URL,
-): { after: number; limit: number } | { last: number } {
-  const last = url.searchParams.get("last");
-  if (last !== null) {
-    const value = Number(last);
-    if (url.searchParams.has("after") || url.searchParams.has("limit"))
-      throw new ApiError(
-        400,
-        "INVALID_CURSOR",
-        "last cannot be combined with after or limit",
-      );
-    if (!Number.isInteger(value) || value < 1 || value > 1000)
-      throw new ApiError(400, "INVALID_CURSOR", "last must be 1..1000");
-    return { last: value };
-  }
-  const after = Number(url.searchParams.get("after") ?? 0);
-  const limit = Number(url.searchParams.get("limit") ?? 200);
-  if (
-    !Number.isSafeInteger(after) ||
-    after < 0 ||
-    !Number.isInteger(limit) ||
-    limit < 1 ||
-    limit > 1000
-  )
-    throw new ApiError(
-      400,
-      "INVALID_CURSOR",
-      "after must be nonnegative; limit must be 1..1000",
-    );
-  return { after, limit };
 }
 
 /** Input's `conversation`: keep it ("continue") or start fresh ("clear"). */

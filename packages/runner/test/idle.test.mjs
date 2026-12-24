@@ -110,6 +110,8 @@ test(
     };
     let holdDocker;
     let holdCheck;
+    let holdAuthorize;
+    let refuse = false;
     const dockerServer = createServer(async (request, response) => {
       // The runner's own `docker info` (docker-reset.ts) finds no engine.
       if (request.url !== "/containers/json")
@@ -138,6 +140,16 @@ test(
         holdCheck = undefined;
         held?.arrived();
         await held?.released;
+      }
+      if (request.url.endsWith("/runtime/authorize")) {
+        const held = holdAuthorize;
+        holdAuthorize = undefined;
+        held?.arrived();
+        await held?.released;
+        if (refuse)
+          return response
+            .writeHead(403, { "content-type": "application/json" })
+            .end('{"error":{"code":"FORBIDDEN","message":"not yours"}}');
       }
       if (request.url.endsWith("/lease/renew"))
         Object.assign(answer, { idleStopAfterSeconds: limit, name });
@@ -281,6 +293,26 @@ test(
     for (let tries = 0; (await ask()).notIdle && tries < 50; tries++)
       await new Promise((resolve) => setTimeout(resolve, 50));
 
+    // A request that fails is over, too: refused, malformed, or left by its
+    // client while the lifecycle was still asked about it.
+    const send = (signal) =>
+      runner.request(`${path}/input`, "POST", {}, signal, token);
+    refuse = true;
+    assert.equal((await send()).status, 403);
+    refuse = false;
+    assert.equal((await send()).status, 400);
+    const unanswered = (holdAuthorize = holding());
+    const leaving = new AbortController();
+    const left = assert.rejects(send(leaving.signal), { name: "AbortError" });
+    await unanswered.reached;
+    await busy(/^a request it is taking$/);
+    leaving.abort();
+    await left;
+    for (let tries = 0; (await ask()).notIdle && tries < 50; tries++)
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    await idle("after requests that failed");
+    unanswered.release();
+
     // A person.
     const attached = new AbortController();
     const events = await fetch(`${runner.url + path}/events`, {
@@ -346,7 +378,13 @@ test(
     const blocked = await until((value) => value.stopsAfterSeconds === 2);
     assert.match(blocked.blockedBy[0], /^not being able to tell/);
     // The same renewal brings the name adm rename gave it (ADM-86).
-    const shown = await runner.request(path, "GET", undefined, undefined, token);
+    const shown = await runner.request(
+      path,
+      "GET",
+      undefined,
+      undefined,
+      token,
+    );
     assert.equal(shown.body.name, "renamed-agent");
     assert.deepEqual(asked, []);
     await fakeProc(proc, [[1, 0, "tini", "tini"]]);

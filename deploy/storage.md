@@ -1,5 +1,7 @@
 # Workspace storage
 
+This page is about storage only. Everything ADM needs from a cluster is in [What the cluster needs](../docs/installation.md#what-the-cluster-needs), which `adm setup` and `adm doctor` check.
+
 `adm create` looks up a Kubernetes StorageClass before it records a coding workspace. The default name is `adm-replicated`. A class whose provisioner is `rancher.io/local-path` is refused unless you pass `--allow-node-local-storage`, because a volume stuck on one node cannot come back on another.
 
 ADM requires Longhorn (`driver.longhorn.io`, v1 data engine; homelab and the CI cluster run v1.13.0), and `adm setup`/`adm update` create and maintain both of its StorageClasses (`src/longhorn_storage.rs`). `adm-replicated` holds important data with a copy on up to 3 nodes (1 on a single-node cluster); it has to honor the filesystem the workspace uses: the repository catalog mounts FUSE, and the runner keeps agent history in SQLite with WAL enabled. The loss window after a node dies has not been measured; do not describe the volume as crash-proof.
@@ -21,7 +23,7 @@ Each workspace keeps only files that can't be replaced on its replicated `work` 
   - `storage-over-provisioning-percentage` 2500: Longhorn books a volume's full size on each replica's node whatever has been written. About 100 workspaces book ~19Gi each per node (8Gi on every node for the 3 work copies, plus two 16Gi scratch disks on one node) against ~87Gi schedulable on a 125Gi disk with the 30% reserve, so real free disk, not bookings, is the limit.
   - `remove-snapshots-during-filesystem-trim` true: system snapshots (taken when a replica rebuilds) otherwise pin deleted blocks.
 
-These settings are cluster-wide and apply to non-ADM volumes on the cluster too. Setup stops with "ADM requires Longhorn" when `longhorn-system/longhorn-default-setting` is missing.
+These settings are cluster-wide and apply to non-ADM volumes on the cluster too. Setup stops with "ADM requires Longhorn" when `longhorn-system/longhorn-default-setting` is missing, before it changes anything.
 
 ## Who hears about disk
 

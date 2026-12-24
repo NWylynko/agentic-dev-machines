@@ -3,6 +3,7 @@
 // it replaces the old file, and a file damaged anyway counts as absent: the
 // next write replaces it, and it never keeps an agent from its prompts.
 import { open, readFile, rename } from "node:fs/promises";
+import { dirname } from "node:path";
 
 const reported = new Set<string>();
 
@@ -42,4 +43,11 @@ export async function writeStateFile(file: string, value: object) {
     await handle.close();
   }
   await rename(`${file}.tmp`, file);
+  // The new name too: without this a power loss can bring the old file back.
+  const directory = await open(dirname(file), "r");
+  try {
+    await directory.sync();
+  } finally {
+    await directory.close();
+  }
 }
