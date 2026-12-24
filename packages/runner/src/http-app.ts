@@ -67,8 +67,9 @@ export function serveApp(
   );
   return (request, response) => {
     const url = URL.parse(request.url ?? "/", "http://127.0.0.1");
-    // "//" is no URL, and "/%" no route.
-    request.url = url ? url.pathname + url.search : "/%";
+    // Read again, a path like "//" is a host. "/%" is no route.
+    request.url =
+      url && /^\/(?!\/)/.test(url.pathname) ? url.pathname + url.search : "/%";
     request.headers.host = "127.0.0.1";
     void listener(request, response);
   };

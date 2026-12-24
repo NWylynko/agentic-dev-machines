@@ -10,7 +10,9 @@ provider-auth tried four hand-written `handle()` functions in turn and then its 
 
 **Errors:** every error goes through the server's own answer, also one thrown as something else than an `Error`, which hono hands back. hono and its adapter print nothing.
 
-**Fixed on the way:** a request for `//`, which is no URL, ended the provider-auth process. Only something inside the lifecycle's Pod could send one. It is a 404 now.
+**Fixed on the way:** a request for `//`, which is no URL, ended the provider-auth process. Only something inside the lifecycle's Pod could send one. It is a 404 now, and so is every path that doesn't start with exactly one `/` once its dots are resolved (`/a/..//` is `//`).
+
+**Long polls** (`login/ID/events`): a client that leaves loses no event for the next one. A poll whose sign-in is cancelled gets no answer and stays open until its client leaves, as before.
 
 **Memory:** about 2 MB more (private memory after 1,200 requests, median of 6 starts: 137 MB before, 139 MB after; single starts differ by up to 11 MB).
 

@@ -7,7 +7,7 @@ import "./host-environment.ts";
 // Everything in it is made up. IDs and times are placeholders.
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -208,7 +208,11 @@ async function listening(t, options = {}) {
   authority.server.listen(0, "127.0.0.1");
   await once(authority.server, "listening");
   t.after(() => authority.close());
-  return { port: authority.server.address().port, logs };
+  return {
+    port: authority.server.address().port,
+    logs,
+    server: authority.server,
+  };
 }
 
 /** One request as written, over a raw socket: a client would tidy it up. */
@@ -331,11 +335,144 @@ test("the server in front of each owner's authority passes every request on, als
   provider.server.listen(0, "127.0.0.1");
   await once(provider.server, "listening");
   const { port } = provider.server.address();
-  // The server went down with this one before ADM-169.
-  assert.equal((await ask(port, "GET //")).status, 404);
+  // The server went down with the first one before ADM-169.
+  for (const target of ["//", "/a/..//"])
+    assert.equal((await ask(port, `GET ${target}`)).status, 404, target);
   assert.equal((await ask(port, "GET /health")).status, 200);
   assert.equal(
     (await ask(port, 'POST /v1/repos/logout {"provider":"github"}')).status,
     200,
   );
 });
+
+test("an owner check that fails is an answer for any path, and the server goes on", async (t) => {
+  let fails = true;
+  const { port, logs } = await listening(t, {
+    ownerGuard: async () => {
+      if (fails) throw new Error("no owner to ask");
+      return true;
+    },
+  });
+  for (const target of ["/health", "//", "/a/..//", "/a/..//b?x=1", "/%ZZ"]) {
+    const answer = await ask(port, `GET ${target}`);
+    assert.equal(answer.status, 400, target);
+    assert.equal(JSON.parse(answer.body).error.code, "PROVIDER_AUTH_ERROR");
+  }
+  // Node or the server refuses it; either way it is answered.
+  assert.match(String((await ask(port, "GET foo://x")).status), /^40[04]$/);
+  assert.match(logs.join("\n"), /no owner to ask/);
+  fails = false;
+  assert.equal((await ask(port, "GET /health")).status, 200);
+});
+
+/** Nothing may reach the terminal while a poll is left or cancelled. */
+function printed(t) {
+  const lines = [];
+  for (const name of ["error", "warn", "info", "log"])
+    t.mock.method(console, name, (...values) => lines.push(values));
+  return lines;
+}
+
+/** Asks for the next event of a sign-in that has none yet. */
+async function poll(server, path) {
+  const { port } = server.address();
+  const arrived = once(server, "request");
+  const socket = connect(port, "127.0.0.1");
+  let text = "";
+  socket.setEncoding("utf8").on("data", (chunk) => (text += chunk));
+  socket.write(`GET ${path} HTTP/1.1\r\nHost: adm\r\n\r\n`);
+  const [, response] = await arrived;
+  // Past the owner check, which reads nothing here, and into the wait.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  return {
+    text: () => text,
+    leave: async () => {
+      const gone = once(response, "close");
+      socket.destroy();
+      await gone;
+    },
+  };
+}
+
+const signIns = {
+  "a provider": {
+    path: "/v1/provider-auth/login",
+    body: '{"provider":"fixture","type":"api_key"}',
+    /** Leaves the sign-in waiting, and returns what ends the wait. */
+    async pending(port, path) {
+      const { event } = JSON.parse(
+        (await ask(port, `GET ${path}/events`)).body,
+      );
+      return async () => {
+        const reply = JSON.stringify({
+          promptId: event.promptId,
+          value: SECRET,
+        });
+        assert.equal(
+          (await ask(port, `POST ${path}/reply ${reply}`)).status,
+          200,
+        );
+      };
+    },
+    last: { event: { type: "complete" }, done: true },
+  },
+  GitHub: {
+    path: "/v1/repos/login",
+    body: '{"provider":"github"}',
+    pending: async (_port, _path, gh) => () => writeFile(join(gh, "end"), ""),
+    last: {
+      event: {
+        type: "error",
+        message: "GitHub login failed (gh auth login exited 1)",
+      },
+      done: true,
+    },
+  },
+};
+
+for (const [name, { path: login, body, pending, last }] of Object.entries(
+  signIns,
+))
+  test(`a poll for ${name}'s sign-in that is left loses no event, and one that is cancelled stays unanswered`, async (t) => {
+    // A `gh` that waits for the test.
+    const gh = await mkdtemp(join(tmpdir(), "adm-waiting-gh-"));
+    await writeFile(
+      join(gh, "gh"),
+      '#!/bin/sh\nwhile [ ! -e "$(dirname "$0")/end" ]; do sleep 0.05; done\nexit 1\n',
+      { mode: 0o755 },
+    );
+    const path = process.env.PATH;
+    process.env.PATH = `${gh}:${path}`;
+    t.after(() => (process.env.PATH = path));
+    const lines = printed(t);
+    const { port, logs, server } = await listening(t);
+    const start = async () => {
+      const { operationId } = JSON.parse(
+        (await ask(port, `POST ${login} ${body}`)).body,
+      );
+      return `${login}/${operationId}`;
+    };
+
+    const left = await start();
+    const end = await pending(port, left, gh);
+    await (await poll(server, `${left}/events`)).leave();
+    await end();
+    assert.deepEqual(
+      JSON.parse((await ask(port, `GET ${left}/events`)).body),
+      last,
+    );
+
+    await rm(join(gh, "end"), { force: true });
+    const cancelled = await start();
+    await pending(port, cancelled, gh);
+    const waiting = await poll(server, `${cancelled}/events`);
+    assert.equal((await ask(port, `DELETE ${cancelled}`)).status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(waiting.text(), "");
+    await waiting.leave();
+    assert.equal((await ask(port, `GET ${cancelled}/events`)).status, 404);
+
+    assert.equal((await ask(port, "GET /health")).status, 200);
+    assert.deepEqual(lines, []);
+    assert.doesNotMatch(logs.join("\n"), /request_failed/);
+  });

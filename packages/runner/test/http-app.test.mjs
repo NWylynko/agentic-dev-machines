@@ -81,7 +81,12 @@ test("dots, slashes and whole URLs in a request are read as before", async (t) =
     assert.equal(await ask(`GET ${target} ${host}`), healthy, target);
   assert.equal(await ask(`GET /health/ ${host}`), '404 {"path":"/health/"}');
   assert.equal(await ask(`GET //health ${host}`), '404 {"path":"/"}');
-  assert.equal((await ask(`GET // ${host}`)).slice(0, 3), "404");
+  for (const target of ["//", "/a/..//", "/a/..//b", "foo://x", "foo:/x"])
+    assert.match(await ask(`GET ${target} ${host}`), /^40[04] /, target);
+  assert.equal(
+    await ask(`GET /health ${host}`),
+    '200 {"path":"/health","query":null}',
+  );
 });
 
 test("only the server's own error answer says what went wrong, and hono prints nothing", async (t) => {

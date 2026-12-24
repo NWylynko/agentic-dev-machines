@@ -1290,7 +1290,7 @@ export async function createProviderAuthAuthority({
   );
   const server = createServer(
     serveApp(app, (error, request) => {
-      const path = new URL(request.url!, "http://127.0.0.1").pathname;
+      const path = request.url!.split("?")[0]!;
       const cause = providerAuthCauseChain(error);
       const status = error instanceof BodyTooLargeError ? 413 : 400;
       log("error", "request_failed", {
