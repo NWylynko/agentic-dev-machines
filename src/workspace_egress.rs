@@ -171,7 +171,7 @@ fn ipv4_ranges(value: &Value) -> Result<Vec<Cidr>> {
 }
 
 /// The cluster's own addresses.
-struct ClusterNetwork {
+pub(crate) struct ClusterNetwork {
     nodes: Vec<Cidr>,
     pods: Vec<Cidr>,
     services: Vec<Cidr>,
@@ -186,7 +186,7 @@ const CLUSTER_NETWORK: &str =
     "nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services";
 
 impl ClusterNetwork {
-    fn read(cli: &Cli) -> Result<Self> {
+    pub(crate) fn read(cli: &Cli) -> Result<Self> {
         let objects = kubectl(
             cli,
             &["get", CLUSTER_NETWORK, "-n", "default", "-o", "json"],
@@ -261,6 +261,44 @@ impl ClusterNetwork {
         Ok(network)
     }
 
+    /// The cluster's own ranges, once every Pod is known to be inside what
+    /// workspaces are kept from.
+    pub(crate) fn check(&self, pods: &Value) -> Result<String> {
+        ensure!(
+            self.nodes_without_pod_range.is_empty(),
+            "can't read the cluster's Pod range: {} has no spec.podCIDRs. ADM reads Pod ranges there; a network plugin that hands out Pod addresses by itself, without them, is not supported",
+            self.nodes_without_pod_range.join(", ")
+        );
+        let closed = collapsed(self.all().into_iter().chain(PRIVATE_RANGES));
+        for pod in list(&pods["items"]) {
+            if matches!(
+                pod["status"]["phase"].as_str(),
+                Some("Succeeded" | "Failed")
+            ) {
+                continue;
+            }
+            for address in list(&pod["status"]["podIPs"])
+                .filter_map(|address| address["ip"].as_str()?.parse::<Ipv4Addr>().ok())
+            {
+                ensure!(
+                    closed
+                        .iter()
+                        .any(|range| range.contains(Cidr::address(address))),
+                    "Pod {}/{} has the address {address}, outside the Pod ranges in the nodes' spec.podCIDRs ({}), so ADM can't tell which addresses workspaces must be kept from. A network plugin that hands out Pod addresses by itself is not supported",
+                    pod["metadata"]["namespace"].as_str().unwrap_or("?"),
+                    pod["metadata"]["name"].as_str().unwrap_or("?"),
+                    listed(&self.pods)
+                );
+            }
+        }
+        Ok(format!(
+            "Pods ({}), Services ({}) and nodes ({})",
+            listed(&self.pods),
+            listed(&self.services),
+            listed(&self.nodes)
+        ))
+    }
+
     fn add_api(&mut self, addresses: &Value, ports: &Value) {
         for address in list(addresses).filter_map(|a| a.as_str()?.parse::<Ipv4Addr>().ok()) {
             for port in list(ports).filter_map(|p| u16::try_from(p["port"].as_u64()?).ok()) {
@@ -279,47 +317,17 @@ impl ClusterNetwork {
     }
 }
 
-/// Before setup or update changes anything: the cluster says which addresses
-/// are its own, and every Pod has one that workspaces are kept from.
+/// Before update changes anything: the cluster says which addresses are its
+/// own, and every Pod has one that workspaces are kept from. Setup checks the
+/// same with ADM's other requirements (`src/cluster_requirements.rs`).
 fn preflight(cli: &Cli) -> Result<()> {
     let network = ClusterNetwork::read(cli)?;
-    ensure!(
-        network.nodes_without_pod_range.is_empty(),
-        "can't read the cluster's Pod range: {} has no spec.podCIDRs. ADM reads Pod ranges there; a network plugin that hands out Pod addresses by itself, without them, is not supported",
-        network.nodes_without_pod_range.join(", ")
-    );
-    let closed = collapsed(network.all().into_iter().chain(PRIVATE_RANGES));
     let pods: Value = serde_json::from_slice(
         &kubectl(cli, &["get", "pods", "-A", "-o", "json"], None)
             .context("read the cluster's Pod addresses")?,
     )?;
-    for pod in list(&pods["items"]) {
-        if matches!(
-            pod["status"]["phase"].as_str(),
-            Some("Succeeded" | "Failed")
-        ) {
-            continue;
-        }
-        for address in list(&pod["status"]["podIPs"])
-            .filter_map(|address| address["ip"].as_str()?.parse::<Ipv4Addr>().ok())
-        {
-            ensure!(
-                closed
-                    .iter()
-                    .any(|range| range.contains(Cidr::address(address))),
-                "Pod {}/{} has the address {address}, outside the Pod ranges in the nodes' spec.podCIDRs ({}), so ADM can't tell which addresses workspaces must be kept from. A network plugin that hands out Pod addresses by itself is not supported",
-                pod["metadata"]["namespace"].as_str().unwrap_or("?"),
-                pod["metadata"]["name"].as_str().unwrap_or("?"),
-                listed(&network.pods)
-            );
-        }
-    }
-    eprintln!(
-        "adm: workspaces are kept from private ranges and from this cluster's Pods ({}), Services ({}) and nodes ({})",
-        listed(&network.pods),
-        listed(&network.services),
-        listed(&network.nodes)
-    );
+    let ranges = network.check(&pods)?;
+    eprintln!("adm: workspaces are kept from private ranges and from this cluster's {ranges}");
     Ok(())
 }
 
@@ -684,7 +692,6 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
 /// `adm setup` installs; moving the workspaces that already run is `adm
 /// update`'s, which asks about them.
 pub(crate) fn before_setup(cli: &Cli) -> Result<()> {
-    preflight(cli)?;
     ensure!(
         policies_in_cluster(cli)?.iter().all(|(_, moved)| *moved),
         "this cluster has workspaces from an earlier ADM release, whose network policy this release tightens; run adm update instead, which asks about them first. Nothing was changed"
