@@ -1289,7 +1289,7 @@ export async function createProviderAuthAuthority({
     }),
   );
   const server = createServer(
-    serveApp(app, (error, request) => {
+    serveApp(app, (error, { incoming: request }) => {
       const path = request.url!.split("?")[0]!;
       const cause = providerAuthCauseChain(error);
       const status = error instanceof BodyTooLargeError ? 413 : 400;
