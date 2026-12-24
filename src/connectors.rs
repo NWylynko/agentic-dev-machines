@@ -98,8 +98,15 @@ pub fn run(cli: &Cli, action: &McpAction) -> Result<()> {
         }
         McpAction::Logout { name } => {
             validate_connector_name(name)?;
-            cli.request_lifecycle("POST", &format!("/v1/connectors/{name}/logout"), None)?;
-            println!("Signed out of MCP connector {name}; no ADM agent can use its tools.");
+            let answer =
+                cli.request_lifecycle("POST", &format!("/v1/connectors/{name}/logout"), None)?;
+            // What the connector's server left open (connector-revocation.ts).
+            match answer["remains"].as_str() {
+                Some(remains) => println!("Signed out of MCP connector {name}. {remains}"),
+                None => {
+                    println!("Signed out of MCP connector {name}; no ADM agent can use its tools.")
+                }
+            }
             Ok(())
         }
         McpAction::Remove { name } => {

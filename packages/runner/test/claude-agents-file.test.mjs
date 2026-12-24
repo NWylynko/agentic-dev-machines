@@ -38,7 +38,9 @@ test(
     const lifecycle = await startPodLifecycle({ authorityUrl });
     // Claude's login and connector catalog, and everything else (the agents
     // file, with the identity check) from the Pod lifecycle fixture.
+    let hung = false;
     const front = createServer(async (request, response) => {
+      if (hung) return;
       let raw = "";
       for await (const chunk of request) raw += chunk;
       const send = (status, value) =>
@@ -154,6 +156,8 @@ test(
           ADM_LIFECYCLE_TOKEN_FILE: join(root, "token"),
           ADM_CLAUDE_STATE: join(root, "claude"),
           ADM_WORKSPACE_CONFIG: join(root, "workspace.json"),
+          // The notes hook asks the runner, which asks the lifecycle first.
+          ADM_RUNTIME_PORT: String(front.address().port),
         },
       });
       claudes.push(claude);
@@ -218,6 +222,17 @@ test(
       1,
       "the edit is in the conversation once",
     );
+    await coder.idle();
+
+    // ADM-235: a lifecycle that takes the requests and never answers holds the
+    // prompt for about 5 s, not 15.
+    hung = true;
+    const started = performance.now();
+    await coder.prompt("CODER HUNG TURN");
+    await coder.requestWith("CODER HUNG TURN", "coder's turn meanwhile");
+    const seconds = (performance.now() - started) / 1000;
+    assert.ok(seconds >= 4.5 && seconds < 9, `the prompt took ${seconds} s`);
+    hung = false;
     await coder.idle();
 
     // A Claude that started with no shared file gets it on its next turn too.

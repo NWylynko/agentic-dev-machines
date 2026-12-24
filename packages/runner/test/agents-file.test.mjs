@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createProviderAuthAuthority } from "../src/provider-auth-authority.ts";
+import { AGENTS_FILE_PAUSE_MS } from "../src/agents-file.ts";
 import { startPodLifecycle, startPodRunner } from "./pod-fixture.ts";
 
 const SHARED = "SHARED-AGENTS-SENTINEL follow the installation rules.";
@@ -315,5 +316,92 @@ writeFile(process.argv[2], ${JSON.stringify(`${SHARED}\n`)}).catch((error) => {
     );
     assert.equal(persisted.status, 200);
     assert.equal((await persisted.json()).content, `${SHARED}\n`);
+  },
+);
+
+test(
+  "a lifecycle that never answers holds up a turn of several model requests once, and the shared file comes back by itself",
+  { timeout: 90000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "adm-agents-file-hang-"));
+    const holder = {};
+    t.after(async () => {
+      holder.release?.();
+      await holder.pi?.stop();
+      await holder.lifecycle?.close();
+      await holder.authority?.close();
+      await rm(directory, { recursive: true });
+    });
+    holder.authority = await createProviderAuthAuthority({
+      authPath: join(directory, "authority", "auth.json"),
+      log: () => {},
+    });
+    await new Promise((resolve) =>
+      holder.authority.server.listen(0, "127.0.0.1", resolve),
+    );
+    const authorityUrl = `http://127.0.0.1:${holder.authority.server.address().port}`;
+    const saved = await fetch(`${authorityUrl}/v1/agents-file`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ content: SHARED, baseRevision: 0 }),
+    });
+    assert.equal(saved.status, 200);
+    const lifecycle = (holder.lifecycle = await startPodLifecycle({
+      authorityUrl,
+    }));
+    const pi = (holder.pi = await startPodRunner(directory, lifecycle, {
+      id: "pi",
+      name: "pi",
+      role: "coding",
+    }));
+    let seq = 0;
+    const turn = async (message, answered) => {
+      const accepted = await pi.request("/input", "POST", {
+        message,
+        requestId: `turn-${seq}`,
+      });
+      assert.equal(accepted.status, 202, JSON.stringify(accepted.body));
+      const event = await pi.event(
+        (item) => item.kind === "assistant" && answered(item.data.text),
+        seq,
+      );
+      seq = event.seq;
+      return event.data.text;
+    };
+    const inspect = async () =>
+      systemText(
+        JSON.parse(
+          await turn("/faux-inspect-system-prompt", (text) =>
+            text.startsWith("["),
+          ),
+        ),
+      );
+    assert.ok((await inspect()).includes(SHARED));
+
+    lifecycle.holdAgentsFile = new Promise((resolve) => {
+      holder.release = resolve;
+    });
+    const before = lifecycle.agentsFileRequests.length;
+    const started = performance.now();
+    const call = { tool: "bash", args: { command: "true" } };
+    await turn(
+      `/faux ${JSON.stringify({ calls: [call, call, call], answer: "four requests" })}`,
+      (text) => text === "four requests",
+    );
+    const seconds = (performance.now() - started) / 1000;
+    assert.ok(seconds >= 4.5, `the first request waited ${seconds} s`);
+    assert.ok(seconds < 9, `four model requests took ${seconds} s`);
+    assert.equal(lifecycle.agentsFileRequests.length, before + 1);
+
+    // Left out, never an old copy, and reported.
+    assert.equal((await inspect()).includes(SHARED), false);
+    const { agentsFile } = (await pi.request("/runtime-status")).body;
+    assert.equal(agentsFile.status, "unavailable");
+    assert.match(agentsFile.error, /timeout.*not applied/);
+
+    lifecycle.holdAgentsFile = undefined;
+    holder.release();
+    await new Promise((resolve) => setTimeout(resolve, AGENTS_FILE_PAUSE_MS));
+    assert.ok((await inspect()).includes(SHARED));
   },
 );

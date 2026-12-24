@@ -48,6 +48,8 @@ type AuthorityOptions = {
    * not. A refresh revokes the old access token at once (ADM-217).
    */
   pushClaudeLogin?: ReturnType<typeof claudeLoginPush>;
+  /** The longest `adm mcp logout` waits for a server. Tests use a short one. */
+  connectorLogoutWaitMs?: number;
 };
 
 /** Pushes through the lifecycle, which knows the workspaces (src/claude_login.rs). */
@@ -586,6 +588,7 @@ export async function createProviderAuthAuthority({
   claudeOAuth,
   claudeProfileUrl = "https://api.anthropic.com/api/oauth/profile",
   pushClaudeLogin,
+  connectorLogoutWaitMs,
 }: AuthorityOptions) {
   const log = createProviderAuthLog(writeLog);
   // Never awaited by a refresh or login: a failed push is only logged, and a
@@ -638,6 +641,7 @@ export async function createProviderAuthAuthority({
   const connectors = await createConnectorAuthority({
     statePath: join(authDirectory, "connectors.json"),
     ownerGuard,
+    logoutWaitMs: connectorLogoutWaitMs,
   });
   const agentsFile = await createAgentsFileAuthority({
     statePath: join(authDirectory, "agents-file.json"),
