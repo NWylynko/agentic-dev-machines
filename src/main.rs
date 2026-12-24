@@ -6,6 +6,7 @@ mod auto_name;
 mod bot_messages;
 mod claude_agents;
 mod claude_login;
+mod claude_usage;
 mod client_release;
 mod cluster;
 mod cluster_requirements;
@@ -405,6 +406,14 @@ pub enum Action {
         #[arg(long, value_parser = loops::parse_interval)]
         since: Option<u64>,
         /// Print every agent's states, and the averages, as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show how much of the Claude 5-hour and 7-day limits is used, and when they reset.
+    ///
+    /// The newest numbers any running Claude Code agent or bot got, with their age.
+    Usage {
+        /// Print the numbers as JSON; one that isn't known is null.
         #[arg(long)]
         json: bool,
     },
@@ -2662,6 +2671,7 @@ fn run(cli: &Cli) -> Result<()> {
         Action::Storage { json } => storage_report::run_storage(cli, *json),
         Action::Nodes { json } => node_report::run(cli, *json),
         Action::Timeline { names, since, json } => agent_states::run(cli, names, *since, *json),
+        Action::Usage { json } => claude_usage::run(cli, *json),
         Action::Images { command } => images::run_images(cli, command),
         Action::SystemLog {
             service,
