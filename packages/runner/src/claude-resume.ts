@@ -15,18 +15,18 @@
 // off too and gets its own, at most CLAUDE_RESUME_LIMIT for one prompt: an
 // agent whose work kills its Pod must not do so for ever.
 import { watch } from "node:fs";
-import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, readdir, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import {
   type ClaudeCodeSession,
   type ClaudeConversationChoice,
-  parseTranscript,
   type TranscriptEntry,
   userText,
   userTranscriptText,
   whenDirectoryShows,
   withoutPastedContentTags,
 } from "./claude-agent.ts";
+import { transcriptEntries } from "./claude-transcript.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
 import { CLAUDE_LOGIN_RESUME_PROMPT } from "./claude-login.ts";
 import { coalesced } from "./coalesce.ts";
@@ -64,13 +64,11 @@ const isLocalCommand = (entry: TranscriptEntry) =>
 const isNotification = (text: string) =>
   text.trimStart().startsWith("<task-notification>");
 
-/** The messages of the conversation itself, in order. */
-function conversation(entries: TranscriptEntry[]) {
-  return entries.filter((entry) => {
-    if (entry.isSidechain || entry.isMeta) return false;
-    if (entry.type === "assistant") return true;
-    return entry.type === "user" && !isLocalCommand(entry);
-  });
+/** Whether an entry is a message of the conversation itself. */
+export function inConversation(entry: TranscriptEntry) {
+  if (entry.isSidechain || entry.isMeta) return false;
+  if (entry.type === "assistant") return true;
+  return entry.type === "user" && !isLocalCommand(entry);
 }
 
 const usesTool = (entry: TranscriptEntry, name?: string) =>
@@ -113,7 +111,7 @@ function endsTurn(entry: TranscriptEntry) {
 
 /** Whether the conversation's newest message ends a turn. */
 export function claudeTurnEnded(entries: TranscriptEntry[]) {
-  const last = conversation(entries).at(-1);
+  const last = entries.findLast(inConversation);
   return last !== undefined && endsTurn(last);
 }
 
@@ -122,106 +120,161 @@ const unreadable = (what: string) =>
     `its transcript has ${what}, which this ADM release does not know: Claude changed its transcript`,
   );
 
-/** Prompts of the unfinished turn that Claude queued and never took. */
-function queuedPrompts(entries: TranscriptEntry[]) {
-  const waiting: string[] = [];
-  const taken = (text: string | undefined) => {
-    const index = waiting.indexOf(text?.trim() ?? "");
-    if (index >= 0) waiting.splice(index, 1);
-  };
-  for (const entry of entries) {
-    if (entry.type === "queue-operation") {
-      const text = withoutPastedContentTags(entry.content ?? "").trim();
-      if (entry.operation === "enqueue" && text && !isNotification(text))
-        waiting.push(text);
-      // Taken into the turn, or taken back by a person.
-      else if (entry.operation === "remove") taken(text);
-      else if (entry.operation === "popAll") waiting.length = 0;
-    } else if (entry.type === "user" && !entry.isSidechain && !entry.isMeta)
-      taken(userText(entry));
-  }
-  return waiting;
-}
+type TurnEnded = { entry?: string; stopped?: boolean };
 
-/** Background commands Claude started and never heard the end of, in order. */
-export function openBackgroundCommands(entries: TranscriptEntry[]) {
-  const calls = new Map<string, string>();
-  const running = new Map<string, string | undefined>();
-  for (const entry of entries) {
-    if (entry.isSidechain) continue;
+/**
+ * Background commands Claude started and never heard the end of, taken entry
+ * by entry like `CutOffFinder`: it holds only what is still open.
+ */
+class BackgroundCommands {
+  /** Commands whose call has no result yet. */
+  private readonly calls = new Map<string, string>();
+  private readonly running = new Map<string, string | undefined>();
+
+  add(entry: TranscriptEntry) {
+    if (entry.isSidechain) return;
     const content = entry.message?.content;
     const blocks = Array.isArray(content) ? content : [];
     for (const { type, id, input } of blocks) {
       const command = (input as { command?: unknown } | undefined)?.command;
       if (type === "tool_use" && id && typeof command === "string")
-        calls.set(id, command);
+        this.calls.set(id, command);
     }
+    const results = blocks.filter(({ type }) => type === "tool_result");
     const id = entry.toolUseResult?.backgroundTaskId;
-    if (id) {
-      const call = blocks.find(({ type }) => type === "tool_result");
-      running.set(id, calls.get(call?.tool_use_id ?? ""));
-    }
-    const text = userText(entry) ?? entry.attachment?.prompt ?? "";
-    if (typeof text === "string" && isNotification(text))
-      for (const [, ended] of text.matchAll(/<task-id>([^<]+)<\/task-id>/g))
-        running.delete(ended!);
+    if (id) this.running.set(id, this.calls.get(results[0]?.tool_use_id ?? ""));
+    for (const { tool_use_id } of results) this.calls.delete(tool_use_id ?? "");
+    const note = userText(entry) ?? entry.attachment?.prompt ?? "";
+    if (typeof note === "string" && isNotification(note))
+      for (const [, ended] of note.matchAll(/<task-id>([^<]+)<\/task-id>/g))
+        this.running.delete(ended!);
   }
-  /** undefined: these entries don't have the call that started it. */
-  return [...running.values()];
+
+  /** In order. undefined: the call that started it was not among the entries. */
+  open() {
+    return [...this.running.values()];
+  }
 }
 
-type TurnEnded = { entry?: string; stopped?: boolean };
+/** The background commands still open after `entries`. */
+export function openBackgroundCommands(entries: TranscriptEntry[]) {
+  const commands = new BackgroundCommands();
+  for (const entry of entries) commands.add(entry);
+  return commands.open();
+}
+
+/**
+ * What `claudeCutOff` needs of a conversation, taken entry by entry, because
+ * a transcript is too long to hold (ADM-309).
+ */
+class CutOffFinder {
+  /** The newest message. */
+  private last?: TranscriptEntry | "too long";
+  /** Prompts of the unfinished turn that Claude queued and never took. */
+  private queued: string[] = [];
+  /** An answer since the last turn's end that this release can't read. */
+  private unreadable?: unknown;
+  private readonly background = new BackgroundCommands();
+  /** The last prompt that was not ours, and our messages since. */
+  private prompt?: string;
+  private resumed = 0;
+
+  add(entry: TranscriptEntry | "too long") {
+    if (entry === "too long") {
+      this.last = entry;
+      return;
+    }
+    this.addToQueue(entry);
+    if (entry.isSidechain) return;
+    this.background.add(entry);
+    if (!inConversation(entry)) return;
+    this.last = entry;
+    const text = entry.type === "user" ? userText(entry) : undefined;
+    if (
+      text === undefined ||
+      isNotification(text) ||
+      entry.isCompactSummary ||
+      text === CLAUDE_LOGIN_RESUME_PROMPT
+    )
+      return;
+    if (text.startsWith(RESUME_PREFIX)) {
+      this.resumed++;
+      this.prompt ??= text;
+    } else {
+      this.resumed = 0;
+      this.prompt = text;
+    }
+  }
+
+  private addToQueue(entry: TranscriptEntry) {
+    if (entry.type === "queue-operation") {
+      const text = withoutPastedContentTags(entry.content ?? "").trim();
+      if (entry.operation === "enqueue" && text && !isNotification(text))
+        this.queued.push(text);
+      // Taken into the turn, or taken back by a person.
+      else if (entry.operation === "remove") this.taken(text);
+      else if (entry.operation === "popAll") this.queued = [];
+    } else if (entry.isSidechain) return;
+    else if (entry.type === "assistant")
+      try {
+        if (endsTurn(entry)) this.startTurn();
+      } catch (error) {
+        this.unreadable = error;
+      }
+    else if (entry.type === "user") {
+      // An earlier message of ours has the prompts queued before it.
+      if ((userText(entry) ?? "").startsWith(RESUME_PREFIX)) this.startTurn();
+      else if (!entry.isMeta) this.taken(userText(entry));
+    }
+  }
+
+  private startTurn() {
+    this.queued = [];
+    this.unreadable = undefined;
+  }
+
+  private taken(text: string | undefined) {
+    const index = this.queued.indexOf(text?.trim() ?? "");
+    if (index >= 0) this.queued.splice(index, 1);
+  }
+
+  cutOff(ended: TurnEnded): ClaudeCutOff | undefined {
+    const { last } = this;
+    if (!last) return undefined;
+    if (last === "too long") throw unreadable("a line that is too long");
+    if (!last.uuid) throw unreadable("a message with no uuid");
+    const marked = ended.entry === last.uuid;
+    if (marked && ended.stopped) return undefined;
+    let during: ClaudeCutOff["during"];
+    if (marked || endsTurn(last)) {
+      if (!this.background.open().length) return undefined;
+      during = "background";
+    } else {
+      during = usesTool(last, "AskUserQuestion")
+        ? "question"
+        : last.type === "assistant" || userText(last) === undefined
+          ? "tool"
+          : "prompt";
+    }
+    if (this.unreadable) throw this.unreadable;
+    return {
+      entry: last.uuid,
+      during,
+      queued: [...this.queued],
+      prompt: this.prompt ?? "",
+      resumed: this.resumed,
+    };
+  }
+}
 
 /** The turn a restart cut off in a conversation as the old Claude left it. */
 export function claudeCutOff(
   entries: TranscriptEntry[],
   ended: TurnEnded = {},
 ): ClaudeCutOff | undefined {
-  const messages = conversation(entries);
-  const last = messages.at(-1);
-  if (!last) return undefined;
-  if (!last.uuid) throw unreadable("a message with no uuid");
-  const marked = ended.entry === last.uuid;
-  if (marked && ended.stopped) return undefined;
-  let during: ClaudeCutOff["during"];
-  if (marked || endsTurn(last)) {
-    if (!openBackgroundCommands(entries).length) return undefined;
-    during = "background";
-  } else {
-    during = usesTool(last, "AskUserQuestion")
-      ? "question"
-      : last.type === "assistant" || userText(last) === undefined
-        ? "tool"
-        : "prompt";
-  }
-  // Since the last prompt that was not ours.
-  let resumed = 0;
-  let prompt = "";
-  for (const message of messages.toReversed()) {
-    const text = message.type === "user" ? userText(message) : undefined;
-    if (text === undefined || isNotification(text) || message.isCompactSummary)
-      continue;
-    if (text === CLAUDE_LOGIN_RESUME_PROMPT) continue;
-    prompt = text;
-    if (!text.startsWith(RESUME_PREFIX)) break;
-    resumed++;
-  }
-  // An earlier message of ours has the prompts queued before it.
-  const turnStart = entries.findLastIndex(
-    (entry) =>
-      !entry.isSidechain &&
-      (entry.type === "assistant"
-        ? endsTurn(entry)
-        : entry.type === "user" &&
-          (userText(entry) ?? "").startsWith(RESUME_PREFIX)),
-  );
-  return {
-    entry: last.uuid,
-    during,
-    queued: queuedPrompts(entries.slice(turnStart + 1)),
-    prompt,
-    resumed,
-  };
+  const finder = new CutOffFinder();
+  for (const entry of entries) finder.add(entry);
+  return finder.cutOff(ended);
 }
 
 /** The message that carries the turn on, in its conversation or a new one. */
@@ -248,6 +301,8 @@ export class ClaudeRestart {
   private readonly session: ClaudeCodeSession;
   /** Transcript to its size when this runner started. */
   private readonly before: Map<string, number>;
+  /** What the old Claude left in `file`, which stays as it is. */
+  private left?: { file: string; finder: CutOffFinder };
   private checked: boolean;
   private busy = false;
   private marking: Promise<void> = Promise.resolve();
@@ -289,19 +344,21 @@ export class ClaudeRestart {
     const file = await this.session.transcriptFile();
     const size = file && this.before.get(file);
     if (!file || !size) return undefined;
-    const content = await readFile(file);
-    const since = parseTranscript(content.subarray(size).toString("utf8"));
     // Someone was faster. Claude's own note of a lost command is nobody.
-    if (
-      conversation(since).some(
-        (entry) => !isNotification(userText(entry) ?? ""),
+    for await (const entry of transcriptEntries(file, size))
+      if (
+        entry !== "too long" &&
+        inConversation(entry) &&
+        !isNotification(userText(entry) ?? "")
       )
-    )
-      return undefined;
-    return claudeCutOff(
-      parseTranscript(content.subarray(0, size).toString("utf8")),
-      await this.ended(),
-    );
+        return undefined;
+    if (this.left?.file !== file) {
+      const finder = new CutOffFinder();
+      for await (const entry of transcriptEntries(file, 0, size))
+        finder.add(entry);
+      this.left = { file, finder };
+    }
+    return this.left.finder.cutOff(await this.ended());
   }
 
   /**
@@ -445,9 +502,10 @@ export class ClaudeRestart {
   }
 
   private async lastEntry() {
-    return conversation(await this.session.transcriptTail())
-      .filter((entry) => !isNotification(userText(entry) ?? ""))
-      .at(-1);
+    return (await this.session.transcriptTail()).findLast(
+      (entry) =>
+        inConversation(entry) && !isNotification(userText(entry) ?? ""),
+    );
   }
 
   private endedFile() {
