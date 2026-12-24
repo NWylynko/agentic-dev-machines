@@ -59,7 +59,7 @@ A bot has `stopAgent` (with `force`) and `startAgent`. Its `promptAgent` starts 
 
 #### Idle agents stop by themselves
 
-A coding agent that has been idle for the whole `coding-agent-idle-stop` period (default `2h`; `adm settings set coding-agent-idle-stop 30m`, `off` never) is stopped like `adm stop` does, so its slot, CPU and memory go to the next agent. The same things are kept and lost, and any prompt starts it again and is delivered. `adm list` shows `idle 1h 20m` and then `stopped (idle)`; `adm status` also says when it will be stopped. Bots and workspaces with no agent (harness `none`) are never stopped for this.
+A coding agent that has been idle for the whole `coding-agent-idle-stop` period (default `2h`; `adm settings set coding-agent-idle-stop 30m`, `off` never) is stopped like `adm stop` does, so its slot, CPU and memory go to the next agent. The same things are kept and lost, and any prompt starts it again and is delivered. `adm list` shows `idle 1h` and then `stopped (idle)`; `adm status` also says when it will be stopped. Bots and workspaces with no agent (harness `none`) are never stopped for this. The time in `adm list` counts from when the agent, or a bot, last worked, so it can be longer than the period while something below keeps the agent running.
 
 An agent is **not** idle, and the time starts again, while:
 
@@ -323,7 +323,22 @@ The bot is told not to poll the agent's CI or relay logs, to keep a wakeup only 
 
 Bots discover all live coding agents with `listAgents` (which names each agent's manager bot) and address them by immutable workspace ID. A Claude Code agent that stops on its own `AskUserQuestion` is `waiting`: `monitorAgent`, `listAgents` and `adm status NAME` show the question and its options (`Waiting on its own question (answer it with adm NAME):`), and a prompt is refused until someone answers it in `adm NAME` or the bot aborts it. When an agent's manager bot was deleted, another bot takes it over with `adoptAgent`, and the agent's `messageManager` reports reach that bot from then on; an agent whose manager bot still exists cannot be adopted. They can inspect status and paginated history (including tool events), prompt, steer or follow up, resume or abort foreground/background work, manage goals and loops, change models, and admit create/delete operations. Operation IDs provide durable receipts; `monitorAgentOperation` reads completion and failure after admission. Every target call is authorized against the caller's current Pod identity and lease. A deleted target's receipt remains tied to its immutable ID if a name is reused. Bots have no coding filesystem, shell, or development browser, including through Code Mode. `adm attach supervisor --diagnostics` explicitly opts in to seeing diagnostics.
 
-`adm list` shows persisted workspace phase alongside live Pod readiness and agent activity. The lifecycle service makes one bounded Pod-directory request and reads every Pod's runtime status at once under a 1-second collection bound, so one hung runtime delays a list by at most about a second. Runtime status (activity and selected model only) needs no token: the workspace NetworkPolicy admits port 7432 only from the lifecycle Pod and, for coding workspaces, bot Pods. A failed status read stays `unavailable` with its cause. `adm list --json` includes an `activity` object and `release` (the `RELEASE` column, see Releases); add `--all` to include deleted workspaces. `adm status NAME` reports namespace, requested and selected model, resources, Pod readiness/node, activity, and available failure causes. `adm inspect NAME` provides the same labeled diagnostics, and JSON modes preserve the full payload. Deleted state takes precedence over any stale Pod/runtime report.
+`adm list` prints a table each for coding agents, bots and workspaces with no agent. Queued agents stand below the ones at work, in the order they are expected to start, and stopped ones last.
+
+| Column | What it shows |
+| --- | --- |
+| `TICKET` | The agent's ticket. In a terminal that supports links, a click opens it, if the agent went through the [agent queue](#agent-queue-kueue), where ADM learns the address. |
+| `ACTIVITY` | What the agent is doing, for how long it has been idle, its place in the queue, or the phase of a workspace that isn't ready. |
+| `AGE` | Since when the agent exists. |
+| `CPU`, `RAM` | Cores and memory in use now, with the workspace's Docker containers and its `/repos` service. Needs metrics-server; `—` without it, or for a Pod that has only just started. |
+| `DISK` | Space used on the Longhorn volumes. |
+| `VERSION` | `latest`, `3 behind` (ADM releases published since the workspace's), or `beta` for a build that isn't a published release. `adm update-workspace NAME` brings it to the installed release. If GitHub can't be asked, the release itself or `installed`, with the reason under the tables. |
+| `NODE` | The node it runs on. |
+| `MANAGER` | The bot that manages the agent. |
+
+The harness, phase, runtime, exact release and ID are in `adm status NAME` and `adm list --json`, whose `runtime_status` also has `cpuCores`, `memoryBytes`, `version` and `idleSeconds`.
+
+`adm list` combines the stored workspace phase with live Pod readiness and agent activity. The lifecycle service makes one bounded Pod-directory request and reads every Pod's runtime status at once under a 1-second collection bound, so one hung runtime delays a list by at most about a second. Runtime status (activity and selected model only) needs no token: the workspace NetworkPolicy admits port 7432 only from the lifecycle Pod and, for coding workspaces, bot Pods. A failed status read stays `unavailable` with its cause. `adm list --json` includes an `activity` object and `release` (the tag of the workspace's ADM image); add `--all` to include deleted workspaces. `adm status NAME` reports namespace, requested and selected model, resources, Pod readiness/node, activity, and available failure causes. `adm inspect NAME` provides the same labeled diagnostics, and JSON modes preserve the full payload. Deleted state takes precedence over any stale Pod/runtime report.
 
 ## Claude Code
 
@@ -337,7 +352,7 @@ adm my-project                                             # open it again later
 
 `--harness claude` makes the same Claude Code agent a bot's `createAgent` with `harness: "claude"` does: refused without `adm login claude`, then Claude starts (on the task, with `--prompt`) and `adm prompt`, `adm abort`, `adm history` and `adm status` drive Claude, not Pi (Pi takes no turns there). With a terminal and without `--no-attach` it attaches to Claude afterwards.
 
-`adm claude` and `adm create --claude`, which ran Claude Code next to Pi in one workspace, were removed (TASK-255); both now only print the replacement and fail. Old workspaces made that way show HARNESS `claude+pi` in `adm list`, and `adm update` refuses to run while any exists, or while a workspace's runtime can't be checked (not ready, or its runner not answering: listed as `unknown`, since it could be one). It names each by name and ID and changes nothing, neither the client nor the cluster. Copy what you need from such a workspace (`~` files such as `LOOP.md`, `STATE.md`, memory), `adm destroy` it, recreate it with `--harness claude` or `pi`, then run `adm update` again. If an older client's `adm update` already installed the new client before refusing, the message gives the `install.sh --version` command that puts back the client matching the cluster, so `adm destroy` works again.
+`adm claude` and `adm create --claude`, which ran Claude Code next to Pi in one workspace, were removed (TASK-255); both now only print the replacement and fail. Old workspaces made that way show HARNESS `claude+pi` in `adm status`, and `adm update` refuses to run while any exists, or while a workspace's runtime can't be checked (not ready, or its runner not answering: listed as `unknown`, since it could be one). It names each by name and ID and changes nothing, neither the client nor the cluster. Copy what you need from such a workspace (`~` files such as `LOOP.md`, `STATE.md`, memory), `adm destroy` it, recreate it with `--harness claude` or `pi`, then run `adm update` again. If an older client's `adm update` already installed the new client before refusing, the message gives the `install.sh --version` command that puts back the client matching the cluster, so `adm destroy` works again.
 
 A create without `--harness` uses the installation's `default-harness` setting (see [Settings](#settings)), so after `adm settings set default-harness claude` a plain `adm create NAME --prompt TASK` makes a Claude Code agent, and `--harness pi` makes a Pi one. A Claude create needs `--prompt` unless you attach to it: without a terminal, or with `--no-attach`, nobody would type to Claude, so it fails with `needs its task as prompt` and creates nothing (this covers the external MCP, whose `adm` has no terminal). In a terminal a Claude create without `--prompt` starts Claude with no task and attaches you to it.
 
@@ -363,7 +378,7 @@ adm scratch                                # a new shell session in it (adm atta
 
 `--harness none` (TASK-268) makes a coding workspace that is just a shell: the same Pod as any coding workspace (`/repos`, its own Docker, caches, `~` on the volume, git and gh signed in as the cluster's GitHub account), with no Pi and no Claude Code. Its runner only holds the workspace's lease, which the Pod's git, gh and Infisical credentials need, and answers status: it never opens Pi, so there is no conversation, connector catalog, browser or wakeup, and every agent route answers 409 `NO_AGENT`. The harness is fixed at create: to get an agent, create another workspace.
 
-`adm NAME`, `adm attach NAME` and `adm create` (in a terminal, without `--no-attach`) open a new shell session in it, as `adm shell NAME` does; without a terminal they point at `adm exec NAME -- CMD`. `adm list` shows HARNESS `none`, AGENT CONFIG `disabled` and ACTIVITY `none`, `adm status` adds `Harness: none`, and `adm prompt`, `adm abort` and `adm history` say it has no agent. `--prompt`, `--model`, `--mcp`, `--manager` and `--role bot` are refused with it, and no default model is applied. `adm settings set default-harness none` makes every create that names no harness a workspace with no agent; a bot is an agent, so `adm create --role bot` then needs `--harness pi` or `claude`, and a bot's `createAgent` is refused (with harness `none`, or with none named while the default is `none`). `adm update` doesn't wait on these workspaces, and `adm update-workspace` keeps them without an agent.
+`adm NAME`, `adm attach NAME` and `adm create` (in a terminal, without `--no-attach`) open a new shell session in it, as `adm shell NAME` does; without a terminal they point at `adm exec NAME -- CMD`. `adm list` shows it in the WORKSPACES table with ACTIVITY `ready`, `adm status` says `Harness: none`, and `adm prompt`, `adm abort` and `adm history` say it has no agent. `--prompt`, `--model`, `--mcp`, `--manager` and `--role bot` are refused with it, and no default model is applied. `adm settings set default-harness none` makes every create that names no harness a workspace with no agent; a bot is an agent, so `adm create --role bot` then needs `--harness pi` or `claude`, and a bot's `createAgent` is refused (with harness `none`, or with none named while the default is `none`). `adm update` doesn't wait on these workspaces, and `adm update-workspace` keeps them without an agent.
 
 ## Settings
 
@@ -510,7 +525,7 @@ adm mcp add linear https://mcp.linear.app/mcp
 adm mcp list
 adm mcp login linear    # sign in again, for example after the grant was revoked
 adm mcp set linear --access opt-in   # new workspaces get it only when asked
-adm mcp logout linear   # every agent loses its tools until the next sign-in
+adm mcp logout linear   # every agent loses its tools until the next sign-in; also revokes the login at the server
 adm mcp remove linear
 ```
 
@@ -542,7 +557,8 @@ Every agent, Pi or Claude Code, coding agent or bot, checks the connectors it wa
 | --- | --- |
 | A connector was added, and the workspace gets it (it shows `all`, below) | Restart Claude Code: `adm NAME`, `/exit`, `adm NAME` again. The conversation continues |
 | A connector that was signed out when Claude started is signed in | Type `/mcp reconnect CONNECTOR` in Claude Code |
-| A connector was signed out or removed | Nothing: Claude is told. Its tools can keep working until the server refuses the last access token |
+| A connector was signed out | Nothing: Claude is told, and `adm mcp logout` revokes the login at the connector's server. When the server can't or won't do that, `adm` says how long an agent that is already connected may keep access |
+| A connector was removed | Nothing: Claude is told. `adm mcp remove` doesn't revoke the login, so its tools can keep working until the last access token expires. Run `adm mcp logout` first to end that |
 
 If the check fails or takes longer than 5 seconds, the turn goes on with the connectors the agent already knew.
 
@@ -595,7 +611,7 @@ adm infisical status
 adm infisical logout
 ```
 
-One Infisical [Universal Auth machine identity](https://infisical.com/docs/documentation/platform/identities/universal-auth) serves the whole installation: every new shell (zsh or bash, interactive or not, including Claude Code's and Pi's bash tools) in every coding workspace, including ones a bot creates, starts with a short-lived access token for it in `INFISICAL_TOKEN`. So `infisical run --projectId … --env=dev -- …` works with no per-workspace login, including a project's own npm `@infisical/cli` under `pnpm` (which a PATH wrapper could not reach). `--domain URL` points at a self-hosted Infisical; the default is `https://app.infisical.com`.
+One Infisical [Universal Auth machine identity](https://infisical.com/docs/documentation/platform/identities/universal-auth) serves the whole installation: every new shell (zsh or bash, interactive or not, including Claude Code's and Pi's bash tools) in every coding workspace, including ones a bot creates, starts with a short-lived access token for it in `INFISICAL_TOKEN`. The `infisical` command is in the coding image (not in a bot's), so `infisical run --projectId … --env=dev -- …` works with nothing to install and no per-workspace login. So does a project's own npm `@infisical/cli` under `pnpm` (which a PATH wrapper could not reach). `--domain URL` points at a self-hosted Infisical; the default is `https://app.infisical.com`.
 
 Set the identity up for development secrets only, because every coding workspace (and so every agent) can read whatever it can read:
 
@@ -707,7 +723,7 @@ Deletion writes a durable tombstone before cancellation and runtime cleanup. Rep
 
 ```sh
 cargo fmt --check
-cargo test
+npm run test:rust
 npm run check
 npm test
 npm run test:install

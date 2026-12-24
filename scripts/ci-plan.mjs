@@ -4,14 +4,23 @@
 //   verify    false for a main commit whose tree a green run already tested
 //   cluster   false for the same main commit, and for a pull request that can't
 //             change what the cluster tests see (needsCluster)
+//   dejavu    the switch below
 //
 // A run that passed everything, cluster tests included, leaves an artifact
-// named after the Git tree it tested. A pull request's run checks out the merge
-// of the pull request and main, so its tree is the one main gets if main hasn't
-// moved. Any other tree has no artifact, and main tests it before releasing it.
+// named after the Git tree it tested. A pull request's run has the merge of the
+// pull request and main, so its tree is the one main gets if main hasn't moved.
+// Any other tree has no artifact, and main tests it before releasing it. So has
+// one whose tests didn't all run in verify, because Déjà vu knew that some had
+// passed, or whose branch isn't up to date with main: verify tests the branch's
+// own commit (ADM-242).
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+
+// The one switch for Déjà vu (ADM-242). false: nothing asks it or tells it anything,
+// in CI or in a workspace, whatever tokens there are, so every test runs. verify then
+// tests a pull request's merge with main. adm-dev, the bot that merges, decides on it.
+export const useDejavu = false;
 
 export const recordName = (tree) => `tested-tree-${tree}`;
 
@@ -64,7 +73,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       console.log(`Could not look up the tested tree, so this run tests it: ${error.message}`);
     }
   }
-  const outputs = { tree, ...plan({ event, ref, files, testedRun }) };
+  const outputs = { tree, ...plan({ event, ref, files, testedRun }), dejavu: useDejavu };
   const lines = Object.entries(outputs).map(([name, value]) => `${name}=${value}`);
   console.log([...lines, testedRun ? `Tree tested by ${testedRun}` : `No earlier test of tree ${tree} is used`].join("\n"));
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join("\n")}\n`);

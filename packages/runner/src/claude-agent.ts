@@ -21,6 +21,7 @@ import {
   claudeLoginFailure,
   claudeLoginFailureText,
   claudeLoginResumes,
+  mainThreadMessage,
 } from "./claude-login.ts";
 import {
   type ChatClear,
@@ -28,7 +29,7 @@ import {
   firstMessageError,
   messageWithFileError,
 } from "./chat-clear.ts";
-import type { ClaudeRestart } from "./claude-resume.ts";
+import { type ClaudeRestart, claudeTurnEnded } from "./claude-resume.ts";
 import { isEmptyInputBox } from "./claude-input-box.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
 import type { WorkspaceConnectors } from "./connectors.ts";
@@ -1244,8 +1245,8 @@ export class ClaudeCodeSession {
    * The conversation's newest entries: its last 256 KiB, because status reads
    * them on every `adm list` and a long transcript is many megabytes.
    */
-  async transcriptTail() {
-    const file = await this.transcriptFile();
+  async transcriptTail(transcript?: string) {
+    const file = transcript ?? (await this.transcriptFile());
     if (!file) return [];
     const handle = await open(file);
     try {
@@ -1260,6 +1261,40 @@ export class ClaudeCodeSession {
     }
   }
 
+  /**
+   * When Claude last worked (ADM-263): its newest answer. A cleared chat has
+   * none, so then the newest of the chats before it. All are on the volume, so
+   * a Pod restart changes nothing.
+   */
+  async lastWorkedAt(): Promise<number | undefined> {
+    const answeredAt = async (file: string) => {
+      const answer = (await this.transcriptTail(file)).findLast(
+        (entry) => mainThreadMessage(entry) && entry.type === "assistant",
+      );
+      const at = Date.parse(answer?.timestamp ?? "");
+      return Number.isNaN(at) ? undefined : at;
+    };
+    const current = await this.transcriptFile();
+    const at = current && (await answeredAt(current));
+    if (at) return at;
+    const directory = this.transcriptDirectory();
+    const names = await readdir(directory).catch((error) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    const earlier = await Promise.all(
+      names
+        .map((name) => join(directory, name))
+        .filter((file) => file.endsWith(".jsonl") && file !== current)
+        .map(async (file) => ({ file, at: (await stat(file)).mtimeMs })),
+    );
+    for (const { file } of earlier.sort((a, b) => b.at - a.at)) {
+      const before = await answeredAt(file);
+      if (before) return before;
+    }
+    return undefined;
+  }
+
   /** How many history events the current conversation has. */
   async historyLength() {
     return claudeTranscriptHistory(await this.transcriptEntries()).length;
@@ -1267,10 +1302,11 @@ export class ClaudeCodeSession {
 
   /**
    * How the turn after history event `before` ended, or undefined while it
-   * has not (TASK-244). Claude flips its session record to idle after it
-   * writes the turn's last reply, so idle with a reply (or an interruption)
-   * after `before` is the end of the turn. `sessionId`: the turn's own
-   * conversation, whichever one Claude is on by now (ADM-225).
+   * has not (TASK-244). Claude often flips its session record to idle some
+   * 85 ms before it writes the turn's last tool results and reply, so idle is
+   * the end only once the newest message ends a turn: until then the newest
+   * reply is what Claude said before a tool (ADM-258). `sessionId`: the turn's
+   * own conversation, whichever one Claude is on by now (ADM-225).
    */
   private async turnOutcome(
     before: number,
@@ -1287,9 +1323,8 @@ export class ClaudeCodeSession {
     if (status.status === "error")
       return { status: "failed", seq: before, error: status.error ?? "" };
     if (status.status !== "idle") return undefined;
-    const events = claudeTranscriptHistory(
-      await this.transcriptEntries(sessionId),
-    );
+    const entries = await this.transcriptEntries(sessionId);
+    const events = claudeTranscriptHistory(entries);
     const last = events.at(-1);
     if (events.length <= before || !last || last.kind === "user")
       return undefined;
@@ -1309,6 +1344,15 @@ export class ClaudeCodeSession {
         seq: events.length,
         error: "The turn was interrupted",
       };
+    try {
+      if (!claudeTurnEnded(entries)) return undefined;
+    } catch (error) {
+      return {
+        status: "failed",
+        seq: events.length,
+        error: `Cannot tell whether Claude finished: ${(error as Error).message}`,
+      };
+    }
     return { status: "completed", seq: events.length, reply: last.text };
   }
 

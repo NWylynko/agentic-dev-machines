@@ -22,6 +22,8 @@ const MAX_RUNTIME_STATUS_BYTES: u64 = 64 * 1024;
 pub(crate) const MAX_UPDATE_MAINTENANCE_SECONDS: u64 = 300;
 const UPDATE_MAINTENANCE_ACK_TIMEOUT: Duration = Duration::from_secs(25);
 static RUNTIME_MAINTENANCE_SIGNAL: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+const POD_METRICS: &str =
+    "/apis/metrics.k8s.io/v1beta1/pods?labelSelector=app.kubernetes.io%2Fmanaged-by%3Dadm";
 pub const INSTALLATION_GUIDE: &str = "https://github.com/NWylynko/agentic-dev-machines/blob/main/docs/installation.md#in-cluster-lifecycle-owner";
 
 pub fn setup_guidance(cli: &crate::Cli) -> String {
@@ -380,6 +382,7 @@ impl CreateIntent {
             template: self.template,
             hidden_tools: self.hidden_tools,
             ticket: self.ticket,
+            ticket_url: None,
             skip_queue: self.skip_queue,
             queue: None,
             lost_node: None,
@@ -623,6 +626,7 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     }
     // Starts queued coding agents once Kueue admits them (ADM-184).
     crate::agent_queue::spawn_admission_watcher(cli.clone_for_lifecycle(), wake.clone());
+    crate::published_releases::spawn_watcher(cli.clone_for_lifecycle());
     // Keeps workspaces from the addresses of nodes that join (ADM-161).
     crate::workspace_egress::spawn_cluster_watchers(&cli);
     // Puts a dead node's agents back in line (ADM-250).
@@ -772,6 +776,19 @@ fn run_operations(cli: crate::Cli, work: mpsc::Receiver<String>, wake: mpsc::Sen
             let _worker = Worker;
             let run_again = run_operation(&cli, &operation_id);
             crate::workspace_power::notify_power_changed();
+            // However it ended, starts that waited for the slot it got run now
+            // (ADM-280): they find the agent up, or try it themselves.
+            match cli
+                .store()
+                .and_then(|store| store.overtaken_starts(&operation_id))
+            {
+                Ok(starts) => starts.into_iter().for_each(|start| {
+                    let _ = wake.send(start);
+                }),
+                Err(error) => eprintln!(
+                    "adm lifecycle: starts that waited with operation {operation_id} were not woken: {error:#}"
+                ),
+            }
             let mut active = active_operations.lock().unwrap_or_else(|p| p.into_inner());
             active.running.remove(&operation_id);
             if active.again.remove(&operation_id) || run_again {
@@ -781,9 +798,9 @@ fn run_operations(cli: crate::Cli, work: mpsc::Receiver<String>, wake: mpsc::Sen
     }
 }
 
-/// Returns whether to run it again: Kueue admitted the agent after the
-/// operation looked and before it was recorded as `queued`, so the admission
-/// watcher found nothing to wake.
+/// Returns whether to run it again: Kueue admitted the agent, or another
+/// operation moved the workspace on, after this one looked and before it was
+/// recorded as `queued`, so nothing was there to wake.
 fn run_operation(cli: &crate::Cli, operation_id: &str) -> bool {
     // Held until the outcome is recorded, so a newer update of the same
     // workspace starts only once this one has finished or stopped.
@@ -819,6 +836,9 @@ fn run_operation(cli: &crate::Cli, operation_id: &str) -> bool {
                 let existing = cli.store()?.find(&receipt.workspace_id);
                 match existing {
                     Ok(workspace) if workspace.phase == "ready" => workspace,
+                    Ok(workspace) if matches!(&*workspace.phase, "deleting" | "deleted") => {
+                        anyhow::bail!("workspace was destroyed before its create finished")
+                    }
                     Ok(workspace) => crate::workspaces::create_persisted(cli, workspace)?,
                     Err(_) => {
                         anyhow::bail!("admitted workspace {} is missing", receipt.workspace_id)
@@ -851,17 +871,19 @@ fn run_operation(cli: &crate::Cli, operation_id: &str) -> bool {
             "lifecycle operation workspace identity changed"
         );
         cli.check_lifecycle_fence()?;
-        // A create waiting for a Kueue slot stays open (ADM-184): the
-        // admission watcher sends it back here once Kueue admits it.
-        let (status, stage) = if workspace.phase == crate::agent_queue::QUEUED {
-            (crate::agent_queue::QUEUED, "waiting for a slot")
-        } else {
-            ("completed", workspace.phase.as_str())
-        };
-        cli.store()?
-            .update_lifecycle_operation(operation_id, status, stage, None)?;
-        Ok(status == crate::agent_queue::QUEUED
-            && crate::agent_queue::admitted(cli, &workspace).unwrap_or_else(|error| {
+        if workspace.phase != crate::agent_queue::QUEUED {
+            cli.store()?.update_lifecycle_operation(
+                operation_id,
+                "completed",
+                &workspace.phase,
+                None,
+            )?;
+            return Ok(false);
+        }
+        // One waiting for a Kueue slot stays open (ADM-184): the admission
+        // watcher sends it back here once Kueue admits it.
+        Ok(!cli.store()?.leave_queued(operation_id)?
+            || crate::agent_queue::admitted(cli, &workspace).unwrap_or_else(|error| {
                 eprintln!("adm lifecycle: {}: {error:#}", workspace.name);
                 false
             }))
@@ -1131,13 +1153,16 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
         return Ok(());
     }
     // Real bytes on disk per workspace (work + scratch, per copy) from
-    // Longhorn, read alongside the Pods and runtimes (TASK-87, TASK-114).
-    let (result, disk) = thread::scope(|scope| {
+    // Longhorn, and the CPU and memory in use from metrics-server, read
+    // alongside the Pods and runtimes (TASK-87, TASK-114, ADM-265).
+    let (result, disk, usage) = thread::scope(|scope| {
         let disk = scope.spawn(|| crate::longhorn_storage::namespace_disk_use_bounded(cli));
+        let usage = scope.spawn(|| namespace_usage(cli));
         let result = enrich_pods_and_runtimes(cli, workspaces);
-        (result, disk.join())
+        (result, disk.join(), usage.join())
     });
     let disk = disk.unwrap_or_else(|_| Err(anyhow::anyhow!("Longhorn disk read panicked")));
+    let usage = usage.unwrap_or_else(|_| Err(anyhow::anyhow!("metrics read panicked")));
     // A queued agent has no Pod yet: its activity is its place in line.
     crate::agent_queue::show_places_in_line(cli, workspaces);
     crate::workspace_power::show_power_phases(cli, workspaces)?;
@@ -1164,8 +1189,42 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
             }
             Err(error) => status["diskError"] = serde_json::json!(format!("{error:#}")),
         }
+        match &usage {
+            // None yet for a Pod that just started, and never for one that isn't there.
+            Ok(totals) => {
+                if let Some((cpu, memory)) = totals.get(&workspace.namespace) {
+                    status["cpuCores"] = serde_json::json!(cpu);
+                    status["memoryBytes"] = serde_json::json!(*memory as u64);
+                }
+            }
+            Err(error) => status["usageError"] = serde_json::json!(format!("{error:#}")),
+        }
     }
+    crate::published_releases::show_versions(workspaces);
     result
+}
+
+/// CPU cores and memory bytes each workspace uses now, from metrics-server:
+/// all its Pods and containers, so its Docker engine and `/repos` count too.
+fn namespace_usage(cli: &crate::Cli) -> Result<HashMap<String, (f64, f64)>> {
+    let metrics: Value = serde_json::from_slice(&crate::workspaces::kubectl_bounded(
+        cli,
+        &["get", "--raw", POD_METRICS],
+        None,
+    )?)
+    .context("decode Pod metrics")?;
+    let mut totals: HashMap<String, (f64, f64)> = HashMap::new();
+    for pod in metrics["items"].as_array().into_iter().flatten() {
+        let Some(namespace) = pod["metadata"]["namespace"].as_str() else {
+            continue;
+        };
+        let total = totals.entry(namespace.to_owned()).or_default();
+        for container in pod["containers"].as_array().into_iter().flatten() {
+            total.0 += crate::workspace_size::quantity(&container["usage"]["cpu"]);
+            total.1 += crate::workspace_size::quantity(&container["usage"]["memory"]);
+        }
+    }
+    Ok(totals)
 }
 
 fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Result<()> {
@@ -1379,6 +1438,10 @@ fn collect_runtime_status(
                         if let Some(idle) = report.get("idle") {
                             status["idle"] = idle.clone();
                         }
+                        // Since the agent last worked, bots too (ADM-263).
+                        if let Some(seconds) = report.get("idleSeconds") {
+                            status["idleSeconds"] = seconds.clone();
+                        }
                         // Claude Code runs here (the in-Pod marker, TASK-240).
                         if report["claudeCode"] == true {
                             status["claudeCode"] = Value::Bool(true);
@@ -1558,6 +1621,12 @@ fn valid_runtime_status_report(report: &Value) -> bool {
     }
     if let Some(idle) = report.get("idle")
         && !valid_idle_report(idle)
+    {
+        return false;
+    }
+    if report
+        .get("idleSeconds")
+        .is_some_and(|seconds| seconds.as_u64().is_none())
     {
         return false;
     }

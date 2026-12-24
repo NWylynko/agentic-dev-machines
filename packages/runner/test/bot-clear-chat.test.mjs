@@ -32,6 +32,16 @@ function terminal(bot) {
   };
 }
 
+const aSecond = () => new Promise((resolve) => setTimeout(resolve, 1100));
+
+/** For adm list (ADM-263): since the old chat's answer, not since the clear. */
+function idleSinceTheAnswer({ idleSeconds }, askedAt) {
+  assert.ok(
+    idleSeconds >= 1 && idleSeconds <= (Date.now() - askedAt) / 1000,
+    `${idleSeconds} s, asked ${Date.now() - askedAt} ms ago`,
+  );
+}
+
 const say = async (bot, id, message, extra = {}) => {
   const sent = await bot.request(`/v1/workspaces/${id}/input`, "POST", {
     message,
@@ -55,6 +65,8 @@ test(
       "a new chat has nothing to clear",
     );
 
+    await aSecond();
+    const askedAt = Date.now();
     await say(bot, id, "remember the old topic");
     await within(
       bot.api.waitFor((entry) => entry.text?.includes("the old topic")),
@@ -76,9 +88,11 @@ test(
     });
     assert.equal(armed.status, 200, JSON.stringify(armed.body));
 
+    await aSecond();
     const cleared = await clear();
     assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
     assert.equal(cleared.body.cleared, true);
+    idleSinceTheAnswer(await bot.runtimeStatus(), askedAt);
     const after = await bot.status();
     assert.notEqual(after.sessionId, before.sessionId);
     assert.equal(after.promptCache.state, "empty");
@@ -290,6 +304,8 @@ test(
 
     const fifo = join(directory, "turn");
     await run("mkfifo", [fifo]);
+    await aSecond();
+    const askedAt = Date.now();
     await post("/input", {
       message: fauxTurn("old answer", [
         { tool: "bash", args: { command: `cat ${fifo}` } },
@@ -316,6 +332,7 @@ test(
       prompt: "look again",
     });
     const old = (await runner.request(path)).body.conversationId;
+    await aSecond();
     const cleared = await until(async () => {
       const answer = await post("/clear", {});
       return answer.status === 200 && answer;
@@ -323,6 +340,8 @@ test(
     assert.equal(cleared.body.cleared, true);
     const now = (await runner.request(path)).body;
     assert.notEqual(now.conversationId, old);
+    const report = await runner.request(`${path}/runtime-status`);
+    idleSinceTheAnswer(report.body, askedAt);
     const again = await post("/clear", {});
     assert.equal(again.body.cleared, false, "nothing left to clear");
     assert.equal(now.goals[0].id, goal.id);

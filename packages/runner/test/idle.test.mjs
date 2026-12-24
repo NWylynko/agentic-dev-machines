@@ -243,6 +243,7 @@ test(
     // A prompt the lifecycle authorized before the stop, but that isn't
     // handed over yet: a stop would cut it off after it was accepted.
     const handover = (holdCheck = holding());
+    const asking = Date.now();
     const late = post("/input", {
       requestId: "late",
       message: `/faux ${JSON.stringify({ calls: [], answer: "late answer" })}`,
@@ -264,6 +265,7 @@ test(
     for (let tries = 0; (await ask()).notIdle && tries < 50; tries++)
       await new Promise((resolve) => setTimeout(resolve, 50));
     await idle("after the late prompt");
+    const answered = Date.now();
     // One that comes and is taken while the look goes on, after its part.
     holdDocker = holding();
     const look = ask();
@@ -316,6 +318,18 @@ test(
     await rm(proc, { recursive: true });
     await busy(/^not being able to tell: .*ENOENT/);
     assert.deepEqual(asked, [], "never asked while the setting is off");
+    // For adm list (ADM-263): since its last answer, whatever keeps it from
+    // being stopped, and people who only looked.
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.max(0, answered + 1100 - Date.now())),
+    );
+    const report = (await runner.request(`${path}/runtime-status`)).body;
+    assert.equal(report.activity.status, "idle");
+    assert.ok(
+      report.idleSeconds > 0 &&
+        report.idleSeconds <= (Date.now() - asking) / 1000,
+      String(report.idleSeconds),
+    );
 
     // The renewals themselves, every 10 s.
     const status = async () =>

@@ -179,7 +179,7 @@ adm update-workspace my-project
 - A custom image is any role image outside the release's own `adm-code`/`adm-bot` repository, `adm-dev` included. ADM reads it from the workspace's record.
 - ADM warns when the `latest` build is built on another ADM release than the installed one, because the workspace then gets that release's agent runtime and Claude Code. Rebuild the image and run the command again. The release comes from the `dev.adm.release` label on ADM's images, which yours inherits; don't set it yourself. Images built on a release from before the label existed get no warning.
 - Run `adm update` first if the cluster is on an older release than your build: the release check refuses a mismatched client.
-- `adm list` shows the release of the stock init and repositories containers (the `RELEASE` column), not your image's base, so a custom-image workspace looks current after an update on the current release even if your image was built on an older one.
+- `adm list`'s `VERSION` is about the stock init and repositories containers, not your image's base, so a custom-image workspace looks current after an update on the current release even if your image was built on an older one.
 
 ## Limits
 

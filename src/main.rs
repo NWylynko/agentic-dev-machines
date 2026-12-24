@@ -31,6 +31,7 @@ mod pod_wait;
 mod port_forward;
 mod provider_auth;
 mod provider_auth_routes;
+mod published_releases;
 mod registry_pull;
 mod repo_registry;
 mod repos;
@@ -51,6 +52,7 @@ mod update_check;
 mod workspace_egress;
 mod workspace_power;
 mod workspace_size;
+mod workspace_tables;
 mod workspaces;
 
 use anyhow::{Context, Result, bail};
@@ -1260,15 +1262,7 @@ fn print_workspace_summaries(summaries: &[[String; 12]]) {
 }
 
 fn print_workspace_list(items: &[Value]) {
-    if items.is_empty() {
-        println!("No workspaces");
-        return;
-    }
-    let summaries = items
-        .iter()
-        .map(|workspace| workspace_summary(workspace, &workspace["activity"]))
-        .collect::<Vec<_>>();
-    print_workspace_summaries(&summaries);
+    workspace_tables::print(items);
     for workspace in items {
         print_summary_errors(workspace);
     }

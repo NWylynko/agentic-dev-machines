@@ -14,6 +14,7 @@ import {
   type McpOAuthState,
   type McpOAuthStateStore,
 } from "@earendil-works/pi-mcp/oauth";
+import { revokeConnectorLogin } from "./connector-revocation.ts";
 
 /** Whether a new workspace gets the connector without asking (ADM-218). */
 type ConnectorAccess = "default" | "opt-in";
@@ -60,6 +61,15 @@ class ConnectorError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+
+/** The longest a logout waits for the connector's server. */
+const LOGOUT_WAIT_MS = 10_000;
+
+/** Tells one login from another: a refresh replaces only the one it began with. */
+function loginOf(oauth: McpOAuthState | undefined) {
+  const tokens = oauth?.tokens;
+  return tokens && `${tokens.access_token} ${tokens.refresh_token ?? ""}`;
 }
 
 /** The MCP tool-name prefix for a connector: `mcp_<name>_`. */
@@ -174,9 +184,12 @@ async function listConnectorTools(url: string, accessToken: string) {
 export async function createConnectorAuthority({
   statePath,
   ownerGuard,
+  logoutWaitMs = LOGOUT_WAIT_MS,
 }: {
   statePath: string;
   ownerGuard?: () => Promise<boolean>;
+  /** Adjustable for tests. */
+  logoutWaitMs?: number;
 }) {
   let state: ConnectorState = { connectors: {} };
   try {
@@ -236,16 +249,30 @@ export async function createConnectorAuthority({
     return found;
   }
 
-  /** Durable OAuth state for one connector; a removed connector is never recreated. */
-  function connectorOAuthStore(name: string): McpOAuthStateStore {
-    return {
+  /**
+   * Durable OAuth state for one refresh. It saves only over the login the
+   * refresh began with: a logout, a new sign-in or a removal meanwhile stands.
+   */
+  function refreshStore(name: string) {
+    let login = loginOf(state.connectors[name]?.oauth);
+    let unsaved: McpOAuthState | undefined;
+    const current = (from: ConnectorState) =>
+      loginOf(from.connectors[name]?.oauth) === login;
+    const store: McpOAuthStateStore = {
       load: () => structuredClone(state.connectors[name]?.oauth),
-      save: (oauth) =>
-        persist((draft) => {
+      save: async (oauth) => {
+        let saved = false;
+        await persist((draft) => {
           const target = draft.connectors[name];
-          if (target) target.oauth = storedOAuth(oauth);
-        }),
+          if (!target || !current(draft)) return;
+          target.oauth = storedOAuth(oauth);
+          saved = true;
+        });
+        if (saved) login = loginOf(oauth);
+        else if (oauth.tokens) unsaved = oauth;
+      },
     };
+    return { store, current, unsaved: () => unsaved };
   }
 
   async function startSignIn(name: string, redirectUrl: unknown) {
@@ -372,28 +399,41 @@ export async function createConnectorAuthority({
 
   async function refresh(name: string) {
     const connector = record(name);
+    const { store, current, unsaved } = refreshStore(name);
     const provider = new McpOAuthProvider({
       serverUrl: connector.url,
       redirectUrl: connector.redirectUrl ?? "http://127.0.0.1/callback",
       clientMetadata: CLIENT_METADATA,
       ...registeredClientOptions(connector),
-      store: connectorOAuthStore(name),
+      store,
       onRedirect: () => {},
     });
+    let authorized = false;
     let failure: string | undefined;
     try {
-      if (
+      authorized =
         (await authorizeMcp(provider, { serverUrl: connector.url })) ===
-        "AUTHORIZED"
-      )
-        return record(name).oauth!.tokens!.access_token;
+        "AUTHORIZED";
     } catch (error) {
       failure = error instanceof Error ? error.message : String(error);
     }
+    if (!current(state)) {
+      const tokens = record(name).oauth?.tokens;
+      if (tokens) return tokens.access_token;
+      const late = unsaved();
+      if (late)
+        void revokeConnectorLogin(
+          late,
+          connector.client ?? late.clientInformation,
+          AbortSignal.timeout(logoutWaitMs),
+        );
+      throw signInRequired(name);
+    }
+    if (authorized) return record(name).oauth!.tokens!.access_token;
     if (state.connectors[name]?.oauth?.tokens?.refresh_token === undefined) {
       await persist((draft) => {
         const target = draft.connectors[name];
-        if (!target) return;
+        if (!target || !current(draft)) return;
         if (target.oauth) delete target.oauth.tokens;
         target.error = "the server rejected the saved sign-in";
       });
@@ -436,10 +476,46 @@ export async function createConnectorAuthority({
     // Concurrent Pods share one refresh: a rotating refresh token is single use.
     let running = refreshes.get(name);
     if (!running) {
-      running = refresh(name).finally(() => refreshes.delete(name));
+      running = refresh(name).finally(() => {
+        if (refreshes.get(name) === running) refreshes.delete(name);
+      });
       refreshes.set(name, running);
     }
     return running;
+  }
+
+  /**
+   * Drop the login here, then revoke it at the server: from the first step on
+   * no Pod gets a token, and the server can't make a logout fail.
+   */
+  async function logOut(name: string) {
+    const signal = AbortSignal.timeout(logoutWaitMs);
+    // A refresh under way replaces both tokens; one that takes longer than
+    // this saves nothing, and a later sign-in doesn't wait for it either.
+    await Promise.race([
+      refreshes.get(name)?.catch(() => {}),
+      new Promise((resolve) => signal.addEventListener("abort", resolve)),
+    ]);
+    refreshes.delete(name);
+    let login: ConnectorRecord | undefined;
+    await persist((draft) => {
+      const target = draft.connectors[name];
+      if (!target) return;
+      login = structuredClone(target);
+      if (target.oauth) delete target.oauth.tokens;
+      delete target.error;
+    });
+    const remains = login?.oauth?.tokens
+      ? await revokeConnectorLogin(
+          login.oauth,
+          login.client ?? login.oauth.clientInformation,
+          signal,
+        )
+      : undefined;
+    return {
+      ...publicConnector(name, record(name)),
+      ...(remains ? { remains } : {}),
+    };
   }
 
   async function handle(
@@ -582,16 +658,7 @@ export async function createConnectorAuthority({
       }
       if (request.method === "POST" && action === "logout") {
         record(name);
-        await persist((draft) => {
-          const target = draft.connectors[name]!;
-          if (target.oauth) delete target.oauth.tokens;
-          delete target.error;
-        });
-        return send(
-          response,
-          200,
-          publicConnector(name, state.connectors[name]!),
-        );
+        return send(response, 200, await logOut(name));
       }
       if (request.method === "POST" && action === "sign-in")
         return send(

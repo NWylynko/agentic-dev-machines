@@ -441,6 +441,9 @@ test(
     const cold = (await bot.status()).promptCache;
     assert.equal(cold.state, "cold", JSON.stringify(cold));
     assert.ok(cold.contextTokens >= 150000, JSON.stringify(cold));
+    // adm list's idle time (ADM-263) comes from the same transcript.
+    const { idleSeconds } = await bot.runtimeStatus();
+    assert.ok(idleSeconds >= 7200 && idleSeconds < 7300, String(idleSeconds));
 
     const prompt = "Wake on a cold cache: check the release agent.";
     assert.equal((await bot.armDue(prompt)).status, 200);

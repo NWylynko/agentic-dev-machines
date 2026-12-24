@@ -200,9 +200,13 @@ fn start_service(root: &Path, port: u16) -> ServiceProcess {
         .append(true)
         .open(&log_path)
         .unwrap();
+    // One installed from a release asks GitHub for the published ones
+    // (ADM-265): never the real one.
+    let installed = env.iter().any(|(name, _)| name == "ADM_RELEASE");
     ServiceProcess(
         adm_command()
             .process_group(0)
+            .envs(installed.then_some(("ADM_GITHUB_API_URL", "http://127.0.0.1:9")))
             .env("ADM_PROVIDER_AUTH_URL", logged_out_authority_url())
             .envs(env)
             .args(["--state-dir"])
@@ -731,7 +735,8 @@ elif args[:2] == ['get','workloads.kueue.x-k8s.io,localqueues.kueue.x-k8s.io']:
     print(json.dumps({'kind':'List','items':json.loads((root/'kueue-others.json').read_text())+items}))
 elif args[:2] == ['get','workloads.kueue.x-k8s.io'] and '--watch' in args:
     # The admission watcher: no event comes while a test keeps an agent queued.
-    while (root/'kueue-pending').exists(): time.sleep(.05)
+    # `kueue-watch-late`: Kueue has admitted them, but its event is still on its way (ADM-280).
+    while (root/'kueue-pending').exists() or (root/'kueue-watch-late').exists(): time.sleep(.05)
     # Kueue freed its slots: every agent waiting is admitted.
     with locked(): state=load_state()
     for namespace, item in state.items():
@@ -757,6 +762,8 @@ elif args[:2] == ['get','nodes.longhorn.io']:
         disk=lambda: {'d':{'storageMaximum':100*2**30,'storageAvailable':80*2**30}}
         print(json.dumps({'items':[{'metadata':{'name':'node-'+str(i)},'status':{'diskStatus':disk()}} for i in range(3)]}))
 elif args[:2] == ['get','replicas.longhorn.io']:
+    print(json.dumps({'items':[]}))
+elif args[:2] == ['get','--raw'] and args[2].startswith('/apis/metrics.k8s.io/'):
     print(json.dumps({'items':[]}))
 elif args[:2] == ['get','volumes.longhorn.io']:
     volumes=root/'longhorn-volumes.json'
@@ -8593,7 +8600,7 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
             .unwrap_or_else(|| panic!("{name}: {table}"))
     };
     assert!(
-        row("emails-131").contains("  other-bot (from first-bot)  "),
+        row("emails-131").ends_with("  other-bot (from first-bot)"),
         "{table}"
     );
     assert!(!row("loner").contains("bot"), "{table}");
@@ -9516,14 +9523,8 @@ fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
     assert_eq!(bot_start["stdin"], "watch the agents");
     let list = adm(&["list"]);
     let table = String::from_utf8_lossy(&list.stdout);
-    let row = table
-        .lines()
-        .find(|line| line.starts_with("boss-bot"))
-        .unwrap_or_else(|| panic!("{table}"));
-    assert!(
-        row.contains("claude") && !row.contains("claude+pi"),
-        "{row}"
-    );
+    let (_, bots) = table.split_once("BOTS ").unwrap();
+    assert!(bots.contains("\nboss-bot "), "{table}");
 
     // A bot's createAgent follows the setting too, and needs a task for it.
     let bot_id = bot["id"].as_str().unwrap().to_owned();
@@ -11648,8 +11649,8 @@ fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
         root.path().join("tracker-answers.json"),
         json!({
             "ADM-1":{"content":[{"type":"text","text":markdown}],
-                "structuredContent":{"key":"ADM-1","priority":"high"}},
-            "ADM-2":{"content":[{"type":"text","text":r#"{"key":"ADM-2","priority":"urgent"}"#}]},
+                "structuredContent":{"key":"ADM-1","priority":"high","url":"https://tracker.example/ADM-1"}},
+            "ADM-2":{"content":[{"type":"text","text":r#"{"key":"ADM-2","priority":"urgent","url":"http://tracker.example/ADM-2"}"#}]},
             "ADM-3":{"content":[{"type":"text","text":"# ADM-3\n\nHigh bug."}]},
             "ADM-4":{"content":[{"type":"text","text":"# ADM-4"}],"structuredContent":{"key":"ADM-4"}},
             "ADM-5":{"content":[{"type":"text","text":"item ADM-5 not found"}],"isError":true},
@@ -11734,6 +11735,13 @@ fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
         .unwrap();
         assert_eq!(created["phase"], "ready", "{created}");
         assert_eq!(created["queue"]["priority"], priority, "{created}");
+        // `adm list` links the key there (ADM-265): https only.
+        let link = json!("https://tracker.example/ADM-1");
+        assert_eq!(
+            created.get("ticket_url"),
+            (ticket == "ADM-1").then_some(&link),
+            "{created}"
+        );
         let live: Value =
             serde_json::from_slice(&fs::read(root.path().join("live.json")).unwrap()).unwrap();
         let workload = &live[format!(
@@ -12087,7 +12095,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
         .lines()
         .find(|line| line.starts_with("shell-only"))
         .unwrap_or_else(|| panic!("{table}"));
-    assert!(row.split_whitespace().nth(2) == Some("none"), "{table}");
+    assert!(row.split_whitespace().nth(1) == Some("ready"), "{table}");
     let listed = adm(&["list", "--json"]);
     let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
     let listed = listed
@@ -12977,6 +12985,9 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                         if let Ok(idle) = fs::read_to_string(root.join(format!("idle-{id}"))) {
                             report["idle"] = serde_json::from_str(&idle).unwrap();
                         }
+                        if let Ok(ago) = fs::read_to_string(root.join(format!("worked-{id}"))) {
+                            report["idleSeconds"] = serde_json::from_str(&ago).unwrap();
+                        }
                         report.to_string()
                     });
                 }
@@ -13393,13 +13404,13 @@ fn an_agent_idle_past_the_limit_is_stopped_and_a_prompt_brings_it_back() {
         assert!(out.contains(text), "{text}: {out}");
     };
     let status = ["status", "quiet-agent"];
-    shows(&["list"], "idle 1h 5m");
+    shows(&["list"], " idle 1h ");
     shows(&status, "Idle: for 1h 5m; stopped by itself after 2h idle");
     // A Pi agent with no model picked, or whose last turn failed, does nothing
     // either: its state stays visible beside the idle time.
     for state in ["needs_model", "error"] {
         fs::write(fixture.file(&format!("activity-{id}")), state).unwrap();
-        shows(&["list"], &format!("{state}, idle 1h 5m"));
+        shows(&["list"], &format!("{state}, idle 1h "));
         shows(&status, "Idle: for 1h 5m");
     }
     let report =
@@ -13469,6 +13480,107 @@ fn an_agent_idle_past_the_limit_is_stopped_and_a_prompt_brings_it_back() {
     let started = fixture.record(id);
     assert_eq!(started["phase"], "ready", "{started}");
     assert!(started.get("idle_stop").is_none(), "{started}");
+}
+
+/// ADM-263: `adm list` shows how long a bot has been idle, in one unit, and a
+/// bot is never stopped for it.
+#[test]
+fn an_idle_bot_shows_since_when_and_is_never_stopped() {
+    let fixture = start_power_fixture();
+    let mut spec = workspace_spec("quiet-bot");
+    spec["role"] = "bot".into();
+    let bot = fixture.ready_workspace(spec);
+    let id = bot["id"].as_str().unwrap();
+    for (seconds, shown) in [("7", " idle 7s "), ("432000", " idle 5d ")] {
+        fs::write(fixture.file(&format!("worked-{id}")), seconds).unwrap();
+        // A runner on a busy machine can miss the 1 s it has to answer.
+        let list = wait_for(|| {
+            Some(fixture.cli_ok(&["list"]).0).filter(|out| !out.contains("unavailable"))
+        });
+        assert!(list.contains(shown), "{shown}: {list}");
+    }
+    let status = wait_for(|| {
+        Some(fixture.cli_ok(&["status", "quiet-bot"]).0).filter(|out| !out.contains("unavailable "))
+    });
+    assert!(status.contains("idle 5d"), "{status}");
+    fixture.cli_ok(&["settings", "set", "coding-agent-idle-stop", "1s"]);
+    assert_eq!(fixture.idle_limit(&bot), Value::Null);
+    assert_eq!(fixture.reports_idle(&bot, 432_000), None);
+    assert_eq!(fixture.record(id)["phase"], "ready");
+}
+
+/// ADM-265: each workspace says how many published releases it is behind, and
+/// one on a build that was never published is a beta. GitHub is asked by the
+/// lifecycle on its own, so when it doesn't answer the list still comes.
+#[test]
+fn workspaces_say_how_many_published_releases_they_are_behind() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let github = thread::spawn(move || {
+        let release = |tag: &str, day: u8| json!({"tag_name":tag,"created_at":format!("2026-12-{day}T00:00:00Z"),"draft":false,"prerelease":false});
+        for mut stream in listener.incoming().flatten() {
+            let Some(FakeServerRequest { first_line, .. }) = read_fake_server_request(&mut stream)
+            else {
+                continue;
+            };
+            let path = first_line.split(' ').nth(1).unwrap();
+            if path == "/shutdown" {
+                break;
+            }
+            let releases = "/repos/NWylynko/agentic-dev-machines/releases";
+            let (status, body) = match path.strip_prefix(releases).unwrap() {
+                "?per_page=100" => (
+                    "200 OK",
+                    json!([
+                        release("sha-new", 23),
+                        release("sha-old", 21),
+                        release("sha-mid", 22)
+                    ]),
+                ),
+                "/tags/sha-branch" => ("404 Not Found", json!({"message":"Not Found"})),
+                other => panic!("GitHub was asked for {other}"),
+            };
+            answer_fake_server_request(&mut stream, status, body.to_string());
+        }
+    });
+    let api = format!("http://127.0.0.1:{port}");
+    let fixture =
+        start_maintenance_fixture_with_env(Some("sha-mid"), &[("ADM_GITHUB_API_URL", &api)]);
+    let on = |fixture: &MaintenanceFixture, name: &str, release: &str| {
+        let mut spec = workspace_spec(name);
+        spec["workspace_image"] = json!(format!("ghcr.io/example/adm-workspace:{release}"));
+        fixture.ready_workspace(spec);
+    };
+    for release in ["sha-new", "sha-old", "sha-branch"] {
+        on(&fixture, &format!("on-{release}"), release);
+    }
+    let versions = |fixture: &MaintenanceFixture| -> Vec<Value> {
+        let (_, listed) = fixture.admin("GET", "/v1/workspaces", None);
+        let version = |workspace: &Value| workspace["runtime_status"]["version"].clone();
+        listed.as_array().unwrap().iter().map(version).collect()
+    };
+    // The unknown release is looked up within seconds of the list that met it.
+    let shown = wait_for(|| {
+        Some(versions(&fixture)).filter(|all| all.iter().all(|v| v.get("error").is_none()))
+    });
+    assert_eq!(
+        shown,
+        [
+            json!({"behind":0}),
+            json!({"behind":2}),
+            json!({"beta":true})
+        ]
+    );
+    stop_http_stub(port, github);
+
+    let offline = start_maintenance_fixture_on_release(Some("sha-mid"));
+    on(&offline, "same", "sha-mid");
+    on(&offline, "other", "sha-old");
+    let shown = wait_for(|| {
+        Some(versions(&offline)).filter(|all| all[0].to_string().contains("ask GitHub"))
+    });
+    assert_eq!(shown[0]["installed"], true, "{shown:?}");
+    assert_eq!(shown[1]["installed"], false, "{shown:?}");
 }
 
 /// ADM-198: before anything is scaled down the runner is asked once more. A
@@ -14331,6 +14443,151 @@ fn a_bots_prompts_to_a_queued_agent_are_kept_and_delivered_once_in_order() {
     thread::sleep(Duration::from_millis(300));
     assert_eq!(fixture.turn_messages(), ["first", "second"]);
     assert!(fixture.record(&id)["waiting_prompts"].is_null());
+}
+
+impl MaintenanceFixture {
+    /// A start of a stopped agent, waiting for a slot. Kueue has one from now
+    /// on, but the watcher hears of it only once `kueue-watch-late` is gone,
+    /// so another start gets it first.
+    fn start_waiting_for_a_slot(&mut self, id: &str, message: &str) -> String {
+        fs::write(self.file("kueue-pending"), "").unwrap();
+        let start = self.start_with_prompt(id, message);
+        self.operation_reaches(&start, "queued");
+        // Its worker asks Kueue once more after that, and would find the slot.
+        // A new lifecycle has no such worker.
+        self.restart();
+        fs::write(self.file("kueue-watch-late"), "").unwrap();
+        fs::remove_file(self.file("kueue-pending")).unwrap();
+        assert_eq!(self.operation(&start)["status"], "queued");
+        start
+    }
+
+    fn start_with_prompt(&self, id: &str, message: &str) -> String {
+        let prompt = json!({"prompt":{"message":message,"requestId":format!("bot:{message}"),"whenBusy":"followUp"}});
+        let (status, receipt) = self.bot_operates("start", id, prompt);
+        assert_eq!(status, 202, "{receipt}");
+        receipt["operationId"].as_str().unwrap().to_owned()
+    }
+}
+
+/// ADM-280: main went red on a start that stayed `queued` for ever, because
+/// another start of the same agent had taken the slot. Both end now, also when
+/// the lifecycle dies in between, and after one that left such a start behind.
+#[test]
+fn a_start_whose_slot_another_start_took_ends_with_it() {
+    let mut fixture = start_power_fixture();
+    fs::write(fixture.file("kueue-installed"), "").unwrap();
+    fixture.leased_bot("boss");
+    let (_, id) = fixture.stopped_ticket_agent("waits");
+    let first = fixture.start_waiting_for_a_slot(&id, "first");
+    let second = fixture.start_with_prompt(&id, "second");
+    fixture.operation_reaches(&second, "completed");
+    fixture.operation_reaches(&first, "completed");
+    assert_eq!(fixture.turn_messages(), ["first", "second"]);
+
+    // The same, but the lifecycle dies while the second start hands over the prompts.
+    let stop = fixture.admitted("stop", &id, json!({}));
+    fixture.operation_reaches(&stop, "completed");
+    let third = fixture.start_waiting_for_a_slot(&id, "third");
+    fs::write(fixture.file("hold-input"), "").unwrap();
+    let fourth = fixture.start_with_prompt(&id, "fourth");
+    wait_for(|| (fixture.turn_messages().len() == 3).then_some(()));
+    assert_eq!(fixture.operation(&third)["status"], "queued");
+    fixture.service.crash();
+    fs::remove_file(fixture.file("hold-input")).unwrap();
+    fixture.restart();
+    fixture.operation_reaches(&fourth, "completed");
+    fixture.operation_reaches(&third, "completed");
+    let all = ["first", "second", "third", "fourth"];
+    assert_eq!(fixture.turn_messages(), all);
+
+    // What a lifecycle from before ADM-280 left behind.
+    let left = fixture.database().execute(
+        "UPDATE lifecycle_operations SET status='queued',stage='waiting for a slot' WHERE operation_id=?1",
+        [&third],
+    );
+    assert_eq!(left.unwrap(), 1);
+    fixture.restart();
+    fixture.operation_reaches(&third, "completed");
+    assert_eq!(fixture.record(&id)["phase"], "ready");
+    assert_eq!(fixture.turn_messages(), all);
+}
+
+/// The start that took the slot fails: the one that waited is tried too, and
+/// ends with its reason. The next start brings the agent up with both prompts.
+#[test]
+fn a_waiting_start_ends_with_a_reason_when_the_one_that_got_the_slot_fails() {
+    let mut fixture = start_power_fixture();
+    fs::write(fixture.file("kueue-installed"), "").unwrap();
+    fixture.leased_bot("boss");
+    let (_, id) = fixture.stopped_ticket_agent("waits");
+    let first = fixture.start_waiting_for_a_slot(&id, "first");
+    fs::write(fixture.file("slow-pod.json"), pod_pulling("test-image", 3)).unwrap();
+    let second = fixture.start_with_prompt(&id, "second");
+    for start in [&second, &first] {
+        let failed = fixture.operation_reaches(start, "failed");
+        let reason = failed["lastError"].as_str().unwrap();
+        assert!(reason.contains("test-image"), "{failed}");
+    }
+    assert!(fixture.turn_messages().is_empty());
+    fs::remove_file(fixture.file("slow-pod.json")).unwrap();
+    let third = fixture.admitted("start", &id, json!({}));
+    fixture.operation_reaches(&third, "completed");
+    assert_eq!(fixture.turn_messages(), ["first", "second"]);
+}
+
+/// Between marking the workspace `queued` and recording the operation as
+/// `queued`, another operation can move the workspace on. A trigger does so at
+/// that very moment, since nothing outside can hold it open.
+#[test]
+fn an_operation_is_left_queued_only_while_its_workspace_is() {
+    let fixture = start_power_fixture();
+    fs::write(fixture.file("kueue-installed"), "").unwrap();
+    let (_, id) = fixture.stopped_ticket_agent("waits");
+    let moves_on_to = |phase: &str| {
+        fixture
+            .database()
+            .execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS moves_on; DROP TABLE IF EXISTS moves_on_once;
+                 CREATE TABLE moves_on_once(once); INSERT INTO moves_on_once VALUES(1);
+                 CREATE TRIGGER moves_on AFTER UPDATE ON workspaces WHEN NEW.phase='queued' AND EXISTS(SELECT 1 FROM moves_on_once) BEGIN
+                   DELETE FROM moves_on_once;
+                   UPDATE workspaces SET phase='{phase}',spec=json_set(NEW.spec,'$.phase','{phase}') WHERE id=NEW.id;
+                 END;"
+            ))
+            .unwrap();
+    };
+    let moved_on = || {
+        let left: i64 = fixture
+            .database()
+            .query_row("SELECT COUNT(*) FROM moves_on_once", [], |row| row.get(0))
+            .unwrap();
+        (left == 0).then_some(())
+    };
+
+    // Another start took the slot and brought the agent up.
+    fs::write(fixture.file("kueue-pending"), "").unwrap();
+    moves_on_to("ready");
+    let start = fixture.admitted("start", &id, json!({}));
+    wait_for(moved_on);
+    fixture.operation_reaches(&start, "completed");
+
+    // A destroy, which fails only the creates it finds `queued`.
+    moves_on_to("deleted");
+    let create = uuid::Uuid::new_v4().to_string();
+    let (status, receipt) = fixture.admin(
+        "POST",
+        "/v1/operations",
+        Some(&json!({"operationId":create,"kind":"create","spec":ticket_spec("destroyed")})),
+    );
+    assert_eq!(status, 202, "{receipt}");
+    wait_for(moved_on);
+    let failed = fixture.operation_reaches(&create, "failed");
+    let reason = failed["lastError"].as_str().unwrap();
+    assert!(
+        reason.contains("was destroyed before its create"),
+        "{failed}"
+    );
 }
 
 /// What a runner refuses is reported on the start, and the agent is up; a
