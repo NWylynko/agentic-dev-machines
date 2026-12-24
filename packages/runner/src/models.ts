@@ -166,11 +166,16 @@ export async function workspaceModels(
       // Prompt sections in effect now: later system messages replace or
       // remove (null) the sections earlier ones declared.
       const sections: Record<string, string> = {};
+      // The tools the model is offered now, declared the same way.
+      const tools = new Set<string>();
       for (const message of transcript.messages)
-        if (message.role === "system")
+        if (message.role === "system") {
+          for (const { name } of message.toolsRemoved ?? []) tools.delete(name);
+          for (const { name } of message.toolsAdded ?? []) tools.add(name);
           for (const [key, value] of Object.entries(message.sections ?? {}))
             if (value === null) delete sections[key];
             else sections[key] = value;
+        }
       return fauxAssistantMessage(
         JSON.stringify([
           ...transcript.messages.map((message) => ({
@@ -180,7 +185,7 @@ export async function workspaceModels(
                 ? message.content
                 : JSON.stringify(message.content),
           })),
-          { role: "sections", content: sections },
+          { role: "sections", content: sections, tools: [...tools] },
         ]),
       );
     }

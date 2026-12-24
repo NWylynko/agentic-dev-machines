@@ -155,6 +155,12 @@ pub struct CreateIntent {
     /// changed is still the same request.
     #[serde(skip)]
     pub admitted_connectors: Option<Vec<String>>,
+    /// The template admission fills this create from (`src/templates.rs`, ADM-84).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// The template's hidden MCP tools, as CONNECTOR:TOOL; refused from a caller.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_tools: Vec<String>,
     /// The Tracker ticket a coding agent works on; its project and priority
     /// place the agent in Kueue's line (ADM-184).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,6 +208,8 @@ impl CreateIntent {
             connectors: workspace.connectors.clone(),
             with_connectors: None,
             admitted_connectors: None,
+            template: workspace.template.clone(),
+            hidden_tools: workspace.hidden_tools.clone(),
             ticket: workspace.ticket.clone(),
             skip_queue: workspace.skip_queue,
             unknown_fields: serde_json::Map::new(),
@@ -369,6 +377,8 @@ impl CreateIntent {
             prompt: self.prompt,
             effort: self.effort,
             connectors: Some(connectors),
+            template: self.template,
+            hidden_tools: self.hidden_tools,
             ticket: self.ticket,
             skip_queue: self.skip_queue,
             queue: None,

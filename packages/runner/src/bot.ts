@@ -581,6 +581,13 @@ export function botExtension(
           "Create a coding-agent workspace through the durable lifecycle service. Creation choices are explicit and the operation receipt can be replayed after a lost acknowledgement.",
         parameters: obj({
           name: str({ minLength: 1, maxLength: 63 }),
+          template: opt(
+            str({
+              minLength: 1,
+              description:
+                "Create the agent from this installation template (adm template list), a saved set of these options: harness, image, cpu, memory, model, effort, mcp or withMcp. Prefer it to copying settings. An option you also pass here wins; leave out the ones the template should decide. A template can hide MCP tools from the agent, and nothing here brings those back.",
+            }),
+          ),
           harness: opt(
             oneOf(["pi", "claude"], {
               description:
@@ -694,14 +701,19 @@ export function botExtension(
             randomUUID(),
             context,
           );
+          // Admission fills in what the template sets, and the same default
+          // size when it sets none.
+          const size: { cpu?: string; memory?: string } =
+            args.template === undefined ? BOT_AGENT_DEFAULTS : {};
           const spec = {
             name: args.name,
             role: "coding",
+            template: args.template,
             image: args.image,
             storage_class: args.storageClass ?? BOT_AGENT_DEFAULTS.storageClass,
             storage_size: args.storageSize ?? BOT_AGENT_DEFAULTS.storageSize,
-            cpu: args.cpu ?? BOT_AGENT_DEFAULTS.cpu,
-            memory: args.memory ?? BOT_AGENT_DEFAULTS.memory,
+            cpu: args.cpu ?? size.cpu,
+            memory: args.memory ?? size.memory,
             agent_enabled: true,
             allow_node_local_storage: false,
             // Like `adm create`: one --repo checkout, or else the lazy /repos

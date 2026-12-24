@@ -375,6 +375,28 @@ An unknown setting or value fails and changes nothing. The settings are one revi
 
 `adm status NAME` and `adm doctor` (section Models) warn about a Claude Code agent created before models were checked that carries a model Claude can't run (a Pi model such as `xai/grok-4.7`, which Claude gets as `--model` and warns about), with the fix: destroy it and recreate it with a Claude model or none.
 
+## Templates
+
+A template is a named set of `adm create` options, kept by the installation beside the settings, so every client, the external MCP and bots use the same ones:
+
+```sh
+adm template set coding --harness claude --model opus --effort high --cpu 4 --memory 8Gi --mcp github,tracker --hide-tool tracker:ask_questions
+adm create fixer --repo OWNER/REPO --template coding --prompt "Fix issue #12"
+adm create fixer-2 --template coding --memory 16Gi --prompt "Fix issue #13"   # the template, with one option changed
+adm template list                          # or show NAME; both take --json
+adm template set coding --effort xhigh     # changes one option and keeps the others
+adm template set coding --unset effort     # leaves it out again
+adm template rm coding
+```
+
+It can set `--role`, `--harness`, `--image`, `--cpu`, `--memory`, `--model`, `--effort`, `--mcp` or `--with-mcp`, and `--hide-tool`. An option given to `adm create` wins over the template, and what neither names gets the installation's defaults. `--mcp` and `--with-mcp` are one choice: naming either on the create replaces the template's. A template's image is for its role, so a create that changes the role must name an image too.
+
+`adm template set` checks a template as a create would be: a model or effort its harness can't run, a size no node can hold, a provider that isn't logged in or an unknown connector is refused, and nothing is saved. A create with an unknown template fails with the names there are and creates nothing. If two people change templates at once, the second gets 409 `TEMPLATES_CONFLICT`: run the command again.
+
+A changed or removed template affects only later creates. A workspace keeps what it was created with, also through `adm update-workspace`; `adm status NAME` shows the template's name and `adm inspect NAME` its hidden tools. A bot's `createAgent` takes `template`, with the same rules.
+
+**Hidden MCP tools.** `--hide-tool CONNECTOR:TOOL` (the tool's name on the MCP server) keeps a tool from the workspace's agent, Pi and Claude Code alike: the model is not offered it, and a call to it anyway is refused. The connector's other tools stay. Only a template can hide tools; `adm create` has no option for it. It shapes what the agent does and is not a security boundary: an agent with a shell can still get the connector's access token and call the server itself. To keep an agent away from a server altogether, leave the connector out with `--mcp`. An image built on an ADM release from before templates ignores the list.
+
 ## What a workspace can reach
 
 A workspace, its Docker containers included, reaches the public internet over IPv4, cluster DNS, and the ADM services it needs. It does not reach private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`), or any address of a node, Pod or Service of its cluster.

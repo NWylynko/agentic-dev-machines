@@ -75,6 +75,7 @@ pub(crate) fn serve(listener: std::net::TcpListener, api: Api) -> Result<()> {
         let app = crate::lifecycle_routes::routes()
             .merge(crate::provider_auth_routes::routes())
             .merge(crate::settings::routes())
+            .merge(crate::templates::routes())
             .merge(crate::repo_registry::routes())
             .merge(crate::update_check::routes())
             .merge(crate::workspace_egress::routes())

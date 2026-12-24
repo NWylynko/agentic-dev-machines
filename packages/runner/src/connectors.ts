@@ -152,16 +152,23 @@ export class WorkspaceConnectors {
   private lifecycle: ConnectorLifecycle;
   private registry?: ReturnType<typeof createRegistry>;
   private assertActive: (signal?: AbortSignal) => Promise<void>;
+  private hiddenTools: ReadonlySet<string>;
 
-  /** `registry` gets Pi's tools and prompt section; none for Claude Code. */
+  /**
+   * `registry` gets Pi's tools and prompt section; none for Claude Code.
+   * `hiddenTools` (CONNECTOR:TOOL, from the workspace's template, ADM-84) never
+   * become tools; image/adm-claude denies the same ones to Claude Code.
+   */
   constructor(
     lifecycle: ConnectorLifecycle,
     registry: ReturnType<typeof createRegistry> | undefined,
     assertActive: (signal?: AbortSignal) => Promise<void>,
+    hiddenTools: readonly string[] = [],
   ) {
     this.lifecycle = lifecycle;
     this.registry = registry;
     this.assertActive = assertActive;
+    this.hiddenTools = new Set(hiddenTools);
     this.install();
   }
 
@@ -300,7 +307,9 @@ export class WorkspaceConnectors {
           },
         }),
       );
-      connection.tools = await client.listTools();
+      connection.tools = (await client.listTools()).filter(
+        (tool) => !this.hiddenTools.has(`${entry.name}:${tool.name}`),
+      );
       connection.status = "connected";
     } catch (error) {
       await connection.client?.close().catch(() => {});

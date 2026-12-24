@@ -513,12 +513,14 @@ export class Workspace {
         }
       }
       if (connectorLifecycle && !passive) {
-        // Every agent, coding or bot, receives every installation connector.
+        // Coding agents and bots alike; the lifecycle's catalog has only this
+        // workspace's connectors.
         connectors = new WorkspaceConnectors(
           connectorLifecycle,
           // Claude Code connects by itself; its runner only reads the catalog.
           config.harness === "claude" ? undefined : registry,
           assertActive,
+          config.hiddenTools,
         );
         await connectors.reconcile();
       }

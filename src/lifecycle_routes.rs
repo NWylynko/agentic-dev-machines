@@ -147,13 +147,38 @@ struct Prepared {
 
 fn prepare_operation(call: &Call, store: &WorkspaceStore) -> Result<Prepared> {
     let mut request: Value = call.body()?;
-    let default_harness = crate::settings::apply_default_harness(store, &mut request)?;
-    crate::installation_defaults::apply_to_request(store, &mut request)?;
-    crate::models::admit_create_model(store, &mut request)?;
-    crate::models::admit_create_effort(store, &mut request)?;
-    let warnings = crate::workspace_size::admit_create(call.cli(), &request)?;
+    crate::templates::apply(store, &mut request)?;
+    let filled = fill_create(call.cli(), store, &mut request);
+    let FilledCreate {
+        default_harness,
+        warnings,
+    } = crate::templates::explain(request["spec"]["template"].as_str(), filled)?;
     Ok(Prepared {
         request,
+        default_harness,
+        warnings,
+    })
+}
+
+pub(crate) struct FilledCreate {
+    /// No harness was named, so the installation's default applies.
+    pub(crate) default_harness: bool,
+    warnings: Vec<String>,
+}
+
+/// Fills a create from the installation's defaults and checks its harness's
+/// options and its size; also how a template is checked (ADM-84).
+pub(crate) fn fill_create(
+    cli: &crate::Cli,
+    store: &WorkspaceStore,
+    request: &mut Value,
+) -> Result<FilledCreate> {
+    let default_harness = crate::settings::apply_default_harness(store, request)?;
+    crate::installation_defaults::apply_to_request(store, request)?;
+    crate::models::admit_create_model(store, request)?;
+    crate::models::admit_create_effort(store, request)?;
+    let warnings = crate::workspace_size::admit_create(cli, request)?;
+    Ok(FilledCreate {
         default_harness,
         warnings,
     })

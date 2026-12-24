@@ -3,6 +3,8 @@ mod contract;
 #[path = "lifecycle/server.rs"]
 mod server;
 mod support;
+#[path = "lifecycle/templates.rs"]
+mod templates;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -8664,7 +8666,11 @@ fn start_claude_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
                     ]),
                 )
             } else if first_line.starts_with("GET /v1/connectors ") {
-                ("200 OK", json!([]))
+                let connectors = fs::read_to_string(root.join("connector-records.json"));
+                (
+                    "200 OK",
+                    connectors.map_or_else(|_| json!([]), |r| serde_json::from_str(&r).unwrap()),
+                )
             } else if first_line.starts_with("GET /v1/runtime/repos/token ") {
                 (
                     "409 Conflict",

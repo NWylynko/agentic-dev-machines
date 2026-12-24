@@ -91,6 +91,18 @@ PUT /v1/settings/default-harness {}
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `baseRevision` at line 1 column 2"}}
+GET /v1/templates
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"revision":0,"templates":[],"updatedAt":null}
+PUT /v1/templates/coding {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `template` at line 1 column 2"}}
+DELETE /v1/templates/coding {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `baseRevision` at line 1 column 2"}}
 POST /v1/workspace-egress/apply
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
@@ -527,6 +539,12 @@ GET /v1/settings/default-harness
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     operator: 404 {"error":{"code":"NOT_FOUND"}}
 PUT /v1/settings/ {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/templates/coding
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+PUT /v1/templates/ {}
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/update-check

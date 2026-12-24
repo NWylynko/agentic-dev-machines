@@ -576,6 +576,16 @@ test(
       ).with_connectors,
       ["cloudflare"],
     );
+    // A template's options are the lifecycle's to fill in (ADM-84): only what
+    // the bot named goes with it, no default size either.
+    const templated = await specOf(
+      { name: "from-template", template: "coding", memory: "8Gi" },
+      "create-template",
+    );
+    assert.equal(templated.template, "coding");
+    assert.equal(templated.memory, "8Gi");
+    for (const left of ["cpu", "image", "harness", "model", "effort"])
+      assert.equal(left in templated, false, left);
     // Without a repository the agent sees every registered repository in
     // /repos, like `adm create` (2026-12-08: a bot-created agent found /repos
     // empty and cloned both repos by hand).

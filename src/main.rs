@@ -43,6 +43,7 @@ mod setup_control_plane;
 mod shell_sessions;
 mod storage_report;
 mod system_log;
+mod templates;
 mod termination;
 mod token_digest;
 mod update;
@@ -490,6 +491,11 @@ pub enum Action {
     Settings {
         #[command(subcommand)]
         action: Option<settings::SettingsAction>,
+    },
+    /// Save named sets of create options, and MCP tools to hide, for adm create --template NAME.
+    Template {
+        #[command(subcommand)]
+        action: templates::TemplateAction,
     },
     /// Bridge explicit Herdr lifecycle events to workspace ownership.
     Herdr {
@@ -1411,6 +1417,9 @@ fn print_status(status: &Value) {
         ),
         _ => {}
     }
+    if let Some(template) = status["workspace"]["template"].as_str() {
+        println!("Template: {template} (as it was when the workspace was created)");
+    }
     if let Some(effort) = status["workspace"]["effort"].as_str() {
         println!(
             "Effort: {effort} (Claude Code's effort level; change it in the session with /effort)"
@@ -1660,6 +1669,8 @@ fn print_inspect(status: &Value) -> Result<()> {
         ("Harness", "harness"),
         ("Effort", "effort"),
         ("MCP connectors", "connectors"),
+        ("Hidden MCP tools", "hidden_tools"),
+        ("Template", "template"),
         ("Created at", "created_at"),
         ("Last error", "last_error"),
     ] {
@@ -1674,7 +1685,7 @@ fn print_inspect(status: &Value) -> Result<()> {
             // Created before ADM-218 without --mcp: every installation connector.
             Value::Null if key == "connectors" => "all".to_owned(),
             Value::Array(names) if key == "connectors" && names.is_empty() => "none".to_owned(),
-            Value::Array(names) if key == "connectors" => names
+            Value::Array(names) if key == "connectors" || key == "hidden_tools" => names
                 .iter()
                 .filter_map(Value::as_str)
                 .collect::<Vec<_>>()
@@ -1851,12 +1862,11 @@ fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Wo
     let receipt = cli.request_lifecycle(
         "POST",
         "/v1/operations",
-        Some(&serde_json::to_value(
-            lifecycle::OperationRequest::Create {
-                operation_id,
-                spec: Box::new(spec),
-            },
-        )?),
+        Some(&json!({
+            "operationId": operation_id,
+            "kind": "create",
+            "spec": templates::leave_out(options, &spec)?,
+        })),
     )?;
     print_warnings(&receipt);
     let operation_id = receipt["operationId"]
@@ -2636,6 +2646,7 @@ fn run(cli: &Cli) -> Result<()> {
         Action::ExternalMcp { command } => external_mcp::run(cli, command),
         Action::AgentsFile { show } => agents_file::run(cli, *show),
         Action::Settings { action } => settings::run(cli, action.as_ref()),
+        Action::Template { action } => templates::run(cli, action),
         Action::Herdr { command } => {
             herdr::run(cli, command.as_ref().unwrap_or(&herdr::HerdrAction::Hook))
         }
@@ -2996,6 +3007,11 @@ fn main() {
                 Action::Manifest(options) if options.name.is_empty() => {
                     bail!("adm manifest needs a workspace name: adm manifest NAME")
                 }
+                Action::Manifest(options) if options.template.is_some() => {
+                    bail!(
+                        "adm manifest takes no --template: the lifecycle fills a create from its template, and a manifest is printed without it"
+                    )
+                }
                 _ => {}
             }
             let _connection = if cli.lifecycle_forward
@@ -3029,6 +3045,7 @@ fn main() {
             // In a terminal, a create asks for what its flags left out (TASK-255).
             let asker = cli.clone_for_lifecycle();
             if let Action::Create(options) = &mut cli.command {
+                templates::prepare_create(&asker, options)?;
                 if attaches_terminal(options) {
                     create_dialogue::ask_missing(&asker, options)?;
                 } else if options.name.is_empty() {
@@ -3169,16 +3186,8 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
         return Ok(());
     }
     let (_, arguments) = matches.subcommand().expect("required CLI command");
-    let code_default = config
-        .image
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(|| setup::default_role_image(cli, "CODE_IMAGE"))?;
-    let bot_default = config
-        .bot_image
-        .clone()
-        .map(Ok)
-        .unwrap_or_else(|| setup::default_role_image(cli, "BOT_IMAGE"))?;
+    let code_default = setup::create_image(cli, &config, "coding")?;
+    let bot_default = setup::create_image(cli, &config, "bot")?;
     let workspace_default = setup::default_role_image(cli, "WORKSPACE_IMAGE")?;
     let repositories_default = setup::default_role_image(cli, "REPOSITORIES_IMAGE")?;
     let renders_manifest = matches!(cli.command, Action::Manifest(_));
@@ -3197,7 +3206,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
             let image_was_explicit =
                 arguments.value_source("image") != Some(ValueSource::DefaultValue);
             anyhow::ensure!(
-                !image_was_explicit || role_was_explicit,
+                !image_was_explicit || role_was_explicit || options.template.is_some(),
                 "--image requires --role (coding or bot)"
             );
             if !image_was_explicit {

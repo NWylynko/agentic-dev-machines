@@ -896,6 +896,18 @@ function validateConfig(id: string, input: unknown): WorkspaceConfig {
       "INVALID_HARNESS",
       "harness none is only for a coding workspace's Pod; a bot is an agent",
     );
+  if (
+    config.hiddenTools !== undefined &&
+    (!Array.isArray(config.hiddenTools) ||
+      !config.hiddenTools.every(
+        (hidden) => typeof hidden === "string" && /^[^:]+:.+$/.test(hidden),
+      ))
+  )
+    throw new ApiError(
+      400,
+      "INVALID_HIDDEN_TOOLS",
+      "hiddenTools must be a list of CONNECTOR:TOOL",
+    );
   if (Object.hasOwn(config, "mcpServers"))
     throw new ApiError(
       400,
