@@ -40,14 +40,13 @@ import { pullClaudeLogin, watchClaudeLogin } from "./claude-login.ts";
 import { watchClaudeRestart } from "./claude-resume.ts";
 import { claudeUsageReport } from "./claude-usage.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
-import {
-  agentMessageInput,
-  type AgentMessageAuthorization,
-} from "./manager-messages.ts";
+import { KeptMessages } from "./kept-messages.ts";
+import { type AgentMessageAuthorization } from "./manager-messages.ts";
 import { chatClears } from "./chat-clear.ts";
 import { createApp, serveApp } from "./http-app.ts";
 import { ApiError, workspaceIdPattern, type WorkspaceConfig } from "./types.ts";
 import { bashRoutes } from "./routes/bash.ts";
+import { inputRoutes } from "./routes/input.ts";
 import { scheduleRoutes } from "./routes/schedule.ts";
 import { settingsRoutes } from "./routes/settings.ts";
 import { lifecycleRoutes } from "./routes/lifecycle.ts";
@@ -609,6 +608,19 @@ async function openWorkspace(
         await resume();
       }),
     );
+  // Messages kept while Claude started (ADM-260), also by an earlier runner;
+  // a prompt that waited for this start comes first (ADM-68).
+  if (workspace.claudeCode && config.role === "bot" && !passive) {
+    const kept = await KeptMessages.open(workspace.claudeCode, async (type) => {
+      if (runtimeLease?.starting) await once(startOver, "over");
+      await serialized(async () => {
+        await assertActive(config.id);
+        await type();
+      });
+    });
+    workspace.claudeCode.kept = kept;
+    workspace.events.on("look-again", () => void kept.deliver());
+  }
   // A turn the shared login's renewal stopped goes on by itself (ADM-217),
   // unless a prompt that waited for this start comes first (ADM-68).
   if (workspace.claudeCode && !passive)
@@ -1449,23 +1461,6 @@ async function runtimeActivityReport(workspace: Workspace) {
       : {}),
   };
 }
-/** `waitMs` of an input that waits for its turn (TASK-244): 1 ms to 1 h. */
-function turnWaitMs(value: unknown) {
-  if (value === undefined) return undefined;
-  if (
-    typeof value !== "number" ||
-    !Number.isInteger(value) ||
-    value < 1 ||
-    value > 3_600_000
-  )
-    throw new ApiError(
-      400,
-      "INVALID_WAIT",
-      "waitMs must be a whole number of milliseconds from 1 to 3600000",
-    );
-  return value;
-}
-
 function json(response: ServerResponse, status: number, value: unknown) {
   response.writeHead(status, {
     "content-type": "application/json",
@@ -1672,11 +1667,13 @@ const runner: Runner = {
   eventsKeepaliveMs,
   assertActive,
   serialized,
+  reportPromptTaken,
 };
 for (const routes of [
   lifecycleRoutes,
   bashRoutes,
   viewRoutes,
+  inputRoutes,
   settingsRoutes,
   scheduleRoutes,
 ])
@@ -1709,61 +1706,9 @@ async function workspaceRoute(
   const action = match[2];
   const extensionOperationRoute =
     /^extensions\/commands\/([^/]+)\/(events|ui|cancel)$/.exec(action ?? "");
-  // A message to this bot from an agent it manages (TASK-140) or another
-  // bot (ADM-185): a follow-up turn after the current one, never a steer.
-  if (action === "agent-messages" && request.method === "POST") {
-    const data = await body(request);
-    const workspace = workspaces.get(id);
-    if (!workspace || workspace.config.role !== "bot")
-      throw new ApiError(
-        404,
-        "WORKSPACE_NOT_FOUND",
-        "Agent messages go to a bot workspace on this runner",
-      );
-    const { content, requestId } = agentMessageInput(authorization, data);
-    // One harness per workspace (TASK-255): a Claude bot gets every
-    // report typed into its Claude session, a Pi bot as a follow-up turn.
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      if (workspace.claudeCode) {
-        return json(
-          response,
-          202,
-          await workspace.claudeCode.message(content, requestId),
-        );
-      }
-      return json(
-        response,
-        202,
-        await workspace.input(content, requestId, "followUp"),
-      );
-    });
-  }
   // A Claude Code agent (TASK-141/142): Claude in tmux answers status;
   // routes that would run Pi refuse.
   const claudeCode = workspaces.get(id)?.claudeCode;
-  if (action === "notes" && !claudeCode)
-    throw new ApiError(
-      409,
-      "NOT_A_CLAUDE_AGENT",
-      "Workspace notes are for a Claude Code agent's hook; a Pi agent has them in its prompt",
-    );
-  // adm clear (ADM-201), for Claude and Pi bots alike.
-  if (request.method === "POST" && action === "clear") {
-    const { value } = await body(request);
-    const workspace = workspaces.get(id);
-    if (!workspace)
-      throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
-    // A Claude bot's own clearChat (ADM-211), in the middle of its turn.
-    if (value !== undefined) {
-      await assertActive(id, requestSignal);
-      return json(response, 200, await workspace.askNewChat(value));
-    }
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(response, 200, await workspace.clearChat("person"));
-    });
-  }
   if (action) refuseClaudeUnsupported(workspaces.get(id), action);
   if (claudeCode) {
     if (request.method === "GET" && !action)
@@ -1781,65 +1726,6 @@ async function workspaceRoute(
               .then(({ loops, wakeup }) => ({ loops, wakeup }))
           : {}),
       });
-    // The workspace notes Pi has as prompt sections, for Claude's
-    // UserPromptSubmit hook (TASK-314, image/adm-claude-notes).
-    if (request.method === "GET" && action === "notes")
-      return json(response, 200, { notes: await claudeCode.notes() });
-    if (request.method === "POST" && action === "input") {
-      const data = await body(request);
-      if (typeof data.message !== "string" || data.images !== undefined)
-        throw new ApiError(
-          400,
-          "INVALID_MESSAGE",
-          "A Claude Code agent takes text input only",
-        );
-      if (data.requestId !== undefined && typeof data.requestId !== "string")
-        throw new ApiError(
-          400,
-          "INVALID_REQUEST_ID",
-          "requestId must be a string",
-        );
-      const whenBusy = data.whenBusy ?? "steer";
-      if (!["steer", "followUp", "reject"].includes(whenBusy as string))
-        throw new ApiError(400, "INVALID_QUEUE_MODE", "Invalid whenBusy");
-      const conversation = conversationChoice(data.conversation);
-      const waitMs = turnWaitMs(data.waitMs);
-      const { admitted, before, clearedSession } = await serialized(
-        async () => {
-          await assertActive(id, requestSignal);
-          // After /clear the turn is everything in the new conversation.
-          const before =
-            waitMs !== undefined && conversation !== "clear"
-              ? await claudeCode.historyLength()
-              : 0;
-          const { clearedSession, ...admitted } = await claudeCode.input(
-            data.message as string,
-            data.requestId as string | undefined,
-            whenBusy as "steer" | "followUp" | "reject",
-            conversation,
-          );
-          return { admitted, before, clearedSession };
-        },
-      );
-      reportPromptTaken(id, authorization);
-      if (waitMs === undefined) return json(response, 202, admitted);
-      return json(response, 200, {
-        ...admitted,
-        turn: await claudeCode.waitForTurn(before, waitMs, clearedSession),
-      });
-    }
-    if (request.method === "POST" && action === "abort") {
-      await body(request);
-      return await serialized(async () => {
-        await assertActive(id, requestSignal);
-        return json(response, 200, {
-          id,
-          name: claudeCode.config.name,
-          harness: "claude",
-          ...(await claudeCode.abort()),
-        });
-      });
-    }
   }
   if (request.method === "PUT" && !action) {
     const config = validateConfig(id, await body(request));
@@ -2309,175 +2195,8 @@ async function workspaceRoute(
         return json(response, 200, await workspace.reloadResources());
       });
   }
-  if (request.method === "GET" && action === "queue")
-    return json(response, 200, await workspace.inputQueue());
-  if (request.method === "POST" && action === "queue/clear") {
-    await body(request);
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(response, 200, await workspace.clearInputQueue());
-    });
-  }
   if (request.method === "GET" && !action)
     return json(response, 200, await workspace.status());
-  if (request.method === "POST" && action === "input") {
-    const data = await body(request, 6 * 1024 * 1024);
-    const message = data.message,
-      images = data.images,
-      requestId = data.requestId,
-      whenBusy = data.whenBusy;
-    if (
-      typeof message !== "string" ||
-      (!message.trim() && images === undefined)
-    )
-      throw new ApiError(
-        400,
-        "INVALID_MESSAGE",
-        "Input requires text or image content",
-      );
-    if (
-      images !== undefined &&
-      (!Array.isArray(images) || images.length < 1 || images.length > 4)
-    )
-      throw new ApiError(
-        400,
-        "INVALID_IMAGES",
-        "Input images must contain one to four images",
-      );
-    let imageBytes = 0;
-    const content =
-      images === undefined
-        ? message
-        : [
-            ...(message.trim()
-              ? [{ type: "text" as const, text: message }]
-              : []),
-            ...images.map((image) => {
-              if (!image || typeof image !== "object" || Array.isArray(image))
-                throw new ApiError(
-                  400,
-                  "INVALID_IMAGE",
-                  "Image content must be an object",
-                );
-              const candidate = image as Record<string, unknown>;
-              if (
-                candidate.type !== "image" ||
-                !["image/png", "image/jpeg", "image/webp"].includes(
-                  String(candidate.mimeType),
-                ) ||
-                typeof candidate.data !== "string" ||
-                !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
-                  candidate.data,
-                )
-              )
-                throw new ApiError(
-                  400,
-                  "INVALID_IMAGE",
-                  "Image must use base64 PNG, JPEG, or WebP content",
-                );
-              const bytes = Buffer.from(candidate.data, "base64");
-              if (!bytes.length || bytes.toString("base64") !== candidate.data)
-                throw new ApiError(
-                  400,
-                  "INVALID_IMAGE",
-                  "Image data must be canonical base64",
-                );
-              const signatureMatches =
-                (candidate.mimeType === "image/png" &&
-                  bytes.length >= 8 &&
-                  bytes
-                    .subarray(0, 8)
-                    .equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ||
-                (candidate.mimeType === "image/jpeg" &&
-                  bytes.length >= 3 &&
-                  bytes[0] === 255 &&
-                  bytes[1] === 216 &&
-                  bytes[2] === 255) ||
-                (candidate.mimeType === "image/webp" &&
-                  bytes.length >= 12 &&
-                  bytes.toString("ascii", 0, 4) === "RIFF" &&
-                  bytes.toString("ascii", 8, 12) === "WEBP");
-              if (!signatureMatches)
-                throw new ApiError(
-                  400,
-                  "IMAGE_MIME_MISMATCH",
-                  "Image bytes do not match their declared PNG, JPEG, or WebP MIME type",
-                );
-              imageBytes += bytes.length;
-              if (imageBytes > 4 * 1024 * 1024)
-                throw new ApiError(
-                  413,
-                  "IMAGES_TOO_LARGE",
-                  "Prompt images must total at most 4 MiB",
-                );
-              return {
-                type: "image" as const,
-                mimeType: candidate.mimeType as string,
-                data: candidate.data,
-              };
-            }),
-          ];
-    if (requestId !== undefined && typeof requestId !== "string")
-      throw new ApiError(
-        400,
-        "INVALID_REQUEST_ID",
-        "requestId must be a string",
-      );
-    if (
-      whenBusy !== undefined &&
-      whenBusy !== "steer" &&
-      whenBusy !== "followUp" &&
-      whenBusy !== "reject"
-    )
-      throw new ApiError(400, "INVALID_QUEUE_MODE", "Invalid whenBusy");
-    const conversation = conversationChoice(data.conversation);
-    const waitMs = turnWaitMs(data.waitMs);
-    const { admitted, after } = await serialized(async () => {
-      await assertActive(id, requestSignal);
-      // A new conversation's turn is everything in it.
-      const after =
-        waitMs !== undefined && conversation !== "clear"
-          ? await workspace.latestEntryId()
-          : 0;
-      const admitted =
-        conversation === "clear"
-          ? await workspace.inputInNewConversation(
-              content,
-              requestId,
-              whenBusy ?? "steer",
-            )
-          : await workspace.input(content, requestId, whenBusy);
-      return { admitted, after };
-    });
-    reportPromptTaken(id, authorization);
-    if (waitMs === undefined) return json(response, 202, admitted);
-    // Outside `serialized`: waiting must not hold up other requests.
-    return json(response, 200, {
-      ...admitted,
-      turn: await workspace.waitForTurn(after, waitMs, requestSignal),
-    });
-  }
-  if (request.method === "POST" && action === "abort") {
-    const data = await body(request);
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      await workspace.conversation.abort(
-        (await import("@earendil-works/chord/context")).BACKGROUND_CONTEXT,
-        { background: data.background === true },
-      );
-      return json(response, 200, await workspace.status());
-    });
-  }
-  if (
-    request.method === "POST" &&
-    (action === "resume" || action === "retry")
-  ) {
-    await body(request);
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(response, 202, await workspace.resume());
-    });
-  }
   throw new ApiError(404, "NOT_FOUND", "Endpoint is not implemented");
 }
 
@@ -2584,16 +2303,4 @@ if (!stopping) {
         pid: process.pid,
       }),
     );
-}
-
-/** Input's `conversation`: keep it ("continue") or start fresh ("clear"). */
-function conversationChoice(value: unknown) {
-  if (value === undefined) return undefined;
-  if (value !== "continue" && value !== "clear")
-    throw new ApiError(
-      400,
-      "INVALID_CONVERSATION",
-      'conversation must be "continue" or "clear"',
-    );
-  return value;
 }

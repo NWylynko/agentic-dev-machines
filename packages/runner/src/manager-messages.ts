@@ -8,7 +8,8 @@
 // authorize answer names the agent (src/manager_messages.rs).
 //
 // Bot side: agentMessageInput turns that into a follow-up turn marked
-// `[agent NAME ID]`, deduplicated by the agent's request ID.
+// `[agent NAME ID]`, deduplicated by the agent's request ID. A Claude bot whose
+// Claude is starting keeps it first (kept-messages.ts).
 import { obj, str } from "@earendil-works/pi-schema";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { readFile } from "node:fs/promises";
@@ -42,6 +43,10 @@ Tickets: when your task names a ticket, the ticket is the source of truth. Read 
 export const GUIDE_AGENTS_BOT_NOTE =
   "Guide your coding agents and leave the work to them. The agent that opened a pull request watches its checks and fixes what fails, then reports: do not poll its CI or relay logs to it. Step in only when it reports a blocker, stops answering or is gone, and keep a wakeup as the fallback for a report that never comes. When a task has a ticket, name it in the prompt: the ticket is the source of truth. Before you merge, read the agent's How I got here comment there (or the pull request description) for what it guessed and which tests it changed or skipped.";
 
+/** Word for word, or it is a new message. image/adm-claude-mcp says it too. */
+const SEND_AGAIN =
+  ". If you send it again, use exactly the same text: your manager then reads it once";
+
 /** How the bot's system section describes agent messages. */
 export const agentMessagesBotNote =
   "Messages that start with [agent NAME ID] come from a coding agent you manage, sent with its messageManager tool; they are not from the user. Act on them, and tell the user with sendMessage when they need to know.\n" +
@@ -53,6 +58,9 @@ export function managerMessageExtension(
   assertActive: (signal?: AbortSignal) => Promise<void>,
 ) {
   const manager = config.manager!;
+  // Reports whose delivery failed or wasn't confirmed, by text: sent again,
+  // one keeps its request ID, so a bot that did get it reads it once (ADM-260).
+  const unconfirmed = new Map<string, string>();
   return defineExtension({
     name: "manager-messages",
     sections: [{ key: "managed-agent", render: () => MANAGED_AGENT_NOTE }],
@@ -68,6 +76,11 @@ export function managerMessageExtension(
         execute: async ({ text }, api, context) => {
           await assertActive(context.abortSignal);
           const token = (await readFile(lifecycle.tokenFile, "utf8")).trim();
+          // The task ID is stable across replays of this call, so a retry
+          // after a lost acknowledgement delivers once.
+          const requestId =
+            unconfirmed.get(text) ?? `${config.id}:${api.taskId}`;
+          unconfirmed.set(text, requestId);
           const response = await fetch(
             new URL(
               `/v1/workspaces/${encodeURIComponent(manager)}/runtime/message`,
@@ -86,31 +99,31 @@ export function managerMessageExtension(
                 authorization: `Bearer ${token}`,
                 "content-type": "application/json",
               },
-              // The task ID is stable across replays of this call, so a
-              // retry after a lost acknowledgement delivers once.
-              body: JSON.stringify({
-                text,
-                requestId: `${config.id}:${api.taskId}`,
-              }),
+              body: JSON.stringify({ text, requestId }),
             },
-          );
+          ).catch((error) => {
+            context.abortSignal?.throwIfAborted();
+            throw new Error(
+              `Message to manager bot ${manager} got no answer: ${error}${SEND_AGAIN}`,
+            );
+          });
           const reply = (await response.json().catch(() => ({}))) as {
             status?: string;
             error?: { message?: string };
           };
           if (!response.ok)
             throw new Error(
-              `Message to manager bot ${manager} failed with HTTP ${response.status}: ${reply.error?.message ?? "no detail"}`,
+              `Message to manager bot ${manager} failed with HTTP ${response.status}: ${reply.error?.message ?? "no detail"}${response.status >= 500 ? SEND_AGAIN : ""}`,
             );
+          unconfirmed.delete(text);
           return {
             output: [
               {
                 type: "text",
-                // The lifecycle starts a stopped bot and keeps the message
-                // until it is up (ADM-68).
+                // The bot was stopped (ADM-68) or its Claude is starting.
                 text:
                   reply.status === "waiting"
-                    ? `Manager bot ${manager} was stopped and is starting; your message is kept and delivered once when it is ready.`
+                    ? `Manager bot ${manager} can't take your message yet; it is kept and delivered once when it can.`
                     : `Delivered to manager bot ${manager}.`,
               },
             ],

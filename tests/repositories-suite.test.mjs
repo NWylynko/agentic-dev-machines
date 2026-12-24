@@ -11,6 +11,7 @@ import YAML from "yaml";
 const { jobs, on } = YAML.parse(
   await readFile(".github/workflows/build.yml", "utf8"),
 );
+const { suites } = JSON.parse(await readFile("dejavu.json", "utf8"));
 const bake = await readFile("image/docker-bake.hcl", "utf8");
 const dockerfile = await readFile("image/Dockerfile", "utf8");
 
@@ -102,35 +103,50 @@ test("the number of runs is a whole number from 1 to 30", () => {
   }
 });
 
-test("the repositories job runs the /repos suite as UID 1000 on every run that verify is planned for, with read access only", () => {
+test("the repositories job runs the /repos suite as UID 1000 on every run that verify is planned for", () => {
   const job = jobs.repositories;
   assert.equal(job.if, "needs.plan.outputs.verify == 'true'");
   assert.equal(job.needs, "plan");
-  assert.deepEqual(job.permissions, { contents: "read" });
   assert.equal(job.container, undefined, "only the tests are privileged");
-  assert.doesNotMatch(JSON.stringify(job), /secrets\.|github\.token|dejavu/);
+  assert.doesNotMatch(JSON.stringify(job), /secrets\.|github\.token/);
   assert.deepEqual(
     job.steps.map((step) => step.uses?.split("@")[0] ?? step.name),
     [
       "actions/checkout",
+      "NWylynko/deja-vu",
+      "Leave the tests out",
+      "actions/setup-node",
       "docker/setup-buildx-action",
       "docker/bake-action",
       "Run the /repos tests",
+      "Repeat the /repos tests",
     ],
   );
-  // The merge with main, as every job but Déjà vu's.
-  assert.deepEqual(job.steps[0].with, { "persist-credentials": false });
-  assert.equal(job.steps[2].with.targets, "repositories-test");
-  for (const step of job.steps) {
+  // The merge with main, also with Déjà vu: a pass counts for that same merge only.
+  // A release run names its commit.
+  assert.deepEqual(job.steps[0].with, { ref: "${{ needs.plan.outputs.commit }}", "persist-credentials": false });
+  assert.equal(job.steps[5].with.targets, "repositories-test");
+  for (const step of job.steps)
     assert.equal(step["continue-on-error"], undefined);
-    assert.equal(step.if, undefined);
-  }
+  assert.equal(
+    job.steps[6].run,
+    "node scripts/run-cluster-suite.mjs repositories $NO_SKIP",
+  );
   // The input reaches the shell only as a variable.
-  const run = job.steps[3];
+  const run = job.steps[7];
+  assert.equal(
+    run.if,
+    "github.event_name == 'workflow_dispatch' && inputs.repositories-runs != '1'",
+  );
   assert.deepEqual(run.env, { RUNS: "${{ inputs.repositories-runs || '1' }}" });
   assert.equal(
     run.run,
     'docker run --rm --init --privileged --device /dev/fuse --user 1000:1000 repositories-test:ci "$RUNS"',
+  );
+  // The suite is the same command, once.
+  assert.equal(
+    suites.repositories.command.join(" "),
+    run.run.replace('"$RUNS"', "1"),
   );
   assert.equal(on.workflow_dispatch.inputs["repositories-runs"].default, "1");
   // A manual run has room for 20.

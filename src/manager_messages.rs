@@ -8,7 +8,9 @@
 //! `/v1/workspaces/MANAGER/agent-messages` (coding Pods cannot reach bot Pods).
 //! The coding Pod's token never leaves the lifecycle: the bot runner gets a
 //! one-delivery bearer instead, which it presents to `runtime/authorize` with
-//! action `message` to learn which agent is speaking.
+//! action `message` to learn which agent is speaking. Its answer is passed on:
+//! `waiting` when it keeps the text for a Claude that is starting (ADM-260,
+//! packages/runner/src/kept-messages.ts), as this file answers for a stopped bot.
 //!
 //! A bot adopts an agent whose manager bot was deleted (TASK-161,
 //! `adopt_agent`): `POST /v1/workspaces/AGENT/runtime/adopt` with the bot's
