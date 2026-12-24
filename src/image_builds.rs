@@ -41,6 +41,9 @@ pub struct ImageBuild {
     /// Readable name from the image's labels: a `sha-` tag or a commit.
     pub build: Option<String>,
     pub adm_release: Option<String>,
+    /// When it was built, for the lifecycle to order two builds by.
+    #[serde(skip)]
+    pub created: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -336,6 +339,7 @@ impl Registry {
                         .map(|commit| format!("commit {}", commit.get(..12).unwrap_or(&commit)))
                 }),
             adm_release: label(ADM_RELEASE_LABEL),
+            created: config["created"].as_str().map(str::to_owned),
         }))
     }
 
