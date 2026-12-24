@@ -5,7 +5,7 @@ go 1.26.12
 require (
 	github.com/go-git/go-git/v5 v5.19.5
 	github.com/hanwen/go-fuse/v2 v2.12.1
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
