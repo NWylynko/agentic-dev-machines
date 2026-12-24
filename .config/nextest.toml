@@ -1,0 +1,8 @@
+# Each of these tests runs its own API server and etcd: 3 s of CPU to start and
+# about 300 MB (ADM-168). They mostly wait, so few at a time are enough.
+[test-groups]
+api-server = { max-threads = 3 }
+
+[[profile.default.overrides]]
+filter = "binary(kubernetes)"
+test-group = "api-server"
