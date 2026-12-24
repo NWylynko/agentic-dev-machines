@@ -1238,6 +1238,7 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 12] {
         match workspace["runtime_status"]["diskBytes"].as_u64() {
             _ if phase == "deleted" => "—".to_owned(),
             Some(bytes) => longhorn_storage::gib(bytes),
+            None if workspace["runtime_status"]["diskUnavailable"].is_string() => "—".to_owned(),
             None => "unknown".to_owned(),
         },
         workspace["workspace_image"]

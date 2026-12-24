@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 pub const SCRATCH_STORAGE_CLASS: &str = "adm-scratch";
+const LONGHORN_PROVISIONER: &str = "driver.longhorn.io";
 const LONGHORN_NAMESPACE: &str = "longhorn-system";
 const LONGHORN_DEFAULT_SETTING: &str = "longhorn-default-setting";
 const FILESYSTEM_TRIM_JOB: &str = "adm-filesystem-trim";
@@ -50,7 +51,7 @@ fn adm_storage_class(name: &str, parameters: Value) -> Value {
     json!({
         "apiVersion":"storage.k8s.io/v1","kind":"StorageClass",
         "metadata":{"name":name,"labels":{"app.kubernetes.io/managed-by":"adm"}},
-        "provisioner":"driver.longhorn.io",
+        "provisioner":LONGHORN_PROVISIONER,
         "reclaimPolicy":"Delete",
         "volumeBindingMode":"WaitForFirstConsumer",
         "allowVolumeExpansion":true,
@@ -77,6 +78,36 @@ pub fn replicated_storage_class(nodes: usize) -> Value {
         REPLICATED_STORAGE_CLASS,
         json!({"numberOfReplicas":nodes.clamp(1, 3).to_string(),"dataLocality":"disabled","disableRevisionCounter":"false","replicaSoftAntiAffinity":"disabled"}),
     )
+}
+
+/// Whether this installation runs without Longhorn (ADM-295), which only
+/// `adm setup` decides: [`SCRATCH_STORAGE_CLASS`] then has another
+/// provisioner. Any doubt counts as Longhorn, so that a class that is missing
+/// or can't be read never turns its disk protection off.
+pub fn runs_without_longhorn(cli: &Cli) -> bool {
+    runs_without_longhorn_with(cli, |cli, args, input| {
+        workspaces::kubectl(cli, &[args, &["--request-timeout=10s"]].concat(), input)
+    })
+}
+
+/// For `adm list`, inside the lifecycle's 1 s runtime-status bound.
+pub fn runs_without_longhorn_bounded(cli: &Cli) -> bool {
+    runs_without_longhorn_with(cli, workspaces::kubectl_bounded)
+}
+
+fn runs_without_longhorn_with(cli: &Cli, kubectl: Kubectl) -> bool {
+    kubectl(
+        cli,
+        &["get", "storageclass", SCRATCH_STORAGE_CLASS, "-o", "json"],
+        None,
+    )
+    .ok()
+    .and_then(|class| serde_json::from_slice::<Value>(&class).ok())
+    .is_some_and(|class| {
+        class["provisioner"]
+            .as_str()
+            .is_some_and(|provisioner| provisioner != LONGHORN_PROVISIONER)
+    })
 }
 
 /// Whether an existing class already is what ADM applies. Parameters,

@@ -753,6 +753,8 @@ elif args[:3] == ['delete','workloads.kueue.x-k8s.io','agent']:
         print('error: timed out waiting for the condition on workloads/agent',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['get','storageclass'] and '--ignore-not-found' in args:
     pass  # ADM's own classes (TASK-87) do not exist yet; setup creates them
+elif args[:3] == ['get','storageclass','adm-scratch']:
+    print(json.dumps({'provisioner':'driver.longhorn.io','metadata':{'name':args[2]}}))
 elif args[:2] == ['get','storageclass']:
     entered=root/'storage-entered'; entered.write_text('yes')
     while not (root/'storage-release').exists(): time.sleep(.01)

@@ -722,6 +722,14 @@ elif args[:2] == ['get','pod']:
 # No Kueue in this cluster (ADM-184): coding agents start straight away.
 elif args[:2] == ['get','clusterqueues.kueue.x-k8s.io']:
     print('error: the server doesn\'t have a resource type "clusterqueues"',file=sys.stderr); sys.exit(1)
+elif args[:3] == ['get','storageclass','adm-scratch']:
+    # Its provisioner says whether ADM runs with Longhorn (ADM-295).
+    # The read must have a time limit: a hanging API can't hold up a create.
+    if not any(arg.startswith('--request-timeout=') for arg in sys.argv): sys.exit('no time limit')
+    answer=pathlib.Path(__file__).parent / 'scratch-class'
+    text=answer.read_text() if answer.exists() else '{"provisioner":"driver.longhorn.io"}'
+    if not text.startswith('{'): print(text,file=sys.stderr);sys.exit(1)
+    print(text)
 elif args[:2] == ['get', 'storageclass']:
     if (pathlib.Path(__file__).parent / 'missing-storage').exists():
         print('Error from server (NotFound): storageclass adm-replicated not found',file=sys.stderr);sys.exit(1)
@@ -3497,6 +3505,70 @@ fn list_and_status_show_what_a_workspace_is_and_uses() {
         "the shared summary must use the lifecycle directory observation"
     );
     assert_eq!(details["agent"]["status"], "unavailable");
+}
+
+/// ADM-295: only an `adm-scratch` that was read, and isn't Longhorn's, turns
+/// off what needs Longhorn. Any doubt keeps it on.
+#[test]
+fn without_longhorn_a_create_checks_no_disk_and_the_disk_column_is_empty() {
+    let root = fixture();
+    let scratch_class = root.path().join("scratch-class");
+    let calls = root.path().join("kubectl-all-calls");
+    // No node has room, so a create gets past the check only if there is none.
+    let gib = 1u64 << 30;
+    fs::write(
+        root.path().join("longhorn-nodes.json"),
+        json!({"items":[{"metadata":{"name":"node-a"},"status":{"diskStatus":{"d":{"storageMaximum":100 * gib,"storageAvailable":gib}}}}]})
+            .to_string(),
+    )
+    .unwrap();
+    for doubt in [
+        r#"{"provisioner":"driver.longhorn.io"}"#,
+        "{}",
+        r#"Error from server (NotFound): storageclasses.storage.k8s.io "adm-scratch" not found"#,
+        r#"Error from server (Forbidden): storageclasses.storage.k8s.io "adm-scratch" is forbidden"#,
+        "Unable to connect to the server: net/http: request canceled (Client.Timeout exceeded while awaiting headers)",
+    ] {
+        fs::write(&scratch_class, doubt).unwrap();
+        let refused = adm(root.path(), &["create", "full", "--no-repositories"]);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{doubt}: {stderr}");
+        assert!(
+            stderr.contains("no room for a new workspace"),
+            "{doubt}: {stderr}"
+        );
+    }
+    fs::write(&scratch_class, r#"{"provisioner":"rancher.io/local-path"}"#).unwrap();
+    fs::remove_file(&calls).unwrap();
+    assert_ok(adm(
+        root.path(),
+        &["create", "--json", "demo", "--no-repositories"],
+    ));
+    assert!(
+        !fs::read_to_string(&calls)
+            .unwrap()
+            .contains("nodes.longhorn.io")
+    );
+    let runtime =
+        |root: &Path| assert_ok(adm(root, &["list", "--json"]))[0]["runtime_status"].clone();
+    let status = runtime(root.path());
+    assert_eq!(status["diskUnavailable"], "needs Longhorn", "{status}");
+    assert!(status["diskBytes"].is_null(), "{status}");
+    assert!(status["diskError"].is_null(), "{status}");
+    let table = assert_ok_text(adm(root.path(), &["status", "demo"]));
+    let row = table.lines().nth(1).unwrap();
+    assert!(!row.contains("unknown"), "{table}");
+
+    // With Longhorn, or in doubt, the disk use shows as before.
+    for doubt in [
+        r#"{"provisioner":"driver.longhorn.io"}"#,
+        "Unable to connect to the server: Client.Timeout exceeded",
+    ] {
+        fs::write(&scratch_class, doubt).unwrap();
+        let status = runtime(root.path());
+        assert_eq!(status["diskBytes"], 0, "{doubt}: {status}");
+        assert!(status["diskUnavailable"].is_null(), "{doubt}: {status}");
+    }
 }
 
 /// TASK-171 (TASK-114's remaining part): `adm status NAME` splits a

@@ -2908,16 +2908,18 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
     // Every work volume needs a Longhorn copy on as many nodes as it has
     // replicas, and Longhorn refuses new volumes on a node above 85% used,
     // so say so now instead of after a 180 s readiness timeout (TASK-87).
-    lifecycle_stage(cli, "create", &w.name, "checking node disk", || {
-        let names: std::collections::HashMap<String, String> = store
-            .list(false)?
-            .into_iter()
-            .map(|workspace| (workspace.namespace, workspace.name))
-            .collect();
-        crate::longhorn_storage::ensure_room_for_workspace(cli, |namespace| {
-            names.get(namespace).cloned()
-        })
-    })?;
+    if !crate::longhorn_storage::runs_without_longhorn(cli) {
+        lifecycle_stage(cli, "create", &w.name, "checking node disk", || {
+            let names: std::collections::HashMap<String, String> = store
+                .list(false)?
+                .into_iter()
+                .map(|workspace| (workspace.namespace, workspace.name))
+                .collect();
+            crate::longhorn_storage::ensure_room_for_workspace(cli, |namespace| {
+                names.get(namespace).cloned()
+            })
+        })?;
+    }
     if !resuming {
         store.insert(&w)?;
     }
