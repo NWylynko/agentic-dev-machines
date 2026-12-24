@@ -8,7 +8,7 @@
 //! the next one is told that it was not delivered, and nobody is woken.
 
 use crate::{
-    lifecycle::authorize_runtime_caller,
+    lifecycle::{PODS_NOT_LISTED, authorize_runtime_caller},
     lifecycle_http::{Answer, Call, Refusal},
     workspaces::{Workspace, WorkspaceStore, ensure_store_fence, now},
 };
@@ -130,6 +130,19 @@ pub(crate) struct BotEntry {
     name: String,
     harness: String,
     status: String,
+    /// Only that Kubernetes didn't list the Pods (ADM-317), in ADM's own words:
+    /// kubectl's can name cluster addresses, and a bot's own error stays its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn pods_not_listed(bot: &Workspace) -> bool {
+    bot.phase == "ready"
+        && bot
+            .runtime_status
+            .as_ref()
+            .and_then(|status| status["error"].as_str())
+            .is_some_and(|error| error.starts_with(PODS_NOT_LISTED))
 }
 
 /// `GET /v1/runtime/bots`, from a bot Pod: the other bots.
@@ -148,6 +161,9 @@ pub(crate) fn list_bots(call: &Call) -> Answer<Vec<BotEntry>> {
     let bots = bots
         .into_iter()
         .map(|bot| BotEntry {
+            error: pods_not_listed(&bot).then(|| {
+                format!("{PODS_NOT_LISTED}, so this bot was not asked for its status and may be working. Listing the bots again is safe.")
+            }),
             status: bot
                 .runtime_status
                 .as_ref()
