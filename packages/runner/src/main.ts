@@ -35,9 +35,7 @@ import {
   waitForLifecycleAvailability,
 } from "./lifecycle-availability.ts";
 import { botAgentManagementFromEnvironment } from "./bot-management.ts";
-import {
-  claudeStateDirectory,
-} from "./claude-agent.ts";
+import { claudeStateDirectory } from "./claude-agent.ts";
 import { pullClaudeLogin, watchClaudeLogin } from "./claude-login.ts";
 import { watchClaudeRestart } from "./claude-resume.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
@@ -48,9 +46,7 @@ import {
 } from "./manager-messages.ts";
 import { chatClears } from "./chat-clear.ts";
 import { createApp, serveApp } from "./http-app.ts";
-import {
-  streamWorkspaceDrain,
-} from "./drain.ts";
+import { streamWorkspaceDrain } from "./drain.ts";
 import { ApiError, workspaceIdPattern, type WorkspaceConfig } from "./types.ts";
 import { scheduleRoutes } from "./routes/schedule.ts";
 import { settingsRoutes } from "./routes/settings.ts";
@@ -698,14 +694,22 @@ function runAfterLeaseCommand() {
   const command = values["after-lease-command"];
   if (!command) return;
   const reconnectsAtStart = lifecycleReconnects();
+  // Until it ends, a Claude that isn't up yet is starting (ADM-299).
+  const claudeBoots = (since?: number) => {
+    for (const { claudeCode } of workspaces.values())
+      if (claudeCode) claudeCode.bootingSince = since;
+  };
+  claudeBoots(Date.now());
   // stdout carries the runner's ready line; the helper's output goes to stderr.
   const child = spawn(command, [], { stdio: ["ignore", 2, 2] });
-  child.once("error", (error) =>
+  child.once("error", (error) => {
+    claudeBoots(undefined);
     process.stderr.write(
       `${JSON.stringify({ level: "error", event: "after_lease_command_failed", command, error: error.message })}\n`,
-    ),
-  );
+    );
+  });
   child.once("exit", (code, signal) => {
+    claudeBoots(undefined);
     if (code === 0) return;
     const reconnectedMeanwhile = lifecycleReconnects() !== reconnectsAtStart;
     process.stderr.write(
@@ -1283,8 +1287,8 @@ function importedPiTree(value: unknown, selectedLeafId: unknown) {
     const path: { id: string; parentId: string | null; message: unknown }[] =
       [];
     let current:
-      | { id: string; parentId: string | null; message: unknown }
-      | undefined = byId.get(leafId);
+      { id: string; parentId: string | null; message: unknown } | undefined =
+      byId.get(leafId);
     while (current) {
       path.push(current);
       current = current.parentId ? byId.get(current.parentId) : undefined;
