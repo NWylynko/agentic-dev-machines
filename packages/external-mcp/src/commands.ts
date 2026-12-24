@@ -34,6 +34,7 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   storage: "exposed",
   nodes: "exposed",
   timeline: "exposed",
+  usage: "exposed",
   images: "exposed",
   "system-log": "exposed",
   setup:

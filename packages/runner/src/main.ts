@@ -38,6 +38,7 @@ import { botAgentManagementFromEnvironment } from "./bot-management.ts";
 import { claudeStateDirectory } from "./claude-agent.ts";
 import { pullClaudeLogin, watchClaudeLogin } from "./claude-login.ts";
 import { watchClaudeRestart } from "./claude-resume.ts";
+import { claudeUsageReport } from "./claude-usage.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
 import {
   agentMessageInput,
@@ -1303,6 +1304,7 @@ async function runtimeStatusReport(workspace: Workspace) {
     workspace.config.role === "bot"
       ? (await chatClears(workspace.config)).slice(-3)
       : [];
+  const claudeUsage = await claudeUsageReport(workspace.config);
   return {
     ...(workspace.config.role === "coding"
       ? { idle: workspace.idle.report() }
@@ -1314,6 +1316,7 @@ async function runtimeStatusReport(workspace: Workspace) {
     ...((await claudeCodeEnabled(workspace)) ? { claudeCode: true } : {}),
     ...(wakeup ? { wakeup } : {}),
     ...(loops.length ? { loops } : {}),
+    ...(claudeUsage ? { claudeUsage } : {}),
     // The last times ADM emptied a bot's chat, for adm status (ADM-201).
     ...(clears.length
       ? {

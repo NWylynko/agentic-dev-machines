@@ -257,6 +257,7 @@ printf '%s\\n' "$*" >> ${JSON.stringify(kubectlLog)}
 case "$*" in
   *"get namespace adm-system"*) printf '{"metadata":{"name":"adm-system","labels":{"app.kubernetes.io/part-of":"adm"}}}\\n' ;;
   *"get pvc adm-lifecycle-state"*) printf '{"metadata":{"name":"adm-lifecycle-state","namespace":"adm-system"},"spec":{"storageClassName":"installed-lifecycle-class"}}\\n' ;;
+  *"get pvc adm-repository-bases"*) printf '{"metadata":{"name":"adm-repository-bases","namespace":"adm-system"},"spec":{"accessModes":["ReadWriteMany"],"storageClassName":"installed-lifecycle-class"}}\\n' ;;
   *"get deployment adm-lifecycle"*)
     image=${JSON.stringify(targetControlImage)}
     [ ! -f ${JSON.stringify(applied)} ] || image=$(cut -d= -f2 ${JSON.stringify(applied)})
@@ -267,6 +268,7 @@ case "$*" in
   *"get pods -A"*|*"get networkpolicies -A"*) printf '{"items":[]}\\n' ;;
   *"get cohorts.kueue.x-k8s.io"*) echo "error: the server doesn't have a resource type \\"cohorts\\"" >&2; exit 1 ;;
   *"get nodes.longhorn.io"*) printf '{"items":[{"metadata":{"name":"node-a"},"status":{"diskStatus":{}}}]}\\n' ;;
+  *"get storageclass adm-scratch"*) printf '{"provisioner":"driver.longhorn.io"}\\n' ;;
   *"get storageclass"*) printf '{"provisioner":"rook-ceph.rbd.csi.ceph.com"}\\n' ;;
   *"get configmap adm-external-mcp --ignore-not-found"*) ;;
   *"get configmap longhorn-default-setting"*) printf '{"data":{"default-setting.yaml":"default-replica-count: 3"}}\\n' ;;
