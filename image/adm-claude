@@ -203,7 +203,7 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
       });
       const skillsOff = ["android-widget-builder", "built-in-browser", "plugin-authoring", "chrome-browser", "computer-use", "deep-research", "docs", "docx", "iphone-widget-builder", "pdf", "pptx", "xlsx"];
       if (role === "bot")
-        for (const name of ["agents-sdk", "artifacts", "basin", "cf-cli", "cloudflare", "cloudflare-app-bootstrap", "cloudflare-email-service", "cloudflare-one", "cloudflare-one-migrations", "durable-objects", "flagship", "frameworks-on-cloudflare", "gateway-workers", "nextjs-on-cloudflare", "programmable-flow-protection", "sandbox-migrate-to-next", "sandbox-next", "sandbox-stable", "turnstile-spin", "web-perf", "workers-best-practices", "workers-development", "workers-profiling", "wrangler"])
+        for (const name of ["agents-sdk", "artifacts", "basin", "cf-cli", "cloudflare", "cloudflare-app-bootstrap", "cloudflare-email-service", "cloudflare-one", "cloudflare-one-migrations", "durable-objects", "flagship", "frameworks-on-cloudflare", "gateway-workers", "k2", "nextjs-on-cloudflare", "programmable-flow-protection", "sandbox-migrate-to-next", "sandbox-next", "sandbox-stable", "turnstile-spin", "web-perf", "workers-best-practices", "workers-development", "workers-profiling", "wrangler"])
           skillsOff.push(`cloudflare:${name}`);
       // Double quotes for the hook shell: ADM state paths have no $ or backquote.
       const quote = (value) => JSON.stringify(value);
