@@ -7,14 +7,15 @@
 // what the lockfiles and the scripts themselves pin.
 //
 // Tests that Déjà vu knows have passed on this commit are left out (ADM-242,
-// "Déjà vu" in AGENTS.md). `npm run ci -- --rerun` runs recorded failures again,
+// "Déjà vu" in AGENTS.md), once the switch useDejavu in scripts/ci-plan.mjs is on.
+// `npm run ci -- --rerun` runs recorded failures again,
 // and `npm run ci -- --no-skip`, which main uses, leaves nothing out.
 import { execFileSync, spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { dejavuInCi } from "./ci-plan.mjs";
+import { useDejavu } from "./ci-plan.mjs";
 
 // A step with `dejavu` is an npm script that runs suites through Déjà vu.
 export const steps = [
@@ -101,10 +102,10 @@ export function runCi(steps, options) {
   const home = mkdtempSync(join(tmpdir(), "adm-ci-home-"));
   const verdicts = mkdtempSync(join(tmpdir(), "adm-ci-verdicts-"));
   const env = cleanEnvironment(process.env, homedir(), home);
-  const dejavu = programOnPath("dejavu");
+  // With the switch off, scripts/run-suites.mjs runs the plain test commands.
+  const dejavu = useDejavu && programOnPath("dejavu");
   const dejavuEnv = { ...env };
-  // Without a login every test runs and nothing is recorded.
-  if (process.env.GITHUB_ACTIONS !== "true" || dejavuInCi)
+  if (useDejavu)
     for (const name of login) if (process.env[name]) dejavuEnv[name] = process.env[name];
   if (dejavu) {
     dejavuEnv.PATH = `${join(root, "scripts/dejavu-verdict")}${delimiter}${env.PATH}`;

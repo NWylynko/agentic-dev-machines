@@ -17,10 +17,10 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
-// The switch for Déjà vu in CI (ADM-242). false: CI doesn't ask it, skips no test
-// because of it and tells it nothing, and verify tests a pull request's merge with
-// main. Workspaces don't look at it. adm-dev, the bot that merges, decides on it.
-export const dejavuInCi = false;
+// The one switch for Déjà vu (ADM-242). false: nothing asks it or tells it anything,
+// in CI or in a workspace, whatever tokens there are, so every test runs. verify then
+// tests a pull request's merge with main. adm-dev, the bot that merges, decides on it.
+export const useDejavu = false;
 
 export const recordName = (tree) => `tested-tree-${tree}`;
 
@@ -73,7 +73,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       console.log(`Could not look up the tested tree, so this run tests it: ${error.message}`);
     }
   }
-  const outputs = { tree, ...plan({ event, ref, files, testedRun }), dejavu: dejavuInCi };
+  const outputs = { tree, ...plan({ event, ref, files, testedRun }), dejavu: useDejavu };
   const lines = Object.entries(outputs).map(([name, value]) => `${name}=${value}`);
   console.log([...lines, testedRun ? `Tree tested by ${testedRun}` : `No earlier test of tree ${tree} is used`].join("\n"));
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join("\n")}\n`);

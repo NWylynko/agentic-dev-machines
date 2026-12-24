@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
-import { dejavuInCi, needsBuild, needsCluster, plan, recordName, testedBy } from "../scripts/ci-plan.mjs";
+import { useDejavu, needsBuild, needsCluster, plan, recordName, testedBy } from "../scripts/ci-plan.mjs";
 
 const { jobs, concurrency, on } = YAML.parse(await readFile(".github/workflows/build.yml", "utf8"));
 const main = { event: "push", ref: "refs/heads/main" };
@@ -46,12 +46,12 @@ test("both workflows get the Déjà vu switch from scripts/ci-plan.mjs", async (
     [jobs.plan, jobs.plan.steps.find((step) => step.id === "plan")],
     [deleted.switch, deleted.switch.steps.find((step) => step.id === "switch")],
   ];
-  assert.equal(typeof dejavuInCi, "boolean");
+  assert.equal(typeof useDejavu, "boolean");
   for (const [job, { id, run }] of steps) {
     const output = join(folder, id);
     const { status, stderr } = spawnSync("bash", ["-e", "-c", run], { encoding: "utf8", env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_EVENT_NAME: "workflow_dispatch" } });
     assert.equal(status, 0, stderr);
-    assert.match(await readFile(output, "utf8"), new RegExp(`^dejavu=${dejavuInCi}$`, "m"));
+    assert.match(await readFile(output, "utf8"), new RegExp(`^dejavu=${useDejavu}$`, "m"));
     assert.equal(job.outputs.dejavu, `\${{ steps.${id}.outputs.dejavu }}`);
   }
 });

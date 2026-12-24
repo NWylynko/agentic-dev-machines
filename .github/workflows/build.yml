@@ -4,7 +4,7 @@
 # workspaces (tests/cluster). Pull requests do all of this without publishing
 # anything (ADM-191). main publishes: it skips the tests when a green run already
 # ran every one of them on exactly its tree, and otherwise runs them all first
-# (scripts/ci-plan.mjs). With the switch dejavuInCi there, a pull request's verify
+# (scripts/ci-plan.mjs). With the switch useDejavu there, a pull request's verify
 # leaves out the tests that Déjà vu knows have passed on its commit (ADM-242); such
 # a run releases nothing.
 # Only a tested build tags the images latest and becomes the GitHub release.
@@ -143,7 +143,7 @@ jobs:
 
   # The same command in the same image as a coding agent's workspace on ADM: only
   # `npm run ci` (scripts/ci.mjs), and no tools installed here (ADM-214). With the
-  # switch dejavuInCi it leaves out the tests that already passed on this commit,
+  # switch useDejavu it leaves out the tests that already passed on this commit,
   # there or here (ADM-242).
   verify:
     needs: plan
