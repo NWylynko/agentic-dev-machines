@@ -59,7 +59,7 @@ An imperative sentence that states the product outcome, not the mechanism: "Show
 1. Move it to `In Progress` when you start.
 2. Implement test first, against the ticket's "Acceptance / tests first" list.
 3. Cite the ticket ID in the commit body, e.g. `(TASK-92, live 2026-10-25)`.
-4. Record what you learned in the project notes in [AGENTS.md](AGENTS.md), tagged with the ticket ID.
+4. Record what you learned in a new file, `docs/notes/<ticket ID>.md` ([format](docs/notes/README.md)), and keep the current facts in [AGENTS.md](AGENTS.md) right.
 5. When it is merged to local `main` with tests passing, move it to `In Review`. Never move a ticket to `Done`: Nick does that after he pushes `main`, updates the cluster and tests the ticket live. If you fanned tickets out to worktree subagents, the coordinator fast-forward merges each finished branch and moves its ticket to `In Review`.
 6. **Don't push `main` without Nick saying so.** A push to `main` publishes a release (see `.github/workflows`).
 7. Put what Nick should check live in a comment when moving to `In Review`. Anything still unverified live (e.g. needs a release first) goes in a comment on the ticket under "Still to verify live".
