@@ -25,7 +25,7 @@ const format = (text, value) => text.replace("{0}", value);
 // Whether GitHub starts a job. Every test ran on the planned tree, unless `named` says otherwise.
 function runs(job, { event_name, ref = "refs/heads/main", reason = "", outputs, results = {}, named = {}, cancelled = false }) {
   const plan = { tree: "", commit: "", digests: "", ...outputs };
-  const full = { verify: { "fully-tested-tree": plan.tree }, cluster: { workspaces: plan.tree, queue: plan.tree, storage: plan.tree } };
+  const full = { verify: { "fully-tested-tree": plan.tree }, repositories: { "fully-tested-tree": plan.tree }, cluster: { workspaces: plan.tree, queue: plan.tree, storage: plan.tree } };
   const needs = Object.fromEntries(
     [jobs[job].needs].flat().map((name) => [name, { result: results[name] ?? "success", outputs: name === "plan" ? plan : { ...full[name], ...named[name] } }]),
   );
@@ -198,6 +198,7 @@ test("a release needs this run's own tests, each on the whole of that commit", (
     // One that left a test out, or can't say, names no tree. Another tree is another commit.
     for (const said of ["", undefined, "abd"]) {
       assert.equal(runs("release", { ...run, results, named: { verify: { "fully-tested-tree": said } } }), false, `${name}: verify said ${said}`);
+      assert.equal(runs("release", { ...run, results, named: { repositories: { "fully-tested-tree": said } } }), false, `${name}: repositories said ${said}`);
       for (const part of clusterSuites)
         assert.equal(runs("release", { ...run, results, named: { cluster: { [part]: said } } }), false, `${name}: ${part} said ${said}`);
     }

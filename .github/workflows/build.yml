@@ -879,8 +879,8 @@ jobs:
 
   # The only job that makes a release: of a release run on main, or of a version
   # tag. The images are on GHCR before any test ran, so it needs the tests of this
-  # very run, and verify and each cluster part must name the tree of this commit as
-  # run in full. One that left a test out, or can't say, names none.
+  # very run, and verify, repositories and each cluster part must name the tree of
+  # this commit as run in full. One that left a test out, or can't say, names none.
   release:
     if: >-
       !cancelled() &&
@@ -891,6 +891,7 @@ jobs:
       needs.binaries.result == 'success' && needs.cluster.result == 'success' &&
       needs.plan.outputs.tree != '' &&
       needs.verify.outputs.fully-tested-tree == needs.plan.outputs.tree &&
+      needs.repositories.outputs.fully-tested-tree == needs.plan.outputs.tree &&
       needs.cluster.outputs.workspaces == needs.plan.outputs.tree &&
       needs.cluster.outputs.queue == needs.plan.outputs.tree &&
       needs.cluster.outputs.storage == needs.plan.outputs.tree
