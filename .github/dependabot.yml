@@ -20,6 +20,9 @@ updates:
     ignore:
       - dependency-name: "*"
         update-types: ["version-update:semver-major"]
+      # Pi pins yaml exactly, so another version would be installed twice. It
+      # moves with Pi.
+      - dependency-name: yaml
     groups:
       # The terminal patches Pi's sources, and a new Pi can change the
       # conversation database for good.
