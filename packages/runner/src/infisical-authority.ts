@@ -10,6 +10,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
+import { jsonBodyReader } from "./http-body.ts";
 
 const MIN_TOKEN_VALIDITY_MS = 10 * 60_000;
 const NOT_CONFIGURED =
@@ -320,17 +321,10 @@ function send(response: ServerResponse, status: number, value: unknown) {
   return true;
 }
 
-async function body(request: IncomingMessage): Promise<Record<string, unknown>> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > 4096) throw new InfisicalError(400, "INVALID_REQUEST", "request body too large");
-    chunks.push(Buffer.from(chunk));
-  }
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-  } catch {
-    throw new InfisicalError(400, "INVALID_REQUEST", "request body must be JSON");
-  }
-}
+const body = jsonBodyReader(
+  {
+    tooLarge: () => new InfisicalError(413, "INVALID_REQUEST", "request body too large"),
+    notJson: () => new InfisicalError(400, "INVALID_REQUEST", "request body must be JSON"),
+  },
+  4096,
+);

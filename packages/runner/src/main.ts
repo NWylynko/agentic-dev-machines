@@ -48,6 +48,7 @@ import {
   type AgentMessageAuthorization,
 } from "./manager-messages.ts";
 import { chatClears } from "./chat-clear.ts";
+import { jsonBodyReader } from "./http-body.ts";
 import {
   refuseNewScheduleWhileStopping,
   streamWorkspaceDrain,
@@ -1026,31 +1027,21 @@ function validateConfig(id: string, input: unknown): WorkspaceConfig {
     config.model = { provider: values.provider, id: values.model ?? "faux-1" };
   return config;
 }
-async function body(request: IncomingMessage, maxBytes = 1024 * 1024) {
-  let text = "";
-  for await (const chunk of request) {
-    text += chunk;
-    if (Buffer.byteLength(text) > maxBytes)
-      throw new ApiError(
+const body = jsonBodyReader(
+  {
+    tooLarge: () =>
+      new ApiError(
         413,
         "BODY_TOO_LARGE",
         "Request body exceeds the route limit",
-      );
-  }
-  let value: unknown;
-  try {
-    value = text ? JSON.parse(text) : {};
-  } catch {
-    throw new ApiError(400, "INVALID_JSON", "Request body must be JSON");
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value))
-    throw new ApiError(
-      400,
-      "INVALID_BODY",
-      "Request body must be a JSON object",
-    );
-  return value as Record<string, unknown>;
-}
+      ),
+    notJson: () =>
+      new ApiError(400, "INVALID_JSON", "Request body must be JSON"),
+    notAnObject: () =>
+      new ApiError(400, "INVALID_BODY", "Request body must be a JSON object"),
+  },
+  1024 * 1024,
+);
 
 function importedPiMessages(value: unknown): Message[] {
   if (!Array.isArray(value) || value.length < 1 || value.length > 1000)
