@@ -1,5 +1,8 @@
 # Weekly, grouped update pull requests for every dependency file. The versions
 # in the comments beside pinned action SHAs are updated with the SHAs.
+# A group holds only what CI can judge alone. A package that needs its own tests
+# is left out of the group and gets its own pull request, and a major version of
+# a library is a ticket, not an offer (ADM-227).
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -14,29 +17,44 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
-      # The terminal patches Pi's sources, so its upgrades are reviewed alone.
+      # The terminal patches Pi's sources, and a new Pi can change the
+      # conversation database for good.
       pi:
         patterns: ["@earendil-works/*"]
       npm:
         patterns: ["*"]
-        exclude-patterns: ["@earendil-works/*"]
+        # A minor TypeScript release can find new errors.
+        exclude-patterns: ["@earendil-works/*", "typescript"]
 
   - package-ecosystem: cargo
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       cargo:
         patterns: ["*"]
+        # It holds the lifecycle's database.
+        exclude-patterns: ["rusqlite"]
 
   - package-ecosystem: gomod
     directory: /packages/repositories
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
     groups:
       gomod:
         patterns: ["*"]
+        # It serves /repos, and CI doesn't run the FUSE tests.
+        exclude-patterns: ["github.com/hanwen/go-fuse/*"]
 
   - package-ecosystem: docker
     directory: /image
