@@ -1,5 +1,5 @@
 #!/bin/sh
-# Copied from NWylynko/deja-vu at 57ee9193b2e4f3e8a36d361ea7560b70bd98ceef (dejavu 0.3.0).
+# Copied from NWylynko/deja-vu at bd4f5c5ebfc616f5a69ebf93f84def79a9c4d998 (dejavu 0.3.0).
 # Change it only together with the workflows that use that commit (tests/dejavu.test.mjs).
 #
 # Runs tests through `dejavu`, without trusting it. Each project commits this file.
@@ -12,6 +12,10 @@
 #        plain command after `--` runs, and its result counts. docs/design.md explains the verdict.
 # check: prints `passed` if everything has passed on this code, and `run` if something has to run,
 #        also if `dejavu` doesn't work. Prints `failed` and exits 1 if a test failed on this code.
+#
+# If the repository has a `.dev-image` file, with one line such as `example.com/shop-dev:1@sha256:...`,
+# `run` uses `dejavu` only where the variable DEV_IMAGE names the same digest. A suite that never runs
+# in that image needs `run --outside-dev-image`, always.
 set -u
 
 # Seconds `dejavu` may be busy without waiting for a program it started, such as `go test`.
@@ -23,6 +27,20 @@ case "${1:-} $* " in
   status\ *) exec dejavu "$@" ;;
   *) echo "usage: scripts/dejavu run --suite NAME -- COMMAND, or check --suites NAME,NAME, or status" >&2; exit 64 ;;
 esac
+
+# Takes our own option out, because `dejavu` doesn't know it. After `--` it belongs to the test command.
+outside_dev_image=no
+if [ "$1" = run ]; then
+  ours=yes
+  left=$#
+  while [ "$left" -gt 0 ]; do
+    argument=$1
+    shift
+    left=$((left - 1))
+    [ "$argument" != "--" ] || ours=no
+    if [ "$ours $argument" = "yes --outside-dev-image" ]; then outside_dev_image=yes; else set -- "$@" "$argument"; fi
+  done
+fi
 
 report=
 plain() {
@@ -85,6 +103,31 @@ interrupted() {
 for needed in dejavu ps awk; do
   command -v "$needed" >/dev/null || plain "$@"
 done
+
+# Prints the digest if there is exactly one line, and it names an image with a full digest.
+image_digest() {
+  awk '/^[^ \t@]+@sha256:[0-9a-f]+$/ { digest = substr($0, index($0, "@") + 1) }
+    END { if (NR == 1 && length(digest) == 71) print digest }' 2>/dev/null
+}
+
+not_in_dev_image() {
+  echo "scripts/dejavu: $1. So every test runs, and nothing is saved." >&2
+  shift
+  plain "$@"
+}
+
+if [ "$1" = run ] && [ "$outside_dev_image" = no ]; then
+  top=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$top" ] ||
+    not_in_dev_image "Git doesn't say where the repository starts, so its .dev-image can't be found" "$@"
+  if [ -e "$top/.dev-image" ] || [ -L "$top/.dev-image" ]; then
+    named=$(cat "$top/.dev-image" 2>/dev/null | image_digest)
+    [ -n "$named" ] || not_in_dev_image ".dev-image isn't one line that names an image with its full sha256 digest" "$@"
+    running=$(printf '%s\n' "${DEV_IMAGE:-}" | image_digest)
+    [ -n "$running" ] || not_in_dev_image "the code names the image $named, and DEV_IMAGE doesn't say which one this is" "$@"
+    [ "$running" = "$named" ] || not_in_dev_image "this is the image $running, but the code names $named" "$@"
+  fi
+fi
+
 report=$(mktemp -d) || plain "$@"
 
 if [ "$1" = check ]; then

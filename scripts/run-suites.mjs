@@ -7,6 +7,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { clusterSuites } from "./ci.mjs";
 import { useDejavu } from "./ci-plan.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -20,8 +21,11 @@ const env = useDejavu
   : Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(DEJAVU_|ACTIONS_ID_TOKEN_)/.test(name)));
 
 for (const name of names) {
+  // The cluster suites never run in the image that .dev-image names, not even in
+  // CI. A suite has this option always or never, or its results would mix (ADM-303).
+  const outside = clusterSuites.includes(name) ? ["--outside-dev-image"] : [];
   console.log(`\n==> suite ${name}`);
-  const [command, ...args] = [...(useDejavu ? ["scripts/dejavu", "run", "--suite", name, ...options, "--"] : []), ...suites[name].command];
+  const [command, ...args] = [...(useDejavu ? ["scripts/dejavu", "run", "--suite", name, ...options, ...outside, "--"] : []), ...suites[name].command];
   const { status, signal } = spawnSync(command, args, { cwd: root, stdio: "inherit", env });
   if (status !== 0) {
     console.error(`suite ${name} failed (${signal ?? `exit ${status}`})`);

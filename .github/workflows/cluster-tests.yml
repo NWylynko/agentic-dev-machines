@@ -45,7 +45,7 @@ jobs:
       - name: Ask Déjà vu
         id: ask
         if: steps.switch.outputs.dejavu == 'true'
-        uses: NWylynko/deja-vu@57ee9193b2e4f3e8a36d361ea7560b70bd98ceef # dejavu v0.3.0
+        uses: NWylynko/deja-vu@bd4f5c5ebfc616f5a69ebf93f84def79a9c4d998 # dejavu v0.3.0
         with:
           suites: ${{ matrix.part }}
 

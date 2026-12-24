@@ -29,6 +29,10 @@ const works = (path) => {
 const dejavuFolder = folders.find((folder) => works(join(folder, "dejavu")));
 const pathWithoutDejavu = folders.filter((folder) => !existsSync(join(folder, "dejavu"))).join(delimiter);
 
+// The image the small project names in .dev-image, and another build of it.
+const devImage = `ghcr.io/example/dev:sha-1@sha256:${"0a".repeat(32)}`;
+const otherBuild = `ghcr.io/example/dev@sha256:${"0b".repeat(32)}`;
+
 const LOGIN = "the-login-no-test-may-see";
 
 // Déjà vu's service and GitHub's login, as far as `dejavu` uses them.
@@ -86,6 +90,7 @@ async function startProject(t, { useDejavu = true } = {}) {
     `${write}import { existsSync } from "node:fs";\nimport { test } from "node:test";\ntest("one", () => see("one"));\ntest("two", () => { see("two"); if (existsSync(${JSON.stringify(join(folder, "break"))})) throw new Error("broken"); });\n`,
   );
   await writeFile(join(project, ".gitignore"), "/target/\n");
+  await writeFile(join(project, ".dev-image"), `${devImage}\n`);
   await writeFile(join(project, "package.json"), JSON.stringify({ type: "module", scripts: { suite: "node scripts/run-suites.mjs small" } }));
   const command = ["node", "--test", "*.test.mjs"], language = `node@${process.versions.node}`;
   const cluster = { command, language, max_age_hours: 24 };
@@ -104,12 +109,14 @@ async function startProject(t, { useDejavu = true } = {}) {
   return {
     folder,
     tree: git("rev-parse", "HEAD^{tree}"),
-    async ci({ args = [], ...more }) {
-      const result = await this.run(["node", "run.mjs", ...args], more);
+    project,
+    // In the image that .dev-image names, unless `env` says otherwise.
+    async ci({ args = [], env, ...more }) {
+      const result = await this.run(["node", "run.mjs", ...args], { ...more, env: { DEV_IMAGE: devImage, ...env } });
       assert.deepEqual(result.seen.filter((name) => name.startsWith("GITHUB_")), [], result.output);
       return result;
     },
-    // As the job of a cluster part does. `handedOn` is the tree it says it ran in full.
+    // As the job of a cluster part does, on GitHub's machine: not in that image. `handedOn` is the tree it says it ran in full.
     async part(name, { args = [], env, ...more }) {
       const output = join(folder, "github-output");
       await writeFile(output, "");
@@ -204,6 +211,40 @@ for (const [kind, login] of Object.entries(logins))
     assert.deepEqual(down.ran, all);
     assert.equal(down.everyTestRan, project.tree);
   });
+
+// ADM-303: Déjà vu doesn't compare images, so a workspace on another build
+// neither uses its results nor adds to them. The tests still run.
+test("in another image than .dev-image names, npm run ci runs every test and tells Déjà vu nothing", { skip: dejavuFolder ? false : "dejavu is not on PATH" }, async (t) => {
+  const service = await startService(t), project = await startProject(t);
+  const path = `${dejavuFolder}${delimiter}${pathWithoutDejavu}`;
+  const login = logins["a token"](service.url);
+  assert.equal((await project.ci({ path, env: login })).status, 0);
+  assert.equal(service.runs.length, 1);
+  const before = service.requests;
+  for (const DEV_IMAGE of [otherBuild, "ghcr.io/example/dev:sha-1", ""]) {
+    const { status, output, ran } = await project.ci({ path, env: { ...login, DEV_IMAGE } });
+    assert.equal(status, 0, output);
+    assert.deepEqual(ran, all, output);
+    assert.match(output, /nothing is saved/);
+  }
+  assert.equal(service.requests, before);
+  const sameBuild = await project.ci({ path, env: { ...login, DEV_IMAGE: devImage.replace(":sha-1", "") } });
+  assert.deepEqual(sameBuild.ran, ["step"], sameBuild.output);
+});
+
+test("exactly the cluster suites say that they never run in the image, every time", async (t) => {
+  const { project, run } = await startProject(t);
+  await writeFile(join(project, "dejavu.json"), await read("dejavu.json"));
+  await writeFile(join(project, "scripts/dejavu"), '#!/bin/sh\necho "asked: $*"\n');
+  for (const options of [[], ["--no-skip"], ["--rerun"]]) {
+    const { status, output } = await run(["node", "scripts/run-suites.mjs", ...options, ...Object.keys(suites)], { path: pathWithoutDejavu });
+    assert.equal(status, 0, output);
+    const asked = [...output.matchAll(/^asked: run --suite (\S+) (.*?)-- /gm)];
+    assert.deepEqual(asked.map(([, name]) => name), Object.keys(suites));
+    const outside = asked.filter(([, , given]) => given.split(" ").includes("--outside-dev-image")).map(([, name]) => name);
+    assert.deepEqual(outside.sort(), [...clusterSuites].sort());
+  }
+});
 
 // Also with the command installed and a login that the service knows, in a
 // workspace and in CI, and through the scripts that npm run ci calls.
