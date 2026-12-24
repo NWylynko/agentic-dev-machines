@@ -4,11 +4,9 @@
 # It publishes nothing and holds no secret; tests/cluster/throwaway-cluster.test.mjs
 # fails if that changes.
 name: Throwaway cluster
-run-name: Proof for ADM-262
+run-name: Throwaway cluster with ${{ inputs.release }}
 
 on:
-  push: # TEMPORARY, the proof for ADM-262
-    branches: [claude/project-thread-2s82s5]
   workflow_dispatch:
     inputs:
       release:
@@ -29,46 +27,7 @@ permissions: {}
 
 jobs:
   throwaway-cluster:
-    name: throwaway cluster (${{ matrix.case }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - case: wrong name
-            release: latest
-            script: adm list
-            storage: light
-          - case: no such release
-            release: sha-000000000000
-            script: adm list
-            storage: light
-          - case: longhorn, script fails
-            release: sha-d97cd8a7a0fa
-            storage: longhorn
-            script: |
-              adm list
-              kubectl get pods -A
-              echo "the script ends with 7"
-              exit 7
-          - case: API outage
-            release: sha-d97cd8a7a0fa
-            storage: light
-            script: |
-              set -x
-              env | cut -d= -f1 | sort | tr '\n' ' '
-              adm list
-              adm create proof --harness none
-              adm list
-              adm exec proof -- sh -c 'echo before > ~/kept; hostname'
-              sudo systemctl stop k3s
-              adm list; echo "adm list during the outage: exit $?"
-              sleep 45
-              sudo systemctl start k3s
-              for i in $(seq 60); do adm exec proof -- true && break; sleep 5; done
-              adm exec proof -- sh -c 'cat ~/kept; hostname' || exit 1
-              kubectl get pods -A
-              adm status proof
-              adm doctor
+    name: throwaway cluster
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     permissions:
@@ -77,8 +36,8 @@ jobs:
       # Before the minutes that a cluster takes.
       - name: Check the release and the script
         env:
-          RELEASE: ${{ matrix.release }}
-          SCRIPT: ${{ matrix.script }}
+          RELEASE: ${{ inputs.release }}
+          SCRIPT: ${{ inputs.script }}
         run: |
           refuse() { echo "::error::$1"; exit 1; }
           [[ $RELEASE =~ ^sha-[0-9a-f]{12}$ ]] ||
@@ -102,8 +61,8 @@ jobs:
         id: cluster
         env:
           CLUSTER_GITHUB_TOKEN: ${{ github.token }}
-          CLUSTER_STORAGE: ${{ matrix.storage }}
-          RELEASE: ${{ matrix.release }}
+          CLUSTER_STORAGE: ${{ inputs.storage }}
+          RELEASE: ${{ inputs.release }}
         run: tests/cluster/run-on-throwaway-machine.sh --throwaway-machine --release "$RELEASE"
 
       - name: Diagnose the cluster
@@ -112,7 +71,7 @@ jobs:
 
       - name: Name the installed release
         env:
-          RELEASE: ${{ matrix.release }}
+          RELEASE: ${{ inputs.release }}
         run: |
           installed=$("$HOME/.local/bin/adm" --version)
           image=$(kubectl -n adm-system get deploy/adm-lifecycle -o 'jsonpath={.spec.template.spec.containers[0].image}')
