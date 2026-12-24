@@ -1,9 +1,9 @@
-use crate::Cli;
+use crate::{Cli, storage_classes::Storage};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
 };
 
@@ -201,7 +201,7 @@ pub fn save_config(config: &Config) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub fn run(cli: &Cli) -> Result<()> {
+pub fn run(cli: &Cli, options: &crate::storage_classes::StorageOptions) -> Result<()> {
     let mut config = read_config()?;
     println!("ADM setup. Kubernetes access and storage must already be configured.");
     let image = match &config.image {
@@ -241,15 +241,36 @@ pub fn run(cli: &Cli) -> Result<()> {
                 *path = std::env::current_dir()?.join(&*path);
             }
             crate::setup_connection::preflight(&connection)?;
-            let storage_class = config
+            let mut storage_class = config
                 .storage_class
-                .as_deref()
+                .clone()
                 .expect("configured storage class");
-            crate::cluster_requirements::before_setup(&connection, storage_class)?;
+            let without_longhorn = crate::cluster_requirements::before_setup(
+                &connection,
+                &storage_class,
+                options.without_longhorn || io::stdin().is_terminal(),
+            )?;
+            ensure!(
+                without_longhorn || !options.without_longhorn,
+                "this cluster has Longhorn, and ADM uses it; run adm setup without --without-longhorn. Nothing was changed"
+            );
             crate::workspace_egress::before_setup(&connection)?;
+            let storage = if without_longhorn {
+                let copies = crate::storage_classes::choose(&connection, options, &storage_class)?;
+                storage_class = crate::longhorn_storage::REPLICATED_STORAGE_CLASS.to_owned();
+                config.storage_class = Some(storage_class.clone());
+                Storage::Copies(copies)
+            } else {
+                Storage::Longhorn
+            };
             let control_image = default_role_image(cli, "CONTROL_IMAGE")?;
             crate::controller_rollout::pull_first(&connection, &control_image)?;
-            crate::setup_control_plane::install(&connection, &control_image, storage_class)?;
+            crate::setup_control_plane::install(
+                &connection,
+                &control_image,
+                &storage_class,
+                &storage,
+            )?;
             // Kept until every request below is done: dropping it closes the
             // port-forward.
             let forward = if connection.lifecycle_url_explicit {

@@ -8,8 +8,8 @@
 # `adm repos login github` and `adm login claude` would write them.
 # Usage: tests/cluster/up.sh --version TAG      a published release
 #        tests/cluster/up.sh --base-url URL     this build's release assets
-# CLUSTER_STORAGE=light puts a small CSI driver in Longhorn's place
-# (light-storage.sh), ready in about a minute; storage.test.mjs needs Longhorn.
+# CLUSTER_STORAGE=light leaves Longhorn out and installs ADM on k3s's own
+# local-path (ADM-295); storage.test.mjs needs Longhorn.
 set -eu
 case "${1:-}" in
   --version) installer="https://github.com/NWylynko/agentic-dev-machines/releases/download/${2:?release tag}/install.sh" ;;
@@ -77,8 +77,10 @@ longhorn="https://raw.githubusercontent.com/longhorn/longhorn/$LONGHORN_VERSION/
 } | grep . | xargs -P 4 -I{} sudo k3s crictl pull {} >/tmp/image-pulls.log 2>&1 &
 
 if [ "$storage" = light ]; then
-  step "light storage in Longhorn's place"
-  "$here/light-storage.sh"
+  step "no Longhorn, only k3s's local-path"
+  "$adm" setup --help | grep -q -- --without-longhorn || { echo "this release needs Longhorn: use CLUSTER_STORAGE=longhorn" >&2; exit 1; }
+  # k3s adds it a moment after its node is ready.
+  wait_until 120 "k3s never made its StorageClass local-path" kubectl get storageclass local-path
 else
   step "wait for the node packages"
   wait "$node_packages" || { cat /tmp/node-packages.log >&2; exit 1; }
@@ -96,10 +98,9 @@ else
   wait_until 900 "Longhorn CSI driver never registered" kubectl get csidriver driver.longhorn.io
   wait_until 300 "Longhorn never created ds/longhorn-csi-plugin" kubectl -n longhorn-system get ds/longhorn-csi-plugin
   kubectl -n longhorn-system rollout status ds/longhorn-csi-plugin --timeout=900s
-fi
 
-step "StorageClass adm-replicated (homelab's parameters, one replica on one node)"
-kubectl apply -f - <<'YAML'
+  step "StorageClass adm-replicated (homelab's parameters, one replica on one node)"
+  kubectl apply -f - <<'YAML'
 apiVersion: storage.k8s.io/v1
 kind: StorageClass
 metadata:
@@ -116,6 +117,7 @@ parameters:
   disableRevisionCounter: "false"
   replicaSoftAntiAffinity: disabled
 YAML
+fi
 
 step "fake GitHub and Anthropic, outside the cluster like the real ones"
 # On this host, at a private address of its own that is not the node's, like a
@@ -150,7 +152,19 @@ YAML
 step "adm setup: release images, adm-replicated, install"
 # Enter takes each default. The fifth is for a --version from before ADM-153,
 # which also asks for a timezone; setup now asks four questions.
-printf '\n\n\n\n\n' | "$adm" setup
+answers='\n\n\n\n\n'
+if [ "$storage" = longhorn ]; then
+  printf "$answers" | "$adm" setup
+else
+  # Without the options setup stops and names them, and nothing is changed.
+  objects() { kubectl get storageclass -o name; kubectl -n adm-system get all,pvc,secret -o name; }
+  before=$(objects)
+  if printf "$answers" | "$adm" setup >/tmp/setup-refused.log 2>&1; then echo "setup went on without Longhorn, unasked" >&2; exit 1; fi
+  cat /tmp/setup-refused.log
+  grep -q -- "--without-longhorn --work-storage-class NAME --scratch-storage-class NAME" /tmp/setup-refused.log
+  [ "$before" = "$(objects)" ] || { echo "a setup that stopped changed the cluster" >&2; exit 1; }
+  printf "$answers" | "$adm" setup --without-longhorn --work-storage-class local-path --scratch-storage-class local-path --allow-node-local-storage
+fi
 
 step "let workspaces reach the fakes' private address"
 # A --version from before ADM-161 has no such setting and blocks no private address.
