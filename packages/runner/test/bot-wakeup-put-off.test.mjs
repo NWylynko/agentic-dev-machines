@@ -1,5 +1,6 @@
-// The wakeup that keeps a bot going is never lost to a draft that a person left
-// in Claude's input box (ADM-201): it waits, and is delivered once.
+// The wakeup that keeps a bot going is never lost to drafts that a person left
+// in Claude's input box (ADM-201): with two, which can't both be put aside, it
+// waits, and is delivered once.
 import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -16,8 +17,8 @@ import {
 const run = promisify(execFile);
 
 test(
-  "a wakeup due on a cold chat waits for a person's unsent text, over a runner restart, and is delivered once",
-  { timeout: 90000, skip: noClaude },
+  "a wakeup due on a cold chat waits for a person's two drafts, over a runner restart, and is delivered once",
+  { timeout: 120000, skip: noClaude },
   async (t) => {
     const botId = "claude-wakeup-draft";
     const bot = await startClaudeBot(t, botId);
@@ -36,6 +37,12 @@ test(
     await bot.idle();
     const { sessionId } = await bot.status();
     await twoHoursPassFor(bot.state);
+    await tmux("send-keys", "-t", "=claude:", "-l", "older thought");
+    await tmux("send-keys", "-t", "=claude:", "C-s");
+    await until(
+      async () => /draft stashed/.test(await draft()),
+      "the older draft is stashed",
+    );
     await tmux("send-keys", "-t", "=claude:", "-l", "half a thought");
     await until(
       async () => /❯\shalf a thought/.test(await draft()),
@@ -50,6 +57,7 @@ test(
       assert.equal(wakeup.status, "pending", reason);
       assert.match(wakeup.waitingFor, /unsent text/);
       assert.match(await draft(), /❯\shalf a thought/, reason);
+      assert.match(await draft(), /draft stashed/, reason);
       assert.equal((await bot.status()).sessionId, sessionId, reason);
     };
     // One that is replaced, and one that is stopped, while they wait.
@@ -65,7 +73,7 @@ test(
     assert.equal(stopped.status, 200, JSON.stringify(stopped.body));
     assert.equal((await bot.runtimeStatus()).wakeup, undefined);
 
-    const prompt = "Wake once the draft is gone.";
+    const prompt = "Wake once one draft is gone.";
     assert.equal((await bot.armDue(prompt)).status, 200);
     await putOff("the third");
     await bot.restartRunner();

@@ -32,6 +32,7 @@ import {
 import { type ClaudeRestart, claudeTurnEnded } from "./claude-resume.ts";
 import {
   type InputBox,
+  isDraftBack,
   isEmptyInputBox,
   readInputBox,
 } from "./claude-input-box.ts";
@@ -681,8 +682,9 @@ export class ClaudeCodeSession {
       if (this.deliveredInputs.size > 256)
         this.deliveredInputs.delete(this.deliveredInputs.keys().next().value!);
     }
-    // Claude leaves a shell command stashed until someone presses ctrl+s.
-    if (putAside && !box.shell) await this.whenDraftIsBack(requestId);
+    // A shell command stays stashed until someone presses ctrl+s: in the box
+    // it would keep the next /clear out.
+    if (putAside && !box.shell) await this.whenDraftIsBack(true, requestId);
     return result;
   }
 
@@ -716,25 +718,44 @@ export class ClaudeCodeSession {
 
   /**
    * The next prompt finds the draft in the box again instead of coming back
-   * while it is typed. Claude has this prompt already, so nothing here may
-   * fail it: its sender would send it twice.
+   * while it is typed. Claude leaves a draft that is a slash command stashed,
+   * so one that ADM put aside itself it also brings back (ADM-289). What was
+   * typed before has happened already, so nothing here may fail it: its
+   * sender would send it twice.
    */
-  private async whenDraftIsBack(requestId: string | undefined) {
-    const deadline = Date.now() + CLAUDE_SCREEN_SETTLE_MS;
-    let problem = "it is still stashed: ctrl+s brings it back";
+  private async whenDraftIsBack(putAsideByAdm: boolean, requestId?: string) {
+    let problem = "if Claude shows `draft stashed`, ctrl+s brings it back";
     try {
-      for (;;) {
-        const box = await this.inputBox();
-        if (typeof box === "string" || !box.stashed) return;
-        if (Date.now() >= deadline) break;
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
+      if (await this.showsDraftBack(putAsideByAdm)) return;
+      if (putAsideByAdm && (await this.bringDraftBack())) return;
     } catch (error) {
       problem = String(error);
     }
     process.stderr.write(
       `${JSON.stringify({ level: "warn", event: "claude_draft_not_back", workspace: this.config.id, requestId, problem })}\n`,
     );
+  }
+
+  /** Waits a moment for Claude to put its stashed draft back in the box. */
+  private async showsDraftBack(putAsideByAdm: boolean) {
+    const deadline = Date.now() + CLAUDE_SCREEN_SETTLE_MS;
+    for (;;) {
+      if (isDraftBack(await this.inputBox(), putAsideByAdm)) return true;
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  /**
+   * Presses ctrl+s for a draft that ADM put aside: once, and only on an empty
+   * box beside Claude's notice, because it also works the other way and would
+   * replace the stashed draft with what someone is typing.
+   */
+  private async bringDraftBack() {
+    const box = await this.inputBox();
+    if (typeof box === "string" || !box.empty || !box.stashed) return false;
+    await this.tmux("send-keys", "-t", "=claude:", "C-s");
+    return this.showsDraftBack(true);
   }
 
   /**
@@ -1054,9 +1075,11 @@ export class ClaudeCodeSession {
   /**
    * /clear, as a person would type it: Claude starts a new conversation
    * (a new transcript and session ID) and the old one stays on disk. Only
-   * while idle: typed mid-turn it would queue behind the turn.
+   * while idle: typed mid-turn it would queue behind the turn. A draft in the
+   * input box is put aside first and is back when this returns (ADM-289), but
+   * not for the idle clear: someone may be coming back to finish it.
    */
-  private async clear(settleMs = CLAUDE_SCREEN_SETTLE_MS): Promise<string> {
+  private async clear(by?: ChatClear["by"]): Promise<string> {
     const status = await this.status();
     if (status.status === "waiting")
       throw new ApiError(
@@ -1074,12 +1097,15 @@ export class ClaudeCodeSession {
       );
     const pane = await this.pane();
     if (!pane) throw new Error("Claude Code's tmux session ended");
-    if (!(await this.showsEmptyInputBox(settleMs)))
+    const { empty, putAside } = await this.emptyInputBox(by === "idle");
+    if (!empty) {
+      const stashed = putAside && !(await this.bringDraftBack());
       throw new ApiError(
         409,
         "CLAUDE_CODE_UNSENT_TEXT",
-        `Claude Code's input box is not empty, or another screen is open over it. Clearing the conversation could send or lose unsent text: open it with adm ${this.config.name}, send or delete the text or close the screen, then try again`,
+        `Claude Code's input box has text that can't be put aside safely, or another screen is open over it. Clearing the conversation could send or lose unsent text: open it with adm ${this.config.name}, send or delete the text or close the screen, then try again${stashed ? ". ADM pressed ctrl+s there to put the text aside: if Claude shows `draft stashed`, ctrl+s in an empty box brings it back" : ""}`,
       );
+    }
     await this.tmux(
       "send-keys",
       "-t",
@@ -1118,6 +1144,7 @@ export class ClaudeCodeSession {
       CLAUDE_INPUT_DEADLINE_MS,
     );
     this.clearedTo = sessionId;
+    await this.whenDraftIsBack(putAside);
     process.stderr.write(
       `${JSON.stringify({ level: "info", event: "claude_conversation_cleared", workspace: this.config.id, previousSessionId: status.sessionId, sessionId })}\n`,
     );
@@ -1125,24 +1152,37 @@ export class ClaudeCodeSession {
   }
 
   /**
-   * Whether /clear can be typed without touching anyone's unsent text. Claude's
-   * record says idle a moment before its screen does: until then the box is
-   * still the turn's, or half drawn. Nothing announces the new screen, so it
-   * is looked at again for a moment; a draft is still there after it.
+   * Whether /clear can be typed without touching anyone's unsent text, which
+   * is put aside for it with Claude's own ctrl+s. That and /clear are never
+   * typed in one go: a ctrl+s that did nothing would send the text with it.
+   * Claude's record says idle a moment before its screen does: until then the
+   * box is still the turn's, or half drawn. Nothing announces the new screen,
+   * so it is looked at again for a moment. The idle clear looks once and
+   * presses nothing: someone may attach meanwhile, and it comes round again.
    */
-  private async showsEmptyInputBox(settleMs: number) {
-    const deadline = Date.now() + settleMs;
-    while (!(await this.hasEmptyInputBox())) {
-      if (Date.now() >= deadline) return false;
+  private async emptyInputBox(idleClear: boolean) {
+    let deadline = Date.now() + (idleClear ? 0 : CLAUDE_SCREEN_SETTLE_MS);
+    let putAside = false;
+    for (;;) {
+      const { capture, cursor, inMode, rows } = await this.screenWithCursor();
+      // In tmux's copy mode keys don't reach Claude.
+      if (!inMode && isEmptyInputBox(capture, cursor))
+        return { empty: true, putAside };
+      const box = inMode ? "none" : readInputBox(capture, cursor, rows);
+      if (
+        !idleClear &&
+        !putAside &&
+        typeof box === "object" &&
+        box.draft &&
+        !box.shell &&
+        !box.stashed
+      ) {
+        await this.tmux("send-keys", "-t", "=claude:", "C-s");
+        putAside = true;
+        deadline = Date.now() + CLAUDE_SCREEN_SETTLE_MS;
+      } else if (Date.now() >= deadline) return { empty: false, putAside };
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    return true;
-  }
-
-  private async hasEmptyInputBox() {
-    const { capture, cursor, inMode } = await this.screenWithCursor();
-    // In tmux's copy mode keys don't reach Claude.
-    return !inMode && isEmptyInputBox(capture, cursor);
   }
 
   private async inputBox(): Promise<InputBox> {
@@ -1192,9 +1232,7 @@ export class ClaudeCodeSession {
     const lastMessage = claudeTranscriptHistory(
       await this.transcriptEntries(),
     ).findLast((event) => event.kind === "assistant")?.text;
-    // The idle clear looks once: someone may attach while it waits for the
-    // screen, and it comes round again by itself.
-    const chat = await this.clear(by === "idle" ? 0 : CLAUDE_SCREEN_SETTLE_MS);
+    const chat = await this.clear(by);
     // A turn that a restart cut off belongs to the old chat.
     await this.restart?.drop();
     return { chat, lastMessage };
