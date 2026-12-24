@@ -5,6 +5,7 @@ import { once } from "node:events";
 import { createServer } from "node:http";
 import { connect } from "node:net";
 import { test } from "node:test";
+import { RESPONSE_ALREADY_SENT } from "@hono/node-server/utils/response";
 import { answer, createApp, lastSegment, serveApp } from "../src/http-app.ts";
 
 const globals = [globalThis.Request, globalThis.Response];
@@ -107,8 +108,8 @@ test("only the server's own error answer says what went wrong, and hono prints n
   });
   app.route("/", area);
   const errors = [];
-  const ask = await serve(t, app, (error, request) => {
-    errors.push([String(error), request.url]);
+  const ask = await serve(t, app, (error, { incoming }) => {
+    errors.push([String(error), incoming.url]);
     return Response.json({ error: "answered" }, { status: 400 });
   });
   for (const path of ["/throws", "/rejects", "/area"])
@@ -119,6 +120,25 @@ test("only the server's own error answer says what went wrong, and hono prints n
     ["Error: made-up-secret", "/area"],
   ]);
   assert.deepEqual(printed, []);
+});
+
+test("a route may write its own answer, and a failure after that ends it", async (t) => {
+  const app = fixture();
+  app.get("/stream", async ({ env: { outgoing } }) => {
+    outgoing.writeHead(200, { "content-length": 5 }).write("first");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    throw new Error("made-up-secret");
+  });
+  app.get("/written", ({ env: { outgoing } }) => {
+    outgoing.writeHead(202).end();
+    return RESPONSE_ALREADY_SENT;
+  });
+  const ask = await serve(t, app, (_error, { outgoing }) => {
+    outgoing.end();
+    return RESPONSE_ALREADY_SENT;
+  });
+  assert.equal(await ask(`GET /stream ${host}`), "200 first");
+  assert.match(await ask(`GET /written ${host}`), /^202 /);
 });
 
 test("the global Request and Response stay Node's own", async (t) => {

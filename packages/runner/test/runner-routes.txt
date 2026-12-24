@@ -1,0 +1,276 @@
+GET /health
+  200 application/json no-store {status version}
+GET /ready
+  200 application/json no-store {status}
+POST /health
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+POST /ready
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET /health/
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET /
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET /nothing
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET /v1/workspaces
+  200 application/json no-store {workspaces}
+POST /v1/workspaces {}
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET /v1/workspaces/
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET {pi}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PUT {pi} {"id":"someone-else","name":"someone-else","localRoot":"/tmp/adm-test-runner-routes","environment":"pod","role":"coding"}
+  400 application/json no-store {"error":{"code":"INVALID_WORKSPACE","message":"id, role, and environment must be valid"}}
+PUT {pi} {}
+  400 application/json no-store {"error":{"code":"INVALID_WORKSPACE","message":"id, role, and environment must be valid"}}
+PUT {pi} []
+  400 application/json no-store {"error":{"code":"INVALID_BODY","message":"Request body must be a JSON object"}}
+PUT {pi} {
+  400 application/json no-store {"error":{"code":"INVALID_JSON","message":"Request body must be JSON"}}
+PUT {pi} {"id":"coder","name":"coder","localRoot":"/tmp/adm-test-runner-routes","environment":"pod","role":"coding"}
+  200 application/json no-store {activeBash browser cacheWarming connectors conversationId environment goals id localRoot loops model name role status tasks tools wakeup}
+PUT {pi} {"id":"coder","name":"coder","localRoot":"/tmp/adm-test-runner-routes","environment":"pod","role":"bot"}
+  409 application/json no-store {"error":{"code":"IDENTITY_CONFLICT","message":"Workspace role, environment, and Kubernetes connection cannot change"}}
+PUT /v1/workspaces/helper {"id":"helper","name":"helper","localRoot":"/tmp/adm-test-runner-routes","environment":"pod","role":"bot"}
+  200 application/json no-store {activeBash cacheWarming connectors conversationId environment goals id localRoot loops model name onboardingRequired profile role status tasks tools wakeup}
+PUT /v1/workspaces/shell {"id":"shell","name":"shell","localRoot":"/tmp/adm-test-runner-routes","environment":"pod","role":"coding","harness":"none"}
+  200 application/json no-store {activeBash browser cacheWarming connectors conversationId environment goals harness id localRoot loops model name role status tasks tools wakeup}
+GET /v1/workspaces
+  200 application/json no-store {workspaces}
+GET {pi}
+  200 application/json no-store {activeBash browser cacheWarming connectors conversationId environment goals id localRoot loops model name role status tasks tools wakeup}
+GET {pi}/
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+PATCH {pi} {}
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+POST {pi} {}
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+GET /v1/workspaces/unknown
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/queue
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/not%20an%20id
+  400 application/json no-store {"error":{"code":"INVALID_ID","message":"Invalid immutable workspace ID"}}
+GET /v1/workspaces/%ZZ
+  400 application/json no-store {"error":{"code":"INVALID_ID","message":"Workspace ID must use valid URL encoding"}}
+GET /v1/workspaces/code%72
+  200 application/json no-store {activeBash browser cacheWarming connectors conversationId environment goals id localRoot loops model name role status tasks tools wakeup}
+GET {pi}/nothing
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET {pi}/queue/
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET {pi}/queue/nothing
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET {pi}/runtime-status
+  200 application/json no-store {activity browser idle idleSeconds selectedModel}
+GET /v1/workspaces/shell/runtime-status
+  200 application/json no-store {activity}
+GET /v1/workspaces/unknown/runtime-status
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/code%72/runtime-status
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET {pi}/runtime-status/
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+POST {pi}/runtime-status {}
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+POST {pi}/claude-login
+  404 application/json no-store {"error":{"code":"NOT_A_CLAUDE_AGENT","message":"No Claude Code agent with this workspace ID runs here"}}
+POST /v1/workspaces/unknown/claude-login
+  404 application/json no-store {"error":{"code":"NOT_A_CLAUDE_AGENT","message":"No Claude Code agent with this workspace ID runs here"}}
+GET {pi}/claude-login
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET /v1/workspaces/shell
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/queue
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/input {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PUT {pi}/kubernetes-connection {}
+  400 application/json no-store {"error":{"code":"INVALID_KUBECTL","message":"kubectl must be a command name or path without spaces"}}
+PUT {pi}/kubernetes-connection {"kubectl":"kubectl"}
+  400 application/json no-store {"error":{"code":"INVALID_KUBECONFIG","message":"kubeconfig must be an absolute host-side path list without NUL bytes"}}
+GET {pi}/kubernetes-connection
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+POST {pi}/agent-ready
+  200 application/json no-store {status}
+GET {pi}/agent-ready
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+GET {pi}/drain
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+POST /v1/workspaces/unknown/drain {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST {pi}/agent-messages {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Agent messages go to a bot workspace on this runner"}}
+POST /v1/workspaces/helper/agent-messages {}
+  403 application/json no-store {"error":{"code":"AGENT_MESSAGE_FORBIDDEN","message":"Agent messages arrive only through the lifecycle"}}
+POST /v1/workspaces/helper/agent-messages {"message":"Hello."}
+  403 application/json no-store {"error":{"code":"AGENT_MESSAGE_FORBIDDEN","message":"Agent messages arrive only through the lifecycle"}}
+GET {pi}/history
+  200 application/json no-store {activeConversationId events hasMore nextAfter}
+GET {pi}/history?after=-1
+  400 application/json no-store {"error":{"code":"INVALID_CURSOR","message":"after must be nonnegative; limit must be 1..1000"}}
+GET {pi}/history?last=5
+  200 application/json no-store {activeConversationId events hasEarlier hasMore nextAfter}
+GET {pi}/history?last=0
+  400 application/json no-store {"error":{"code":"INVALID_CURSOR","message":"last must be 1..1000"}}
+GET {pi}/entries
+  200 application/json no-store {hasMore items}
+GET {pi}/entries?limit=0
+  400 application/json no-store {"error":{"code":"INVALID_LIMIT","message":"limit must be 1..1000"}}
+GET {pi}/events
+  200 text/event-stream no-cache event: view
+GET {pi}/events?conversationId=0
+  400 application/json no-store {"error":{"code":"INVALID_CONVERSATION_ID","message":"conversationId must be a positive Durable conversation ID"}}
+GET {pi}/events?conversationId=999
+  409 application/json no-store {"error":{"code":"WORKSPACE_SESSION_CHANGED","message":"The selected workspace session changed; reconnect to load it"}}
+GET {pi}/notes
+  409 application/json no-store {"error":{"code":"NOT_A_CLAUDE_AGENT","message":"Workspace notes are for a Claude Code agent's hook; a Pi agent has them in its prompt"}}
+GET {pi}/tools
+  200 application/json no-store {activeToolNames tools}
+GET {pi}/branches
+  200 application/json no-store {activeConversationId branches}
+GET {pi}/tree
+  200 application/json no-store {activeConversationId events hasMore nextAfter}
+GET {pi}/tree?limit=0
+  400 application/json no-store {"error":{"code":"INVALID_CURSOR","message":"after must be nonnegative; limit must be 1..1000"}}
+GET {pi}/settings
+  200 application/json no-store {autoCompact cacheWarmingMode followUpMode steeringMode thinkingLevel}
+GET {pi}/models
+  200 application/json no-store {models providerErrors providers selected}
+GET {pi}/resources
+  200 application/json no-store {agentsFiles appendSystemPrompt appendSystemPromptSources cwd diagnostics extensions prompts skills themes trust}
+GET {pi}/trust
+  200 application/json no-store {source trustRequired trusted}
+GET {pi}/extensions
+  200 application/json no-store {diagnostics extensions}
+GET {pi}/extensions/nothing
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+GET {pi}/queue
+  200 application/json no-store {followUp steering}
+POST {pi}/input
+  400 application/json no-store {"error":{"code":"INVALID_MESSAGE","message":"Input requires text or image content"}}
+POST {pi}/input {}
+  400 application/json no-store {"error":{"code":"INVALID_MESSAGE","message":"Input requires text or image content"}}
+POST {pi}/input {
+  400 application/json no-store {"error":{"code":"INVALID_JSON","message":"Request body must be JSON"}}
+POST {pi}/input null
+  400 application/json no-store {"error":{"code":"INVALID_BODY","message":"Request body must be a JSON object"}}
+POST {pi}/input {"message":"Hi.","images":[]}
+  400 application/json no-store {"error":{"code":"INVALID_IMAGES","message":"Input images must contain one to four images"}}
+POST {pi}/input {"message":"Hi.","images":[1]}
+  400 application/json no-store {"error":{"code":"INVALID_IMAGE","message":"Image content must be an object"}}
+POST {pi}/input {"message":"Hi.","whenBusy":"never"}
+  400 application/json no-store {"error":{"code":"INVALID_QUEUE_MODE","message":"Invalid whenBusy"}}
+POST {pi}/input {"message":"Hi.","requestId":1}
+  400 application/json no-store {"error":{"code":"INVALID_REQUEST_ID","message":"requestId must be a string"}}
+POST {pi}/input {"message":"Hi.","waitMs":0}
+  400 application/json no-store {"error":{"code":"INVALID_WAIT","message":"waitMs must be a whole number of milliseconds from 1 to 3600000"}}
+POST {pi}/input {"message":"Hi.","waitMs":20000}
+  200 application/json no-store {status submissionId turn}
+GET {pi}/input
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+POST {pi}/abort {}
+  200 application/json no-store {activeBash browser cacheWarming connectors conversationId environment goals id localRoot loops model name role status tasks tools wakeup}
+GET {pi}/abort
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+POST {pi}/resume {}
+  409 application/json no-store {"error":{"code":"NO_RESUMABLE_FAILURE","message":"The latest turn has no provider failure to resume"}}
+POST {pi}/retry {}
+  409 application/json no-store {"error":{"code":"NO_RESUMABLE_FAILURE","message":"The latest turn has no provider failure to resume"}}
+POST {pi}/queue/clear {}
+  200 application/json no-store {cleared followUp steering}
+GET {pi}/queue/clear
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PUT {pi}/branch {}
+  400 application/json no-store {"error":{"code":"INVALID_CONVERSATION_ID","message":"conversationId must be a positive Durable conversation ID"}}
+POST {pi}/tree {}
+  400 application/json no-store {"error":{"code":"INVALID_ENTRY_ID","message":"entryId must be a positive Durable entry ID"}}
+POST {pi}/import {}
+  400 application/json no-store {"error":{"code":"INVALID_IMPORT","message":"Pi tree import requires one to 1000 entries and a selected leaf"}}
+POST {pi}/compact {"instructions":1}
+  400 application/json no-store {"error":{"code":"INVALID_COMPACTION_INSTRUCTIONS","message":"instructions must be text"}}
+POST {pi}/reset {"handoff":1}
+  400 application/json no-store {"error":{"code":"INVALID_HANDOFF","message":"handoff must be text"}}
+POST {pi}/goals {}
+  400 application/json no-store {"error":{"code":"INVALID_GOAL","message":"description must be a nonempty string"}}
+GET {pi}/goals
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+POST {pi}/loops {}
+  400 application/json no-store {"error":{"code":"INVALID_LOOP","message":"A new loop needs a prompt, and intervalMs or daily for when it runs"}}
+POST {pi}/wakeup {}
+  400 application/json no-store {"error":{"code":"INVALID_WAKEUP","message":"delaySeconds must be a whole number of seconds from 60 to 3600"}}
+PUT {pi}/settings {"nothing":1}
+  400 application/json no-store {"error":{"code":"INVALID_SETTINGS","message":"Settings must contain supported thinkingLevel, steeringMode, followUpMode, autoCompact, sessionName, scopedModels, or cacheWarmingMode values"}}
+PUT {pi}/model {}
+  400 application/json no-store {"error":{"code":"INVALID_MODEL","message":"Model selection requires provider and modelId"}}
+PUT {pi}/trust {}
+  400 application/json no-store {"error":{"code":"INVALID_TRUST","message":"trusted must be a boolean or updates must contain project trust decisions"}}
+POST {pi}/resources/reload {}
+  200 application/json no-store {agentsFiles appendSystemPrompt appendSystemPromptSources cwd diagnostics extensions prompts skills themes trust}
+GET {pi}/resources/reload
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+POST {pi}/extensions/commands {}
+  400 application/json no-store {"error":{"code":"INVALID_EXTENSION_COMMAND","message":"name and optional string args are required"}}
+POST {pi}/extensions/shortcuts {}
+  400 application/json no-store {"error":{"code":"INVALID_EXTENSION_SHORTCUT","message":"shortcut must be text"}}
+GET {pi}/extensions/commands/unknown/events
+  404 application/json no-store {"error":{"code":"EXTENSION_OPERATION_NOT_FOUND","message":"Unknown or completed extension operation"}}
+POST {pi}/extensions/commands/unknown/ui {}
+  404 application/json no-store {"error":{"code":"EXTENSION_OPERATION_NOT_FOUND","message":"Unknown or completed extension operation"}}
+POST {pi}/extensions/commands/unknown/cancel
+  404 application/json no-store {"error":{"code":"EXTENSION_OPERATION_NOT_FOUND","message":"Unknown or completed extension operation"}}
+POST {pi}/bash {}
+  400 application/json no-store {"error":{"code":"INVALID_BASH","message":"Bash requires command, requestId, and an optional boolean excludeFromContext"}}
+POST {pi}/bash {"command":"echo hello","requestId":"hello"}
+  202 application/json no-store {operationId}
+GET {pi}/bash
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+GET {pi}/bash/unknown/events
+  200 text/event-stream no-store
+GET {pi}/bash/%ZZ/events
+  500 application/json no-store {"error":{"code":"RUNNER_FAILURE","message":"URI malformed"}}
+POST {pi}/bash/unknown/abort
+  200 application/json no-store {status}
+GET {pi}/bash/unknown
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+HEAD /health
+  404 application/json no-store
+HEAD /ready
+  404 application/json no-store
+HEAD {pi}
+  404 application/json no-store
+HEAD {pi}/runtime-status
+  404 application/json no-store
+OPTIONS {pi}
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+GET /he%61lth
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET {pi}/queu%65
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET //health
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET /v1/../health
+  200 application/json no-store {status version}
+GET /v1/%2e%2e/health
+  200 application/json no-store {status version}
+GET http://elsewhere.invalid/health
+  200 application/json no-store {status version}
+POST {pi}/new {}
+  200 application/json no-store {activeConversationId model}
+POST {pi}/clear {}
+  409 application/json no-store {"error":{"code":"NOT_A_BOT","message":"coder is a coding agent: only a bot's chat can be cleared. Start its next task in a new chat with adm prompt coder TEXT --clear"}}
+DELETE {pi}/queue
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+DELETE /v1/workspaces/unknown
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+DELETE {pi}
+  200 application/json no-store {id status}
+GET {pi}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {pi}/queue
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/new {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+DELETE {pi}
+  200 application/json no-store {id status}

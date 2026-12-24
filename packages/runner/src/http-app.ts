@@ -1,16 +1,21 @@
-import type { IncomingMessage, RequestListener } from "node:http";
+import type { RequestListener } from "node:http";
 import { getRequestListener, type HttpBindings } from "@hono/node-server";
 import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 
-type Environment = { Bindings: HttpBindings };
+type Environment<Variables extends object = object> = {
+  Bindings: HttpBindings;
+  Variables: Variables;
+};
 export type AppContext = Context<Environment>;
 
 /** hono matches the path as sent: an encoded letter is another path. */
-export const createApp = () =>
-  new Hono<Environment>({ getPath: ({ url }) => new URL(url).pathname });
+export const createApp = <Variables extends object = object>() =>
+  new Hono<Environment<Variables>>({
+    getPath: ({ url }) => new URL(url).pathname,
+  });
 
-export const answer = (c: AppContext, status: number, value: unknown) =>
+export const answer = (c: Context, status: number, value: unknown) =>
   c.json(value as object, status as ContentfulStatusCode);
 
 /** A path's last segment, decoded; what can't be decoded is a URIError. */
@@ -36,29 +41,29 @@ export const answerErrors =
  * Serves a hono app with the answers that the hand-written routing gave
  * (ADM-169): the Host header is never looked at, dots in a path are resolved,
  * HEAD is no GET, and every error is answered by `answerError`, so neither hono
- * nor its adapter prints one. `test/provider-auth-routes.test.mjs` has a
- * request for each.
+ * nor its adapter prints one. `test/provider-auth-routes.test.mjs` and
+ * `test/runner-routes.test.mjs` have a request for each.
  */
-export function serveApp(
-  app: ReturnType<typeof createApp>,
-  answerError: (error: unknown, request: IncomingMessage) => Response,
+export function serveApp<Variables extends object>(
+  app: Hono<Environment<Variables>>,
+  answerError: (error: unknown, bindings: HttpBindings) => Response,
 ): RequestListener {
-  app.onError((error, c) => answerError(error, c.env.incoming));
+  app.onError((error, c) => answerError(error, c.env));
   const listener = getRequestListener(
     async (request, env) => {
-      const { incoming } = env as HttpBindings;
+      const bindings = env as HttpBindings;
       try {
         return await app.fetch(
           // hono answers HEAD with the GET route. In lower case it is a method
           // like any other, and Node leaves the body out by itself.
-          incoming.method === "HEAD"
+          bindings.incoming.method === "HEAD"
             ? Object.create(request, { method: { value: "head" } })
             : request,
-          env,
+          bindings,
         );
       } catch (error) {
         // hono hands on only what is an Error.
-        return answerError(error, incoming);
+        return answerError(error, bindings);
       }
     },
     // Pi's requests use the global Request and Response, and Node itself
