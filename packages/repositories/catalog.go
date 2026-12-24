@@ -162,7 +162,10 @@ func mountSource(parent context.Context, config Config, source func(context.Cont
 
 func catalogFilesystemOptions(config Config) *fs.Options {
 	zero := time.Duration(0)
-	return &fs.Options{UID: config.UID, GID: config.GID, EntryTimeout: &zero, AttrTimeout: &zero, Logger: log.New(goFuseWarnings{}, "", 0), MountOptions: fuse.MountOptions{FsName: "adm-repositories", Name: "adm-repositories", AllowOther: false, DisableXAttrs: true}}
+	// No FUSE passthrough, which go-fuse offers when it runs as root: the kernel
+	// then opens the ArtifactFS file once more by itself, and a file replaced in
+	// between fails the caller's open with EIO (ADM-282).
+	return &fs.Options{UID: config.UID, GID: config.GID, EntryTimeout: &zero, AttrTimeout: &zero, Logger: log.New(goFuseWarnings{}, "", 0), MountOptions: fuse.MountOptions{FsName: "adm-repositories", Name: "adm-repositories", AllowOther: false, DisableXAttrs: true, DisabledCapabilities: fuse.CAP_PASSTHROUGH}}
 }
 
 // goFuseWarnings puts go-fuse's warnings in the sidecar log. An orphaned node
