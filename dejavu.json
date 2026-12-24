@@ -104,15 +104,6 @@
       "one_result": true,
       "max_age_hours": 24
     },
-    "release": {
-      "command": [
-        "node",
-        "--test",
-        "tests/release.test.mjs"
-      ],
-      "language": "node@24.18.0",
-      "max_age_hours": 24
-    },
     "repositories": {
       "command": [
         "docker",

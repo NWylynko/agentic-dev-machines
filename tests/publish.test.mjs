@@ -244,7 +244,6 @@ test("only promote and release may write, only on a push, only the jobs named he
     "build.yml cluster": { "id-token": "write" },
     "build.yml repositories": { "id-token": "write" },
     "build.yml image": { "id-token": "write" },
-    "build.yml binaries": { "id-token": "write" },
     "cluster-tests.yml cluster-tests": { "id-token": "write" },
     "deleted-branches.yml report": { "id-token": "write" },
     "build.yml promote": { packages: "write" },

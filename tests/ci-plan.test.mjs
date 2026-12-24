@@ -303,27 +303,29 @@ test("only a pull request leaves out the /repos tests, and then builds nothing f
   assert.equal(jobs[job].outputs["fully-tested-tree"], "${{ steps.test.outputs.repositories }}");
 });
 
-// ADM-304. Whatever Déjà vu knows, these jobs build: the cluster and main need it.
-test("the jobs image and binaries ask about their own suite, and only their tests can be left out", () => {
-  for (const [name, suite, condition] of [
-    ["image", "images", "needs.plan.outputs.dejavu == 'true'"],
-    ["binaries", "release", "needs.plan.outputs.dejavu == 'true' && matrix.platform == 'linux-amd64'"],
-  ]) {
-    const { steps } = jobs[name];
-    const ask = steps.find((step) => step.name === "Ask Déjà vu");
-    assert.deepEqual([ask.with.suites, ask.if, ask.id], [suite, condition, undefined], `${name}: no step can depend on the answer`);
-    for (const step of steps) assert.equal(step["continue-on-error"], undefined);
-  }
-  assert.match(jobs.image.steps.find((step) => step.name === "Inspect role images").run, /dev\.adm\.release[^]*node image\/scan-secrets\.mjs/);
+// ADM-304. Whatever Déjà vu knows, the images are built: the cluster and main need them.
+test("the job image asks about its smoke tests, and only they can be left out", () => {
+  const { steps } = jobs.image;
+  const ask = steps.find((step) => step.name === "Ask Déjà vu");
+  assert.deepEqual([ask.with.suites, ask.if, ask.id], ["images", "needs.plan.outputs.dejavu == 'true'", undefined], "no step can depend on the answer");
+  for (const step of steps) assert.equal(step["continue-on-error"], undefined);
+  assert.match(steps.find((step) => step.name === "Inspect role images").run, /dev\.adm\.release[^]*node image\/scan-secrets\.mjs/);
 });
 
-for (const [job, testStep, suite] of [["repositories", "Run the /repos tests", "repositories"], ["image", "Smoke test role images", "images"], ["binaries", "Verify standalone runtime and Code Mode assets", "release"]])
+for (const [job, testStep, suite] of [["repositories", "Run the /repos tests", "repositories"], ["image", "Smoke test role images", "images"]])
   test(`in the job ${job} only the step that runs the tests gets Déjà vu's login`, () => {
     assert.deepEqual(stepsWithLogin(jobs[job]), [testStep]);
     const { run, env } = jobs[job].steps.find((step) => step.name === testStep);
     assert.equal(run, `node scripts/run-cluster-suite.mjs ${suite} $NO_SKIP`);
     assert.equal(env.NO_SKIP, "${{ github.event_name != 'pull_request' && '--no-skip' || '' }}");
   });
+
+// It builds what is released, so it gets no login (ADM-304).
+test("the job binaries has nothing to do with Déjà vu", () => {
+  assert.deepEqual(jobs.binaries.permissions, { contents: "read" });
+  assert.equal(jobs.binaries.defaults, undefined);
+  assert.doesNotMatch(JSON.stringify(jobs.binaries.steps), /deja-vu|run-(cluster-)?suites?\.mjs/);
+});
 
 function stepsWithLogin({ defaults, steps }) {
   const login = { ACTIONS_ID_TOKEN_REQUEST_URL: "the-login", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "the-login" };

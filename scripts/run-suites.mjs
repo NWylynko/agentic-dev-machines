@@ -20,7 +20,7 @@ const withoutLogin = Object.fromEntries(Object.entries(process.env).filter(([nam
 
 for (const name of names) {
   console.log(`\n==> suite ${name}`);
-  // Outside a workflow nothing says that the image or binary here is this commit's (ADM-304).
+  // Outside a workflow nothing says that the image here is this commit's (ADM-304).
   const asks = useDejavu && (!builtSuites.includes(name) || process.env.GITHUB_ACTIONS === "true");
   const env = asks ? process.env : withoutLogin;
   const [command, ...args] = [...(asks ? ["scripts/dejavu", "run", "--suite", name, ...options, "--"] : []), ...suites[name].command];

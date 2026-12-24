@@ -73,10 +73,10 @@ export const login = ["DEJAVU_TOKEN", "DEJAVU_URL", "ACTIONS_ID_TOKEN_REQUEST_UR
 // them (scripts/run-cluster-suite.mjs), and this doesn't.
 export const clusterSuites = ["workspaces", "queue", "storage"];
 
-// These test what build.yml's jobs image, binaries and repositories have just
+// These test what build.yml's jobs image and repositories have just
 // built, so npm run ci doesn't run them either (ADM-304). On another machine that
 // could be an old build, so only a workflow records them (scripts/run-suites.mjs).
-export const builtSuites = ["images", "release", "repositories"];
+export const builtSuites = ["images", "repositories"];
 export const jobSuites = [...clusterSuites, ...builtSuites];
 
 const root = fileURLToPath(new URL("..", import.meta.url));

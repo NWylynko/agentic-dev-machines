@@ -276,7 +276,7 @@ for (const [part, oneResult] of [["queue", true], ["storage", false]])
     assert.deepEqual([down.status, down.ran, down.handedOn], [0, tests, full], down.output);
   });
 
-// On another machine the image or binary could be an old build (ADM-304).
+// On another machine the image could be an old build (ADM-304).
 test("a suite that tests something built is asked about and recorded by a workflow only", { skip: dejavuFolder ? false : "dejavu is not on PATH" }, async (t) => {
   for (const suite of builtSuites) {
     const service = await startService(t), project = await startProject(t);
@@ -385,7 +385,7 @@ test("dejavu.json names the versions that the images and CI use", async () => {
 // AGENTS.md ("What Déjà vu doesn't cover"), and Nick decides about it.
 const notInCi = {
   "test:runner": "the runner's part of the suite `node`",
-  "test:release": "the suite `release`, on this machine's own build",
+  "test:release": "runs in the job binaries, which builds what is released and gets no login",
   "test:repositories": "the suite `repositories`, without CI's image",
   "test:image": "one role of the suite `images`",
   "test:image:full": "out of date",
@@ -397,6 +397,8 @@ const allowed = [
   /^run: npm run ci( \$\{\{[^}]*\}\})?$/,
   /^(run: )?node scripts\/run-cluster-suite\.mjs ("\$SUITE"|"\$part"|[a-z]+)( \$NO_SKIP)?$/,
   /^run: tests\/cluster\/run-on-throwaway-machine\.sh --throwaway-machine --(part "\$PART"|release "\$RELEASE")$/, // --release runs no test
+  // An exception: the job builds what is released and gets no login.
+  /^run: npm run test:release$/,
   // Repeats of a manual run, to find a flaky test.
   /^node --test --test-concurrency=1 --test-name-pattern "\$PATTERN" "\$TESTS"$/,
   /^run: docker run --rm --init --privileged --device \/dev\/fuse --user 1000:1000 repositories-test:ci "\$RUNS"$/,
@@ -412,7 +414,7 @@ const unknownTestCommands = (text) =>
 
 test("CI has no test command outside dejavu.json", async () => {
   // It finds one, however it is written.
-  for (const line of ["run: npm test", "- run: npm run test:new", "npm run test:image -- x y", "node --import tsx --test a.test.ts", "cargo test --locked", "go test ./...", "run: node image/role-smoke.mjs a b", "npx vitest", "node \\\n  --test x", "run: npm run ci && npm test", "node scripts/run-cluster-suite.mjs release; npm test"])
+  for (const line of ["run: npm test", "- run: npm run test:new", "npm run test:image -- x y", "node --import tsx --test a.test.ts", "cargo test --locked", "go test ./...", "run: node image/role-smoke.mjs a b", "npx vitest", "node \\\n  --test x", "run: npm run ci && npm test", "node scripts/run-cluster-suite.mjs images; npm test"])
     assert.equal(unknownTestCommands(line).length, 1, line);
 
   const files = execFileSync("git", ["ls-files", ".github/**/*.yml", ".github/**/*.yaml", "*.sh"], { cwd: repository, encoding: "utf8" }).trim().split("\n");
@@ -449,7 +451,7 @@ test("every test file belongs to one suite", async () => {
 test("a pass of tests on something built counts for a day", () => {
   for (const name of [...clusterSuites, ...builtSuites]) assert.equal(suites[name].max_age_hours, 24, name);
   // `dejavu` sees one command there, and one skipped test in it would go unnoticed.
-  assert.deepEqual(builtSuites.filter((name) => suites[name].one_result), ["images", "repositories"]);
+  assert.deepEqual(builtSuites.filter((name) => suites[name].one_result), builtSuites);
 });
 
 // cargo-nextest runs no doc tests. A program has none; a library would.
@@ -466,6 +468,6 @@ test("one commit of deja-vu is used everywhere", async () => {
   const uses = [];
   for (const file of await readdir(new URL("../.github/workflows/", import.meta.url)))
     uses.push(...(await read(`.github/workflows/${file}`)).matchAll(/NWylynko\/deja-vu(\/[a-z-]+)?@(\S+)/gi));
-  assert.deepEqual(uses.map(([, action]) => action).sort(), ["/deleted-branch", ...Array(6).fill(undefined)].sort());
+  assert.deepEqual(uses.map(([, action]) => action).sort(), ["/deleted-branch", ...Array(5).fill(undefined)].sort());
   for (const [use, , commit] of uses) assert.equal(commit, copied, use);
 });

@@ -554,24 +554,11 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
-      # The login to Déjà vu, which only the step that runs the tests gets, as in cluster.
-      id-token: write
-    defaults:
-      run:
-        shell: env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN bash -e {0}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || '' }}
           persist-credentials: false
-
-      # Fails at once if the release test already failed on this code. `dejavu` has no
-      # build for ARM, where the test always runs, and macOS doesn't run it.
-      - name: Ask Déjà vu
-        if: needs.plan.outputs.dejavu == 'true' && matrix.platform == 'linux-amd64'
-        uses: NWylynko/deja-vu@57ee9193b2e4f3e8a36d361ea7560b70bd98ceef # dejavu v0.3.0
-        with:
-          suites: release
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -642,10 +629,7 @@ jobs:
         if: runner.os == 'Linux'
         env:
           ADM_RELEASE_TEST_ADM: ${{ github.workspace }}/target/release/adm
-          NO_SKIP: ${{ github.event_name != 'pull_request' && '--no-skip' || '' }}
-        # With the login.
-        shell: bash -e {0}
-        run: node scripts/run-cluster-suite.mjs release $NO_SKIP
+        run: npm run test:release
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name != 'pull_request' || (matrix.platform == 'linux-amd64' && needs.plan.outputs.cluster == 'true')
