@@ -247,7 +247,9 @@ test("only promote and release may write, only on a push, only two jobs may log 
   });
   for (const name of ["promote", "release"])
     assert.match(workflow.jobs[name].if, /^!cancelled\(\) && github\.event_name == 'push' &&/, name);
-  const { report } = YAML.parse(await readFile(new URL("deleted-branches.yml", directory), "utf8")).jobs;
+  const { report, ...others } = YAML.parse(await readFile(new URL("deleted-branches.yml", directory), "utf8")).jobs;
+  assert.deepEqual(Object.keys(others), ["switch"]);
+  assert.deepEqual([report.needs, report.if], ["switch", "needs.switch.outputs.dejavu == 'true'"], "with the switch off, nothing is reported");
   assert.deepEqual(report.steps.map((step) => step.uses?.split("@")[0]), ["NWylynko/deja-vu/deleted-branch"], "it runs none of this repository's code");
   assert.deepEqual(workflow.on.push.branches, ["main"]);
   assert.deepEqual(workflow.on.push.tags, ["v[0-9]*"]);

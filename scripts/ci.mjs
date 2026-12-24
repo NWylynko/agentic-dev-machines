@@ -14,6 +14,7 @@ import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { dejavuInCi } from "./ci-plan.mjs";
 
 // A step with `dejavu` is an npm script that runs suites through Déjà vu.
 export const steps = [
@@ -102,7 +103,9 @@ export function runCi(steps, options) {
   const env = cleanEnvironment(process.env, homedir(), home);
   const dejavu = programOnPath("dejavu");
   const dejavuEnv = { ...env };
-  for (const name of login) if (process.env[name]) dejavuEnv[name] = process.env[name];
+  // Without a login every test runs and nothing is recorded.
+  if (process.env.GITHUB_ACTIONS !== "true" || dejavuInCi)
+    for (const name of login) if (process.env[name]) dejavuEnv[name] = process.env[name];
   if (dejavu) {
     dejavuEnv.PATH = `${join(root, "scripts/dejavu-verdict")}${delimiter}${env.PATH}`;
     dejavuEnv.DEJAVU_PROGRAM = dejavu;

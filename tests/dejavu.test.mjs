@@ -62,13 +62,18 @@ async function startService(t) {
 
 // A small project with ADM's own scripts: a step of its own, then a suite of
 // two tests. All three write down the environment they see.
-async function startProject(t) {
+// `inCi` is the switch in scripts/ci-plan.mjs.
+async function startProject(t, { inCi = true } = {}) {
   const folder = await mkdtemp(join(tmpdir(), "adm-dejavu-"));
   t.after(() => rm(folder, { recursive: true }));
   const project = join(folder, "project"), seen = join(folder, "seen");
   await mkdir(join(project, "scripts"), { recursive: true });
-  for (const path of ["ci.mjs", "run-suites.mjs", "dejavu", "dejavu-verdict"])
+  for (const path of ["ci.mjs", "ci-plan.mjs", "run-suites.mjs", "dejavu", "dejavu-verdict"])
     await cp(join(repository, "scripts", path), join(project, "scripts", path), { recursive: true });
+  const switchLine = /^export const dejavuInCi = (true|false);$/m;
+  const planner = await readFile(join(project, "scripts/ci-plan.mjs"), "utf8");
+  assert.match(planner, switchLine);
+  await writeFile(join(project, "scripts/ci-plan.mjs"), planner.replace(switchLine, `export const dejavuInCi = ${inCi};`));
   const write = `import { writeFileSync } from "node:fs";\nconst see = (name) => writeFileSync(${JSON.stringify(seen)} + "-" + name, JSON.stringify(process.env));\n`;
   await writeFile(join(project, "step.mjs"), `${write}see("step");\n`);
   await writeFile(
@@ -176,6 +181,24 @@ for (const [kind, login] of Object.entries(logins))
     assert.deepEqual(down.ran, all);
     assert.equal(down.everyTestRan, project.tree);
   });
+
+// Also when the service knows ADM, and with the command installed.
+test("with the switch off, CI runs every test and says so, and tells Déjà vu nothing; a workspace still uses it", { skip: dejavuFolder ? false : "dejavu is not on PATH" }, async (t) => {
+  const service = await startService(t), project = await startProject(t, { inCi: false });
+  const path = `${dejavuFolder}${delimiter}${pathWithoutDejavu}`;
+  const workspace = logins["a token"](service.url), ci = logins["GitHub's login"](service.url);
+  assert.equal((await project.ci({ path, env: workspace })).status, 0);
+  assert.deepEqual((await project.ci({ path, env: workspace })).ran, ["step"]);
+  const recorded = service.runs.length;
+  assert.ok(recorded > 0);
+  for (const [folders, env] of [[pathWithoutDejavu, ci], [path, ci], [path, { ...ci, ...workspace }]]) {
+    const { status, output, ran, everyTestRan } = await project.ci({ path: folders, env });
+    assert.equal(status, 0, output);
+    assert.deepEqual(ran, all, output);
+    assert.equal(everyTestRan, project.tree, "tested records the tree, as before ADM-242");
+  }
+  assert.equal(service.runs.length, recorded);
+});
 
 test("npm run ci runs every suite of dejavu.json once, and gives no other step the login", async () => {
   const { scripts } = JSON.parse(await read("package.json"));

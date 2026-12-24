@@ -4,6 +4,7 @@
 //   verify    false for a main commit whose tree a green run already tested
 //   cluster   false for the same main commit, and for a pull request that can't
 //             change what the cluster tests see (needsCluster)
+//   dejavu    the switch below
 //
 // A run that passed everything, cluster tests included, leaves an artifact
 // named after the Git tree it tested. A pull request's run has the merge of the
@@ -15,6 +16,11 @@
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+
+// The switch for Déjà vu in CI (ADM-242). false: CI doesn't ask it, skips no test
+// because of it and tells it nothing, and verify tests a pull request's merge with
+// main. Workspaces don't look at it. adm-dev, the bot that merges, decides on it.
+export const dejavuInCi = false;
 
 export const recordName = (tree) => `tested-tree-${tree}`;
 
@@ -67,7 +73,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       console.log(`Could not look up the tested tree, so this run tests it: ${error.message}`);
     }
   }
-  const outputs = { tree, ...plan({ event, ref, files, testedRun }) };
+  const outputs = { tree, ...plan({ event, ref, files, testedRun }), dejavu: dejavuInCi };
   const lines = Object.entries(outputs).map(([name, value]) => `${name}=${value}`);
   console.log([...lines, testedRun ? `Tree tested by ${testedRun}` : `No earlier test of tree ${tree} is used`].join("\n"));
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `${lines.join("\n")}\n`);

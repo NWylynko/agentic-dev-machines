@@ -38,7 +38,11 @@ test("verify asks Déjà vu, then runs only npm run ci, as a workspace's user in
   const git = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" };
   for (const step of verify.steps) assert.deepEqual(step.env, step === ask ? git : undefined, "npm run ci drops a step's env");
   // No answer of Déjà vu leaves out a step: npm run ci also has checks that it doesn't know.
-  for (const step of verify.steps) assert.equal(step.if ?? step["continue-on-error"], undefined);
+  // Only the switch leaves out one, the question itself.
+  for (const step of verify.steps) {
+    assert.equal(step["continue-on-error"], undefined);
+    assert.equal(step.if, step === ask ? "needs.plan.outputs.dejavu == 'true'" : undefined);
+  }
   assert.deepEqual(ask.with.suites.split(","), Object.keys(JSON.parse(dejavu).suites));
   // Pull requests run it on a public repository: read access and Déjà vu's login, no secrets.
   assert.deepEqual(verify.permissions, { contents: "read", "id-token": "write" });
@@ -46,15 +50,19 @@ test("verify asks Déjà vu, then runs only npm run ci, as a workspace's user in
 });
 
 // GitHub's `A && B || C` means the same in JavaScript.
-const evaluate = (text, github) => text.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => new Function("github", `return ${expression}`)(github) ?? "");
+const evaluate = (text, github, dejavu) =>
+  text.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => new Function("github", "needs", `return ${expression}`)(github, { plan: { outputs: { dejavu } } }) ?? "");
 
-test("a pull request tests the branch's own commit and may skip; every other run tests its own commit in full", async () => {
+test("with the switch on, a pull request tests the branch's own commit and may skip; every other run tests its own commit in full", async () => {
   const pull = { event_name: "pull_request", event: { pull_request: { head: { sha: "abc" } } } };
   const others = ["push", "workflow_dispatch"].map((event_name) => ({ event_name, event: { pull_request: {} } }));
-  assert.equal(evaluate(checkout.with.ref, pull), "abc");
+  assert.equal(evaluate(checkout.with.ref, pull, "true"), "abc");
+  // Off, or no answer from plan: the merge with main, whose tree is the one that tested records.
+  for (const off of ["false", undefined]) assert.equal(evaluate(checkout.with.ref, pull, off), "", "checkout's default");
   assert.equal(evaluate(ci.run, pull).trim(), "npm run ci");
   for (const github of others) {
-    assert.equal(evaluate(checkout.with.ref.replace(".head.sha", ".head?.sha"), github), "", "checkout's default");
+    for (const dejavu of ["true", "false"])
+      assert.equal(evaluate(checkout.with.ref.replace(".head.sha", ".head?.sha"), github, dejavu), "", "checkout's default");
     assert.equal(evaluate(ci.run, github).trim(), "npm run ci -- --no-skip", github.event_name);
   }
   // What is judged, built and released is what lands on main.
@@ -76,6 +84,12 @@ test("verify names the branch for Déjà vu, and hands on the tree only if npm r
   git("commit", "-q", "--allow-empty", "-m", "x");
   git("checkout", "-q", "--detach");
   const run = (step, more) => execFileSync("bash", ["-e", "-c", step.run], { cwd: project, env: { PATH: `${bin}:/usr/bin:/bin`, GITHUB_OUTPUT: output, ...more } });
+
+  // Without the command, so with the switch off, the checkout stays as it was.
+  await rm(join(bin, "dejavu"));
+  run(give, { GITHUB_HEAD_REF: "agent/x" });
+  assert.throws(() => git("symbolic-ref", "-q", "HEAD"));
+  await writeFile(join(bin, "dejavu"), "", { mode: 0o755 });
 
   run(give, { GITHUB_HEAD_REF: "agent/x-$(id)" });
   assert.equal(git("symbolic-ref", "--short", "HEAD"), "agent/x-$(id)");

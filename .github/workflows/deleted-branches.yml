@@ -1,6 +1,7 @@
 # Tells Déjà vu that a branch is gone, also when GitHub deletes it after a merge,
-# so that its test results are removed a day later (ADM-242). It checks out nothing
-# and runs no code of this repository.
+# so that its test results are removed a day later (ADM-242). Only with the switch
+# dejavuInCi in main's scripts/ci-plan.mjs. The job with the login checks out
+# nothing and runs no code of this repository.
 name: Deleted branches
 
 on: delete
@@ -8,8 +9,25 @@ on: delete
 permissions: {}
 
 jobs:
-  report:
+  switch:
     if: github.event.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      dejavu: ${{ steps.switch.outputs.dejavu }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - id: switch
+        run: node --input-type=module -e 'import { dejavuInCi } from "./scripts/ci-plan.mjs"; console.log(`dejavu=${dejavuInCi}`)' >> "$GITHUB_OUTPUT"
+
+  report:
+    needs: switch
+    if: needs.switch.outputs.dejavu == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

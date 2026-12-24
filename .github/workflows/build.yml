@@ -4,8 +4,9 @@
 # workspaces (tests/cluster). Pull requests do all of this without publishing
 # anything (ADM-191). main publishes: it skips the tests when a green run already
 # ran every one of them on exactly its tree, and otherwise runs them all first
-# (scripts/ci-plan.mjs). A pull request's verify leaves out the tests that Déjà vu
-# knows have passed on its commit (ADM-242); such a run releases nothing.
+# (scripts/ci-plan.mjs). With the switch dejavuInCi there, a pull request's verify
+# leaves out the tests that Déjà vu knows have passed on its commit (ADM-242); such
+# a run releases nothing.
 # Only a tested build tags the images latest and becomes the GitHub release.
 # Markdown-only pushes do not run this workflow; Markdown-only pull requests run
 # only plan, workflows-reviewed, secrets and tested, so that tested can be a
@@ -60,6 +61,7 @@ jobs:
       build: ${{ steps.plan.outputs.build }}
       verify: ${{ steps.plan.outputs.verify }}
       cluster: ${{ steps.plan.outputs.cluster }}
+      dejavu: ${{ steps.plan.outputs.dejavu }}
     steps:
       # A pull request's commit is its merge with main; the parent is main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -140,8 +142,9 @@ jobs:
           "$RUNNER_TEMP/gitleaks" git --no-banner --no-color --verbose --redact=100 --ignore-gitleaks-allow --log-opts="--diff-merges=remerge HEAD" .
 
   # The same command in the same image as a coding agent's workspace on ADM: only
-  # `npm run ci` (scripts/ci.mjs), and no tools installed here (ADM-214). It leaves
-  # out the tests that already passed on this commit, there or here (ADM-242).
+  # `npm run ci` (scripts/ci.mjs), and no tools installed here (ADM-214). With the
+  # switch dejavuInCi it leaves out the tests that already passed on this commit,
+  # there or here (ADM-242).
   verify:
     needs: plan
     if: needs.plan.outputs.verify == 'true'
@@ -163,16 +166,17 @@ jobs:
       # Empty if a test was left out, or if that isn't certain.
       fully-tested-tree: ${{ steps.every-test-ran.outputs.tree }}
     steps:
-      # A pull request's own commit, which its agent may have tested, and not its
-      # merge with main as in every other job. Otherwise checkout's default.
+      # With Déjà vu, a pull request's own commit, which its agent may have tested,
+      # and not its merge with main as in every other job. Otherwise checkout's default.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || '' }}
           persist-credentials: false
 
       # Installs `dejavu`, and fails at once if a test already failed on this commit.
       # Any other answer, or none, runs npm run ci.
       - name: Ask Déjà vu
+        if: needs.plan.outputs.dejavu == 'true'
         uses: NWylynko/deja-vu@65fa8b596cd35fecc52b73cecf64d943762616ce # dejavu v0.2.0
         env:
           # The checkout belongs to the runner's user, and this runs as root.
@@ -194,13 +198,15 @@ jobs:
           key: adm-dev
 
       # GitHub runs a container job's actions as root. A workspace's user is node
-      # (1000), who owns the checkout, the caches, /workspace and `dejavu`. A pull
-      # request is on its branch, as there: Déjà vu keeps results by branch.
+      # (1000), who owns the checkout, the caches, /workspace and `dejavu`. With
+      # Déjà vu a pull request is on its branch, as there: it keeps results by branch.
       - run: |
-          if [ -n "$GITHUB_HEAD_REF" ]; then git -c safe.directory='*' checkout --quiet -B "$GITHUB_HEAD_REF"; fi
+          if dejavu=$(command -v dejavu); then
+            if [ -n "$GITHUB_HEAD_REF" ]; then git -c safe.directory='*' checkout --quiet -B "$GITHUB_HEAD_REF"; fi
+            chown -R node:node "$(dirname "$dejavu")"
+          fi
           install -d /workspace
           chown -R node:node . /workspace /var/lib/adm-node-cache /var/lib/adm-scratch
-          if dejavu=$(command -v dejavu); then chown -R node:node "$(dirname "$dejavu")"; fi
 
       # Only a pull request leaves out what has passed. main, tags and manual runs
       # run every test.
