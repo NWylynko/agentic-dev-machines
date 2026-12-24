@@ -408,7 +408,7 @@ const unknownTestCommands = (text) =>
     .replace(/\\\n\s*/g, "")
     .split("\n")
     .map((line) => line.trim().replace(/^- /, ""))
-    .filter((line) => !line.startsWith("#") && !/^echo "[^"$`]*"( >&2)?$/.test(line) && !/^(-?\s*name|tests|description):/.test(line) && startsTests.test(line) && !allowed.some((form) => form.test(line)));
+    .filter((line) => !line.startsWith("#") && !/^echo "[^"$`]*"( >&2)?$/.test(line) && !/^(name|tests|description|usage):/.test(line) && startsTests.test(line) && !allowed.some((form) => form.test(line)));
 
 test("CI has no test command outside dejavu.json", async () => {
   // It finds one, however it is written.
