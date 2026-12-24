@@ -349,7 +349,7 @@ pub(crate) fn workspace_pod_ip(cli: &crate::Cli, workspace: &Workspace) -> Resul
 fn workspace_pods(
     cli: &crate::Cli,
     workspace: &Workspace,
-    kubectl: fn(&crate::Cli, &[&str], Option<&[u8]>) -> Result<Vec<u8>>,
+    kubectl: impl Fn(&crate::Cli, &[&str], Option<&[u8]>) -> Result<Vec<u8>>,
 ) -> Result<Value> {
     serde_json::from_slice(&kubectl(
         cli,
