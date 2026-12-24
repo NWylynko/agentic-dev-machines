@@ -153,7 +153,7 @@ jobs:
     # here. A pull request that changes image/ runs in this image too; its own is
     # smoke tested by the image job. To move it, see "CI's image" in AGENTS.md.
     container:
-      image: ghcr.io/nwylynko/agentic-dev-machines/adm-dev:sha-96dc92218347@sha256:1ac4d108e33cf832d19ca8a8e509b7957470d6e9c8dae41c644f018881164939
+      image: ghcr.io/nwylynko/agentic-dev-machines/adm-dev:sha-94cf45c37165@sha256:2be96ff18fd4750a35835a17809a737b2a21662d03d37892405e4623256f8204
       # An init that reaps orphans, as in a workspace.
       options: --init
     # It takes 10 to 13 minutes; a test that hangs ends here (ADM-228).
