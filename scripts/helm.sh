@@ -17,7 +17,10 @@ if [ ! -x "$helm" ]; then
   # Tests that start together each download it, and the last one's stays.
   folder=$(mktemp -d "$cache/download.XXXXXX")
   trap 'rm -rf "$folder"' EXIT
-  curl -fsSL -o "$folder/helm.tgz" "https://get.helm.sh/helm-v$version-$platform.tar.gz"
+  # Every run of the Rust tests in CI needs this, so one 503 or a connection
+  # that breaks must not fail it (ADM-327). Waits 1, 2, 4, 8 and 16 s.
+  curl -fsSL --retry 5 --retry-connrefused --retry-all-errors --connect-timeout 10 --max-time 300 \
+    -o "$folder/helm.tgz" "https://get.helm.sh/helm-v$version-$platform.tar.gz"
   echo "$sha256  $folder/helm.tgz" | sha256sum --check --quiet
   tar -xzf "$folder/helm.tgz" -C "$folder"
   mv "$folder/$platform/helm" "$helm"
