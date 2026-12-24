@@ -1,0 +1,7 @@
+# Findings that are no secrets: two made-up test values and two lines of SQL.
+# Only single findings in a commit that is on main. A new made-up value gets
+# reworded instead (AGENTS.md, "CI's rules").
+0c2f83de9837e44dc2480c8a04b48451878e8704:packages/runner/test/github-login.test.mjs:generic-api-key:69
+528a4dcf9a230ea0513fb7e611f0c2e350d89894:packages/runner/test/infisical-login.test.mjs:generic-api-key:23
+31bec95f77050c74d8d390104529b37e92d7aa1b:src/workspaces.rs:generic-api-key:908
+8983fb97cb350e5656ea08dd45f06193a7b34f25:src/workspaces.rs:generic-api-key:759

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
@@ -218,6 +219,212 @@ test("every workflow action is pinned to a full commit SHA", async () => {
   assert.ok(count > 0, "the workflows use actions");
 });
 
+// ADM-208. A job's permissions can't depend on the event, so a job that may
+// write must not run at all for anything but a push to main or a version tag.
+test("only promote and release may write, only on a push, and every job names its permissions", async () => {
+  const directory = new URL("../.github/workflows/", import.meta.url);
+  const writers = {};
+  for (const file of (await readdir(directory)).filter((name) => /\.ya?ml$/.test(name))) {
+    const { jobs, permissions } = YAML.parse(await readFile(new URL(file, directory), "utf8"));
+    assert.deepEqual(permissions, {}, `${file}: a job gets only what it asks for`);
+    for (const [name, job] of Object.entries(jobs)) {
+      assert.equal(typeof job.permissions, "object", `${file} job ${name} names its permissions`);
+      const writes = Object.entries(job.permissions).filter(([, access]) => access !== "read" && access !== "none");
+      if (writes.length) writers[`${file} ${name}`] = Object.fromEntries(writes);
+      for (const step of job.steps)
+        if (step.uses?.startsWith("actions/checkout@"))
+          assert.equal(step.with?.["persist-credentials"], false, `${file} job ${name}: the checkout keeps no token`);
+    }
+  }
+  assert.deepEqual(writers, {
+    "build.yml promote": { packages: "write" },
+    "build.yml release": { contents: "write", packages: "write" },
+  });
+  for (const name of ["promote", "release"])
+    assert.match(workflow.jobs[name].if, /^!cancelled\(\) && github\.event_name == 'push' &&/, name);
+  assert.deepEqual(workflow.on.push.branches, ["main"]);
+  assert.deepEqual(workflow.on.push.tags, ["v[0-9]*"]);
+});
+
+const roles = ["adm-bot", "adm-code", "adm-control", "adm-dev", "adm-repositories", "adm-workspace"];
+
+test("promote runs no code of the repository, and says so when the run's images have expired", async () => {
+  const { steps } = workflow.jobs.promote;
+  for (const step of steps) {
+    assert.doesNotMatch(step.uses ?? "", /^actions\/checkout@|^\.\//);
+    assert.doesNotMatch(step.run ?? "", /\b(npm|npx|node)\b|scripts\/|tests\/|\$\{\{/);
+  }
+  const uploaded = workflow.jobs.image.steps.find((step) => step.uses?.startsWith("actions/upload-artifact@")).with;
+  const download = steps.findIndex((step) => step.uses?.startsWith("actions/download-artifact@"));
+  assert.deepEqual(steps[download].with, { name: uploaded.name, path: "${{ runner.temp }}" }, "only this run's own artifact");
+  assert.equal(steps[download + 1].if, `failure() && steps.${steps[download].id}.outcome == 'failure'`);
+  assert.match(steps[download + 1].run, /::error::.*7 days.*Re-run all jobs/s);
+  assert.match(uploaded["retention-days"], /== 'push' && 7 \|\| 1/);
+  // The same registry that the image job filled.
+  const pinned = /docker\.io\/library\/registry:\S+/;
+  assert.equal(
+    pinned.exec(steps.map((step) => step.run ?? "").join("\n"))[0],
+    pinned.exec(await readFile("tests/cluster/registry.sh", "utf8"))[0],
+  );
+  const names = steps.map((step) => step.name);
+  assert.ok(names.indexOf("Check the images against their digests") < names.indexOf("Log in to GHCR"));
+  assert.ok(names.indexOf("Log in to GHCR") < names.indexOf("Push and tag the tested images"));
+});
+
+test("promote pushes exactly the images the image job recorded, and nothing when anything differs", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "adm-promote-"));
+  t.after(() => rm(directory, { recursive: true }));
+  const repository = "nwylynko/agentic-dev-machines", tag = "sha-0123456789ab";
+  const fake = (name, source) => writeFile(join(directory, name), `#!/usr/bin/env python3\n${source}`, { mode: 0o755 });
+  // The registry with the artifact's files: a catalog, and a manifest per role.
+  await fake("curl", `import json, os, sys
+state = json.loads(os.environ["REGISTRY"])
+path = sys.argv[-1].split("/v2/", 1)[1]
+if path == "": sys.exit(0)
+if path.startswith("_catalog"): print(json.dumps({"repositories": sorted("${repository}/" + role for role in state)})); sys.exit(0)
+role = path.split("/")[2]
+assert path == "${repository}/" + role + "/manifests/${tag}", path
+sys.stdout.write(state[role])
+`);
+  await fake("docker", `import os, sys
+arguments = sys.argv[1:]
+open(os.environ["CALLS"], "a").write(" ".join(arguments) + "\\n")
+if arguments[:3] == ["buildx", "imagetools", "inspect"]:
+    if os.environ.get("PUBLISHED"): print(os.environ["PUBLISHED"])
+    else:
+        calls = open(os.environ["CALLS"]).read().splitlines()
+        print([call for call in calls if "imagetools create" in call][-1].split("@")[1])
+`);
+  await fake("sudo", "");
+  const digestOf = (text) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
+  const images = Object.fromEntries(roles.map((role) => [role, `manifest of ${role}`]));
+  const digests = Object.fromEntries(roles.map((role) => [role, digestOf(images[role])]));
+  const step = (name) => workflow.jobs.promote.steps.find((entry) => entry.name === name).run;
+  let runs = 0;
+  const promote = async (registry, recorded, published = "") => {
+    const temporary = join(directory, `run-${++runs}`);
+    await mkdir(temporary);
+    const calls = join(temporary, "calls");
+    await writeFile(calls, "");
+    await writeFile(join(temporary, "images.tar"), "");
+    const env = {
+      PATH: `${directory}:${process.env.PATH}`, RUNNER_TEMP: temporary, GITHUB_STEP_SUMMARY: join(temporary, "summary"),
+      GITHUB_REPOSITORY: "NWylynko/agentic-dev-machines", GITHUB_SHA: newerCommit,
+      REGISTRY: JSON.stringify(registry), DIGESTS: JSON.stringify(recorded), CALLS: calls, PUBLISHED: published,
+    };
+    let result;
+    for (const name of ["Check the images against their digests", "Push and tag the tested images"]) {
+      result = spawnSync("bash", ["-e", "-c", step(name)], { env, encoding: "utf8" });
+      if (result.status !== 0) break;
+    }
+    const pushed = (await readFile(calls, "utf8")).split("\n").filter((call) => call.includes("imagetools create"));
+    return { ...result, pushed };
+  };
+
+  const good = await promote(images, digests);
+  assert.equal(good.status, 0, good.stderr);
+  assert.deepEqual(
+    good.pushed.sort(),
+    roles.map((role) => `buildx imagetools create --tag ghcr.io/${repository}/${role}:${tag} localhost:5000/${repository}/${role}@${digests[role]}`),
+  );
+
+  const { "adm-dev": _, ...five } = images;
+  const { "adm-dev": __, ...fiveDigests } = digests;
+  for (const [what, registry, recorded] of [
+    ["another image under a role's tag", { ...images, "adm-code": "something else" }, digests],
+    ["an image nobody recorded", { ...images, extra: "manifest" }, digests],
+    ["a missing image", five, digests],
+    ["a role without a digest", images, fiveDigests],
+    ["no digests", images, {}],
+  ]) {
+    const refused = await promote(registry, recorded);
+    assert.notEqual(refused.status, 0, what);
+    assert.match(refused.stdout, /^::error::/m, what);
+    assert.deepEqual(refused.pushed, [], `${what}: nothing is pushed`);
+  }
+  const altered = await promote(images, digests, digestOf("altered"));
+  assert.notEqual(altered.status, 0);
+  assert.match(altered.stdout, /::error::/);
+});
+
+test("a pull request that changes how CI decides needs the workflows-reviewed label", async (t) => {
+  const job = workflow.jobs["workflows-reviewed"];
+  assert.equal(job.if, "github.event_name == 'pull_request'");
+  assert.equal(job.needs, undefined, "what plan answers can't leave it out");
+  assert.deepEqual(job.permissions, { contents: "read", "pull-requests": "read" });
+  assert.deepEqual(job.steps.map((step) => step.uses?.split("@")[0]), ["actions/checkout", undefined]);
+  assert.equal(job.steps[0].with["fetch-depth"], 2);
+
+  const directory = await mkdtemp(join(tmpdir(), "adm-reviewed-"));
+  t.after(() => rm(directory, { recursive: true }));
+  const commands = join(directory, "commands"), repository = join(directory, "repository");
+  await mkdir(commands);
+  await mkdir(repository);
+  await writeFile(
+    join(commands, "gh"),
+    `#!/bin/sh\n[ "$2" = "repos/o/r/issues/7/labels?per_page=100" ] || exit 9\n[ "$LABELS" = down ] && exit 1\nprintf '%s\\n' $LABELS\n`,
+    { mode: 0o755 },
+  );
+  const git = (...args) =>
+    execute("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", ...args], { cwd: repository });
+  await git("init", "-q", "-b", "main");
+  const change = async (path) => {
+    await mkdir(join(repository, path, ".."), { recursive: true });
+    await writeFile(join(repository, path), `${Math.random()}\n`);
+  };
+  await change("README.md");
+  await change(".github/workflows/old.yml");
+  await git("add", "-A");
+  await git("commit", "-q", "-m", "main");
+  const check = (labels) =>
+    spawnSync("bash", ["-e", "-c", job.steps[1].run], {
+      cwd: repository, encoding: "utf8",
+      env: { PATH: `${commands}:${process.env.PATH}`, LABELS: labels, REPO: "o/r", PR: "7" },
+    });
+  const commit = async (edit) => {
+    await git("reset", "-q", "--hard", "main");
+    await git("switch", "-q", "--detach", "main");
+    await edit();
+    await git("add", "-A");
+    await git("commit", "-q", "-m", "pull request");
+  };
+  await commit(() => change("src/main.rs"));
+  assert.equal(check("down").status, 0, "other changes need no label");
+  for (const path of [
+    ".github/workflows/build.yml", ".github/workflows/new.yaml", ".github/actions/setup/action.yml",
+    ".gitleaks.toml", ".gitleaksignore", "scripts/ci-plan.mjs",
+  ]) {
+    await commit(() => change(path));
+    const refused = check("bug workflows-reviewed-not");
+    assert.equal(refused.status, 1, path);
+    assert.match(refused.stdout, /::error::.*workflows-reviewed/, path);
+    assert.ok(refused.stdout.includes(path));
+    assert.equal(check("bug workflows-reviewed").status, 0, path);
+    assert.notEqual(check("down").status, 0, `${path}: GitHub didn't answer`);
+  }
+  await commit(() => git("mv", ".github/workflows/old.yml", "old.yml"));
+  assert.equal(check("").status, 1, "a workflow moved away");
+});
+
+test("gitleaks, pinned by checksum, scans the full history of every pull request", async () => {
+  const job = workflow.jobs.secrets;
+  assert.equal(job.if, "github.event_name != 'push'");
+  assert.equal(job.needs, undefined, "what plan answers can't leave it out");
+  assert.deepEqual(job.permissions, { contents: "read" });
+  assert.equal(job.steps[0].with["fetch-depth"], 0);
+  const scripts = job.steps.map((step) => step.run ?? "").join("\n");
+  assert.match(job.env.GITLEAKS_SHA256, /^[0-9a-f]{64}$/);
+  assert.match(scripts, /sha256sum --check/);
+  // Merges by what they add themselves: a finding in a commit is then never
+  // repeated under the pull request's temporary merge commit.
+  assert.match(scripts, /gitleaks" git .*--redact=100 .*--ignore-gitleaks-allow .*--log-opts="--diff-merges=remerge HEAD"/);
+  assert.doesNotMatch(scripts, /\|\| true/);
+  // Single findings only, each in one commit: no path or rule is let off.
+  const ignored = (await readFile(".gitleaksignore", "utf8")).split("\n").filter((line) => line && !line.startsWith("#"));
+  assert.equal(ignored.length, 4);
+  for (const line of ignored) assert.match(line, /^[0-9a-f]{40}:[^:*]+:generic-api-key:\d+$/);
+});
+
 test("Linux release binaries ask for no glibc newer than ADM supports, weak versions included", async () => {
   // `readelf --version-info` of adm linked on ubuntu-24.04 (ADM-222).
   const linkedOnTheRunner = `Version needs section '.gnu.version_r' contains 2 entries:
@@ -285,11 +492,10 @@ test("main and version builds publish only after verify, the image, the binaries
   assert.ok(
     releaseSteps.indexOf("Tag cluster-tested role images latest") < releaseSteps.indexOf("Publish GitHub release"),
   );
-  assert.match(workflow.jobs.promote.if, /github\.event_name != 'pull_request' &&/);
   const imageSteps = workflow.jobs.image.steps.map((entry) => entry.name);
   assert.ok(
-    imageSteps.indexOf("Inspect and smoke test role images") < imageSteps.indexOf("Push tested role images by digest"),
-    "the image job pushes only images that passed the smoke tests",
+    imageSteps.indexOf("Inspect and smoke test role images") < imageSteps.indexOf("Record the tested images by digest"),
+    "the image job hands on only images that passed the smoke tests",
   );
   assert.ok(
     imageSteps.indexOf("Name the release the images are labelled with") < imageSteps.indexOf("Build role images"),
@@ -298,9 +504,8 @@ test("main and version builds publish only after verify, the image, the binaries
   const platforms = workflow.jobs.binaries.strategy.matrix.include.map((entry) => entry.platform).sort();
   assert.deepEqual(platforms, ["darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64"]);
   assert.ok(release.steps.some((entry) => entry.name === "Assemble all platform assets and checksums"));
-  for (const event_name of ["push", "workflow_dispatch"]) {
-    assert.equal(eligible({ ref: "refs/heads/main", event_name }, startsWith), true);
-  }
+  assert.equal(eligible({ ref: "refs/heads/main", event_name: "push" }, startsWith), true);
+  assert.equal(eligible({ ref: "refs/heads/main", event_name: "workflow_dispatch" }, startsWith), false);
   assert.equal(eligible({ ref: "refs/tags/v1.2.3", event_name: "push" }, startsWith), true);
   assert.equal(eligible({ ref: "refs/heads/main", event_name: "pull_request" }, startsWith), false);
   assert.equal(eligible({ ref: "refs/pull/42/merge", event_name: "pull_request" }, startsWith), false);

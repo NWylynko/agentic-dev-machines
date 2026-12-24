@@ -31,8 +31,7 @@ test("verify runs only npm run ci, as a workspace's user in a pinned adm-dev ima
   assert.equal(verify.steps.at(-1).shell, "setpriv --reuid=node --regid=node --init-groups env HOME=/home/node bash -e {0}");
   for (const step of verify.steps) assert.equal(step.env, undefined, "npm run ci drops a step's env");
   // Pull requests run it on a public repository: read access, no secrets.
-  assert.equal(verify.permissions, undefined);
-  assert.deepEqual(workflow.permissions, { contents: "read" });
+  assert.deepEqual(verify.permissions, { contents: "read" });
   assert.doesNotMatch(JSON.stringify(verify), /secrets\.|github\.token/);
 });
 
