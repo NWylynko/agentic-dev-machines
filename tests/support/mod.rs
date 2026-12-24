@@ -6,6 +6,9 @@
 //! `cargo test` inside a workspace talks to the cluster's real lifecycle.
 #![allow(dead_code)]
 
+#[cfg(target_os = "linux")]
+pub mod api_server;
+
 use std::{
     fs,
     io::{Read, Write},
