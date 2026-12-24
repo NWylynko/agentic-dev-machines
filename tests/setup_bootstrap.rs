@@ -151,7 +151,8 @@ elif args[:6]==['-n','adm-system','create','secret','generic','adm-lifecycle-tok
 elif args[:3]==['get','deployment','adm-lifecycle'] and '--ignore-not-found' in args:
  pass  # a fresh cluster: no installed lifecycle, so no old default model to move (TASK-255)
 elif args[:3]==['get','pvc','adm-repository-bases']:
- print(json.dumps({'status':{'phase':'Pending' if (root/'bases-pending').exists() else 'Bound'}}))
+ claim=json.loads((root/'bases-claim.json').read_text()) if (root/'bases-claim.json').exists() else {}
+ print(json.dumps({**claim,'status':{'phase':'Pending' if (root/'bases-pending').exists() else 'Bound'}}))
 elif args[:2]==['get','events']:
  print(json.dumps({'items':[{'message':'failed to provision volume: access mode ReadWriteMany is not supported'}]}))
 elif args[:5]==['-n','adm-system','rollout','status','deployment/adm-lifecycle']:
@@ -603,6 +604,26 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         "{error}"
     );
     fs::remove_file(root.path().join("bases-pending")).unwrap();
+    // A claim's access modes can't change, so setup applies the ones it has:
+    // a claim from before Longhorn was added stays the lifecycle's (ADM-295).
+    for mode in ["ReadWriteMany", "ReadWriteOnce"] {
+        fs::write(
+            root.path().join("bases-claim.json"),
+            json!({"spec":{"accessModes":[mode]}}).to_string(),
+        )
+        .unwrap();
+        assert!(!invoke(root.path(), &arguments, "\n\n\n\n").status.success());
+        let applied: Value =
+            serde_json::from_slice(&fs::read(root.path().join("applied.json")).unwrap()).unwrap();
+        let claim = applied["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["metadata"]["name"] == "adm-repository-bases")
+            .unwrap();
+        assert_eq!(claim["spec"]["accessModes"], json!([mode]));
+    }
+    fs::remove_file(root.path().join("bases-claim.json")).unwrap();
     assert_eq!(
         fs::read_to_string(root.path().join("controller-token")).unwrap(),
         token
