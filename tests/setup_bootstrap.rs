@@ -101,6 +101,13 @@ elif args[:3]==['get','cohorts.kueue.x-k8s.io','adm-coding-agents']:
 elif args[:3]==['create','-f','-']: (root/'cohort.json').write_text(sys.stdin.read())
 elif args[:3]==['patch','cohorts.kueue.x-k8s.io','adm-coding-agents']:
  with (root/'cohort-patches').open('a') as log: log.write(args[args.index('-p')+1]+'\n')
+# The cluster's own addresses, which workspaces are kept from (ADM-161).
+elif args[:2]==['get','nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services']:
+ print((root/'cluster-network.json').read_text() if (root/'cluster-network.json').exists() else '{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}')
+elif args==['get','pods','-A','-o','json']:
+ print((root/'pods.json').read_text() if (root/'pods.json').exists() else '{"items":[]}')
+elif args[:2]==['get','networkpolicies']:
+ print((root/'networkpolicies.json').read_text() if (root/'networkpolicies.json').exists() else '{"items":[]}')
 elif args[:2]==['get','nodes.longhorn.io']:
  print(json.dumps({'items':[{'metadata':{'name':'node-'+str(i)},'status':{'diskStatus':{}}} for i in range(3)]}))
 elif args[:2]==['create','--dry-run=client']:
@@ -196,6 +203,44 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     });
     let url = server.url();
     let arguments = ["--kubectl", "bin/kubectl", "--lifecycle-url", &url, "setup"];
+    // ADM-161: setup changes nothing in a cluster that doesn't say which
+    // addresses are its own, or whose workspaces only `adm update` may move.
+    let node = |spec: Value| {
+        json!({"items":[{"kind":"Node","metadata":{"name":"odd-node"},"spec":spec},
+            {"kind":"Node","metadata":{"name":"node"},"spec":{"podCIDRs":["11.42.0.0/24"]}},
+            {"kind":"ServiceCIDR","spec":{"cidrs":["11.43.0.0/16"]}},
+            {"kind":"Service","metadata":{"name":"kubernetes"},"spec":{"clusterIPs":["11.43.0.1"],"ports":[{"port":443}]}}]})
+    };
+    let odd_pod = json!({"items":[{"metadata":{"namespace":"web","name":"shop"},"status":{"phase":"Running","podIPs":[{"ip":"11.99.0.7"}]}}]});
+    let old_policy = json!({"items":[{"metadata":{"name":"workspace-isolation","labels":{"adm.dev/workspace-id":"w"}},"spec":{"egress":[{"to":[{"ipBlock":{"cidr":"0.0.0.0/0","except":["169.254.0.0/16"]}}]}]}}]});
+    for (file, content, reason) in [
+        (
+            "cluster-network.json",
+            node(json!({})),
+            "odd-node has no spec.podCIDRs",
+        ),
+        (
+            "cluster-network.json",
+            json!({"items":[]}),
+            "can't read the cluster's Service range",
+        ),
+        (
+            "pods.json",
+            odd_pod,
+            "Pod web/shop has the address 11.99.0.7",
+        ),
+        ("networkpolicies.json", old_policy, "run adm update instead"),
+    ] {
+        fs::write(root.path().join(file), content.to_string()).unwrap();
+        let refused = invoke(root.path(), &arguments, "\n\n\n\n");
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            !refused.status.success() && error.contains(reason),
+            "{error}"
+        );
+        assert!(!root.path().join("applied.json").exists(), "{error}");
+        fs::remove_file(root.path().join(file)).unwrap();
+    }
     let output = assert_ok(invoke(
         root.path(),
         &arguments,

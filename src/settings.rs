@@ -10,6 +10,8 @@
 //! `default-model-claude` are each harness's default model (unset by
 //! default), checked against what the harness can run (`src/models.rs`).
 //! `default-timezone` is every workspace's clock (`src/installation_defaults.rs`).
+//! `egress-allowed-cidrs` and `kubernetes-api-workspaces` change what running
+//! workspaces reach, at once (`src/workspace_egress.rs`).
 
 use crate::Cli;
 use crate::lifecycle_http::{Answer, Api, Call, Refusal, operator, operator_as_sent};
@@ -64,6 +66,18 @@ const SETTINGS: &[Setting] = &[
     Setting {
         key: crate::installation_defaults::DEFAULT_TIMEZONE,
         description: "the clock of every workspace created without --timezone, as an IANA zone name such as America/Toronto; unset, UTC. Existing workspaces keep theirs until adm update-workspace",
+        choices: &[],
+        default: None,
+    },
+    Setting {
+        key: crate::workspace_egress::ALLOWED_CIDRS,
+        description: "private IPv4 ranges every workspace may reach, separated by commas, such as 192.168.1.20/32; unset, none. The cluster's own node, Pod and Service addresses stay closed. A change applies to every workspace at once",
+        choices: &[],
+        default: None,
+    },
+    Setting {
+        key: crate::workspace_egress::KUBERNETES_API_WORKSPACES,
+        description: "the workspaces that may reach this cluster's Kubernetes API, at its address and port only, as names separated by commas; unset, none. It stays with the workspace, not the name: one created again needs it again. A change applies at once",
         choices: &[],
         default: None,
     },
@@ -130,6 +144,12 @@ fn validate(key: &str, value: &str) -> Result<String> {
         if key == crate::workspace_power::IDLE_STOP {
             return crate::workspace_power::idle_stop_setting(value);
         }
+        if key == crate::workspace_egress::ALLOWED_CIDRS {
+            return crate::workspace_egress::allowed_cidrs_setting(value);
+        }
+        if key == crate::workspace_egress::KUBERNETES_API_WORKSPACES {
+            return crate::workspace_egress::api_workspaces_setting(value);
+        }
         return crate::models::setting_value(key, value);
     }
     ensure!(
@@ -160,13 +180,19 @@ impl StoredSettings {
             .map(str::to_owned))
     }
 
-    fn described(&self) -> Result<DescribedSettings> {
+    fn described(&self, store: &WorkspaceStore) -> Result<DescribedSettings> {
         let settings = SETTINGS
             .iter()
             .map(|setting| {
+                let mut value = self.value(setting.key)?;
+                if setting.key == crate::workspace_egress::KUBERNETES_API_WORKSPACES
+                    && let Some(ids) = &value
+                {
+                    value = crate::workspace_egress::workspace_names(store, ids)?;
+                }
                 Ok(DescribedSetting {
                     key: setting.key,
-                    value: self.value(setting.key)?,
+                    value,
                     default: setting.default,
                     choices: setting.choices,
                     description: setting.description,
@@ -282,10 +308,8 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
         .route(
             "/v1/settings",
             operator(&Method::GET, |call| {
-                Ok((
-                    200,
-                    call.cli().store()?.installation_settings()?.described()?,
-                ))
+                let store = call.cli().store()?;
+                Ok((200, store.installation_settings()?.described(&store)?))
             }),
         )
         .route(
@@ -332,6 +356,16 @@ fn change_setting(call: &Call) -> Answer<DescribedSettings> {
         let (provider, _) = model.split_once('/').expect("validated PROVIDER/MODEL_ID");
         crate::claude_agents::require_provider_login(provider)?;
     }
+    // Held until every workspace has the new policy.
+    let mut egress = changes_egress(key).then(crate::workspace_egress::change);
+    let value = match value {
+        Some(value) if egress.is_some() => Some(crate::workspace_egress::admit_setting(
+            call.cli(),
+            key,
+            value,
+        )?),
+        value => value,
+    };
     let mut store = call.cli().store()?;
     if let Err(current) = store.set_installation_setting(key, value.as_deref(), base_revision)? {
         return Err(Refusal::new(409, "SETTINGS_CONFLICT")
@@ -344,13 +378,32 @@ fn change_setting(call: &Call) -> Answer<DescribedSettings> {
         Some(value) => eprintln!("adm lifecycle: setting {key} is now {value}"),
         None => eprintln!("adm lifecycle: setting {key} is now unset"),
     }
+    if let Some(applied) = &mut egress {
+        crate::workspace_egress::apply(
+            call.cli(),
+            applied,
+            crate::workspace_egress::Existing::Moved,
+        )
+        .with_context(|| {
+            format!("{key} is saved, but the workspaces don't have it yet; set it again to retry")
+        })?;
+    }
     if matches!(
         key,
         crate::agent_queue::QUEUE_SLOTS_PER_NODE | crate::agent_queue::QUEUE_SLOT_RESOURCE
     ) {
         crate::agent_slots::settings_changed(call.cli())?;
     }
-    Ok((200, store.installation_settings()?.described()?))
+    Ok((200, store.installation_settings()?.described(&store)?))
+}
+
+/// The settings the workspaces' network policy is made from.
+fn changes_egress(key: &str) -> bool {
+    [
+        crate::workspace_egress::ALLOWED_CIDRS,
+        crate::workspace_egress::KUBERNETES_API_WORKSPACES,
+    ]
+    .contains(&key)
 }
 
 /// A setting with no default can be unset; a free-form one with a default
@@ -399,7 +452,7 @@ pub enum SettingsAction {
     Get { key: String },
     /// Change one setting; it applies to the next create at once.
     Set { key: String, value: String },
-    /// Clear a setting that may be unset (a default model or the timezone), or reset a queue name to its default.
+    /// Clear a setting that may be unset (a default model, the timezone, a network setting), or reset a queue name to its default.
     Unset { key: String },
 }
 
@@ -413,16 +466,14 @@ pub fn run(cli: &Cli, action: Option<&SettingsAction>) -> Result<()> {
         }
         Some(SettingsAction::Set { key, value }) => {
             let value = validate(key, value)?;
-            let document = cli.request_lifecycle("GET", "/v1/settings", None)?;
-            set(cli, &document, key, Some(&value))
+            set(cli, key, Some(&value))
         }
         Some(SettingsAction::Unset { key }) => {
             ensure!(
                 resettable(key)?,
                 "{key} always has a value; set it to one of its choices instead"
             );
-            let document = cli.request_lifecycle("GET", "/v1/settings", None)?;
-            set(cli, &document, key, None)
+            set(cli, key, None)
         }
         None => {
             let document = cli.request_lifecycle("GET", "/v1/settings", None)?;
@@ -442,11 +493,18 @@ fn find<'a>(document: &'a Value, key: &str) -> Result<&'a Value> {
         .with_context(|| format!("the lifecycle does not know setting {key}; run adm update"))
 }
 
-fn set(cli: &Cli, document: &Value, key: &str, value: Option<&str>) -> Result<()> {
+/// Reads the settings and changes one of them.
+pub(crate) fn set(cli: &Cli, key: &str, value: Option<&str>) -> Result<()> {
+    let document = cli.request_lifecycle("GET", "/v1/settings", None)?;
+    set_at(cli, &document, key, value)
+}
+
+fn set_at(cli: &Cli, document: &Value, key: &str, value: Option<&str>) -> Result<()> {
     let revision = document["revision"]
         .as_u64()
         .context("installation settings have no revision")?;
-    let saved = cli.request_lifecycle(
+    // No time limit: a network setting is given to every workspace first.
+    let saved = cli.request_lifecycle_wait(
         "PUT",
         &format!("/v1/settings/{key}"),
         Some(&json!({"value": value, "baseRevision": revision})),
@@ -456,8 +514,13 @@ fn set(cli: &Cli, document: &Value, key: &str, value: Option<&str>) -> Result<()
         .unwrap_or("not set")
         .to_owned();
     println!(
-        "{key} is now {now} (revision {}). It applies to the next create.",
-        saved["revision"]
+        "{key} is now {now} (revision {}). It applies to {}.",
+        saved["revision"],
+        if changes_egress(key) {
+            "every workspace now"
+        } else {
+            "the next create"
+        }
     );
     Ok(())
 }
@@ -524,6 +587,10 @@ fn edit_interactively(cli: &Cli, document: &Value) -> Result<()> {
             "New {key}? ({}, - to {}, Enter to keep it) ",
             if key == crate::installation_defaults::DEFAULT_TIMEZONE {
                 "an IANA zone name"
+            } else if key == crate::workspace_egress::ALLOWED_CIDRS {
+                "IPv4 ranges, separated by commas"
+            } else if key == crate::workspace_egress::KUBERNETES_API_WORKSPACES {
+                "workspace names, separated by commas"
             } else if setting["default"].is_null() {
                 "a model"
             } else {
@@ -537,8 +604,8 @@ fn edit_interactively(cli: &Cli, document: &Value) -> Result<()> {
         ))?;
         return match answer.as_str() {
             "" => Ok(()),
-            "-" => set(cli, document, key, None),
-            answer => set(cli, document, key, Some(&validate(key, answer)?)),
+            "-" => set_at(cli, document, key, None),
+            answer => set_at(cli, document, key, Some(&validate(key, answer)?)),
         };
     }
     let choices = setting["choices"]
@@ -570,5 +637,5 @@ fn edit_interactively(cli: &Cli, document: &Value) -> Result<()> {
     else {
         bail!("no choice number {answer}; nothing changed");
     };
-    set(cli, document, key, Some(value))
+    set_at(cli, document, key, Some(value))
 }

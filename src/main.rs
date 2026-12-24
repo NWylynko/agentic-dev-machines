@@ -47,6 +47,7 @@ mod termination;
 mod token_digest;
 mod update;
 mod update_check;
+mod workspace_egress;
 mod workspace_power;
 mod workspace_size;
 mod workspaces;
@@ -2145,7 +2146,8 @@ fn run(cli: &Cli) -> Result<()> {
                 );
                 workspace.model = Some(models::fit_to_harness(harness, model)?);
             }
-            print_json(&workspaces::manifest(&workspace)?)
+            let egress = workspace_egress::EgressPolicy::without_settings(cli)?;
+            print_json(&workspaces::manifest(&workspace, &egress)?)
         }
         Action::List { all, json } => {
             let known = cli.workspaces(true).map_err(|error| {

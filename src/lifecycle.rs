@@ -613,6 +613,8 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     }
     // Starts queued coding agents once Kueue admits them (ADM-184).
     crate::agent_queue::spawn_admission_watcher(cli.clone_for_lifecycle(), wake.clone());
+    // Keeps workspaces from the addresses of nodes that join (ADM-161).
+    crate::workspace_egress::spawn_cluster_watchers(&cli);
     // Puts a dead node's agents back in line (ADM-250).
     crate::lost_agents::spawn_lost_agent_watcher(cli.clone_for_lifecycle(), wake.clone());
     // After the first store open above, which creates the database.

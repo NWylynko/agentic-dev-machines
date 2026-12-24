@@ -344,7 +344,7 @@ adm scratch                                # a new shell session in it (adm atta
 
 ## Settings
 
-Installation settings live on the lifecycle, so every client, the external MCP and bots see the same values, and a change applies to the next create at once (no `adm update`).
+Installation settings live on the lifecycle, so every client, the external MCP and bots see the same values, and a change applies to the next create at once (no `adm update`). The two network settings also change the workspaces that already run.
 
 ```sh
 adm settings                                   # list them; in a terminal, pick one and a new value
@@ -364,14 +364,47 @@ adm settings set default-timezone America/Toronto   # clocks of workspaces creat
 | `default-claude-effort` | `low`, `medium`, `high`, `xhigh`, `max` (the pinned Claude Code's levels) | `medium` | Claude Code's effort level for every Claude agent created without `--effort`. |
 | `default-timezone` | an IANA zone name | not set (UTC) | The clock of every workspace created without `--timezone`. Existing ones keep theirs until `adm update-workspace`. |
 | `coding-agent-idle-stop` | a whole number with `s`, `m`, `h` or `d`; `off` or `0` | `2h` | How long a coding agent may be idle before it is stopped (see [Idle agents stop by themselves](#idle-agents-stop-by-themselves)). |
+| `egress-allowed-cidrs` | IPv4 ranges, separated by commas | not set | Private addresses every workspace may reach (see [What a workspace can reach](#what-a-workspace-can-reach)). |
+| `kubernetes-api-workspaces` | workspace names or IDs, separated by commas | not set | The workspaces that may reach the cluster's Kubernetes API (see the same section). |
 | `queue-cluster-queue` | a Kueue ClusterQueue name | `coding-agents` | The ClusterQueue coding agents wait in for a slot (see Agent queue). No such ClusterQueue, or no Kueue: agents start straight away. |
 | `queue-slot-resource` | a Kubernetes resource name | `claude-slots` | The Kueue resource each queued agent takes one of, beside its CPU and memory. |
 | `queue-slots-per-node` | a whole number from 1 to 100 | `3` | How many slots each live node has, when the ClusterQueue takes them from ADM's Cohort (see [Slots per live node](#slots-per-live-node)). It changes only the slots: the ClusterQueue's CPU and memory quota must have room for that many agents, and whoever owns the cluster's queue raises it, also when a node is added. |
 | `queue-tracker-connector` | an MCP connector name | `tracker` | The connector a queued agent's `--ticket` priority is read from. `adm settings unset` puts a `queue-*` name back to its default. |
 
-An unknown setting or value fails and changes nothing. The settings are one revisioned document (`GET /v1/settings`, `PUT /v1/settings/KEY` with `baseRevision`): a change made from an older revision than the current one gets 409 `SETTINGS_CONFLICT`; run the command again. `adm settings unset KEY` clears a default model or the timezone. An installation whose lifecycle still has the `ADM_DEFAULT_MODEL` or `ADM_DEFAULT_TIMEZONE` of an older ADM gets them moved into `default-model-pi` and `default-timezone` by the next `adm update` (or `adm setup`), once, unless the setting is already set; the env vars are gone after that. `adm setup` no longer asks for either, and a timezone saved in an older client config is ignored.
+An unknown setting or value fails and changes nothing. The settings are one revisioned document (`GET /v1/settings`, `PUT /v1/settings/KEY` with `baseRevision`): a change made from an older revision than the current one gets 409 `SETTINGS_CONFLICT`; run the command again. `adm settings unset KEY` clears a default model, the timezone or a network setting. An installation whose lifecycle still has the `ADM_DEFAULT_MODEL` or `ADM_DEFAULT_TIMEZONE` of an older ADM gets them moved into `default-model-pi` and `default-timezone` by the next `adm update` (or `adm setup`), once, unless the setting is already set; the env vars are gone after that. `adm setup` no longer asks for either, and a timezone saved in an older client config is ignored.
 
 `adm status NAME` and `adm doctor` (section Models) warn about a Claude Code agent created before models were checked that carries a model Claude can't run (a Pi model such as `xai/grok-4.7`, which Claude gets as `--model` and warns about), with the fix: destroy it and recreate it with a Claude model or none.
+
+## What a workspace can reach
+
+A workspace, its Docker containers included, reaches the public internet over IPv4, cluster DNS, and the ADM services it needs. It does not reach private ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`), or any address of a node, Pod or Service of its cluster.
+
+The owner opens more with two settings. Both change the workspaces that already run, within seconds and without a restart, and only the owner can set them: an agent or bot has no way to.
+
+```sh
+# A server on your own network, for every workspace:
+adm settings set egress-allowed-cidrs 192.168.1.20/32
+# The cluster's Kubernetes API (kubectl), for the named workspaces only:
+adm settings set kubernetes-api-workspaces lab,homelab
+```
+
+- Each sets the whole list; `adm settings unset KEY` empties it.
+- The cluster's own addresses stay closed inside an allowed range. So allowing `192.168.1.0/24` doesn't open the nodes in it, and allowing only a node's address is refused.
+- `kubernetes-api-workspaces` opens the API's address and port, nothing else. What the workspace may do there is up to its kubeconfig. The access belongs to the workspace and not to its name: destroy it and create it again, and it has to be set again.
+- A service on your network that agents use by a private address (an MCP connector, a Git server, a registry) needs `egress-allowed-cidrs` too.
+
+**Where ADM reads the cluster's addresses.** `adm setup` and `adm update` check these before they change anything, and stop when one is missing; nothing is guessed.
+
+| Addresses | Read from |
+| --- | --- |
+| Services | the cluster's `ServiceCIDR` objects, which need Kubernetes 1.33 or newer |
+| Pods | `spec.podCIDRs` of every node. Kubernetes has no one place for the whole range |
+| Nodes | `InternalIP` and `ExternalIP` in every node's status |
+| Kubernetes API | the Service and EndpointSlice `default/kubernetes` |
+
+A network plugin can hand out Pod addresses without `spec.podCIDRs`, so the check also compares the address of every running Pod with what is closed. Such a cluster is refused, unless its Pods are in a private range, which is closed anyway. The network plugin must also enforce NetworkPolicy, for node addresses too: k3s's does (the cluster tests check it), others are not tested.
+
+**A new node** needs nothing. The lifecycle follows the cluster's nodes and gives every workspace the new policy when one joins. A node with a private address changes nothing, because that range is closed already. One with a public address is reachable for the moment between joining and that change. ADM only knows the addresses in the node's status, so a public address that a router or cloud provider maps to a node is not on the list.
 
 ## Agent queue (Kueue)
 
@@ -409,6 +442,7 @@ spec:
 ```
 
 - `adm setup` and `adm update` create the Cohort when the cluster has Kueue. Install Kueue, run `adm update`, and only then point the ClusterQueue at it: without the Cohort the queue has 0 slots and starts nobody. The same goes for a rebuilt cluster. To go back, give `claude-slots` a number and remove `cohortName`.
+- Nothing else may join the Cohort `adm-coding-agents`, no second ClusterQueue and no child Cohort: its preemption policy could evict running agents.
 - `adm-failover` keeps the number right within about 10 s. A lower number stops nobody; it only keeps new agents waiting.
 - When a node has been down for 180 s, its agents that hold a slot go back in line with priority 2,000,000, ahead of urgent tickets (1,000,000). Each takes the next free slot and carries on with its turn by itself. `adm list` shows them `queued`, `adm status NAME` says `Node lost: …`. Bots and agents outside the queue restart on another node at once, as without Kueue.
 - `adm doctor` (Agent slots) shows the number, the nodes it was counted from, and a missing Cohort or a ClusterQueue that isn't in it.

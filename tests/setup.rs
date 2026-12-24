@@ -9,8 +9,13 @@ use std::{
 use support::adm_command;
 
 fn adm(root: &Path, arguments: &[&str], input: &str) -> Output {
+    let kubectl = support::cluster_addresses_kubectl(&root.join("bin"));
     let mut child = adm_command()
         .env("HOME", root)
+        .env(
+            "PATH",
+            kubectl.parent().unwrap().display().to_string() + ":/usr/bin:/bin",
+        )
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("XDG_DATA_HOME", root.join("data"))
         .args(arguments)
