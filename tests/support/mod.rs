@@ -37,6 +37,16 @@ echo '{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"sp
     kubectl
 }
 
+/// Makes `script` the `kubectl` at `path`. The script goes in a module beside a
+/// one-line launcher, because Python keeps the compiled form of a module but
+/// compiles the program it is given again on every start: for the lifecycle's
+/// fake that was a third of each call, and one create makes a dozen (ADM-291).
+pub fn write_python_kubectl(path: &Path, script: &str) {
+    fs::write(path.with_file_name("fake_kubectl.py"), script).unwrap();
+    fs::write(path, "#!/usr/bin/env python3\nimport fake_kubectl\n").unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
 /// The `adm` under test, without any `ADM_*` variable from the host.
 pub fn adm_command() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_adm"));

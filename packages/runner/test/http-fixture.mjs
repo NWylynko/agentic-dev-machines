@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, watch, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { after } from "node:test";
 import {
   followView as followAttachView,
   nextHistoryEvent,
@@ -15,6 +16,15 @@ import {
 import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
 const main = new URL("../src/main.ts", import.meta.url);
+
+// A test that times out while a runner starts never gets to stop it, and a
+// runner left alive keeps its test file from ending (ADM-290).
+const running = new Set();
+let testsEnded = false;
+after(() => {
+  testsEnded = true;
+  for (const child of running) child.kill("SIGKILL");
+});
 
 async function startRunner(
   directory,
@@ -31,6 +41,7 @@ async function startRunner(
     afterLeaseCommand,
   } = {},
 ) {
+  if (testsEnded) throw new Error("The test that starts this runner is over");
   const child = spawn(
     process.execPath,
     [
@@ -65,6 +76,8 @@ async function startRunner(
   child.stderr.on("data", (chunk) => {
     errors += chunk;
   });
+  running.add(child);
+  child.once("exit", () => running.delete(child));
   const exited = once(child, "exit");
   const lines = createInterface({ input: child.stdout });
   const ready = new Promise((resolve, reject) => {
