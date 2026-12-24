@@ -751,6 +751,28 @@ pub(crate) fn insert_operation(
     Ok(())
 }
 
+/// The highest fencing token a lifecycle has opened this store with; 0 for a
+/// store that isn't there yet.
+pub(crate) fn stored_fencing_token(path: &Path) -> Result<u64> {
+    let database = path.join("workspaces.sqlite");
+    if !database.exists() {
+        return Ok(0);
+    }
+    let connection = Connection::open(database)?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    if !connection.table_exists(None, "lifecycle_owner")? {
+        return Ok(0);
+    }
+    let token = connection
+        .query_row(
+            "SELECT fencing_token FROM lifecycle_owner WHERE singleton=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    Ok(token.unwrap_or(0) as u64)
+}
+
 pub(crate) fn ensure_store_fence(connection: &Connection, fencing_token: u64) -> Result<()> {
     let latest: i64 = connection.query_row(
         "SELECT fencing_token FROM lifecycle_owner WHERE singleton=1",
@@ -2543,6 +2565,8 @@ pub(crate) fn manifest(
         env.push(json!({"name":"DOCKER_HOST","value":DOCKER_SOCKET}));
         // Testcontainers otherwise looks for published ports on localhost.
         env.push(json!({"name":"TESTCONTAINERS_HOST_OVERRIDE","value":"docker"}));
+        // The project's scripts/dejavu compares this with the repo's .dev-image.
+        env.push(json!({"name":"DEV_IMAGE","value":w.image}));
     }
     for reference in &w.credential_env {
         dev["env"].as_array_mut().unwrap().push(json!({"name":reference.name,"valueFrom":{"secretKeyRef":{"name":reference.secret_name,"key":reference.key}}}));

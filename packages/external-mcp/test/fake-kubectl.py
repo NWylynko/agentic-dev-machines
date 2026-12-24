@@ -52,28 +52,9 @@ def port_forward(target_port, remote_port):
 def url_port(name):
     return int((root / name).read_text().strip().rsplit(':', 1)[1].rstrip('/'))
 
-if args[:2] == ['get', 'lease']:
-    with locked():
-        lease = root / 'lease.json'
-        if not lease.exists():
-            print('Error from server (NotFound): leases not found', file=sys.stderr); sys.exit(1)
-        print(lease.read_text())
-elif args[:2] == ['create', '-f']:
-    lease = json.load(sys.stdin); lease['metadata']['resourceVersion'] = '1'
-    with locked(): put(root / 'lease.json', json.dumps(lease))
-    print(json.dumps(lease))
-elif args[:2] == ['replace', '-f']:
-    lease = json.load(sys.stdin)
-    with locked():
-        current = json.loads((root / 'lease.json').read_text())
-        if lease['metadata'].get('resourceVersion') != current['metadata']['resourceVersion']:
-            print('Error from server (Conflict): resourceVersion conflict', file=sys.stderr); sys.exit(1)
-        lease['metadata']['resourceVersion'] = str(int(current['metadata']['resourceVersion']) + 1)
-        put(root / 'lease.json', json.dumps(lease))
-    print(json.dumps(lease))
 # The in-Pod CLI's lifecycle connection: the Secret it reads the operator token
 # from, and the command-scoped port-forward to the lifecycle Service.
-elif args[:5] == ['-n', 'adm-system', 'get', 'secret', 'adm-lifecycle-token']:
+if args[:5] == ['-n', 'adm-system', 'get', 'secret', 'adm-lifecycle-token']:
     print((root / 'lifecycle-token').read_text().strip())
 elif args[:4] == ['-n', 'adm-system', 'port-forward', 'service/adm-lifecycle']:
     port_forward(url_port('lifecycle-url'), '7433')

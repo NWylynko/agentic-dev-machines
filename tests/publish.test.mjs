@@ -52,7 +52,7 @@ async function releaseFixture(t) {
   await git("commit", "-q", "-m", "fixture");
   await writeFile(
     statePath,
-    JSON.stringify({ releases: {}, latest: null, commits: [olderCommit, newerCommit], creations: 0 }),
+    JSON.stringify({ releases: {}, latest: null, commits: [olderCommit, newerCommit], creations: 0, images: {} }),
   );
   const gh = join(commands, "gh");
   await writeFile(
@@ -154,6 +154,24 @@ else:
 `,
   );
   await chmod(gh, 0o755);
+  // Notes each tag that an image gets, and of which one.
+  const docker = join(commands, "docker");
+  await writeFile(
+    docker,
+    String.raw`#!/usr/bin/env python3
+import json, os, pathlib, sys
+arguments = sys.argv[1:]
+if arguments[:3] != ["buildx", "imagetools", "create"] or "--tag" not in arguments:
+    sys.exit("unexpected docker command: " + " ".join(arguments))
+state_path = pathlib.Path(os.environ["ADM_PUBLISH_STATE"])
+state = json.loads(state_path.read_text())
+for index, argument in enumerate(arguments):
+    if argument == "--tag":
+        state["images"][arguments[index + 1].split("/")[-1]] = arguments[-1].split(":")[-1]
+state_path.write_text(json.dumps(state))
+`,
+  );
+  await chmod(docker, 0o755);
   const environment = {
     ...process.env,
     PATH: `${commands}:${process.env.PATH}`,
@@ -164,7 +182,11 @@ else:
   };
   delete environment.GH_REPO;
   delete environment.GITHUB_TOKEN;
-  const step = workflow.jobs.release.steps.find((entry) => entry.name === "Publish GitHub release");
+  const steps = ["Decide whether this build becomes latest", "Tag the released role images", "Publish GitHub release"].map((name) => {
+    const step = workflow.jobs.release.steps.find((entry) => entry.name === name);
+    assert.ok(step, `the release job has a step "${name}"`);
+    return step;
+  });
   return {
     async artifacts(label) {
       for (const platform of ["linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64"]) {
@@ -188,16 +210,27 @@ else:
       return value;
     },
     async publish(commit, ref = "refs/heads/main") {
-      return execute("bash", ["-e", "-o", "pipefail", "-c", step.run], {
-        cwd: directory,
-        env: {
-          ...environment,
-          GITHUB_SHA: commit,
-          GITHUB_REF: ref,
-          GITHUB_REF_NAME: basename(ref),
-          GITHUB_REF_TYPE: ref.startsWith("refs/tags/") ? "tag" : "branch",
-        },
-      });
+      const output = join(directory, "commands/output");
+      await writeFile(output, "");
+      for (const step of steps) {
+        const latest = (await readFile(output, "utf8")).match(/^latest=(.*)$/m)?.[1] ?? "";
+        const env = Object.fromEntries(
+          Object.entries(step.env ?? {}).map(([name, value]) => [name, value === "${{ steps.latest.outputs.latest }}" ? latest : value]),
+        );
+        await execute("bash", ["-e", "-o", "pipefail", "-c", step.run], {
+          cwd: directory,
+          env: {
+            ...environment,
+            ...env,
+            GH_TOKEN: "fixture-token",
+            GITHUB_OUTPUT: output,
+            GITHUB_SHA: commit,
+            GITHUB_REF: ref,
+            GITHUB_REF_NAME: basename(ref),
+            GITHUB_REF_TYPE: ref.startsWith("refs/tags/") ? "tag" : "branch",
+          },
+        });
+      }
     },
   };
 }
@@ -495,14 +528,13 @@ test("main and version builds publish only after verify, the image, the binaries
   // on a real cluster; release, the only job that tags images latest, waits
   // for all of them. tests/ci-plan.test.mjs covers what plan may leave out.
   assert.deepEqual(release.needs, ["plan", "promote", "binaries", "cluster"]);
-  assert.deepEqual(workflow.jobs.promote.needs, ["plan", "verify", "image"]);
+  assert.deepEqual(workflow.jobs.promote.needs, ["plan", "verify", "repositories", "image"]);
   assert.deepEqual(workflow.jobs.cluster.needs, ["plan", "image", "binaries"]);
   const promoteScript = workflow.jobs.promote.steps.map((entry) => entry.run ?? "").join("\n");
   assert.doesNotMatch(promoteScript, /tags=.*latest/, "only a cluster-tested build is tagged latest");
   const releaseSteps = release.steps.map((entry) => entry.name);
-  assert.ok(
-    releaseSteps.indexOf("Tag cluster-tested role images latest") < releaseSteps.indexOf("Publish GitHub release"),
-  );
+  const order = ["Decide whether this build becomes latest", "Tag the released role images", "Publish GitHub release"].map((name) => releaseSteps.indexOf(name));
+  assert.ok(order[0] >= 0 && order[0] < order[1] && order[1] < order[2], "one decision, for the images and the GitHub release");
   const imageSteps = workflow.jobs.image.steps.map((entry) => entry.name);
   assert.ok(
     imageSteps.indexOf("Inspect and smoke test role images") < imageSteps.indexOf("Record the tested images by digest"),
@@ -581,6 +613,31 @@ test("an older main build keeps its own release without moving the newer default
     state.releases["sha-fedcba987654"].assets.SHA256SUMS,
     state.releases["sha-0123456789ab"].assets.SHA256SUMS,
   );
+});
+
+// ADM-305: re-running an old main run used to move the images back, because only
+// the GitHub release looked at which commit is newer. A v* tag moved them too.
+test("the images' latest moves only together with the default download, never back and never for a version tag", async (t) => {
+  const fixture = await releaseFixture(t);
+  const tagsOf = async () => (await fixture.state()).images;
+  await fixture.artifacts("newer");
+  await fixture.publish(newerCommit);
+  const newest = Object.fromEntries(roles.map((role) => [`${role}:latest`, "sha-0123456789ab"]));
+  assert.deepEqual(await tagsOf(), newest);
+
+  await fixture.artifacts("an old run, started again");
+  await fixture.publish(olderCommit);
+  assert.deepEqual(await tagsOf(), newest);
+
+  await fixture.artifacts("version");
+  await fixture.publish(olderCommit, "refs/tags/v1.2.3");
+  const version = roles.flatMap((role) => [[`${role}:1.2.3`, "sha-fedcba987654"], [`${role}:v1.2.3`, "sha-fedcba987654"]]);
+  assert.deepEqual(await tagsOf(), { ...newest, ...Object.fromEntries(version) });
+  assert.equal((await fixture.state()).latest, "sha-0123456789ab");
+
+  await fixture.artifacts("a run of the newest commit, started again");
+  await fixture.publish(newerCommit);
+  assert.deepEqual(await tagsOf(), { ...newest, ...Object.fromEntries(version) });
 });
 
 test("a main build unrelated to the current default publishes without replacing it", async (t) => {

@@ -18,6 +18,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { serveLease } from "../../../tests/support/lease-stub.mjs";
 
 // The CLI under test: CI's `cargo test` builds it before `npm test`.
 export const admBinary =
@@ -198,6 +199,8 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
   await writeFile(join(root, "lifecycle-token"), `${token}\n`, {
     mode: 0o600,
   });
+  const kubeconfig = join(root, "kubeconfig");
+  closers.push(await serveLease(kubeconfig));
   const runner = await startRunnerStub();
   closers.push(runner.close);
   await writeFile(join(root, "runner-url"), runner.url);
@@ -211,6 +214,8 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
       join(root, "lifecycle-state"),
       "--kubectl",
       kubectl,
+      "--kubeconfig",
+      kubeconfig,
       "--runner-url",
       runner.url,
       "--runtime-status-port",

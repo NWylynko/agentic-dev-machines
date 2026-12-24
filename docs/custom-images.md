@@ -157,7 +157,7 @@ A `--version` check proves little. Test the image the way a workspace uses it.
 adm create my-project --repo OWNER/REPO --role coding --image registry.example.com/my-project-dev:sha-<commit>
 ```
 
-`--image` replaces only the agent container. The init and repositories containers still come from the release. The Pod also gets `DOCKER_HOST`, `TESTCONTAINERS_HOST_OVERRIDE=docker` and `TZ` from the lifecycle, so don't set them in the image.
+`--image` replaces only the agent container. The init and repositories containers still come from the release. The Pod also gets `DOCKER_HOST`, `TESTCONTAINERS_HOST_OVERRIDE=docker`, `DEV_IMAGE` (the image it was started from) and `TZ` from the lifecycle, so don't set them in the image.
 
 Moving a workspace to the newest build of your image:
 
