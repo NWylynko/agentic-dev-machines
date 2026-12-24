@@ -10,4 +10,4 @@ They move in groups. So far: settings, models and tools (`settings.ts`), goals, 
 
 **Recorded before the move:** `test/runner-routes.txt` now also has a Claude agent and a Claude bot, whose Claude Code isn't running, and every route with another method, for an open, an unknown, a deleted and an agentless workspace.
 
-**New tests of what a recording can't show:** a runner that stops ends an open `events` or `drain` and refuses the client that comes back on the same connection (`runner-routes.test.mjs`), and a request that is refused, malformed or left by its client doesn't keep an agent from being idle (`idle.test.mjs`).
+**New tests of what a recording can't show:** a runner that stops ends an open `events`, `drain` or shell command's events and refuses the client that comes back on the same connection (`runner-routes.test.mjs`), and a request that is refused, malformed or left by its client doesn't keep an agent from being idle (`idle.test.mjs`).
