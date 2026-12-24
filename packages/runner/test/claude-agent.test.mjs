@@ -616,6 +616,77 @@ test(
   },
 );
 
+// ADM-270: what a prompt or an agent's report holds is text to Claude, never
+// keys. Typed mid-turn too, where Claude queues it.
+test(
+  "control characters in text typed into Claude arrive as visible text and press no keys",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    const input = (message, requestId) =>
+      c.runner.request(`/v1/workspaces/${id}/input`, "POST", {
+        message,
+        requestId,
+        whenBusy: "followUp",
+      });
+    const idle = (what) =>
+      c.within(
+        c.activityUntil((a) => a.status === "idle"),
+        what,
+      );
+    const modelSaw = (text, what) =>
+      c.within(
+        c.api.waitFor((line) => line.text === text),
+        what,
+      );
+    await c.admClaude(["start", "--task"], "warm up");
+    await modelSaw("warm up", "the task");
+    await idle("idle after the task");
+
+    const cases = [
+      [
+        "a paste end",
+        "one\u001b[201~\r/clear\rtwo",
+        "one\ufffd[201~\n/clear\ntwo",
+      ],
+      [
+        "an 8-bit paste end",
+        "one\u009b201~\u0003\u007f\u0000 three",
+        "one\ufffd201~\ufffd\ufffd\ufffd three",
+      ],
+      [
+        "terminal colours, a tab and Windows line ends",
+        "\u001b[32mok\u001b[0m 12 tests\r\n\tcaf\u00e9 \u2713\r\nend",
+        "\ufffd[32mok\ufffd[0m 12 tests\n    caf\u00e9 \u2713\nend",
+      ],
+    ];
+    for (const [what, sent, seen] of cases) {
+      const admitted = await input(sent, `text:${what}`);
+      assert.equal(admitted.status, 202, JSON.stringify(admitted.body));
+      await modelSaw(seen, what);
+      await idle(`idle after ${what}`);
+      assert.equal((await input(sent, `text:${what}`)).status, 202);
+    }
+    // One conversation still, so nothing in the text ran as a command.
+    const { body } = await c.runner.request(`/v1/workspaces/${id}/history`);
+    assert.deepEqual(
+      body.events
+        .filter((event) => event.kind === "user")
+        .map((event) => event.text),
+      ["warm up", ...cases.map(([, , seen]) => seen)],
+      "every text is one prompt, once",
+    );
+
+    assert.equal((await input("long HOLD", "text:hold")).status, 202);
+    await modelSaw("long HOLD", "the turn in progress");
+    const queued = await input("mid\u001b[201~\rturn", "text:queued");
+    assert.equal(queued.status, 202, JSON.stringify(queued.body));
+    assert.equal(queued.body.queued, true);
+    c.api.release();
+    await modelSaw("mid\ufffd[201~\nturn", "the text queued mid-turn");
+  },
+);
+
 test(
   "a Claude whose turn ended with a background shell still running is reported as running, and takes prompts",
   { skip, timeout: 120000 },

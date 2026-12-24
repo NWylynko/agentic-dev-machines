@@ -490,14 +490,16 @@ export class ClaudeCodeSession {
    * pastes it as a bracketed paste (newlines stay text) and presses Enter.
    * Typed mid-turn, Claude queues it and takes it at its next safe point, so
    * steer and followUp both just type. Confirmed by the transcript: a user
-   * entry, or a queue-operation enqueue, with this text.
+   * entry, or a queue-operation enqueue, with this text. The one place that
+   * types text into Claude, so everything typed is cleaned here (ADM-270).
    */
   async input(
-    message: string,
+    text: string,
     requestId: string | undefined,
     whenBusy: "steer" | "followUp" | "reject",
     conversation?: ClaudeConversationChoice,
   ) {
+    const message = textForClaudesTerminal(text);
     if (!message.trim())
       throw new ApiError(400, "INVALID_MESSAGE", "Input requires text");
     const delivered = requestId
@@ -1271,6 +1273,18 @@ type NotedInput = {
   offset: number;
   result: InputResult;
 };
+
+/**
+ * Text as Claude takes it from its terminal, so its transcript confirms it
+ * word for word: line ends are new lines, a tab is four spaces (Claude makes
+ * it so itself), and any other control character shows as U+FFFD instead of
+ * acting as a key.
+ */
+const textForClaudesTerminal = (text: string) =>
+  text
+    .replace(/\r\n?/g, "\n")
+    .replaceAll("\t", "    ")
+    .replace(/[^\P{Cc}\n]/gu, "\ufffd");
 
 const textDigest = (text: string) =>
   createHash("sha256").update(text.trim()).digest("hex");
