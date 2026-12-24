@@ -2967,7 +2967,9 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
                 .context("portable storage class unavailable; create StorageClass adm-replicated as described in deploy/storage.md, or pass --storage-class")?,
             )?;
             ensure!(
-                allow_node_local_storage || storage["provisioner"] != "rancher.io/local-path",
+                allow_node_local_storage
+                    || storage["provisioner"] != "rancher.io/local-path"
+                    || crate::storage_classes::node_local_accepted(&storage),
                 "node-local storage cannot recover on another node; select replicated storage or explicitly acknowledge --allow-node-local-storage"
             );
             Ok(())

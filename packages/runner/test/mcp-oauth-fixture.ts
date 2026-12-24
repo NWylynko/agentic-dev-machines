@@ -17,6 +17,7 @@ type FixtureEvent = {
   method?: string;
   hint?: string | null;
   redirectUris?: string[];
+  scope?: string | null;
 };
 
 const PREREGISTERED_CLIENT = {
@@ -27,6 +28,7 @@ const PREREGISTERED_CLIENT = {
 export async function startMcpOAuthServer({
   accessTokenSeconds = 3600,
   dynamicRegistration = true,
+  scopes = ["read"],
   revocation,
   onWait,
   extraTools = [],
@@ -36,6 +38,8 @@ export async function startMcpOAuthServer({
   /** Offer RFC 7009 revocation, one that answers 500, or one that never answers. */
   revocation?: "works" | "fails" | "hangs";
   dynamicRegistration?: boolean;
+  /** Every scope the server says it has. */
+  scopes?: string[];
   /** Offer a `wait` tool whose call holds until the test releases it. */
   onWait?: (release: (text: string) => void) => void;
   /** Names of more tools to offer, each answering "NAME answered". */
@@ -72,6 +76,7 @@ export async function startMcpOAuthServer({
   let base = "";
   let holdSessions: Promise<void> | undefined;
   let holdRefresh: Promise<void> | undefined;
+  let holdSignIn: Promise<void> | undefined;
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", base);
     let raw = "";
@@ -91,7 +96,7 @@ export async function startMcpOAuthServer({
       return json(200, {
         resource: `${base}/mcp`,
         authorization_servers: [base],
-        scopes_supported: ["read"],
+        scopes_supported: scopes,
       });
     if (
       request.method === "GET" &&
@@ -138,7 +143,7 @@ export async function startMcpOAuthServer({
       const location = new URL(redirect);
       location.searchParams.set("code", code);
       location.searchParams.set("state", url.searchParams.get("state") ?? "");
-      events.push({ type: "authorize" });
+      events.push({ type: "authorize", scope: url.searchParams.get("scope") });
       return response.writeHead(302, { location: String(location) }).end();
     }
     if (
@@ -199,6 +204,10 @@ export async function startMcpOAuthServer({
       accessTokens.set(access, grant);
       refreshTokens.set(refresh, grant);
       if (form.get("grant_type") === "refresh_token") await holdRefresh;
+      else {
+        events.push({ type: "code" });
+        await holdSignIn;
+      }
       events.push({ type: "token", grant: form.get("grant_type") });
       return json(200, {
         access_token: access,
@@ -328,6 +337,10 @@ export async function startMcpOAuthServer({
     /** Token refreshes get no answer until it resolves; the new tokens work. */
     set holdRefresh(value: Promise<void> | undefined) {
       holdRefresh = value;
+    },
+    /** A sign-in's code gets no tokens until it resolves. */
+    set holdSignIn(value: Promise<void> | undefined) {
+      holdSignIn = value;
     },
     /** Expire every issued access token, as an authorization server would. */
     expireAccessTokens() {

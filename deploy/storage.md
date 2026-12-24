@@ -4,7 +4,7 @@ This page is about storage only. Everything ADM needs from a cluster is in [What
 
 `adm create` looks up a Kubernetes StorageClass before it records a coding workspace. The default name is `adm-replicated`. A class whose provisioner is `rancher.io/local-path` is refused unless you pass `--allow-node-local-storage`, because a volume stuck on one node cannot come back on another.
 
-ADM requires Longhorn (`driver.longhorn.io`, v1 data engine; homelab and the CI cluster run v1.13.0), and `adm setup`/`adm update` create and maintain both of its StorageClasses (`src/longhorn_storage.rs`). `adm-replicated` holds important data with a copy on up to 3 nodes (1 on a single-node cluster); it has to honor the filesystem the workspace uses: the repository catalog mounts FUSE, and the runner keeps agent history in SQLite with WAL enabled. The loss window after a node dies has not been measured; do not describe the volume as crash-proof.
+ADM is made for Longhorn, and [does less without it](#without-longhorn). With Longhorn (`driver.longhorn.io`, v1 data engine; homelab and the CI cluster run v1.13.0), `adm setup`/`adm update` create and maintain both of its StorageClasses (`src/longhorn_storage.rs`). `adm-replicated` holds important data with a copy on up to 3 nodes (1 on a single-node cluster); it has to honor the filesystem the workspace uses: the repository catalog mounts FUSE, and the runner keeps agent history in SQLite with WAL enabled. The loss window after a node dies has not been measured; do not describe the volume as crash-proof.
 
 Both classes mount ext4 with `noinit_itable`; `adm-scratch` also formats with a 16MiB journal (`mkfsParams: "-J size=16"`). `adm-replicated` keeps the default journal: with the small journal Longhorn's share manager never served the NFS-shared repository bases volume, so a fresh cluster's lifecycle never became ready (CI build 8a71751). Longhorn counts every block ever written, and a blank 16Gi ext4 volume stored 388Mi: the kernel zeroes the inode tables after mount and mkfs writes a 128MiB journal. With these options it stored 26Mi with the default inode count and 20,000 files (homelab probe, 2026-12-04); an 8Gi work volume went from about 198Mi to about 20Mi per copy. `noinit_itable` is safe because ext4 tracks which inode tables are uninitialised. Fewer inodes (`-i 65536`) saved little more and risks running out of inodes on a large `node_modules`, which shows as "no space left on device" with free space left.
 
@@ -23,7 +23,35 @@ Each workspace keeps only files that can't be replaced on its replicated `work` 
   - `storage-over-provisioning-percentage` 2500: Longhorn books a volume's full size on each replica's node whatever has been written. About 100 workspaces book ~19Gi each per node (8Gi on every node for the 3 work copies, plus two 16Gi scratch disks on one node) against ~87Gi schedulable on a 125Gi disk with the 30% reserve, so real free disk, not bookings, is the limit.
   - `remove-snapshots-during-filesystem-trim` true: system snapshots (taken when a replica rebuilds) otherwise pin deleted blocks.
 
-These settings are cluster-wide and apply to non-ADM volumes on the cluster too. Setup stops with "ADM requires Longhorn" when `longhorn-system/longhorn-default-setting` is missing, before it changes anything.
+These settings are cluster-wide and apply to non-ADM volumes on the cluster too. When Longhorn is missing, setup stops before it changes anything, unless you choose to [do without it](#without-longhorn).
+
+## Without Longhorn
+
+For a cluster that has no Longhorn and won't get it. You pick two of the cluster's own StorageClasses, one for work and one for scratch disks (ADM-295):
+
+```sh
+adm setup --without-longhorn --work-storage-class NAME --scratch-storage-class NAME
+```
+
+In a terminal, plain `adm setup` asks for them, after it has said what is lost. Without a terminal it never guesses: it stops and names these options. Add `--allow-node-local-storage` when the work class is `local-path`.
+
+**What you do without:**
+
+- **Nothing may limit a scratch disk.** Each workspace asks for 16Gi, but some storage ignores that, `local-path` for one. A workspace then sees and can fill its node's whole disk, which other workspaces and ADM itself may share.
+- **On node-local storage a workspace can't leave its node.** While the node is down, the workspace waits. If the node's disk is lost, its files are too, uncommitted work included. The same goes for ADM's own state, such as its logins.
+- **No disk reports.** `adm storage` refuses, the DISK column shows `—`, and `adm doctor`, `adm status` and `adm images list` leave the sizes out. Watch the nodes' disks yourself, with `df` for example.
+- **No check for room.** `adm create` doesn't look whether the disk has space.
+- **No shared repository copies.** Each workspace downloads every repository it opens, and keeps its own copy.
+
+**What the storage has to do:** make a volume for each claim by itself, and let the container's user write to it. Work volumes hold SQLite databases and a FUSE mount, so NFS isn't suitable.
+
+**What setup makes** are copies of your two classes, named `adm-replicated` and `adm-scratch`. The copies always delete a volume with its claim, and make it where the Pod starts, whatever the originals say. `adm doctor` warns when an original has changed since, and `adm setup` copies it again. A later `adm setup` keeps your choice, and `adm update` leaves the copies alone.
+
+**Tried on:** k3s's `local-path`, on ext4 with one node. xfs, several nodes and other CSI drivers are untested.
+
+**The Docker engine** needs `/dev/net/tun` on each node to be usable by everyone (mode 0666, which udev normally sets). With 0600 it keeps crashing with "Permission denied".
+
+**Adding Longhorn later:** install it and run `adm setup` again. New workspaces use it. Existing ones stay on their old storage, and so does ADM's own state, so repository copies stay unshared. There is no way back to running without it.
 
 ## Who hears about disk
 

@@ -591,8 +591,13 @@ fn update_controller_during_maintenance(
     storage_class: &str,
     target_version: &str,
 ) -> Result<(Cli, Option<setup_connection::Connection>)> {
-    setup_control_plane::install(cli, target_image, storage_class)
-        .context("apply the selected release controller and shared provider-auth service")?;
+    setup_control_plane::install(
+        cli,
+        target_image,
+        storage_class,
+        &crate::storage_classes::Storage::AsInstalled,
+    )
+    .context("apply the selected release controller and shared provider-auth service")?;
     let observed = controller_images(cli)?;
     ensure!(
         observed.iter().all(|image| image == target_image),
