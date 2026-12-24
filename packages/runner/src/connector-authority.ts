@@ -41,6 +41,8 @@ type ConnectorRecord = {
    * server, for servers without dynamic client registration (GitHub).
    */
   client?: ConnectorClient;
+  /** The only scopes a sign-in asks for; without it, all the server lists. */
+  scope?: string;
 };
 type ConnectorClient = { client_id: string; client_secret?: string };
 type ConnectorState = { connectors: Record<string, ConnectorRecord> };
@@ -48,6 +50,7 @@ type PendingSignIn = {
   state: string;
   url: string;
   redirectUrl: string;
+  scope?: string;
   provider: McpOAuthProvider;
   store: MemoryOAuthStateStore;
 };
@@ -116,6 +119,22 @@ function validConnectorAccess(value: unknown): ConnectorAccess {
   return value;
 }
 
+/** Space-separated scopes, each once, as RFC 6749 section 3.3 writes them. */
+function validConnectorScope(value: unknown): string {
+  const scopes =
+    typeof value === "string" ? value.split(" ").filter(Boolean) : [];
+  if (
+    !scopes.length ||
+    !scopes.every((scope) => /^[\x21\x23-\x5b\x5d-\x7e]+$/.test(scope))
+  )
+    throw new ConnectorError(
+      400,
+      "INVALID_CONNECTOR",
+      "scope must be one or more OAuth scopes separated by spaces",
+    );
+  return [...new Set(scopes)].join(" ");
+}
+
 function validConnectorClient(value: any): ConnectorClient | undefined {
   if (value.clientId === undefined) return undefined;
   if (typeof value.clientId !== "string" || !value.clientId.trim())
@@ -160,6 +179,7 @@ function publicConnector(name: string, record: ConnectorRecord) {
     signedIn: Boolean(record.oauth?.tokens),
     addedAt: record.addedAt,
     ...(record.client ? { clientId: record.client.client_id } : {}),
+    ...(record.scope ? { scope: record.scope } : {}),
     ...(record.signedInAt ? { signedInAt: record.signedInAt } : {}),
     ...(record.error ? { error: record.error } : {}),
   };
@@ -329,6 +349,7 @@ export async function createConnectorAuthority({
       result = await authorizeMcp(provider, {
         serverUrl: connector.url,
         skipRefresh: true,
+        scope: connector.scope,
       });
     } catch (error) {
       const discovery = store.load()?.discovery;
@@ -352,6 +373,7 @@ export async function createConnectorAuthority({
       state: await provider.state(),
       url: connector.url,
       redirectUrl: String(redirect),
+      scope: connector.scope,
       provider,
       store,
     };
@@ -377,6 +399,7 @@ export async function createConnectorAuthority({
     await authorizeMcp(signIn.provider, {
       serverUrl: signIn.url,
       authorizationCode: value.code,
+      scope: signIn.scope,
       ...(typeof value.iss === "string" ? { iss: value.iss } : {}),
     });
     const oauth = signIn.store.load()!;
@@ -558,6 +581,8 @@ export async function createConnectorAuthority({
       value.access === undefined
         ? undefined
         : validConnectorAccess(value.access);
+    const scope =
+      value.scope === undefined ? undefined : validConnectorScope(value.scope);
     const existing = state.connectors[name];
     if (existing) {
       if (existing.url !== connectorUrl)
@@ -575,6 +600,17 @@ export async function createConnectorAuthority({
           delete target.oauth;
           delete target.error;
         });
+      // Other scopes need a new sign-in too: agents must not keep a wider
+      // login, nor get one from a sign-in that began before.
+      if (scope && scope !== existing.scope) {
+        pending.delete(name);
+        await persist((draft) => {
+          const target = draft.connectors[name]!;
+          target.scope = scope;
+          delete target.oauth;
+          delete target.error;
+        });
+      }
       // Adding again without an access keeps the one it has.
       if (access && access !== existing.access)
         await persist((draft) => {
@@ -599,6 +635,7 @@ export async function createConnectorAuthority({
         addedAt: Date.now(),
         revision: 0,
         ...(client ? { client } : {}),
+        ...(scope ? { scope } : {}),
       };
     });
     return answer(c, 201, publicConnector(name, state.connectors[name]!));
