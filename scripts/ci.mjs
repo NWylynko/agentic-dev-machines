@@ -20,7 +20,7 @@ import { useDejavu } from "./ci-plan.mjs";
 // A step with `dejavu` is an npm script that runs suites through Déjà vu.
 export const steps = [
   { run: "npm ci" },
-  { run: "npm run test:pi-patch" },
+  { run: "npm run test:pi-patch", dejavu: true },
   { run: "CGO_ENABLED=0 go build -C packages/repositories -trimpath -ldflags='-s -w' -o /tmp/adm-repositories ." },
   // Both fail on a known vulnerability, so a new advisory can fail a commit
   // that passed before. govulncheck counts only code that is reachable.
@@ -72,6 +72,12 @@ export const login = ["DEJAVU_TOKEN", "DEJAVU_URL", "ACTIONS_ID_TOKEN_REQUEST_UR
 // Each needs a cluster of its own: jobs of build.yml and cluster-tests.yml run
 // them (scripts/run-cluster-suite.mjs), and this doesn't.
 export const clusterSuites = ["workspaces", "queue", "storage"];
+
+// These test what build.yml's jobs image, binaries and repositories have just
+// built, so npm run ci doesn't run them either (ADM-304). On another machine that
+// could be an old build, so only a workflow records them (scripts/run-suites.mjs).
+export const builtSuites = ["images", "release", "repositories"];
+export const jobSuites = [...clusterSuites, ...builtSuites];
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
@@ -145,7 +151,7 @@ export function runCi(steps, options) {
     }
     if (!failed) {
       const { suites } = JSON.parse(readFileSync(join(root, "dejavu.json"), "utf8"));
-      if (dejavu.leftNothingOut(Object.keys(suites).filter((name) => !clusterSuites.includes(name)).length)) {
+      if (dejavu.leftNothingOut(Object.keys(suites).filter((name) => !jobSuites.includes(name)).length)) {
         mkdirSync(join(root, "target"), { recursive: true });
         writeFileSync(record, tree);
       }

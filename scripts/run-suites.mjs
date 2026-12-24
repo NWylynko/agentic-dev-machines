@@ -7,6 +7,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { builtSuites } from "./ci.mjs";
 import { useDejavu } from "./ci-plan.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -15,13 +16,14 @@ const options = process.argv.slice(2).filter((argument) => argument.startsWith("
 const names = process.argv.slice(2).filter((argument) => !argument.startsWith("--"));
 for (const name of names) if (!suites[name]) throw new Error(`dejavu.json has no suite ${name}`);
 
-const env = useDejavu
-  ? process.env
-  : Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(DEJAVU_|ACTIONS_ID_TOKEN_)/.test(name)));
+const withoutLogin = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(DEJAVU_|ACTIONS_ID_TOKEN_)/.test(name)));
 
 for (const name of names) {
   console.log(`\n==> suite ${name}`);
-  const [command, ...args] = [...(useDejavu ? ["scripts/dejavu", "run", "--suite", name, ...options, "--"] : []), ...suites[name].command];
+  // Outside a workflow nothing says that the image or binary here is this commit's (ADM-304).
+  const asks = useDejavu && (!builtSuites.includes(name) || process.env.GITHUB_ACTIONS === "true");
+  const env = asks ? process.env : withoutLogin;
+  const [command, ...args] = [...(asks ? ["scripts/dejavu", "run", "--suite", name, ...options, "--"] : []), ...suites[name].command];
   const { status, signal } = spawnSync(command, args, { cwd: root, stdio: "inherit", env });
   if (status !== 0) {
     console.error(`suite ${name} failed (${signal ?? `exit ${status}`})`);

@@ -1,5 +1,12 @@
 {
   "suites": {
+    "pi-patch": {
+      "command": [
+        "node",
+        "scripts/test-pi-interactive-patch.mjs"
+      ],
+      "language": "node@24.18.0"
+    },
     "rust": {
       "command": [
         "cargo",
@@ -87,6 +94,41 @@
         "tests/cluster/storage.test.mjs"
       ],
       "language": "node@24.18.0",
+      "max_age_hours": 24
+    },
+    "images": {
+      "command": [
+        "image/smoke-every-role.sh"
+      ],
+      "language": "node@24.18.0",
+      "one_result": true,
+      "max_age_hours": 24
+    },
+    "release": {
+      "command": [
+        "node",
+        "--test",
+        "tests/release.test.mjs"
+      ],
+      "language": "node@24.18.0",
+      "max_age_hours": 24
+    },
+    "repositories": {
+      "command": [
+        "docker",
+        "run",
+        "--rm",
+        "--init",
+        "--privileged",
+        "--device",
+        "/dev/fuse",
+        "--user",
+        "1000:1000",
+        "repositories-test:ci",
+        "1"
+      ],
+      "language": "node@24.18.0",
+      "one_result": true,
       "max_age_hours": 24
     }
   }

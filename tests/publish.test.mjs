@@ -242,6 +242,9 @@ test("only promote and release may write, only on a push, only the jobs named he
   assert.deepEqual(writers, {
     "build.yml verify": { "id-token": "write" },
     "build.yml cluster": { "id-token": "write" },
+    "build.yml repositories": { "id-token": "write" },
+    "build.yml image": { "id-token": "write" },
+    "build.yml binaries": { "id-token": "write" },
     "cluster-tests.yml cluster-tests": { "id-token": "write" },
     "deleted-branches.yml report": { "id-token": "write" },
     "build.yml promote": { packages: "write" },
@@ -505,7 +508,9 @@ test("main and version builds publish only after verify, the image, the binaries
   );
   const imageSteps = workflow.jobs.image.steps.map((entry) => entry.name);
   assert.ok(
-    imageSteps.indexOf("Inspect and smoke test role images") < imageSteps.indexOf("Record the tested images by digest"),
+    imageSteps.indexOf("Build role images") < imageSteps.indexOf("Inspect role images") &&
+      imageSteps.indexOf("Inspect role images") < imageSteps.indexOf("Smoke test role images") &&
+      imageSteps.indexOf("Smoke test role images") < imageSteps.indexOf("Record the tested images by digest"),
     "the image job hands on only images that passed the smoke tests",
   );
   assert.ok(
