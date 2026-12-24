@@ -5362,6 +5362,15 @@ fn no_pod_has_an_empty_dir_that_would_stop_kubectl_drain() {
             let pod = &item["spec"]["template"]["spec"];
             no_empty_dir(pod, &format!("{role} {}", item["metadata"]["name"]));
             if item["metadata"]["name"] == "workspace" {
+                // ADM-303: only coding workspaces run a repo's tests.
+                assert_eq!(
+                    pod["containers"][0]["env"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|entry| entry["name"] == "DEV_IMAGE"),
+                    role == "coding"
+                );
                 // Browsers an agent starts itself need more than the 64Mi a
                 // container has by default, without using its memory.
                 assert!(
@@ -6299,6 +6308,8 @@ fn manifest_runs_docker_in_a_separate_user_namespaced_engine_pod() {
         "unix:///workspace/.adm/docker/docker.sock"
     );
     assert_eq!(value("TESTCONTAINERS_HOST_OVERRIDE"), "docker");
+    // ADM-303: the workspace knows the image build it runs.
+    assert_eq!(value("DEV_IMAGE"), dev["image"]);
 
     // Published ports answer at docker:PORT from the dev container.
     let service = find("Service", "docker");
