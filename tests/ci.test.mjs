@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
-import { cleanEnvironment, clusterSuites } from "../scripts/ci.mjs";
+import { cleanEnvironment, jobSuites } from "../scripts/ci.mjs";
 
 const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 const workflow = YAML.parse(await read(".github/workflows/build.yml"));
@@ -18,7 +18,12 @@ const [checkout, ask, , , give, ci, say] = verify.steps;
 const argument = (name) => dockerfile.match(new RegExp(`^ARG ${name}=(\\S+)$`, "m"))?.[1];
 
 test("verify asks Déjà vu, then runs only npm run ci, as a workspace's user in a pinned adm-dev image, and installs no tools", () => {
-  assert.match(verify.container.image, /^ghcr\.io\/nwylynko\/agentic-dev-machines\/adm-dev:sha-[0-9a-f]{12}@sha256:[0-9a-f]{64}$/);
+  // The image .dev-image names, through plan, and DEV_IMAGE says the same (ADM-303).
+  assert.equal(workflow.jobs.plan.outputs["dev-image"], "${{ steps.plan.outputs.dev-image }}");
+  assert.equal(verify.container.image, "${{ needs.plan.outputs.dev-image }}");
+  assert.deepEqual(verify.container.env, { DEV_IMAGE: verify.container.image });
+  assert.doesNotMatch(JSON.stringify(verify.steps), /dev-image/, "a shell gets it only as DEV_IMAGE");
+  assert.deepEqual(verify.needs, "plan");
   // Any other step belongs in scripts/ci.mjs or, for a tool, in image/Dockerfile.
   assert.deepEqual(
     verify.steps.map((step) => step.run ?? step.uses.split("@")[0]),
@@ -43,7 +48,7 @@ test("verify asks Déjà vu, then runs only npm run ci, as a workspace's user in
     assert.equal(step["continue-on-error"], undefined);
     assert.equal(step.if, step === ask ? "needs.plan.outputs.dejavu == 'true'" : undefined);
   }
-  assert.deepEqual(ask.with.suites.split(","), Object.keys(JSON.parse(dejavu).suites).filter((name) => !clusterSuites.includes(name)));
+  assert.deepEqual(ask.with.suites.split(","), Object.keys(JSON.parse(dejavu).suites).filter((name) => !jobSuites.includes(name)));
   // Pull requests run it on a public repository: read access and Déjà vu's login, no secrets.
   assert.deepEqual(verify.permissions, { contents: "read", "id-token": "write" });
   assert.doesNotMatch(JSON.stringify(verify), /secrets\.|github\.token/);
@@ -51,13 +56,13 @@ test("verify asks Déjà vu, then runs only npm run ci, as a workspace's user in
 
 // GitHub's `A && B || C` means the same in JavaScript.
 const evaluate = (text, github, dejavu) =>
-  text.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => new Function("github", "needs", `return ${expression}`)(github, { plan: { outputs: { dejavu } } }) ?? "");
+  text.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => new Function("github", "needs", `return ${expression}`)(github, { plan: { outputs: { dejavu, commit: "" } } }) ?? "");
 
 test("with the switch on, a pull request tests the branch's own commit and may skip; every other run tests its own commit in full", async () => {
   const pull = { event_name: "pull_request", event: { pull_request: { head: { sha: "abc" } } } };
-  const others = ["push", "workflow_dispatch"].map((event_name) => ({ event_name, event: { pull_request: {} } }));
+  const others = ["push", "schedule", "workflow_dispatch"].map((event_name) => ({ event_name, event: { pull_request: {} } }));
   assert.equal(evaluate(checkout.with.ref, pull, "true"), "abc");
-  // Off, or no answer from plan: the merge with main, whose tree is the one that tested records.
+  // Off, or no answer from plan: the merge with main.
   for (const off of ["false", undefined]) assert.equal(evaluate(checkout.with.ref, pull, off), "", "checkout's default");
   assert.equal(evaluate(ci.run, pull).trim(), "npm run ci");
   for (const github of others) {
@@ -70,7 +75,11 @@ test("with the switch on, a pull request tests the branch's own commit and may s
   const tested = ["verify", "image", "binaries", "cluster"];
   for (const [name, job] of Object.entries(workflow.jobs))
     for (const step of job.steps)
-      if (step.uses?.startsWith("actions/checkout@")) assert.equal(step.with.ref, tested.includes(name) ? checkout.with.ref : undefined, name);
+      if (step.uses?.startsWith("actions/checkout@")) {
+        // A release run's commit is picked by plan (tests/ci-plan.test.mjs).
+        const picked = ["repositories", "release"].includes(name) ? "${{ needs.plan.outputs.commit }}" : undefined;
+        assert.equal(step.with.ref, tested.includes(name) ? checkout.with.ref : picked, name);
+      }
 });
 
 test("verify names the branch for Déjà vu, and hands on the tree only if npm run ci ran every test", async (t) => {

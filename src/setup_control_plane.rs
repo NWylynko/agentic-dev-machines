@@ -55,14 +55,20 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
         })
         .context("lifecycle manifest has no adm-lifecycle-state PersistentVolumeClaim")?;
     claim["spec"]["storageClassName"] = json!(storage_class);
-    resources
+    let bases = &mut resources
         .iter_mut()
         .find(|resource| {
             resource["kind"] == "PersistentVolumeClaim"
                 && resource["metadata"]["name"] == "adm-repository-bases"
         })
-        .context("lifecycle manifest has no adm-repository-bases PersistentVolumeClaim")?["spec"]
-        ["storageClassName"] = json!(storage_class);
+        .context("lifecycle manifest has no adm-repository-bases PersistentVolumeClaim")?["spec"];
+    bases["storageClassName"] = json!(storage_class);
+    if let Some(modes) = bases_access_modes(
+        &installed_bases_claim(cli)?,
+        crate::longhorn_storage::runs_without_longhorn(cli),
+    ) {
+        bases["accessModes"] = modes;
+    }
     let deployment = resources
         .iter_mut()
         .find(|resource| {
@@ -157,6 +163,40 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
         wait_for_external_mcp_rollout(cli)?;
     }
     Ok(())
+}
+
+/// Null before the first setup.
+fn installed_bases_claim(cli: &Cli) -> Result<Value> {
+    let claim = workspaces::kubectl(
+        cli,
+        &[
+            "get",
+            "pvc",
+            "adm-repository-bases",
+            "-n",
+            "adm-system",
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ],
+        None,
+    )?;
+    if claim.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&claim).context("decode PersistentVolumeClaim adm-repository-bases")
+}
+
+/// What the bases' claim asks for instead of the manifest's ReadWriteMany
+/// (ADM-295). A claim that exists keeps its modes, which can't change. A new
+/// one without Longhorn is for the lifecycle alone: workspaces don't share it.
+fn bases_access_modes(installed: &Value, without_longhorn: bool) -> Option<Value> {
+    let modes = &installed["spec"]["accessModes"];
+    if modes.is_array() {
+        Some(modes.clone())
+    } else {
+        (without_longhorn && installed.is_null()).then(|| json!(["ReadWriteOnce"]))
+    }
 }
 
 fn load_manifest(cli: &Cli) -> Result<Vec<Value>> {
@@ -423,4 +463,27 @@ fn install_token(cli: &Cli, explicit_token: Option<&str>) -> Result<()> {
         Some(token.as_bytes()),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bases_claim_keeps_its_access_modes_and_is_shared_only_with_longhorn() {
+        let claim = |mode: &str| json!({"spec":{"accessModes":[mode]}});
+        for without_longhorn in [false, true] {
+            for mode in ["ReadWriteMany", "ReadWriteOnce"] {
+                assert_eq!(
+                    bases_access_modes(&claim(mode), without_longhorn),
+                    Some(json!([mode]))
+                );
+            }
+        }
+        assert_eq!(bases_access_modes(&Value::Null, false), None);
+        assert_eq!(
+            bases_access_modes(&Value::Null, true),
+            Some(json!(["ReadWriteOnce"]))
+        );
+    }
 }
