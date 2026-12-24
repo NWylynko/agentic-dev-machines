@@ -7,7 +7,10 @@
 #![allow(dead_code)]
 
 #[cfg(target_os = "linux")]
+pub mod api_proxy;
+#[cfg(target_os = "linux")]
 pub mod api_server;
+pub mod lease_stub;
 
 use std::{
     fs,

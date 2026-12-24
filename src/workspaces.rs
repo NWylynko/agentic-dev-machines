@@ -751,6 +751,28 @@ pub(crate) fn insert_operation(
     Ok(())
 }
 
+/// The highest fencing token a lifecycle has opened this store with; 0 for a
+/// store that isn't there yet.
+pub(crate) fn stored_fencing_token(path: &Path) -> Result<u64> {
+    let database = path.join("workspaces.sqlite");
+    if !database.exists() {
+        return Ok(0);
+    }
+    let connection = Connection::open(database)?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    if !connection.table_exists(None, "lifecycle_owner")? {
+        return Ok(0);
+    }
+    let token = connection
+        .query_row(
+            "SELECT fencing_token FROM lifecycle_owner WHERE singleton=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    Ok(token.unwrap_or(0) as u64)
+}
+
 pub(crate) fn ensure_store_fence(connection: &Connection, fencing_token: u64) -> Result<()> {
     let latest: i64 = connection.query_row(
         "SELECT fencing_token FROM lifecycle_owner WHERE singleton=1",
