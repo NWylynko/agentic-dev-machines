@@ -998,11 +998,13 @@ elif args[:2] == ['delete','namespace']:
 elif args[:2] == ['get','nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services']:
     network=root/'cluster-network.json'
     print(network.read_text() if network.exists() else '{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}')
-# The lifecycle follows the nodes and the API's endpoints: a line for each new `cluster-network.json`.
+# The lifecycle follows the nodes and the API's endpoints: each watch says a line when its own kind changed in `cluster-network.json`.
 elif args[:2] in (['get','nodes'],['get','endpointslices.discovery.k8s.io']) and '--watch' in args:
     seen=None
     while os.getppid() != 1:
-        now=(root/'cluster-network.json').read_text() if (root/'cluster-network.json').exists() else ''
+        network=root/'cluster-network.json'
+        kind='Node' if args[1]=='nodes' else 'EndpointSlice'
+        now=[item for item in json.loads(network.read_text())['items'] if item['kind']==kind] if network.exists() else []
         if now != seen: print('changed',flush=True)
         seen=now; time.sleep(.05)
 elif args[:2] == ['get','networkpolicies']:
@@ -15171,10 +15173,12 @@ fn internet_except(closed: &[&str]) -> Value {
     json!({"to":[{"ipBlock":{"cidr":"0.0.0.0/0","except":closed}}]})
 }
 
+fn api_rule((cidr, port): (&str, u16)) -> Value {
+    json!({"to":[{"ipBlock":{"cidr":cidr}}],"ports":[{"protocol":"TCP","port":port}]})
+}
+
 fn api_rules() -> [Value; 2] {
-    [("11.43.0.1/32", 443), ("192.168.7.10/32", 6443)].map(|(cidr, port)| {
-        json!({"to":[{"ipBlock":{"cidr":cidr}}],"ports":[{"protocol":"TCP","port":port}]})
-    })
+    [("11.43.0.1/32", 443), ("192.168.7.10/32", 6443)].map(api_rule)
 }
 
 /// ADM-161: workspaces reach the internet, but no private range and none of
@@ -15304,6 +15308,20 @@ fn workspaces_are_kept_from_private_and_cluster_addresses_the_owner_did_not_open
     wait_for(|| (fixture.address_rules(&bot)[0] == closed).then_some(()));
     assert_eq!(fixture.address_rules(&lab)[3..], api_rules());
 
+    // The API gets other endpoints: the named workspace follows, by itself.
+    let mut moved: Value = serde_json::from_str(&cluster_network(&[FIRST_NODE, joined])).unwrap();
+    moved["items"][2]["endpoints"] =
+        json!([{"addresses":["192.168.7.11"]},{"addresses":["192.168.7.12"]}]);
+    fixture.put_cluster_network(&moved.to_string());
+    let moved_api = [
+        ("11.43.0.1/32", 443),
+        ("192.168.7.11/32", 6443),
+        ("192.168.7.12/32", 6443),
+    ]
+    .map(api_rule);
+    wait_for(|| (fixture.address_rules(&lab)[3..] == moved_api).then_some(()));
+    assert_eq!(fixture.address_rules(&bot).len(), 3);
+
     // Even the widest range opens nothing of the cluster's, and a workspace
     // that has it still gets the next change.
     let (set, output) = fixture.adm(&["settings", "set", "egress-allowed-cidrs", "0.0.0.0/0"]);
@@ -15328,7 +15346,7 @@ fn workspaces_are_kept_from_private_and_cluster_addresses_the_owner_did_not_open
     );
 
     // The access belonged to that workspace, not to its name.
-    let (destroyed, output) = fixture.adm(&["destroy", "lab"]);
+    let (destroyed, output) = fixture.adm(&["destroy", "lab", "--wait"]);
     assert!(destroyed, "{output}");
     let (_, output) = fixture.adm(&["settings", "get", api]);
     assert_eq!(output, "\n");
