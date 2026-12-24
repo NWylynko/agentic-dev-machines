@@ -54,6 +54,38 @@
         "tests/dejavu.test.mjs"
       ],
       "language": "node@24.18.0"
+    },
+    "workspaces": {
+      "command": [
+        "node",
+        "--test",
+        "--test-concurrency=1",
+        "tests/cluster/cluster.test.mjs"
+      ],
+      "language": "node@24.18.0",
+      "one_result": true,
+      "max_age_hours": 24
+    },
+    "queue": {
+      "command": [
+        "node",
+        "--test",
+        "--test-concurrency=1",
+        "tests/cluster/agent-queue.test.mjs"
+      ],
+      "language": "node@24.18.0",
+      "one_result": true,
+      "max_age_hours": 24
+    },
+    "storage": {
+      "command": [
+        "node",
+        "--test",
+        "--test-concurrency=1",
+        "tests/cluster/storage.test.mjs"
+      ],
+      "language": "node@24.18.0",
+      "max_age_hours": 24
     }
   }
 }

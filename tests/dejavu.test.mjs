@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
-import { steps } from "../scripts/ci.mjs";
+import { clusterSuites, steps } from "../scripts/ci.mjs";
 
 const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 const { suites } = JSON.parse(await read("dejavu.json"));
@@ -69,7 +69,7 @@ async function startProject(t, { useDejavu = true } = {}) {
   t.after(() => rm(folder, { recursive: true }));
   const project = join(folder, "project"), seen = join(folder, "seen");
   await mkdir(join(project, "scripts"), { recursive: true });
-  for (const path of ["ci.mjs", "ci-plan.mjs", "run-suites.mjs", "dejavu", "dejavu-verdict"])
+  for (const path of ["ci.mjs", "ci-plan.mjs", "run-suites.mjs", "run-cluster-suite.mjs", "dejavu", "dejavu-verdict"])
     await cp(join(repository, "scripts", path), join(project, "scripts", path), { recursive: true });
   const switchLine = /^export const useDejavu = (true|false);$/m;
   const planner = await readFile(join(project, "scripts/ci-plan.mjs"), "utf8");
@@ -83,7 +83,12 @@ async function startProject(t, { useDejavu = true } = {}) {
   );
   await writeFile(join(project, ".gitignore"), "/target/\n");
   await writeFile(join(project, "package.json"), JSON.stringify({ type: "module", scripts: { suite: "node scripts/run-suites.mjs small" } }));
-  await writeFile(join(project, "dejavu.json"), JSON.stringify({ suites: { small: { command: ["node", "--test", "*.test.mjs"], language: `node@${process.versions.node}` } } }));
+  const command = ["node", "--test", "*.test.mjs"], language = `node@${process.versions.node}`;
+  const cluster = { command, language, max_age_hours: 24 };
+  await writeFile(
+    join(project, "dejavu.json"),
+    JSON.stringify({ suites: { small: { command, language }, workspaces: cluster, queue: { ...cluster, one_result: true }, storage: cluster } }),
+  );
   await writeFile(
     join(project, "run.mjs"),
     `import { runCi } from "./scripts/ci.mjs";\nprocess.exitCode = runCi([{ run: "node step.mjs" }, { run: "npm run suite", dejavu: true }], process.argv.slice(2));\n`,
@@ -95,8 +100,17 @@ async function startProject(t, { useDejavu = true } = {}) {
   return {
     folder,
     tree: git("rev-parse", "HEAD^{tree}"),
-    ci({ args = [], ...more }) {
-      return this.run(["node", "run.mjs", ...args], more);
+    async ci({ args = [], ...more }) {
+      const result = await this.run(["node", "run.mjs", ...args], more);
+      assert.deepEqual(result.seen.filter((name) => name.startsWith("GITHUB_")), [], result.output);
+      return result;
+    },
+    // As the job of a cluster part does. `handedOn` is the tree it says it ran in full.
+    async part(name, { args = [], env, ...more }) {
+      const output = join(folder, "github-output");
+      await writeFile(output, "");
+      const result = await this.run(["node", "scripts/run-cluster-suite.mjs", name, ...args], { ...more, env: { ...env, GITHUB_OUTPUT: output } });
+      return { ...result, handedOn: await readFile(output, "utf8") };
     },
     async run([command, ...args], { path, env }) {
       for (const name of await readdir(folder)) if (name.startsWith("seen-")) await rm(join(folder, name));
@@ -109,10 +123,11 @@ async function startProject(t, { useDejavu = true } = {}) {
         if (name.startsWith("seen-")) ran[name.slice(5)] = JSON.parse(readFileSync(join(folder, name), "utf8"));
       for (const [name, environment] of Object.entries(ran)) {
         assert.doesNotMatch(JSON.stringify(environment), new RegExp(LOGIN), `${name} sees the login\n${output}`);
-        assert.deepEqual(Object.keys(environment).filter((key) => /^(DEJAVU_(TOKEN|URL)$|ACTIONS_|GITHUB_)/.test(key)), [], `${name}\n${output}`);
+        assert.deepEqual(Object.keys(environment).filter((key) => /^(DEJAVU_(TOKEN|URL)$|ACTIONS_)/.test(key)), [], `${name}\n${output}`);
       }
       const record = join(project, "target/ci-ran-every-test");
-      return { status, output, ran: Object.keys(ran).sort(), everyTestRan: existsSync(record) ? readFileSync(record, "utf8") : undefined };
+      const seen = Object.values(ran).flatMap(Object.keys);
+      return { status, output, seen, ran: Object.keys(ran).sort(), everyTestRan: existsSync(record) ? readFileSync(record, "utf8") : undefined };
     },
   };
 }
@@ -211,7 +226,67 @@ test("with the switch off, every test runs, and Déjà vu is neither asked nor t
   assert.equal(service.requests, 0);
 });
 
-test("npm run ci runs every suite of dejavu.json once, and gives no other step the login", async () => {
+// The cluster suites: the same project, run the way the workflows' cluster jobs do.
+const tests = ["one", "two"];
+const github = (url, more) => ({ ...logins["GitHub's login"](url), ...more });
+const withDejavu = `${dejavuFolder}${delimiter}${pathWithoutDejavu}`;
+
+for (const [part, oneResult] of [["queue", true], ["storage", false]])
+  test(`a cluster part (${part}) leaves out what passed, and names its tree only if it ran in full`, { skip: dejavuFolder ? false : "dejavu is not on PATH" }, async (t) => {
+    const service = await startService(t), project = await startProject(t);
+    const breakIt = join(project.folder, "break");
+    const run = (args = [], more = {}) => project.part(part, { path: withDejavu, args, env: github(service.url, more) });
+    const full = `${part}=${project.tree}\n`;
+
+    // A test that is run many times to find a flake says nothing new about the code.
+    const hunt = await run(["--no-skip"], { KUEUE_QUEUE_RUNS: "3" });
+    assert.deepEqual([hunt.status, hunt.ran, hunt.handedOn], [0, tests, full], hunt.output);
+    assert.equal(service.requests, 0, hunt.output);
+
+    const first = await run([], { KUEUE_QUEUE_RUNS: "1" });
+    assert.deepEqual([first.status, first.ran, first.handedOn], [0, tests, full], first.output);
+    assert.deepEqual([service.runs[0].suite, service.runs[0].completion, service.runs[0].results.length], [part, "complete", oneResult ? 1 : 2]);
+
+    const second = await run();
+    assert.deepEqual([second.status, second.ran, second.handedOn], [0, [], ""], second.output);
+    const main = await run(["--no-skip"]);
+    assert.deepEqual([main.status, main.ran, main.handedOn], [0, tests, full], main.output);
+
+    await writeFile(breakIt, "");
+    const broken = await run(["--no-skip"]);
+    assert.deepEqual([broken.status, broken.handedOn], [1, ""], broken.output);
+    await rm(breakIt);
+    const known = await run();
+    assert.deepEqual([known.status, known.ran, known.handedOn], [1, [], ""], known.output);
+    assert.match(known.output, /already failed on this code/);
+    // "Re-run jobs". Tests that need each other all run again; the others only if they failed.
+    const again = await run([], { GITHUB_RUN_ATTEMPT: "2" });
+    assert.deepEqual([again.status, again.ran, again.handedOn], [0, oneResult ? tests : ["two"], oneResult ? full : ""], again.output);
+
+    service.down = true;
+    const down = await run();
+    assert.deepEqual([down.status, down.ran, down.handedOn], [0, tests, full], down.output);
+  });
+
+test("a cluster part runs in full without Déjà vu, and with the switch off never asks or tells it", async (t) => {
+  const service = await startService(t);
+  for (const useDejavu of [true, false]) {
+    const project = await startProject(t, { useDejavu });
+    for (const path of [pathWithoutDejavu, ...(dejavuFolder && !useDejavu ? [withDejavu] : [])])
+      for (const part of clusterSuites)
+        for (const args of [[], ["--no-skip"]]) {
+          const { status, output, ran, handedOn } = await project.part(part, { path, args, env: github(service.url) });
+          assert.deepEqual([status, ran, handedOn], [0, tests, `${part}=${project.tree}\n`], output);
+        }
+    await writeFile(join(project.folder, "break"), "");
+    const failed = await project.part("queue", { path: pathWithoutDejavu, env: github(service.url) });
+    assert.deepEqual([failed.status, failed.handedOn], [1, ""], failed.output);
+    assert.equal((await project.part("small", { path: pathWithoutDejavu, env: {} })).status, 1, "only a cluster suite");
+  }
+  assert.equal(service.requests, 0);
+});
+
+test("npm run ci runs every suite of dejavu.json but the cluster's once, and gives no other step the login", async () => {
   const { scripts } = JSON.parse(await read("package.json"));
   const ran = [];
   for (const { run, dejavu } of steps) {
@@ -220,7 +295,8 @@ test("npm run ci runs every suite of dejavu.json once, and gives no other step t
     assert.equal(Boolean(names), Boolean(dejavu), run);
     if (names) ran.push(...names.split(" "));
   }
-  assert.deepEqual(ran.sort(), Object.keys(suites).sort());
+  // The cluster suites take over a machine, so only the workflows run them.
+  assert.deepEqual([...ran, ...clusterSuites].sort(), Object.keys(suites).sort());
   // The Node tests start target/debug/adm, which Déjà vu does not build when every Rust test has passed.
   const position = (step) => steps.findIndex(({ run }) => run === step);
   assert.ok(position("cargo build") !== -1 && position("cargo build") < position("npm test"));

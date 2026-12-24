@@ -67,7 +67,11 @@ export function cleanEnvironment(environment, realHome, home) {
 
 // Only the steps with `dejavu` get these. `dejavu` and scripts/dejavu take them
 // away again before a test starts (tests/dejavu.test.mjs).
-const login = ["DEJAVU_TOKEN", "DEJAVU_URL", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"];
+export const login = ["DEJAVU_TOKEN", "DEJAVU_URL", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"];
+
+// Each needs a cluster of its own: jobs of build.yml and cluster-tests.yml run
+// them (scripts/run-cluster-suite.mjs), and this doesn't.
+export const clusterSuites = ["workspaces", "queue", "storage"];
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 
@@ -82,10 +86,26 @@ function programOnPath(name) {
   }
 }
 
-// Whether `dejavu` said of every suite that it passed with nothing left out.
-// Anything else, also a missing answer, counts as no.
-const leftNothingOut = (verdicts, suites) =>
-  verdicts.length === suites && verdicts.every((line) => /^dejavu-verdict-1 passed exit=0 ran=[1-9]\d* skipped=0$/.test(line));
+/** Keeps what `dejavu` says of each suite that runs with `env`. */
+export function watchDejavu(env) {
+  const folder = mkdtempSync(join(tmpdir(), "adm-ci-verdicts-"));
+  const verdicts = join(folder, "verdicts");
+  // With the switch off, or without the command, the plain test commands run.
+  const dejavu = useDejavu && programOnPath("dejavu");
+  return {
+    env: dejavu
+      ? { ...env, PATH: `${join(root, "scripts/dejavu-verdict")}${delimiter}${env.PATH}`, DEJAVU_PROGRAM: dejavu, DEJAVU_VERDICTS: verdicts }
+      : env,
+    // Whether it said of every suite that it passed with nothing left out.
+    // Anything else, also a missing answer, counts as no.
+    leftNothingOut(suites) {
+      if (!dejavu) return true;
+      const said = existsSync(verdicts) ? readFileSync(verdicts, "utf8").trimEnd().split("\n") : [];
+      return said.length === suites && said.every((line) => /^dejavu-verdict-1 passed exit=0 ran=[1-9]\d* skipped=0$/.test(line));
+    },
+    stop: () => rmSync(folder, { recursive: true, force: true }),
+  };
+}
 
 /** Returns the exit status. */
 export function runCi(steps, options) {
@@ -100,18 +120,11 @@ export function runCi(steps, options) {
   const tree = execFileSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: root, encoding: "utf8" }).trim();
 
   const home = mkdtempSync(join(tmpdir(), "adm-ci-home-"));
-  const verdicts = mkdtempSync(join(tmpdir(), "adm-ci-verdicts-"));
   const env = cleanEnvironment(process.env, homedir(), home);
-  // With the switch off, scripts/run-suites.mjs runs the plain test commands.
-  const dejavu = useDejavu && programOnPath("dejavu");
   const dejavuEnv = { ...env };
   if (useDejavu)
     for (const name of login) if (process.env[name]) dejavuEnv[name] = process.env[name];
-  if (dejavu) {
-    dejavuEnv.PATH = `${join(root, "scripts/dejavu-verdict")}${delimiter}${env.PATH}`;
-    dejavuEnv.DEJAVU_PROGRAM = dejavu;
-    dejavuEnv.DEJAVU_VERDICTS = join(verdicts, "verdicts");
-  }
+  const dejavu = watchDejavu(dejavuEnv);
   let failed;
   try {
     for (const step of steps) {
@@ -120,7 +133,7 @@ export function runCi(steps, options) {
       const start = Date.now();
       const { status, signal } = spawnSync("bash", ["-e", "-o", "pipefail", "-c", command], {
         cwd: root,
-        env: step.dejavu ? dejavuEnv : env,
+        env: step.dejavu ? dejavu.env : env,
         stdio: "inherit",
       });
       const seconds = Math.round((Date.now() - start) / 1000);
@@ -131,17 +144,16 @@ export function runCi(steps, options) {
       console.log(`==> passed in ${seconds} s: ${command}`);
     }
     if (!failed) {
-      const said = existsSync(join(verdicts, "verdicts")) ? readFileSync(join(verdicts, "verdicts"), "utf8").trimEnd().split("\n") : [];
-      const suites = Object.keys(JSON.parse(readFileSync(join(root, "dejavu.json"), "utf8")).suites).length;
-      // Without the command, scripts/dejavu runs the plain test commands.
-      if (!dejavu || leftNothingOut(said, suites)) {
+      const { suites } = JSON.parse(readFileSync(join(root, "dejavu.json"), "utf8"));
+      if (dejavu.leftNothingOut(Object.keys(suites).filter((name) => !clusterSuites.includes(name)).length)) {
         mkdirSync(join(root, "target"), { recursive: true });
         writeFileSync(record, tree);
       }
     }
   } finally {
+    dejavu.stop();
     // Go's module cache is read-only, but it is never in here.
-    for (const folder of [home, verdicts]) rmSync(folder, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
   }
   if (failed) {
     console.error(`\nci failed: ${failed}`);
