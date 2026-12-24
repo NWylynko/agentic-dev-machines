@@ -1,0 +1,7 @@
+# Workspace templates and hidden MCP tools (2026-12-24, ADM-84)
+
+- **Filled at admission**, not in the client, so a bot and the external MCP get the same workspace; the cost is that a client may not send its own defaults next to a template (`leave_out`; `bot.ts` drops its 2 CPU/4Gi). The CLI still reads the template first, for what it acts on itself: the role picks the image and `/repos`, the harness whether a task is needed.
+- **`set` changes only the options it names**, with `--unset` to drop one; the ticket didn't say.
+- **Checked by a made-up create** through the same functions as admission, so a rule added there holds for templates too.
+- **A resent operation ID** is filled from its stored spec, or a template edited between two tries would make the retry "a different request".
+- **Hiding:** the ticket asked for one parity test. Pi filters `listTools()` by the server's own names; Claude gets `permissions.deny` `mcp__CONNECTOR__TOOL`. Checked with the pinned Claude 2.1.354: a denied MCP tool is missing from the tool list, from the deferred-tool list and from ToolSearch, and a forced call is an error that never reaches the server, also with `--dangerously-skip-permissions`. Claude's first request can come before its MCP servers have connected, and the same Claude lists their tools whole or defers them depending on when they did, so the test prompts until a request offers the connector's other tool and searches whole requests. Not tried on a live cluster yet.
