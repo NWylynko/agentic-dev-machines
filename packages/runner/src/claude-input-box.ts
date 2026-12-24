@@ -1,12 +1,18 @@
-// Whether Claude Code's input box is empty (ADM-201), read off its screen,
-// the only place that shows it. ADM types /clear into that box, so text a
-// person left there would be sent along with it.
+// What is in Claude Code's input box, read off its screen, the only place that
+// shows it. ADM types prompts and /clear into that box, so text a person left
+// there would be sent along with them.
 //
-// Only the one screen an empty box has counts as empty: a border, `❯` with
-// the cursor right after it and nothing else but Claude's own suggestion,
-// a border. Everything else (a draft, a paste, shell mode, a dialog, the
-// agents view, a Claude that draws it differently) is "not empty".
-// Tests: test/bot-clear-chat.test.mjs, with the pinned Claude.
+// isEmptyInputBox is for /clear (ADM-201). Only the one screen an empty box
+// has counts as empty: a border, `❯` with the cursor right after it and
+// nothing else but Claude's own suggestion, a border. Everything else (a
+// draft, a paste, shell mode, a dialog, the agents view, a Claude that draws
+// it differently) is "not empty".
+//
+// readInputBox is for a prompt (ADM-275), which also goes in during a turn. It
+// is the other way round: a normal box must never pass for no box, or every
+// report to that agent would be refused.
+// Tests: test/bot-clear-chat.test.mjs and test/bot-draft-in-input-box.test.mjs,
+// with the pinned Claude.
 
 type Cell = { char: string; dim: boolean; colored: boolean };
 
@@ -65,4 +71,65 @@ export function isEmptyInputBox(
   return underCursor?.char.trim()
     ? written.length > 0 && written.every((cell) => cell.dim)
     : written.length === 0;
+}
+
+export type InputBox =
+  /** Another screen has the keyboard: a menu, a search, the agents view. */
+  | "none"
+  /** The window is too low for Claude to draw its box. */
+  | "hidden"
+  | {
+      draft: boolean;
+      /** Claude's shell mode (`!`): what is sent runs as a command. */
+      shell: boolean;
+      /** Claude has a draft put aside with ctrl+s; it has room for one. */
+      stashed: boolean;
+    };
+
+/** From this many rows on Claude shows its box's upper border (measured: 6). */
+const ROWS_THAT_SHOW_THE_BOX = 8;
+
+export function readInputBox(
+  capture: string,
+  cursor: { x: number; y: number },
+  windowRows: number,
+): InputBox {
+  const rows = readCells(capture);
+  // The cursor is in the box. A long draft's border says `↑ 24 more`, and a
+  // low window cuts off the lower one. A draft's own lines are indented.
+  const top = rows.findLastIndex((row, y) => y < cursor.y && isBorder(row));
+  const border = rows[top];
+  const first = rows[top + 1]?.[0]?.char;
+  const scrolled = border?.some(({ char }) => char === "↑");
+  // The agents view has a box for a new session's task, with a dim border.
+  if (
+    !border ||
+    border[0]!.dim ||
+    !(first === "❯" || first === "!" || scrolled)
+  )
+    return windowRows < ROWS_THAT_SHOW_THE_BOX ? "hidden" : "none";
+  const below = rows.findIndex((row, y) => y > top && isBorder(row));
+  const bottom = below < 0 ? rows.length : below;
+  const written = rows
+    .slice(top + 1, bottom)
+    .flatMap((row, line) =>
+      row.filter(
+        ({ char }, x) =>
+          char.trim() &&
+          !(line === 0 && x === 0 && !scrolled) &&
+          !(top + 1 + line === cursor.y && x === cursor.x),
+      ),
+    );
+  const underCursor = rows[cursor.y]?.[cursor.x]?.char.trim();
+  // What Claude itself writes there, a suggestion or a hint, is dim, but for
+  // the character under the cursor.
+  const hint = written.length > 0 && written.every(({ dim }) => dim);
+  const notices = [rows[top - 1], ...rows.slice(bottom + 1)];
+  return {
+    draft: !hint && (written.length > 0 || Boolean(underCursor)),
+    shell: first === "!",
+    stashed: notices.some((row) =>
+      /draft stashed\s*$/.test((row ?? []).map(({ char }) => char).join("")),
+    ),
+  };
 }
