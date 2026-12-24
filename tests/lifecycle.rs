@@ -955,6 +955,17 @@ elif args[:2] == ['replace','-f']:
 # workspace gets ready: each wait ends at its --timeout, without the time passing.
 elif (args[0] == 'wait' or args[:2] == ['rollout','status']) and 'deployment/workspace' in args and (root/'slow-pod.json').exists():
     print('error: timed out waiting for the condition',file=sys.stderr); sys.exit(1)
+# The nodes that pull the next controller image before an update stops the running one (ADM-308): each has it at once.
+elif args[:2] == ['delete','daemonset']: (root/'control-image-puller.json').unlink(missing_ok=True)
+elif args[:4] == ['create','-o','json','-f']:
+    puller=json.load(sys.stdin); puller['metadata']['uid']='control-image-puller'
+    put(root/'control-image-puller.json', json.dumps(puller)); print(json.dumps(puller))
+elif args[:2] == ['get','nodes,daemonsets,pods,events']:
+    puller=json.loads((root/'control-image-puller.json').read_text())
+    names=[term['matchFields'][0]['values'][0] for term in puller['spec']['template']['spec']['affinity']['nodeAffinity']['requiredDuringSchedulingIgnoredDuringExecution']['nodeSelectorTerms']]
+    nodes=[{'kind':'Node','metadata':{'name':name},'status':{'conditions':[{'type':'Ready','status':'True'}]}} for name in names]
+    pods=[{'kind':'Pod','metadata':{'name':'puller-'+name,'ownerReferences':[{'uid':'control-image-puller'}]},'spec':{'nodeName':name},'status':{'containerStatuses':[{'name':'image','state':{'running':{}}}]}} for name in names]
+    print(json.dumps({'kind':'List','items':nodes+[puller]+pods}))
 elif args[:2] == ['get','pods,events']:
     with locked(): workspace_id=load_state()[args[args.index('-n')+1]]['metadata']['labels']['adm.dev/workspace-id']
     shown=next((name for name in ('slow-pod.json','ready-pod.json') if (root/name).exists()),None)

@@ -242,9 +242,11 @@ pub fn run(cli: &Cli) -> Result<()> {
             }
             crate::setup_connection::preflight(&connection)?;
             crate::workspace_egress::before_setup(&connection)?;
+            let control_image = default_role_image(cli, "CONTROL_IMAGE")?;
+            crate::controller_rollout::pull_first(&connection, &control_image)?;
             crate::setup_control_plane::install(
                 &connection,
-                &default_role_image(cli, "CONTROL_IMAGE")?,
+                &control_image,
                 config
                     .storage_class
                     .as_deref()

@@ -8,6 +8,7 @@ mod claude_agents;
 mod claude_login;
 mod client_release;
 mod connectors;
+mod controller_rollout;
 mod create_dialogue;
 mod diagnostics;
 mod external_mcp;

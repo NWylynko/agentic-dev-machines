@@ -6,10 +6,11 @@
 // is in storage.test.mjs. Run: node --test tests/cluster/cluster.test.mjs
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { adm, admBin, destroyPassed, eventually, inWorkspace, kubectl, makeStale, namespaceOf, restartPod, run, small } from "./helpers.mjs";
+import { adm, admBin, destroyPassed, eventually, inWorkspace, kubectl, lifecycleBack, makeStale, namespaceOf, restartPod, run, small } from "./helpers.mjs";
 import { statusRow } from "./status-row.mjs";
 
 const author = (name) =>
@@ -533,4 +534,42 @@ test("git sees every edit in a linked worktree of a /repos repository, and the m
   assert.match(main, /fsmonitor_refresh_callback 'README\.md'/);
   await destroyPassed("ci-worktree");
   await adm("repos", "remove", repository);
+});
+
+// ADM-308: what tests/controller_rollout.rs can't show: a real DaemonSet, the
+// kubelet's own reason, and an image named by digest that then rolls out.
+test("adm update has the node pull the new controller image before it stops the running one", async () => {
+  const lifecyclePods = async () =>
+    JSON.parse(await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-lifecycle", "-o", "json")).items;
+  const nothingLeft = async () => {
+    assert.equal(await kubectl("-n", "adm-system", "get", "daemonset", "adm-control-image", "--ignore-not-found"), "");
+    await eventually("the Pods that pulled are gone", async () =>
+      assert.equal(await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-control-image", "-o", "name"), ""));
+  };
+  const installed = dirname(dirname(realpathSync(admBin)));
+  const updateTo = async (image) => {
+    const release = mkdtempSync(join(tmpdir(), "adm-308-"));
+    for (const file of readdirSync(installed)) if (file !== "CONTROL_IMAGE") symlinkSync(join(installed, file), join(release, file));
+    writeFileSync(join(release, "CONTROL_IMAGE"), image);
+    return (await run(admBin, ["--project-dir", release, "__update-services"], { maxBuffer: 16 << 20, timeout: 900_000 })).stderr;
+  };
+  const [before] = await lifecyclePods();
+  const { image, imageID } = before.status.containerStatuses.find((container) => container.name === "lifecycle");
+  const repository = image.replace(/:[^/:]*$/, "");
+
+  await assert.rejects(updateTo(`${repository}:adm-308-no-such-build`), ({ stderr }) => {
+    assert.match(stderr, new RegExp(`node ${before.spec.nodeName}: image .*adm-308-no-such-build can't be pulled \\(3 attempts\\): .*not found`), stderr);
+    assert.match(stderr, /Nothing was stopped or changed/);
+    assert.doesNotMatch(stderr, /active workspace leases/);
+    return true;
+  });
+  await nothingLeft();
+  assert.deepEqual((await lifecyclePods()).map((pod) => pod.metadata.uid), [before.metadata.uid]);
+
+  // The same build under its digest is another image to ADM.
+  const told = await updateTo(`${repository}@${imageID.slice(imageID.indexOf("sha256:"))}`);
+  assert.ok(told.includes(`has the new controller image: ${before.spec.nodeName}`), told);
+  await nothingLeft();
+  await adm("__update-services");
+  await lifecycleBack();
 });
