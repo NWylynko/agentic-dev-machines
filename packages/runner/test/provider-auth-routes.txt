@@ -1,0 +1,278 @@
+GET /health
+  200 application/json {"status":"ok"}
+POST /health
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /health/
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /health?x=1
+  200 application/json {"status":"ok"}
+GET /
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /nothing
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/provider-auth/providers
+  200 application/json [{"provider":"fixture","name":"Fixture","authTypes":["api_key"],"authenticated":null,"status":"unauthenticated"}]
+POST /v1/provider-auth/providers {}
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/provider-auth/providers/
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/provider-auth/providers?x=1
+  200 application/json [{"provider":"fixture","name":"Fixture","authTypes":["api_key"],"authenticated":null,"status":"unauthenticated"}]
+GET /v1/provider-auth
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/provider-auth/nothing
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+POST /v1/provider-auth/catalog
+  200 application/json {"fixture":{"models":[],"allModels":[]}}
+GET /v1/provider-auth/catalog
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/provider-auth/resolve/fixture
+  401 application/json {"error":{"code":"PROVIDER_AUTH_REQUIRED","message":"Provider fixture is not authenticated"}}
+GET /v1/provider-auth/resolve/a%20b%2Fc
+  401 application/json {"error":{"code":"PROVIDER_AUTH_REQUIRED","message":"Provider a b/c is not authenticated"}}
+GET /v1/provider-auth/resolve/%ZZ
+  400 application/json {"error":{"code":"PROVIDER_AUTH_ERROR","message":"provider-auth: GET /v1/provider-auth/resolve/%ZZ failed (URI malformed)"}}
+GET /v1/provider-auth/resolve/
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/provider-auth/resolve/fixture/more
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/provider-auth/resolve
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+DELETE /v1/provider-auth/resolve/fixture
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+POST /v1/provider-auth/resolve {}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"provider is required"}}
+POST /v1/provider-auth/resolve {"provider":"fixture"}
+  401 application/json {"error":{"code":"PROVIDER_AUTH_REQUIRED","message":"Provider fixture is not authenticated"}}
+POST /v1/provider-auth/resolve {"provider":"unknown"}
+  401 application/json {"error":{"code":"PROVIDER_AUTH_REQUIRED","message":"Provider unknown is not authenticated"}}
+POST /v1/provider-auth/resolve
+  400 application/json {"error":{"code":"PROVIDER_AUTH_ERROR","message":"provider-auth: POST /v1/provider-auth/resolve failed (request body must be JSON)"}}
+POST /v1/provider-auth/logout {}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"provider is required"}}
+POST /v1/provider-auth/logout {"provider":"fixture"}
+  200 application/json {}
+PATCH /v1/provider-auth/logout {}
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/provider-auth/logout
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+POST /v1/provider-auth/login {}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"provider and a supported auth type are required"}}
+POST /v1/provider-auth/login {"provider":"fixture","type":"password"}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"provider and a supported auth type are required"}}
+POST /v1/provider-auth/login {"provider":"fixture","type":"api_key"}
+  202 application/json {"operationId":"{id}"}
+GET /v1/provider-auth/login
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/provider-auth/login/{login}
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/provider-auth/login/{login}/reply
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+POST /v1/provider-auth/login/{login}/events {}
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/provider-auth/login/{login}/events
+  200 application/json {"event":{"type":"prompt","promptId":"{id}","prompt":{"type":"secret","message":"Key"}},"done":false}
+GET /v1/provider-auth/login/{login}/events/
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/provider-auth/login/{login}/nothing
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+POST /v1/provider-auth/login/{login}/reply {}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"promptId and value are required"}}
+POST /v1/provider-auth/login/{login}/reply {"promptId":"{nowhere}","value":"made-up-secret"}
+  409 application/json {"error":{"code":"PROMPT_NOT_PENDING","message":"prompt is no longer pending"}}
+POST /v1/provider-auth/login/{login}/reply {"promptId":"{prompt}","value":"made-up-secret"}
+  200 application/json {}
+GET /v1/provider-auth/login/{login}/events
+  200 application/json {"event":{"type":"complete"},"done":true}
+GET /v1/provider-auth/login/{login}/events
+  404 application/json {"error":{"code":"LOGIN_NOT_FOUND","message":"login operation not found"}}
+GET /v1/provider-auth/providers
+  200 application/json [{"provider":"fixture","name":"Fixture","authTypes":["api_key"],"authenticated":"api_key","status":"authenticated"}]
+GET /v1/provider-auth/resolve/fixture
+  200 application/json {"auth":{"apiKey":"made-up-key"}}
+POST /v1/provider-auth/login {"provider":"fixture","type":"api_key"}
+  202 application/json {"operationId":"{id}"}
+DELETE /v1/provider-auth/login/{login}/events
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+DELETE /v1/provider-auth/login/{login}
+  200 application/json {}
+DELETE /v1/provider-auth/login/{login}
+  404 application/json {"error":{"code":"LOGIN_NOT_FOUND","message":"login operation not found"}}
+GET /v1/provider-auth/login/{nowhere}
+  404 application/json {"error":{"code":"LOGIN_NOT_FOUND","message":"login operation not found"}}
+PUT /v1/provider-auth/login/{nowhere}/events
+  404 application/json {"error":{"code":"LOGIN_NOT_FOUND","message":"login operation not found"}}
+GET /v1/provider-auth/login/nothing
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+POST /v1/runtime/claude/credentials
+  400 application/json {"error":{"code":"PROVIDER_AUTH_ERROR","message":"Claude Code is not logged in to this installation: run adm login claude"}}
+GET /v1/runtime/claude/credentials
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/runtime/nothing
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/agents-file
+  200 application/json {"source":"installation","revision":0,"content":"","updatedAt":null}
+PUT /v1/agents-file {}
+  400 application/json {"error":{"code":"INVALID_AGENTS_FILE","message":"content must be text"}}
+PUT /v1/agents-file {"content":"Be kind.","baseRevision":0}
+  200 application/json {"source":"installation","revision":1,"content":"Be kind.","updatedAt":"{time}"}
+PUT /v1/agents-file {"content":"Be quick.","baseRevision":0}
+  409 application/json {"error":{"code":"STALE_AGENTS_FILE","message":"shared agents file changed since it was loaded (current revision 1); reload it and edit again"}}
+POST /v1/agents-file {}
+  405 application/json {"error":{"code":"METHOD_NOT_ALLOWED","message":"this agents file route does not allow that method"}}
+HEAD /v1/agents-file
+  405 application/json
+GET /v1/agents-file/
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/runtime/agents-file
+  200 application/json {"source":"installation","revision":1,"content":"Be kind.","updatedAt":"{time}"}
+PUT /v1/runtime/agents-file {}
+  405 application/json {"error":{"code":"METHOD_NOT_ALLOWED","message":"this agents file route does not allow that method"}}
+GET /v1/connectors
+  200 application/json []
+PUT /v1/connectors {}
+  404 application/json {"error":{"code":"NOT_FOUND","message":"connector route not found"}}
+GET /v1/connectors/
+  404 application/json {"error":{"code":"NOT_FOUND","message":"connector route not found"}}
+GET /v1/connectorsx
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+POST /v1/connectors {}
+  400 application/json {"error":{"code":"INVALID_CONNECTOR","message":"Connector names use 1-32 lowercase letters, digits or hyphens and start with a letter"}}
+POST /v1/connectors {"name":"linear","url":"nonsense"}
+  400 application/json {"error":{"code":"INVALID_CONNECTOR","message":"url must be a URL"}}
+POST /v1/connectors {"name":"linear","url":"https://mcp.invalid/mcp"}
+  201 application/json {"name":"linear","url":"https://mcp.invalid/mcp","access":"default","revision":0,"signedIn":false,"addedAt":"{time}"}
+POST /v1/connectors {"name":"linear","url":"https://mcp.invalid/mcp"}
+  200 application/json {"name":"linear","url":"https://mcp.invalid/mcp","access":"default","revision":0,"signedIn":false,"addedAt":"{time}"}
+POST /v1/connectors {"name":"linear","url":"https://other.invalid/mcp"}
+  409 application/json {"error":{"code":"CONNECTOR_EXISTS","message":"MCP connector linear already uses https://mcp.invalid/mcp; remove it first"}}
+GET /v1/connectors
+  200 application/json [{"name":"linear","url":"https://mcp.invalid/mcp","access":"default","revision":0,"signedIn":false,"addedAt":"{time}"}]
+GET /v1/connectors/linear
+  404 application/json {"error":{"code":"NOT_FOUND","message":"connector route not found"}}
+GET /v1/connectors/Linear
+  404 application/json {"error":{"code":"NOT_FOUND","message":"connector route not found"}}
+GET /v1/connectors/linear/nothing
+  404 application/json {"error":{"code":"NOT_FOUND","message":"connector route not found"}}
+POST /v1/connectors/linear/access {}
+  400 application/json {"error":{"code":"INVALID_CONNECTOR","message":"access must be default or opt-in"}}
+POST /v1/connectors/linear/access {"access":"opt-in"}
+  200 application/json {"name":"linear","url":"https://mcp.invalid/mcp","access":"opt-in","revision":0,"signedIn":false,"addedAt":"{time}"}
+POST /v1/connectors/nobody/access {"access":"opt-in"}
+  404 application/json {"error":{"code":"CONNECTOR_NOT_FOUND","message":"MCP connector nobody is not added to this ADM installation"}}
+GET /v1/connectors/linear/access
+  404 application/json {"error":{"code":"NOT_FOUND","message":"connector route not found"}}
+POST /v1/connectors/linear/logout
+  200 application/json {"name":"linear","url":"https://mcp.invalid/mcp","access":"opt-in","revision":0,"signedIn":false,"addedAt":"{time}"}
+POST /v1/connectors/nobody/logout
+  404 application/json {"error":{"code":"CONNECTOR_NOT_FOUND","message":"MCP connector nobody is not added to this ADM installation"}}
+POST /v1/connectors/linear/sign-in {}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"redirectUrl is required"}}
+DELETE /v1/connectors/linear/sign-in
+  200 application/json {}
+POST /v1/connectors/linear/sign-in/complete {}
+  409 application/json {"error":{"code":"SIGN_IN_NOT_PENDING","message":"No matching sign-in is pending for MCP connector linear; run adm mcp login linear again"}}
+POST /v1/connectors/linear/sign-in/ {}
+  404 application/json {"error":{"code":"NOT_FOUND","message":"connector route not found"}}
+POST /v1/runtime/connectors/catalog
+  200 application/json [{"name":"linear","url":"https://mcp.invalid/mcp","access":"opt-in","revision":0,"signedIn":false,"addedAt":"{time}"}]
+GET /v1/runtime/connectors/catalog
+  404 application/json {"error":{"code":"NOT_FOUND","message":"connector route not found"}}
+POST /v1/runtime/connectors/token {}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"name is required"}}
+POST /v1/runtime/connectors/token {"name":"linear"}
+  401 application/json {"error":{"code":"CONNECTOR_SIGN_IN_REQUIRED","message":"MCP connector linear needs sign-in: run adm mcp login linear"}}
+POST /v1/runtime/connectors/token {"name":"nobody"}
+  404 application/json {"error":{"code":"CONNECTOR_NOT_FOUND","message":"MCP connector nobody is not added to this ADM installation"}}
+POST /v1/runtime/connectors/nothing
+  404 application/json {"error":{"code":"NOT_FOUND","message":"connector route not found"}}
+POST /v1/runtime/connectors
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+DELETE /v1/connectors/linear/access
+  404 application/json {"error":{"code":"NOT_FOUND","message":"connector route not found"}}
+DELETE /v1/connectors/linear
+  200 application/json {"name":"linear","removed":true}
+DELETE /v1/connectors/linear
+  404 application/json {"error":{"code":"CONNECTOR_NOT_FOUND","message":"MCP connector linear is not added to this ADM installation"}}
+GET /v1/repos/status
+  200 application/json {"github":{"status":"not_logged_in"}}
+POST /v1/repos/status
+  404 application/json {"error":{"code":"NOT_FOUND","message":"repository login route not found"}}
+GET /v1/repos
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/repos/
+  404 application/json {"error":{"code":"NOT_FOUND","message":"repository login route not found"}}
+GET /v1/repos/nothing
+  404 application/json {"error":{"code":"NOT_FOUND","message":"repository login route not found"}}
+POST /v1/repos/create {}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"repo must be OWNER/REPO"}}
+POST /v1/repos/check {}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"repo must be OWNER/REPO"}}
+POST /v1/repos/login {}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"only the github repository provider is available"}}
+GET /v1/repos/login
+  404 application/json {"error":{"code":"NOT_FOUND","message":"repository login route not found"}}
+DELETE /v1/repos/login/{nowhere}
+  404 application/json {"error":{"code":"LOGIN_NOT_FOUND","message":"login operation not found"}}
+GET /v1/repos/login/{nowhere}/events
+  404 application/json {"error":{"code":"LOGIN_NOT_FOUND","message":"login operation not found"}}
+GET /v1/repos/login/{nowhere}/nothing
+  404 application/json {"error":{"code":"NOT_FOUND","message":"repository login route not found"}}
+GET /v1/repos/login/nothing/events
+  404 application/json {"error":{"code":"NOT_FOUND","message":"repository login route not found"}}
+POST /v1/repos/logout {}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"only the github repository provider is available"}}
+POST /v1/repos/logout {"provider":"github"}
+  200 application/json {}
+GET /v1/runtime/repos
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/runtime/repos/token
+  409 application/json {"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"GitHub is not connected to this installation: run adm repos login github"}}
+POST /v1/runtime/repos/token
+  404 application/json {"error":{"code":"NOT_FOUND","message":"repository login route not found"}}
+POST /v1/runtime/repos/rejected
+  200 application/json {}
+GET /v1/runtime/repos/rejected
+  404 application/json {"error":{"code":"NOT_FOUND","message":"repository login route not found"}}
+GET /v1/infisical/status
+  200 application/json {"infisical":{"status":"not_configured"}}
+GET /v1/infisical
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/infisical/nothing
+  404 application/json {"error":{"code":"NOT_FOUND","message":"Infisical route not found"}}
+POST /v1/infisical/login {}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"clientId is required"}}
+POST /v1/infisical/login {"clientId":"made-up","clientSecret":"made-up-secret","domain":"nonsense"}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"domain nonsense is not a URL"}}
+GET /v1/infisical/login
+  404 application/json {"error":{"code":"NOT_FOUND","message":"Infisical route not found"}}
+POST /v1/infisical/logout
+  200 application/json {}
+GET /v1/runtime/infisical/token
+  409 application/json {"error":{"code":"INFISICAL_NOT_CONFIGURED","message":"Infisical is not connected to this installation: run adm infisical login"}}
+POST /v1/runtime/infisical/token
+  404 application/json {"error":{"code":"NOT_FOUND","message":"Infisical route not found"}}
+HEAD /health
+  404 application/json
+HEAD /nothing
+  404 application/json
+HEAD /v1/connectors
+  404 application/json
+OPTIONS /health
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /he%61lth
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/connector%73
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET //health
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+GET /v1/../health
+  200 application/json {"status":"ok"}
+GET /v1/%2e%2e/health
+  200 application/json {"status":"ok"}
+GET /v1/repos/%2e%2e/connectors
+  200 application/json []
+GET http://elsewhere.invalid/health
+  200 application/json {"status":"ok"}
+GET /health#x
+  200 application/json {"status":"ok"}

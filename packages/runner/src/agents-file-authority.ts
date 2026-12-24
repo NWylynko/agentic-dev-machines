@@ -1,10 +1,10 @@
 // Installation-wide coding instructions, owned by the cluster authority beside
 // provider credentials and MCP connectors. Coding Pods read the document;
 // bots are refused by the lifecycle before this process sees them.
-import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, open, readFile, rename } from "node:fs/promises";
 import { dirname } from "node:path";
+import { answer, answerErrors, createApp } from "./http-app.ts";
 import { jsonBodyReader } from "./http-body.ts";
 
 const MAX_AGENTS_FILE_BYTES = 256 * 1024;
@@ -157,58 +157,30 @@ export async function createAgentsFileAuthority({
     return published();
   }
 
-  async function handle(
-    request: IncomingMessage,
-    response: ServerResponse,
-    url: URL,
-  ): Promise<boolean> {
-    const path = url.pathname;
-    if (path !== "/v1/agents-file" && path !== "/v1/runtime/agents-file")
-      return false;
-    try {
-      if (request.method === "GET") return send(response, 200, published());
-      if (request.method === "PUT" && path === "/v1/agents-file") {
-        const value = await body(request);
-        return send(
-          response,
-          200,
-          await save(value.content, value.baseRevision),
-        );
-      }
+  const routes = createApp();
+  routes.onError(answerErrors(AgentsFileError, "AGENTS_FILE_ERROR"));
+  for (const path of ["/v1/agents-file", "/v1/runtime/agents-file"])
+    routes.get(path, (c) => answer(c, 200, published()));
+  routes.put("/v1/agents-file", async (c) => {
+    const value = await body(c.env.incoming);
+    return answer(c, 200, await save(value.content, value.baseRevision));
+  });
+  for (const path of ["/v1/agents-file", "/v1/runtime/agents-file"])
+    routes.all(path, () => {
       throw new AgentsFileError(
         405,
         "METHOD_NOT_ALLOWED",
         "this agents file route does not allow that method",
       );
-    } catch (error) {
-      if (error instanceof AgentsFileError)
-        send(response, error.status, {
-          error: { code: error.code, message: error.message },
-        });
-      else
-        send(response, 400, {
-          error: {
-            code: "AGENTS_FILE_ERROR",
-            message: error instanceof Error ? error.message : String(error),
-          },
-        });
-      return true;
-    }
-  }
+    });
 
   return {
-    handle,
+    routes,
     async close() {
       closed = true;
       await writes;
     },
   };
-}
-
-function send(response: ServerResponse, status: number, value: unknown) {
-  response.writeHead(status, { "content-type": "application/json" });
-  response.end(JSON.stringify(value));
-  return true;
 }
 
 const body = jsonBodyReader(
