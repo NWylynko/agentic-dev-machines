@@ -279,6 +279,8 @@ test("only promote and release may publish, only rerun may start jobs again, onl
   assert.deepEqual(writers, {
     "build.yml verify": { "id-token": "write" },
     "build.yml cluster": { "id-token": "write" },
+    "build.yml repositories": { "id-token": "write" },
+    "build.yml image": { "id-token": "write" },
     "cluster-tests.yml cluster-tests": { "id-token": "write" },
     "deleted-branches.yml report": { "id-token": "write" },
     "build.yml promote": { packages: "write" },
@@ -597,7 +599,9 @@ test("only the release job tags latest, after every test, with one decision for 
   assert.ok(order[0] >= 0 && order[0] < order[1] && order[1] < order[2], "one decision, for the images and the GitHub release");
   const imageSteps = workflow.jobs.image.steps.map((entry) => entry.name);
   assert.ok(
-    imageSteps.indexOf("Inspect and smoke test role images") < imageSteps.indexOf("Record the tested images by digest"),
+    imageSteps.indexOf("Build role images") < imageSteps.indexOf("Inspect role images") &&
+      imageSteps.indexOf("Inspect role images") < imageSteps.indexOf("Smoke test role images") &&
+      imageSteps.indexOf("Smoke test role images") < imageSteps.indexOf("Record the tested images by digest"),
     "the image job hands on only images that passed the smoke tests",
   );
   assert.ok(

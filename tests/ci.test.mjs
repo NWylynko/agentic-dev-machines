@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
-import { cleanEnvironment, clusterSuites } from "../scripts/ci.mjs";
+import { cleanEnvironment, jobSuites } from "../scripts/ci.mjs";
 
 const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 const workflow = YAML.parse(await read(".github/workflows/build.yml"));
@@ -48,7 +48,7 @@ test("verify asks Déjà vu, then runs only npm run ci, as a workspace's user in
     assert.equal(step["continue-on-error"], undefined);
     assert.equal(step.if, step === ask ? "needs.plan.outputs.dejavu == 'true'" : undefined);
   }
-  assert.deepEqual(ask.with.suites.split(","), Object.keys(JSON.parse(dejavu).suites).filter((name) => !clusterSuites.includes(name)));
+  assert.deepEqual(ask.with.suites.split(","), Object.keys(JSON.parse(dejavu).suites).filter((name) => !jobSuites.includes(name)));
   // Pull requests run it on a public repository: read access and Déjà vu's login, no secrets.
   assert.deepEqual(verify.permissions, { contents: "read", "id-token": "write" });
   assert.doesNotMatch(JSON.stringify(verify), /secrets\.|github\.token/);
