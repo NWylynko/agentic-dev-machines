@@ -55,7 +55,7 @@ export function botMessageTools(
         )) as MessageReply;
         const how =
           reply.status === "waiting"
-            ? `Bot ${bot} was stopped and is starting; your message is kept and delivered once when it is ready.`
+            ? `Bot ${bot} can't take your message yet; it is kept and delivered once when it can.`
             : reply.queued
               ? `Bot ${bot} is working; it reads your message next.`
               : `Delivered to bot ${bot}.`;

@@ -21,6 +21,8 @@ const assetNames = [
 const newerCommit = "0123456789ab" + "1".repeat(28);
 const olderCommit = "fedcba987654" + "2".repeat(28);
 const unrelatedCommit = "999999999999" + "9".repeat(28);
+const roles = ["adm-bot", "adm-code", "adm-control", "adm-dev", "adm-repositories", "adm-workspace"];
+const digestsOf = (commit) => Object.fromEntries(roles.map((role) => [role, `sha256:${createHash("sha256").update(role + commit).digest("hex")}`]));
 
 async function assertFailure(promise, pattern) {
   const error = await promise.then(
@@ -52,7 +54,7 @@ async function releaseFixture(t) {
   await git("commit", "-q", "-m", "fixture");
   await writeFile(
     statePath,
-    JSON.stringify({ releases: {}, latest: null, commits: [olderCommit, newerCommit], creations: 0 }),
+    JSON.stringify({ releases: {}, latest: null, commits: [olderCommit, newerCommit], creations: 0, images: {} }),
   );
   const gh = join(commands, "gh");
   await writeFile(
@@ -154,6 +156,24 @@ else:
 `,
   );
   await chmod(gh, 0o755);
+  // Notes each tag that an image gets, and of which one.
+  const docker = join(commands, "docker");
+  await writeFile(
+    docker,
+    String.raw`#!/usr/bin/env python3
+import json, os, pathlib, sys
+arguments = sys.argv[1:]
+if arguments[:3] != ["buildx", "imagetools", "create"] or "--tag" not in arguments:
+    sys.exit("unexpected docker command: " + " ".join(arguments))
+state_path = pathlib.Path(os.environ["ADM_PUBLISH_STATE"])
+state = json.loads(state_path.read_text())
+for index, argument in enumerate(arguments):
+    if argument == "--tag":
+        state["images"][arguments[index + 1].split("/")[-1]] = arguments[-1].split("/")[-1]
+state_path.write_text(json.dumps(state))
+`,
+  );
+  await chmod(docker, 0o755);
   const environment = {
     ...process.env,
     PATH: `${commands}:${process.env.PATH}`,
@@ -164,7 +184,11 @@ else:
   };
   delete environment.GH_REPO;
   delete environment.GITHUB_TOKEN;
-  const step = workflow.jobs.release.steps.find((entry) => entry.name === "Publish GitHub release");
+  const steps = ["Decide whether this build becomes latest", "Tag the released role images", "Publish GitHub release"].map((name) => {
+    const step = workflow.jobs.release.steps.find((entry) => entry.name === name);
+    assert.ok(step, `the release job has a step "${name}"`);
+    return step;
+  });
   return {
     async artifacts(label) {
       for (const platform of ["linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64"]) {
@@ -187,17 +211,29 @@ else:
       }
       return value;
     },
-    async publish(commit, ref = "refs/heads/main") {
-      return execute("bash", ["-e", "-o", "pipefail", "-c", step.run], {
-        cwd: directory,
-        env: {
-          ...environment,
-          GITHUB_SHA: commit,
-          GITHUB_REF: ref,
-          GITHUB_REF_NAME: basename(ref),
-          GITHUB_REF_TYPE: ref.startsWith("refs/tags/") ? "tag" : "branch",
-        },
-      });
+    /** What the release job does for a commit, whose newest commit on main is another one. */
+    async publish(commit, ref = "refs/heads/main", reason = "") {
+      const output = join(directory, "commands/output");
+      await writeFile(output, "");
+      for (const step of steps) {
+        const latest = (await readFile(output, "utf8")).match(/^latest=(.*)$/m)?.[1] ?? "";
+        const values = { "${{ steps.latest.outputs.latest }}": latest, "${{ inputs.release-reason }}": reason, "${{ needs.plan.outputs.digests || needs.image.outputs.digests }}": JSON.stringify(digestsOf(commit)) };
+        const env = Object.fromEntries(Object.entries(step.env ?? {}).map(([name, value]) => [name, values[value] ?? value]));
+        await execute("bash", ["-e", "-o", "pipefail", "-c", step.run], {
+          cwd: directory,
+          env: {
+            ...environment,
+            ...env,
+            GH_TOKEN: "fixture-token",
+            GITHUB_OUTPUT: output,
+            COMMIT: commit,
+            GITHUB_SHA: "f".repeat(40),
+            GITHUB_REF: ref,
+            GITHUB_REF_NAME: basename(ref),
+            GITHUB_REF_TYPE: ref.startsWith("refs/tags/") ? "tag" : "branch",
+          },
+        });
+      }
     },
   };
 }
@@ -220,10 +256,11 @@ test("every workflow action is pinned to a full commit SHA", async () => {
 });
 
 // ADM-208. A job's permissions can't depend on the event, so a job that may
-// write must not run at all for anything but a push to main or a version tag.
+// write must not run at all for a pull request or a trial: promote only for a push
+// to main or a version tag, release as tests/ci-plan.test.mjs goes through.
 // The jobs with tests and the one for deleted branches also log in to Déjà vu, which changes
 // nothing in this repository (ADM-242).
-test("only promote and release may write, only on a push, only the jobs named here may log in to Déjà vu, and every job names its permissions", async () => {
+test("only promote and release may publish, only rerun may start jobs again, only the jobs named here may log in to Déjà vu, and every job names its permissions", async () => {
   const directory = new URL("../.github/workflows/", import.meta.url);
   const writers = {};
   for (const file of (await readdir(directory)).filter((name) => /\.ya?ml$/.test(name))) {
@@ -242,13 +279,16 @@ test("only promote and release may write, only on a push, only the jobs named he
   assert.deepEqual(writers, {
     "build.yml verify": { "id-token": "write" },
     "build.yml cluster": { "id-token": "write" },
+    "build.yml repositories": { "id-token": "write" },
+    "build.yml image": { "id-token": "write" },
     "cluster-tests.yml cluster-tests": { "id-token": "write" },
     "deleted-branches.yml report": { "id-token": "write" },
     "build.yml promote": { packages: "write" },
     "build.yml release": { contents: "write", packages: "write" },
+    "rerun-release.yml rerun": { actions: "write" },
   });
-  for (const name of ["promote", "release"])
-    assert.match(workflow.jobs[name].if, /^!cancelled\(\) && github\.event_name == 'push' &&/, name);
+  assert.match(workflow.jobs.promote.if, /^!cancelled\(\) && github\.event_name == 'push' &&/);
+  assert.deepEqual(Object.keys(workflow.on).sort(), ["pull_request", "push", "schedule", "workflow_dispatch"]);
   const { report, ...others } = YAML.parse(await readFile(new URL("deleted-branches.yml", directory), "utf8")).jobs;
   assert.deepEqual(Object.keys(others), ["switch"]);
   assert.deepEqual([report.needs, report.if], ["switch", "needs.switch.outputs.dejavu == 'true'"], "with the switch off, nothing is reported");
@@ -257,7 +297,59 @@ test("only promote and release may write, only on a push, only the jobs named he
   assert.deepEqual(workflow.on.push.tags, ["v[0-9]*"]);
 });
 
-const roles = ["adm-bot", "adm-code", "adm-control", "adm-dev", "adm-repositories", "adm-workspace"];
+// ADM-305. The workflow runs for every run of Build that ends, a pull request's
+// too, and with a login that may start jobs. So the condition is what protects it.
+test("a failed release run of main is started again once, and no other run ever is", async () => {
+  const file = YAML.parse(await readFile(".github/workflows/rerun-release.yml", "utf8"));
+  assert.deepEqual(file.on, { workflow_run: { workflows: [workflow.name], types: ["completed"] } });
+  assert.deepEqual(Object.keys(file.jobs), ["rerun"]);
+  const { rerun } = file.jobs;
+
+  const repository = { id: 7 };
+  const failed = {
+    id: 42, path: ".github/workflows/build.yml", event: "schedule", head_branch: "main", conclusion: "failure",
+    run_attempt: 1, display_title: "Build", repository, head_repository: { id: 7 },
+  };
+  const urgent = { ...failed, event: "workflow_dispatch", display_title: "Urgent release: agents can't start" };
+  const condition = new Function("github", "startsWith", `return (${rerun.if});`);
+  const starts = (run, run_attempt = "1") =>
+    condition({ event: { workflow_run: run, repository }, run_attempt }, (text, start) => text.toLowerCase().startsWith(start.toLowerCase()));
+  assert.equal(starts(failed), true);
+  assert.equal(starts(urgent), true);
+  // The name that build.yml gives a run. GitHub makes up its own for an empty one.
+  const title = ({ event_name, ref = "refs/heads/main", reason = "" }) =>
+    new Function("github", "inputs", "format", `return ${workflow["run-name"].match(/^\$\{\{(.*)\}\}$/s)[1].replaceAll("inputs.release-reason", 'inputs["release-reason"]')};`)(
+      { event_name, ref }, { "release-reason": reason }, (text, value) => text.replace("{0}", value),
+    );
+  assert.equal(title({ event_name: "workflow_dispatch", reason: "agents can't start" }), urgent.display_title);
+  assert.equal(title({ event_name: "schedule" }), "Release window");
+  for (const other of [{ event_name: "push" }, { event_name: "pull_request" }, { event_name: "workflow_dispatch" }, { event_name: "workflow_dispatch", ref: "refs/heads/feature", reason: "x" }])
+    assert.equal(title(other), "", JSON.stringify(other));
+  for (const [why, run] of Object.entries({
+    "a second failure": { ...failed, run_attempt: 2 },
+    "a second failure of an urgent release": { ...urgent, run_attempt: 2 },
+    "a cancelled run": { ...failed, conclusion: "cancelled" },
+    "a green run": { ...failed, conclusion: "success" },
+    "a skipped run": { ...failed, conclusion: "skipped" },
+    "a pull request": { ...failed, event: "pull_request", head_branch: "feature" },
+    "a pull request from a fork's main": { ...failed, event: "pull_request", head_repository: { id: 8 } },
+    "a pull request with a release's title": { ...urgent, event: "pull_request" },
+    "a fork's run": { ...failed, head_repository: { id: 8 } },
+    "a merge": { ...failed, event: "push" },
+    "a manual run without a reason": { ...urgent, display_title: "Build" },
+    "a trial on a branch": { ...urgent, head_branch: "feature" },
+    "another workflow with the same name": { ...failed, path: ".github/workflows/other.yml" },
+  }))
+    assert.equal(starts(run), false, why);
+  assert.equal(starts(failed, "2"), false, "starting this job again doesn't give the release a third try");
+
+  // It runs none of the repository's code, and the run's texts reach no shell.
+  assert.deepEqual(rerun.steps.map((step) => step.uses), [undefined]);
+  const [{ run, env }] = rerun.steps;
+  assert.deepEqual(env, { GH_TOKEN: "${{ github.token }}", REPO: "${{ github.repository }}", RUN_ID: "${{ github.event.workflow_run.id }}" });
+  assert.doesNotMatch(run, /\$\{\{/);
+  assert.match(run, /gh api --method POST "repos\/\$REPO\/actions\/runs\/\$RUN_ID\/rerun-failed-jobs"/);
+});
 
 test("promote runs no code of the repository, and says so when the run's images have expired", async () => {
   const { steps } = workflow.jobs.promote;
@@ -269,7 +361,7 @@ test("promote runs no code of the repository, and says so when the run's images 
   const download = steps.findIndex((step) => step.uses?.startsWith("actions/download-artifact@"));
   assert.deepEqual(steps[download].with, { name: uploaded.name, path: "${{ runner.temp }}" }, "only this run's own artifact");
   assert.equal(steps[download + 1].if, `failure() && steps.${steps[download].id}.outcome == 'failure'`);
-  assert.match(steps[download + 1].run, /::error::.*7 days.*Re-run all jobs/s);
+  assert.match(steps[download + 1].run, /::error::.*7 days/s);
   assert.match(uploaded["retention-days"], /== 'push' && 7 \|\| 1/);
   // The same registry that the image job filled.
   const pinned = /docker\.io\/library\/registry:\S+/;
@@ -301,10 +393,10 @@ sys.stdout.write(state[role])
 arguments = sys.argv[1:]
 open(os.environ["CALLS"], "a").write(" ".join(arguments) + "\\n")
 if arguments[:3] == ["buildx", "imagetools", "inspect"]:
-    if os.environ.get("PUBLISHED"): print(os.environ["PUBLISHED"])
-    else:
-        calls = open(os.environ["CALLS"]).read().splitlines()
-        print([call for call in calls if "imagetools create" in call][-1].split("@")[1])
+    made = [call for call in open(os.environ["CALLS"]).read().splitlines() if "imagetools create" in call and " " + arguments[3] + " " in call]
+    if made: print(os.environ.get("PUBLISHED") or made[-1].split("@")[1])
+    elif os.environ.get("THERE"): print(os.environ["THERE"])
+    else: sys.exit(os.environ.get("REGISTRY_SAYS") or "ERROR: " + arguments[3] + ": not found")
 `);
   await fake("sudo", "");
   const digestOf = (text) => `sha256:${createHash("sha256").update(text).digest("hex")}`;
@@ -312,7 +404,7 @@ if arguments[:3] == ["buildx", "imagetools", "inspect"]:
   const digests = Object.fromEntries(roles.map((role) => [role, digestOf(images[role])]));
   const step = (name) => workflow.jobs.promote.steps.find((entry) => entry.name === name).run;
   let runs = 0;
-  const promote = async (registry, recorded, published = "") => {
+  const promote = async (registry, recorded, published = "", more = {}) => {
     const temporary = join(directory, `run-${++runs}`);
     await mkdir(temporary);
     const calls = join(temporary, "calls");
@@ -321,7 +413,7 @@ if arguments[:3] == ["buildx", "imagetools", "inspect"]:
     const env = {
       PATH: `${directory}:${process.env.PATH}`, RUNNER_TEMP: temporary, GITHUB_STEP_SUMMARY: join(temporary, "summary"),
       GITHUB_REPOSITORY: "NWylynko/agentic-dev-machines", GITHUB_SHA: newerCommit,
-      REGISTRY: JSON.stringify(registry), DIGESTS: JSON.stringify(recorded), CALLS: calls, PUBLISHED: published,
+      REGISTRY: JSON.stringify(registry), DIGESTS: JSON.stringify(recorded), CALLS: calls, PUBLISHED: published, GITHUB_REF_TYPE: "branch", ...more,
     };
     let result;
     for (const name of ["Check the images against their digests", "Push and tag the tested images"]) {
@@ -353,6 +445,16 @@ if arguments[:3] == ["buildx", "imagetools", "inspect"]:
     assert.match(refused.stdout, /^::error::/m, what);
     assert.deepEqual(refused.pushed, [], `${what}: nothing is pushed`);
   }
+  // The release of this commit names its images by this tag, and a rebuild was
+  // tested by nobody. A version tag's run tests its own before they replace them.
+  const again = await promote(images, digests, "", { THERE: digestOf("released") });
+  assert.notEqual(again.status, 0);
+  assert.match(again.stdout, /^::error::.*already/m);
+  assert.deepEqual(again.pushed, []);
+  assert.equal((await promote(images, digests, "", { THERE: digestOf("released"), GITHUB_REF_TYPE: "tag" })).status, 0);
+  const down = await promote(images, digests, "", { REGISTRY_SAYS: "ERROR: 502 Bad Gateway" });
+  assert.notEqual(down.status, 0, "no answer is not a free tag");
+  assert.deepEqual(down.pushed, []);
   const altered = await promote(images, digests, digestOf("altered"));
   assert.notEqual(altered.status, 0);
   assert.match(altered.stdout, /::error::/);
@@ -403,7 +505,7 @@ test("a pull request that changes how CI decides needs the workflows-reviewed la
   assert.equal(check("down").status, 0, "other changes need no label");
   for (const path of [
     ".github/workflows/build.yml", ".github/workflows/new.yaml", ".github/actions/setup/action.yml",
-    ".gitleaks.toml", ".gitleaksignore", "scripts/ci-plan.mjs",
+    ".gitleaks.toml", ".gitleaksignore", "scripts/ci-plan.mjs", ".dev-image",
   ]) {
     await commit(() => change(path));
     const refused = check("bug workflows-reviewed-not");
@@ -419,7 +521,7 @@ test("a pull request that changes how CI decides needs the workflows-reviewed la
 
 test("gitleaks, pinned by checksum, scans the full history of every pull request", async () => {
   const job = workflow.jobs.secrets;
-  assert.equal(job.if, "github.event_name != 'push'");
+  assert.equal(job.if, "github.event_name != 'push' && github.event_name != 'schedule'");
   assert.equal(job.needs, undefined, "what plan answers can't leave it out");
   assert.deepEqual(job.permissions, { contents: "read" });
   assert.equal(job.steps[0].with["fetch-depth"], 0);
@@ -461,7 +563,7 @@ test("the release job reads the whole history and writes notes from scripts/rele
   const checkout = steps.find((entry) => entry.uses?.startsWith("actions/checkout@"));
   assert.equal(checkout.with?.["fetch-depth"], 0, "previous release tags must be in the checkout");
   const publish = steps.find((entry) => entry.name === "Publish GitHub release").run;
-  const notes = publish.indexOf('node scripts/release-notes.mjs --tag "$tag" > release-notes.md');
+  const notes = publish.indexOf('node scripts/release-notes.mjs --tag "$tag" --reason="$REASON" > release-notes.md');
   const install = publish.indexOf("## Install or update");
   assert.ok(notes >= 0 && install > notes, "What's new is written before the install section");
   assert.match(publish, /cat >> release-notes\.md <<EOF/);
@@ -472,7 +574,7 @@ test("the release job reads the whole history and writes notes from scripts/rele
 test("pull requests, and only pull requests, must add a change note when they touch shipped code", () => {
   const job = workflow.jobs["change-note"];
   assert.ok(job, "a change-note job exists");
-  assert.equal(job.if, "github.event_name == 'pull_request' && needs.plan.outputs.build == 'true'");
+  assert.equal(job.if, "github.event_name == 'pull_request' && needs.plan.outputs.image == 'true'");
   assert.equal(job.needs, "plan");
   const checkout = job.steps.find((entry) => entry.uses?.startsWith("actions/checkout@"));
   assert.equal(checkout.with?.["fetch-depth"], 0);
@@ -484,28 +586,22 @@ test("pull requests, and only pull requests, must add a change note when they to
     assert.ok(!(workflow.jobs[name].needs ?? []).includes("change-note"), `${name} does not wait for a PR-only job`);
 });
 
-test("main and version builds publish only after verify, the image, the binaries and the cluster tests succeed", () => {
+test("only the release job tags latest, after every test, with one decision for the images and the GitHub release", () => {
   const release = workflow.jobs.release;
-  const needs = Object.fromEntries(release.needs.map((name) => [name, { result: "success", outputs: {} }]));
-  const evaluate = new Function("github", "startsWith", "needs", "cancelled", `return (${release.if});`);
-  const eligible = (github, startsWith) => evaluate(github, startsWith, needs, () => false);
-  const startsWith = (value, prefix) => value.startsWith(prefix);
-  // Image and binaries build alongside verify; promote, which tags the tested
-  // image digests sha-*, waits for verify; the cluster job installs that build
-  // on a real cluster; release, the only job that tags images latest, waits
-  // for all of them. tests/ci-plan.test.mjs covers what plan may leave out.
-  assert.deepEqual(release.needs, ["plan", "promote", "binaries", "cluster"]);
-  assert.deepEqual(workflow.jobs.promote.needs, ["plan", "verify", "image"]);
+  // tests/ci-plan.test.mjs goes through its condition.
+  assert.deepEqual(release.needs, ["plan", "verify", "repositories", "image", "promote", "binaries", "cluster"]);
+  assert.deepEqual(workflow.jobs.promote.needs, ["plan", "verify", "repositories", "image"]);
   assert.deepEqual(workflow.jobs.cluster.needs, ["plan", "image", "binaries"]);
   const promoteScript = workflow.jobs.promote.steps.map((entry) => entry.run ?? "").join("\n");
   assert.doesNotMatch(promoteScript, /tags=.*latest/, "only a cluster-tested build is tagged latest");
   const releaseSteps = release.steps.map((entry) => entry.name);
-  assert.ok(
-    releaseSteps.indexOf("Tag cluster-tested role images latest") < releaseSteps.indexOf("Publish GitHub release"),
-  );
+  const order = ["Decide whether this build becomes latest", "Tag the released role images", "Publish GitHub release"].map((name) => releaseSteps.indexOf(name));
+  assert.ok(order[0] >= 0 && order[0] < order[1] && order[1] < order[2], "one decision, for the images and the GitHub release");
   const imageSteps = workflow.jobs.image.steps.map((entry) => entry.name);
   assert.ok(
-    imageSteps.indexOf("Inspect and smoke test role images") < imageSteps.indexOf("Record the tested images by digest"),
+    imageSteps.indexOf("Build role images") < imageSteps.indexOf("Inspect role images") &&
+      imageSteps.indexOf("Inspect role images") < imageSteps.indexOf("Smoke test role images") &&
+      imageSteps.indexOf("Smoke test role images") < imageSteps.indexOf("Record the tested images by digest"),
     "the image job hands on only images that passed the smoke tests",
   );
   assert.ok(
@@ -515,12 +611,6 @@ test("main and version builds publish only after verify, the image, the binaries
   const platforms = workflow.jobs.binaries.strategy.matrix.include.map((entry) => entry.platform).sort();
   assert.deepEqual(platforms, ["darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64"]);
   assert.ok(release.steps.some((entry) => entry.name === "Assemble all platform assets and checksums"));
-  assert.equal(eligible({ ref: "refs/heads/main", event_name: "push" }, startsWith), true);
-  assert.equal(eligible({ ref: "refs/heads/main", event_name: "workflow_dispatch" }, startsWith), false);
-  assert.equal(eligible({ ref: "refs/tags/v1.2.3", event_name: "push" }, startsWith), true);
-  assert.equal(eligible({ ref: "refs/heads/main", event_name: "pull_request" }, startsWith), false);
-  assert.equal(eligible({ ref: "refs/pull/42/merge", event_name: "pull_request" }, startsWith), false);
-  assert.equal(eligible({ ref: "refs/heads/feature", event_name: "workflow_dispatch" }, startsWith), false);
 });
 
 test("main publishes a complete immutable release and rerunning keeps its existing assets", async (t) => {
@@ -547,6 +637,17 @@ test("main publishes a complete immutable release and rerunning keeps its existi
   state = await fixture.state();
   assert.equal(state.creations, 1);
   assert.deepEqual(state.releases[state.latest], release);
+});
+
+test("an urgent release's notes open with its reason, and the reason reaches no command", async (t) => {
+  const fixture = await releaseFixture(t);
+  await fixture.artifacts("urgent");
+  const reason = '--all $(touch ran) "agents" can\'t start; \\';
+  await fixture.publish(newerCommit, "refs/heads/main", reason);
+  const { body } = (await fixture.state()).releases["sha-0123456789ab"];
+  assert.ok(body.startsWith(`**Urgent release:** ${reason}\n\n## What's new\n`), body);
+  for (const job of Object.values(workflow.jobs))
+    for (const { run } of job.steps) assert.doesNotMatch(run ?? "", /inputs\.release-reason/);
 });
 
 test("a later main build becomes the default download without changing the previous release", async (t) => {
@@ -581,6 +682,32 @@ test("an older main build keeps its own release without moving the newer default
     state.releases["sha-fedcba987654"].assets.SHA256SUMS,
     state.releases["sha-0123456789ab"].assets.SHA256SUMS,
   );
+});
+
+// ADM-305: re-running an old main run used to move the images back, because only
+// the GitHub release looked at which commit is newer. A v* tag moved them too.
+test("the images' latest moves only together with the default download, never back and never for a version tag", async (t) => {
+  const fixture = await releaseFixture(t);
+  const tagsOf = async () => (await fixture.state()).images;
+  await fixture.artifacts("newer");
+  await fixture.publish(newerCommit);
+  const image = (role, commit) => `${role}@${digestsOf(commit)[role]}`;
+  const newest = Object.fromEntries(roles.map((role) => [`${role}:latest`, image(role, newerCommit)]));
+  assert.deepEqual(await tagsOf(), newest);
+
+  await fixture.artifacts("an old run, started again");
+  await fixture.publish(olderCommit);
+  assert.deepEqual(await tagsOf(), newest);
+
+  await fixture.artifacts("version");
+  await fixture.publish(olderCommit, "refs/tags/v1.2.3");
+  const version = roles.flatMap((role) => [[`${role}:1.2.3`, image(role, olderCommit)], [`${role}:v1.2.3`, image(role, olderCommit)]]);
+  assert.deepEqual(await tagsOf(), { ...newest, ...Object.fromEntries(version) });
+  assert.equal((await fixture.state()).latest, "sha-0123456789ab");
+
+  await fixture.artifacts("a run of the newest commit, started again");
+  await fixture.publish(newerCommit);
+  assert.deepEqual(await tagsOf(), { ...newest, ...Object.fromEntries(version) });
 });
 
 test("a main build unrelated to the current default publishes without replacing it", async (t) => {

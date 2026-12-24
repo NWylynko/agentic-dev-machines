@@ -1,9 +1,10 @@
-use crate::{Cli, lifecycle, workspaces};
+use crate::storage_classes::{self, Storage};
+use crate::{Cli, lifecycle, longhorn_storage, workspaces};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::fs;
 
-pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
+pub fn install(cli: &Cli, image: &str, storage_class: &str, storage: &Storage) -> Result<()> {
     ensure!(
         cli.lifecycle_namespace == "adm-system",
         "automatic setup requires lifecycle namespace adm-system; select --lifecycle-namespace adm-system or install a custom control plane manually"
@@ -21,19 +22,32 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
 
     // First, so ADM's own adm-replicated exists before the lifecycle's class
     // is checked on a fresh cluster (TASK-87).
-    crate::longhorn_storage::configure_longhorn_for_adm(cli)?;
+    let without_longhorn = match storage {
+        Storage::Copies(_) => true,
+        Storage::Longhorn => false,
+        Storage::AsInstalled => longhorn_storage::runs_without_longhorn(cli),
+    };
+    match storage {
+        Storage::Copies(copies) => storage_classes::apply_copies(cli, copies)?,
+        Storage::AsInstalled if without_longhorn => {
+            eprintln!("adm: setup: ADM runs without Longhorn; its StorageClasses stay as they are");
+        }
+        Storage::Longhorn | Storage::AsInstalled => {
+            longhorn_storage::configure_longhorn_for_adm(cli)?;
+        }
+    }
     eprintln!("adm: setup: checking StorageClass {storage_class}");
-    let storage: Value = serde_json::from_slice(&workspaces::kubectl(
+    let class: Value = serde_json::from_slice(&workspaces::kubectl(
         cli,
         &["get", "storageclass", storage_class, "-o", "json"],
         None,
     )?)
     .context("decode lifecycle StorageClass")?;
-    let provisioner = storage["provisioner"]
+    let provisioner = class["provisioner"]
         .as_str()
         .context("lifecycle StorageClass has no provisioner")?;
     ensure!(
-        provisioner != "rancher.io/local-path",
+        provisioner != "rancher.io/local-path" || storage_classes::node_local_accepted(&class),
         "automatic setup requires portable lifecycle storage; StorageClass {storage_class} uses node-local rancher.io/local-path"
     );
 
@@ -55,14 +69,17 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
         })
         .context("lifecycle manifest has no adm-lifecycle-state PersistentVolumeClaim")?;
     claim["spec"]["storageClassName"] = json!(storage_class);
-    resources
+    let bases = &mut resources
         .iter_mut()
         .find(|resource| {
             resource["kind"] == "PersistentVolumeClaim"
                 && resource["metadata"]["name"] == "adm-repository-bases"
         })
-        .context("lifecycle manifest has no adm-repository-bases PersistentVolumeClaim")?["spec"]
-        ["storageClassName"] = json!(storage_class);
+        .context("lifecycle manifest has no adm-repository-bases PersistentVolumeClaim")?["spec"];
+    bases["storageClassName"] = json!(storage_class);
+    if let Some(modes) = bases_access_modes(&installed_bases_claim(cli)?, without_longhorn) {
+        bases["accessModes"] = modes;
+    }
     let deployment = resources
         .iter_mut()
         .find(|resource| {
@@ -157,6 +174,40 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
         wait_for_external_mcp_rollout(cli)?;
     }
     Ok(())
+}
+
+/// Null before the first setup.
+fn installed_bases_claim(cli: &Cli) -> Result<Value> {
+    let claim = workspaces::kubectl(
+        cli,
+        &[
+            "get",
+            "pvc",
+            "adm-repository-bases",
+            "-n",
+            "adm-system",
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ],
+        None,
+    )?;
+    if claim.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Value::Null);
+    }
+    serde_json::from_slice(&claim).context("decode PersistentVolumeClaim adm-repository-bases")
+}
+
+/// What the bases' claim asks for instead of the manifest's ReadWriteMany
+/// (ADM-295). A claim that exists keeps its modes, which can't change. A new
+/// one without Longhorn is for the lifecycle alone: workspaces don't share it.
+fn bases_access_modes(installed: &Value, without_longhorn: bool) -> Option<Value> {
+    let modes = &installed["spec"]["accessModes"];
+    if modes.is_array() {
+        Some(modes.clone())
+    } else {
+        (without_longhorn && installed.is_null()).then(|| json!(["ReadWriteOnce"]))
+    }
 }
 
 fn load_manifest(cli: &Cli) -> Result<Vec<Value>> {
@@ -372,8 +423,16 @@ fn unbound_repository_bases(cli: &Cli, storage_class: &str) -> Option<String> {
         .and_then(|items| items.last())
         .and_then(|event| event["message"].as_str())
         .unwrap_or("no events");
+    let shared = claim["spec"]["accessModes"]
+        .as_array()
+        .is_none_or(|modes| modes.contains(&json!("ReadWriteMany")));
+    let needs = if shared {
+        format!("StorageClass {storage_class} must support ReadWriteMany, see deploy/storage.md")
+    } else {
+        format!("it needs a volume from StorageClass {storage_class}")
+    };
     Some(format!(
-        "the shared repository bases volume adm-system/adm-repository-bases is {} ({last}); StorageClass {storage_class} must support ReadWriteMany, see deploy/storage.md",
+        "the shared repository bases volume adm-system/adm-repository-bases is {} ({last}); {needs}",
         claim["status"]["phase"].as_str().unwrap_or("not bound")
     ))
 }
@@ -423,4 +482,27 @@ fn install_token(cli: &Cli, explicit_token: Option<&str>) -> Result<()> {
         Some(token.as_bytes()),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_bases_claim_keeps_its_access_modes_and_is_shared_only_with_longhorn() {
+        let claim = |mode: &str| json!({"spec":{"accessModes":[mode]}});
+        for without_longhorn in [false, true] {
+            for mode in ["ReadWriteMany", "ReadWriteOnce"] {
+                assert_eq!(
+                    bases_access_modes(&claim(mode), without_longhorn),
+                    Some(json!([mode]))
+                );
+            }
+        }
+        assert_eq!(bases_access_modes(&Value::Null, false), None);
+        assert_eq!(
+            bases_access_modes(&Value::Null, true),
+            Some(json!(["ReadWriteOnce"]))
+        );
+    }
 }

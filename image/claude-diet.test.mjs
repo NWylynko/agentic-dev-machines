@@ -23,6 +23,10 @@ const { skip } = await claudeUnderTest();
 // The built-in tools a workspace's Claude keeps (Nick, 2026-11-16).
 const kept = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "ToolSearch", "Skill", "AskUserQuestion"];
 
+// The full sign-in and the read-only one beside it (ADM-297).
+const cloudflareConnectors = ["cloudflare", "cloudflare-read"];
+const cloudflareSkills = cloudflareConnectors.flatMap((connector) => [`${connector}:wrangler`, `${connector}:durable-objects`]);
+
 /**
  * Skills with the names of claude.ai's synced ones and the Cloudflare
  * connector's. Those need a real login and Claude's feature flags, so files
@@ -34,9 +38,11 @@ async function addSkills(config) {
     await mkdir(join(config, "skills", name), { recursive: true });
     await writeFile(join(config, "skills", name, "SKILL.md"), `---\nname: ${name}\ndescription: Fixture of ${name}.\n---\nBuild it.\n`);
   }
-  await mkdir(join(config, "commands", "cloudflare"), { recursive: true });
-  for (const name of ["wrangler", "durable-objects", "unlisted"])
-    await writeFile(join(config, "commands", "cloudflare", `${name}.md`), `---\ndescription: Fixture of ${name}.\n---\nDo it.\n`);
+  for (const connector of cloudflareConnectors) {
+    await mkdir(join(config, "commands", connector), { recursive: true });
+    for (const name of ["wrangler", "durable-objects", "unlisted"])
+      await writeFile(join(config, "commands", connector, `${name}.md`), `---\ndescription: Fixture of ${name}.\n---\nDo it.\n`);
+  }
 }
 
 test(
@@ -97,7 +103,7 @@ test(
       assert.ok(!sent.includes(bundled), `bundled skill ${bundled} is not listed`);
     assert.ok(sent.includes("repo-release"), "the repo's own skill is still listed");
     assert.ok(!sent.includes("widget-builder"), "claude.ai's widget skills are not listed");
-    for (const name of ["cloudflare:wrangler", "cloudflare:durable-objects"])
+    for (const name of cloudflareSkills)
       assert.ok(sent.includes(name), `a coding agent keeps ${name}`);
     assert.ok(sent.includes("kept on this machine's local disk"), "the /repos note is in the prompt");
     // An agent with a manager bot, told as Pi's is (ADM-206, ADM-207).
@@ -156,10 +162,11 @@ test(
     assert.ok(sent.includes("own folder under ~"), "the storage note is in the prompt");
     assert.ok(!sent.includes("built-in browser"), "a bot has no browser");
     assert.ok(!sent.includes("widget-builder"), "claude.ai's widget skills are not listed");
-    for (const name of ["cloudflare:wrangler", "cloudflare:durable-objects"])
+    for (const name of cloudflareSkills)
       assert.ok(!sent.includes(name), `a bot is not offered ${name}`);
     // Only the skills named in adm-claude are off, not everything of the connector's.
-    assert.ok(sent.includes("cloudflare:unlisted"), "a skill adm-claude does not name is still listed");
+    for (const connector of cloudflareConnectors)
+      assert.ok(sent.includes(`${connector}:unlisted`), "a skill adm-claude does not name is still listed");
     assert.ok(!sent.includes("kept on this machine's local disk"), "a bot has no /repos");
     // A Claude bot (TASK-255) gets every report, not only its own agents'.
     assert.ok(sent.includes("Every coding agent you manage"), "the bot's Claude is told its agents report to it");

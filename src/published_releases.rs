@@ -2,8 +2,8 @@
 //! lifecycle keeps GitHub's list of published ADM releases and compares each
 //! workspace's release with it, so a list never waits for GitHub.
 //!
-//! Every green `main` build publishes a `sha-<commit>` release, and only those
-//! are counted: a commit whose build was never published is none, and a `v*`
+//! Every green release run publishes a `sha-<commit>` release, and only those are
+//! counted: a merge pushes images with such a tag too, but is none, and a `v*`
 //! release is one of them under a second name. They are ordered by commit time,
 //! because a slow build can be published after a later commit's.
 

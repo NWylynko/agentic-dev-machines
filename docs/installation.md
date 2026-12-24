@@ -2,7 +2,32 @@
 
 ADM installs on macOS x86_64/arm64 and Linux amd64/arm64 clients. Linux needs glibc 2.34 or newer, for example Debian 12 or Ubuntu 22.04. Each client uses its existing Kubernetes access, including access over Tailscale, to connect to the same cluster workspaces.
 
-The client needs Node.js 24+, `curl`, `tar`, a SHA-256 utility, and `kubectl` configured for the cluster. Installing or updating the cluster controller also needs permission to manage its namespace and RBAC plus a replicated [StorageClass](../deploy/storage.md). No systemd or launchd service is required. The installer does not install system packages or a storage backend. Repository discovery needs Git and authenticated `gh`.
+The client needs Node.js 24+, `curl`, `tar`, a SHA-256 utility, and `kubectl` configured for the cluster. Installing or updating the cluster controller also needs permission to manage its namespace and RBAC, and a cluster with [everything below](#what-the-cluster-needs). No systemd or launchd service is required. The installer does not install system packages or a storage backend. Repository discovery needs Git and authenticated `gh`.
+
+## What the cluster needs
+
+`adm setup` checks this list before it changes anything, and names everything that is missing at once. `adm doctor` shows the same list for an installation.
+
+| Needed | Why | What to do |
+| --- | --- | --- |
+| **Kubernetes 1.33 or later** | ADM reads the cluster's Service range from ServiceCIDR objects, resizes running Pods in place, and uses user namespaces. All three are on by default from 1.33. | Upgrade every node |
+| **Linux amd64 nodes** | ADM's images are built for `linux/amd64` only. | Taint other nodes `NoSchedule` |
+| **User namespaces for Pods** | Each coding workspace's Docker engine runs in a Pod with a user namespace of its own. | Linux 6.3 or later, and containerd 2.0 or CRI-O 1.25 with runc 1.2 or crun 1.9 |
+| **Privileged Pods that can run rootless Docker** | The Docker engine and the `/repos` filesystem need them. | Don't enforce a stricter Pod Security level than `privileged` on ADM's namespaces (`adm-*`). On Ubuntu 24.04 nodes, set `kernel.apparmor_restrict_unprivileged_userns=0` |
+| **Pod and Service addresses that ADM can read** | Workspaces are [kept from the cluster's own addresses](operations.md#what-a-workspace-can-reach). | A network plugin that uses each node's `spec.podCIDRs` |
+| **Network policy that is enforced** | Without it, workspaces can reach each other and your private network. Kubernetes accepts the policies and says nothing. | k3s enforces it. Calico and Cilium do too, but aren't tested with ADM. Plain flannel doesn't |
+| **Longhorn** | Workspace files, scratch disks and disk reports use it. | Install it first, with its node packages: `open-iscsi`, and an NFSv4 client such as `nfs-common`. See [storage](../deploy/storage.md). Or choose to [do without it](../deploy/storage.md#without-longhorn) |
+| **Storage that isn't tied to one node** | A workspace moves to another node when its own is lost. | Keep `adm-replicated`, which setup creates. `local-path` is refused, unless you accept it without Longhorn |
+| **A volume that several nodes can mount** | All workspaces share one copy of each repository. | A StorageClass with ReadWriteMany. `adm-replicated` has it with Longhorn. Without, each workspace keeps its own copy |
+
+**Some of these can't be read from the cluster.** They show as "not checked" until something proves them. "Left out" is what you chose to do without:
+
+- **Rootless Docker:** met once a workspace's Docker engine runs on every node.
+- **Network policy:** `adm doctor` has a Pod of ADM's own try to reach a running workspace that must turn it away. Before the first workspace runs, `adm setup` can't tell. If the check can't run, setup warns and goes on, so that it can repair those Pods.
+- **The shared volume:** setup makes it, and stops with the reason if it can't.
+- **Whether other storage than Longhorn survives losing a node:** ADM never knows.
+
+The check looks at the nodes that take workspaces, so not at one with a `NoSchedule` taint of its own, such as a control plane.
 
 ## Install and configure
 
@@ -31,7 +56,7 @@ Authenticate once for the ADM installation with `adm login [PROVIDER]`; omitting
 
 ## In-cluster lifecycle owner
 
-The CLI uses the in-cluster lifecycle API for workspace creation, deletion, and directory reads. `adm setup` applies its namespace, service account and RBAC, persistent state claim, single-owner Deployment, and private ClusterIP Service. It uses the selected image for both controller containers and the selected StorageClass for its state claim, then waits for rollout. The cluster must be able to obtain that image. Setup rejects the node-local `local-path` provisioner for controller state.
+The CLI uses the in-cluster lifecycle API for workspace creation, deletion, and directory reads. `adm setup` applies its namespace, service account and RBAC, persistent state claim, single-owner Deployment, and private ClusterIP Service. It uses the selected image for both controller containers and the selected StorageClass for its state claim, then waits for rollout. The cluster must be able to obtain that image. Setup rejects the node-local `local-path` provisioner for controller state, unless you accept it when you [install without Longhorn](../deploy/storage.md#without-longhorn). It first checks [what the cluster needs](#what-the-cluster-needs) and changes nothing when something is missing.
 
 Setup generates the internal lifecycle credential only when the `adm-system/adm-lifecycle-token` Secret is missing, and reuses an existing Secret. The CLI reads that credential into memory through the selected host kubeconfig. The default flow creates no local token file and stores no token value in ADM config or a service unit. This credential is separate from provider credentials; workspace Pods receive their own projected identities.
 
@@ -70,7 +95,7 @@ If `adm list` reports `Connection refused`, run `adm setup` or inspect `kubectl 
 
 ## Update or pin a version
 
-Rerun the install command to get the latest successful `main` release. Each build has its own `sha-<commit>` release and matching `adm-control`, `adm-repositories`, `adm-workspace`, `adm-code`, and `adm-bot` images; updating does not require a manual version tag. Markdown-only pushes skip the build. Optional `v*` tags publish pinned versions without changing the installer's default release.
+Rerun the install command to get the latest release. ADM is released from `main` up to four times a day, after a full test run ([Release runs](operations.md#release-runs)). Each release is named `sha-<commit>` and has matching `adm-control`, `adm-repositories`, `adm-workspace`, `adm-code`, and `adm-bot` images. An image with a `sha-` tag that isn't on the Releases page was built but not fully tested. Optional `v*` tags publish pinned versions without changing the installer's default release.
 
 `adm update` installs the selected CLI release, extends active runtime leases for a bounded controller maintenance window, waits for each active runtime to confirm that extension, then updates the owned controller and shared services to the release's pinned image. If a runtime cannot confirm the extension, the controller rollout does not start. The rollout replaces the lifecycle Pod, which breaks every existing port-forward (including a separate `adm lifecycle-forward`), so ADM retries its authenticated API check on connection failures for up to 60 seconds, logging each attempt, then completes the maintenance window so another update can begin immediately. If anything fails after the window opened (runtime acknowledgement, controller rollout, verification), ADM cancels the window before reporting the error, so workspaces that acknowledged it are not restarted when it expires. If even the cancellation cannot reach the controller, ADM prints the window ID and expiry. The open window ID is kept in `update-maintenance.json` in the client state directory until the window ends, so retrying `adm update` resumes that window instead of being refused. A runtime whose acknowledgement arrives after its window ended, while its lease is still valid, is answered `{"acknowledged":false,"reason":"window-ended"}` and keeps running. Active workspace Pods and agent turns continue through this default update. The installer validates the download before activation, retains previous runtime directories, and preserves configuration. A controller update retains its credential and persistent state claim; a claim's StorageClass cannot be changed in place.
 
@@ -93,7 +118,7 @@ curl -fsSL https://raw.githubusercontent.com/NWylynko/agentic-dev-machines/main/
 sh /tmp/adm-install.sh --version v0.1.0 --no-setup
 ```
 
-`v0.1.0` is an example: choose an existing version or `sha-<commit>` tag from [Releases](https://github.com/NWylynko/agentic-dev-machines/releases). `--base-url URL` selects an explicit alternative release asset directory. There is no source-build or provider fallback when a download or prerequisite fails.
+`v0.1.0` is an example: choose a version or `sha-<commit>` from [Releases](https://github.com/NWylynko/agentic-dev-machines/releases). `--base-url URL` selects an explicit alternative release asset directory. There is no source-build or provider fallback when a download or prerequisite fails.
 
 The installer refuses to overwrite an existing unmanaged `adm` or `adm-repositories` command. This early-alpha design does not migrate host-runner state or configuration. Retire an older installation separately before using the in-cluster lifecycle design.
 

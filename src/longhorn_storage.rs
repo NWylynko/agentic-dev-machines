@@ -19,6 +19,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 pub const SCRATCH_STORAGE_CLASS: &str = "adm-scratch";
+pub const LONGHORN_PROVISIONER: &str = "driver.longhorn.io";
+/// Why a disk size is missing in `--json` on an installation without Longhorn.
+pub const NEEDS_LONGHORN: &str = "needs Longhorn";
 const LONGHORN_NAMESPACE: &str = "longhorn-system";
 const LONGHORN_DEFAULT_SETTING: &str = "longhorn-default-setting";
 const FILESYSTEM_TRIM_JOB: &str = "adm-filesystem-trim";
@@ -50,7 +53,7 @@ fn adm_storage_class(name: &str, parameters: Value) -> Value {
     json!({
         "apiVersion":"storage.k8s.io/v1","kind":"StorageClass",
         "metadata":{"name":name,"labels":{"app.kubernetes.io/managed-by":"adm"}},
-        "provisioner":"driver.longhorn.io",
+        "provisioner":LONGHORN_PROVISIONER,
         "reclaimPolicy":"Delete",
         "volumeBindingMode":"WaitForFirstConsumer",
         "allowVolumeExpansion":true,
@@ -79,15 +82,46 @@ pub fn replicated_storage_class(nodes: usize) -> Value {
     )
 }
 
+/// Whether this installation runs without Longhorn (ADM-295), which only
+/// `adm setup` decides: [`SCRATCH_STORAGE_CLASS`] then has another
+/// provisioner. Any doubt counts as Longhorn, so that a class that is missing
+/// or can't be read never turns its disk protection off.
+pub fn runs_without_longhorn(cli: &Cli) -> bool {
+    runs_without_longhorn_with(cli, |cli, args, input| {
+        workspaces::kubectl(cli, &[args, &["--request-timeout=10s"]].concat(), input)
+    })
+}
+
+/// For `adm list`: ended after 5 s, like its other kubectl reads.
+pub fn runs_without_longhorn_bounded(cli: &Cli) -> bool {
+    runs_without_longhorn_with(cli, workspaces::kubectl_for_list)
+}
+
+fn runs_without_longhorn_with(cli: &Cli, kubectl: Kubectl) -> bool {
+    kubectl(
+        cli,
+        &["get", "storageclass", SCRATCH_STORAGE_CLASS, "-o", "json"],
+        None,
+    )
+    .ok()
+    .and_then(|class| serde_json::from_slice::<Value>(&class).ok())
+    .is_some_and(|class| {
+        class["provisioner"]
+            .as_str()
+            .is_some_and(|provisioner| provisioner != LONGHORN_PROVISIONER)
+    })
+}
+
 /// Whether an existing class already is what ADM applies. Parameters,
 /// mount options and binding cannot change in place.
-fn storage_class_matches(existing: &Value, wanted: &Value) -> bool {
+pub fn storage_class_matches(existing: &Value, wanted: &Value) -> bool {
     [
         "provisioner",
         "parameters",
         "mountOptions",
         "reclaimPolicy",
         "volumeBindingMode",
+        "allowedTopologies",
     ]
     .iter()
     .all(|key| existing[key] == wanted[key])
@@ -95,7 +129,7 @@ fn storage_class_matches(existing: &Value, wanted: &Value) -> bool {
 
 /// Creates the class, or replaces it when it differs. Volumes already bound
 /// to the old class keep working; only new volumes get the new options.
-fn ensure_storage_class(cli: &Cli, wanted: &Value) -> Result<()> {
+pub fn ensure_storage_class(cli: &Cli, wanted: &Value) -> Result<()> {
     let name = wanted["metadata"]["name"]
         .as_str()
         .context("StorageClass without a name")?;
@@ -289,9 +323,9 @@ pub fn namespace_disk_use(cli: &Cli) -> Result<Vec<(String, u64)>> {
     namespace_disk_use_with(cli, workspaces::kubectl)
 }
 
-/// For `adm list`, inside the lifecycle's 1 s runtime-status bound.
+/// For `adm list`: ended after 5 s, like its other kubectl reads.
 pub fn namespace_disk_use_bounded(cli: &Cli) -> Result<Vec<(String, u64)>> {
-    namespace_disk_use_with(cli, workspaces::kubectl_bounded)
+    namespace_disk_use_with(cli, workspaces::kubectl_for_list)
 }
 
 type Kubectl = fn(&Cli, &[&str], Option<&[u8]>) -> Result<Vec<u8>>;
@@ -462,7 +496,14 @@ pub fn ensure_room_for_workspace(
 /// (85%) and k3s eviction (95%), the biggest workspaces, and drift in the
 /// Longhorn configuration setup and update apply.
 pub fn disk_report(cli: &Cli, workspace_name: impl Fn(&str) -> Option<String>) -> Value {
-    let disks = match node_disks(cli) {
+    let (disks, without_longhorn) = std::thread::scope(|scope| {
+        let without_longhorn = scope.spawn(|| runs_without_longhorn(cli));
+        (node_disks(cli), without_longhorn.join().unwrap_or(false))
+    });
+    if without_longhorn {
+        return json!({"status":"unavailable","diskUnavailable":NEEDS_LONGHORN,"drift":crate::storage_classes::changed_copies(cli)});
+    }
+    let disks = match disks {
         Ok(disks) => disks,
         Err(error) => {
             return json!({"status":"unavailable","error":format!("{error:#}"),"action":"ADM requires Longhorn, see deploy/storage.md"});
@@ -562,6 +603,19 @@ pub fn disk_report(cli: &Cli, workspace_name: impl Fn(&str) -> Option<String>) -
 
 pub fn print_disk_report(disk: &Value) {
     println!("Disk:");
+    if disk["diskUnavailable"].is_string() {
+        println!("  not available: disk reports need Longhorn (deploy/storage.md)");
+        let changed = disk["drift"].as_array().cloned().unwrap_or_default();
+        for message in changed.iter().filter_map(Value::as_str) {
+            println!("  Warning: {message}");
+        }
+        if !changed.is_empty() {
+            println!(
+                "  Next: run `adm setup` to copy it again; volumes already created stay as they are."
+            );
+        }
+        return;
+    }
     if let Some(error) = disk["error"].as_str() {
         println!("  unavailable: {error}");
         if let Some(action) = disk["action"].as_str() {

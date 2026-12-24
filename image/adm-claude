@@ -140,10 +140,21 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
       const projectDirectory = path.join(directory, "projects", cwd.replace(/[^a-zA-Z0-9]/g, "-"));
       let transcripts = [];
       try { transcripts = fs.readdirSync(projectDirectory).filter((name) => name.endsWith(".jsonl")); } catch (error) { if (error.code !== "ENOENT") throw error; }
-      const hasPrompt = (name) =>
-        fs.readFileSync(path.join(projectDirectory, name), "utf8").split("\n").some((line) => {
-          try { return JSON.parse(line).type === "user"; } catch { return false; } // a line cut off by the kill
-        });
+      const isPrompt = (line) => {
+        try { return JSON.parse(line).type === "user"; } catch { return false; } // a line cut off by the kill
+      };
+      // Only up to the first prompt: a long chat is hundreds of MB (ADM-309).
+      const hasPrompt = (name) => {
+        const file = fs.openSync(path.join(projectDirectory, name));
+        const piece = Buffer.alloc(65536);
+        let rest = "";
+        for (let length; (length = fs.readSync(file, piece)) > 0; ) {
+          const lines = (rest + piece.toString("latin1", 0, length)).split("\n");
+          rest = lines.pop();
+          if (lines.some(isPrompt)) return true;
+        }
+        return isPrompt(rest);
+      };
       process.stdout.write(transcripts.some(hasPrompt) ? "yes" : transcripts.length ? "empty" : "no");
     ' "$CLAUDE_CONFIG_DIR" "$harness")
     if [ "$harness" = claude ]; then
@@ -193,7 +204,8 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
     # skillOverrides: exact names only, so a new claude.ai or Cloudflare skill
     # is offered until it is added here. Bots keep the Cloudflare connector's
     # tools but not its skills, which are for building on Cloudflare (ADM-144);
-    # Claude names a connector's skill CONNECTOR:SKILL.
+    # Claude names a connector's skill CONNECTOR:SKILL, so this knows the two
+    # connector names that docs/operations.md suggests (ADM-297).
     settings=$(node -e '
       const [home, state, config] = process.argv.slice(1);
       const { hiddenTools = [], role } = JSON.parse(require("fs").readFileSync(config, "utf8"));
@@ -204,12 +216,15 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
       const skillsOff = ["android-widget-builder", "built-in-browser", "plugin-authoring", "chrome-browser", "computer-use", "deep-research", "docs", "docx", "iphone-widget-builder", "pdf", "pptx", "xlsx"];
       if (role === "bot")
         for (const name of ["agents-sdk", "artifacts", "basin", "cf-cli", "cloudflare", "cloudflare-app-bootstrap", "cloudflare-email-service", "cloudflare-one", "cloudflare-one-migrations", "durable-objects", "flagship", "frameworks-on-cloudflare", "gateway-workers", "k2", "nextjs-on-cloudflare", "programmable-flow-protection", "sandbox-migrate-to-next", "sandbox-next", "sandbox-stable", "turnstile-spin", "web-perf", "workers-best-practices", "workers-development", "workers-profiling", "wrangler"])
-          skillsOff.push(`cloudflare:${name}`);
+          for (const connector of ["cloudflare", "cloudflare-read"])
+            skillsOff.push(`${connector}:${name}`);
       // Double quotes for the hook shell: ADM state paths have no $ or backquote.
       const quote = (value) => JSON.stringify(value);
       process.stdout.write(JSON.stringify({
         permissions: { additionalDirectories: [home], deny },
         skipDangerousModePermissionPrompt: true,
+        // Keeps the Claude limits for adm usage, then runs the one a person set up (ADM-320).
+        statusLine: { type: "command", command: `adm-claude-status-line ${quote(state)} 2>> ${quote(`${state}/status-line.log`)}` },
         skillOverrides: Object.fromEntries(skillsOff.map((name) => [name, "off"])),
         hooks: {
           UserPromptSubmit: [{ hooks: [

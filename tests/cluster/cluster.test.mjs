@@ -1,20 +1,56 @@
 // End-to-end tests on the light throwaway cluster brought up by
 // tests/cluster/up.sh (CLUSTER_STORAGE=light): real Kubernetes, lifecycle,
 // images and Pods, driven only through `adm` and kubectl the way a person
-// would. GitHub and Anthropic are the fakes in outside-services.mjs, and a
-// standard CSI driver stands in for Longhorn; what depends on Longhorn itself
-// is in storage.test.mjs. Run: node --test tests/cluster/cluster.test.mjs
+// would. GitHub and Anthropic are the fakes in outside-services.mjs. There is no
+// Longhorn, only k3s's local-path (ADM-295); what depends on Longhorn is in
+// storage.test.mjs. Run: node --test tests/cluster/cluster.test.mjs
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { adm, admBin, destroyPassed, eventually, inWorkspace, kubectl, makeStale, namespaceOf, restartPod, run, small } from "./helpers.mjs";
+import { adm, admBin, destroyPassed, eventually, inWorkspace, kubectl, lifecycleBack, makeStale, namespaceOf, restartPod, run, small } from "./helpers.mjs";
 import { statusRow } from "./status-row.mjs";
 
 const author = (name) =>
   inWorkspace(name, "printf '%s <%s>' \"$(git config --get user.name)\" \"$(git config --get user.email)\"");
 const CI_AUTHOR = "ADM CI <424242+adm-ci@users.noreply.github.com>";
+
+test("without Longhorn doctor says what is left out, and adm storage names what it needs", async () => {
+  const doctor = await adm("doctor");
+  for (const line of [
+    "left out: Longhorn: ADM runs without it",
+    "left out: Storage that isn't tied to one node: adm-replicated is a copy of local-path",
+    "left out: A volume that several nodes can mount",
+    "not available: disk reports need Longhorn",
+  ])
+    assert.ok(doctor.includes(line), `${line} in:\n${doctor}`);
+  assert.doesNotMatch(doctor, /Missing|--allow-node-local-storage/);
+  await assert.rejects(adm("storage"), /adm storage needs Longhorn/);
+  const claim = JSON.parse(await kubectl("-n", "adm-system", "get", "pvc", "adm-repository-bases", "-o", "json"));
+  assert.deepEqual(claim.spec.accessModes, ["ReadWriteOnce"]);
+});
+
+test("without Longhorn a workspace's work survives a stop and start and a second adm setup, and its scratch disk doesn't", async () => {
+  const name = "ci-local-path";
+  await adm("create", name, ...small);
+  await inWorkspace(name, "echo kept > ~/proof && echo gone > /var/lib/adm-scratch/proof");
+  assert.match(await adm("status", name), /not available without Longhorn/);
+  await adm("stop", name);
+  await adm("start", name);
+  const files = "cat ~/proof; cat /var/lib/adm-scratch/proof 2>/dev/null || echo new disk";
+  assert.equal(await inWorkspace(name, files), "kept\nnew disk\n");
+  await eventually("Docker answering after the start", async () =>
+    assert.match(await inWorkspace(name, "docker run --rm busybox:1.37 echo from-docker"), /from-docker/),
+  );
+  // Again without options: the storage chosen first stays.
+  const setup = run(admBin, ["setup"], { maxBuffer: 16 << 20, timeout: 600_000 });
+  setup.child.stdin.end("\n\n\n\n\n");
+  assert.match((await setup).stderr, /adm-replicated is a copy of local-path/);
+  await lifecycleBack();
+  assert.equal(await inWorkspace(name, files), "kept\nnew disk\n");
+  await destroyPassed(name);
+});
 
 test("a new coding workspace commits as the cluster's GitHub account, and again after its Pod restarts", async () => {
   await adm("create", "ci-git-author", ...small);
@@ -506,6 +542,75 @@ test("adm-failover moves to its new release when no other node is free", async (
     },
     180_000,
   );
+});
+
+// ADM-168: the lifecycle dies without a word in the middle of a create, so its
+// Lease stays held, and its Pod is deleted at once, so a new one starts beside
+// what is left of the old. Every write of the Lease is watched meanwhile.
+test("when the lifecycle is killed during a create, its replacement takes over within the Lease time and finishes that create once", async (t) => {
+  const lease = ["-n", "adm-system", "get", "lease", "adm-lifecycle-owner"];
+  const fields = '{.metadata.annotations.adm\\.dev/fencing-token} {.spec.renewTime} {.spec.holderIdentity}{"\\n"}';
+  const watch = spawn("kubectl", [...lease, "--watch", "-o", `jsonpath=${fields}`], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => watch.kill());
+  let output = "";
+  watch.stdout.on("data", (chunk) => (output += chunk));
+  const writes = () =>
+    output.split("\n").slice(0, -1).map((line) => {
+      const [token, renewed, holder = ""] = line.split(" ");
+      return { token: Number(token), renewed: Date.parse(renewed), holder };
+    });
+  const [first] = await eventually("the Lease's owner", async () => {
+    assert.ok(writes().length > 0);
+    return writes();
+  });
+
+  // Its command may fail with the lifecycle: the operation is stored.
+  const create = adm("create", "ci-crash", "--harness", "none", ...small).catch(() => {});
+  const namespaces = async () =>
+    JSON.parse(await kubectl("get", "namespaces", "-l", "adm.dev/workspace-id", "-o", "json")).items.map(({ metadata }) => metadata);
+  const record = async () => JSON.parse(await adm("list", "--json")).filter((w) => w.name === "ci-crash");
+  const [{ id }] = await eventually("the create admitted", async () => {
+    const found = await record();
+    assert.equal(found.length, 1);
+    return found;
+  });
+  const ours = async () => (await namespaces()).filter(({ labels }) => labels["adm.dev/workspace-id"] === id);
+  const [namespace] = await eventually("its namespace", async () => {
+    assert.equal((await ours()).length, 1);
+    return ours();
+  });
+
+  const pod = (await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-lifecycle", "-o", "name")).trim();
+  await run("sudo", ["pkill", "-KILL", "-f", "^adm .*lifecycle-serve"]);
+  const killed = Date.now();
+  await kubectl("-n", "adm-system", "delete", pod, "--force", "--grace-period=0");
+  await eventually("a new owner", async () => assert.ok(writes().at(-1).token > first.token));
+  await create;
+  await eventually("the create finished", async () => {
+    const found = await record();
+    assert.deepEqual(found.map((w) => [w.id, w.phase]), [[id, "ready"]]);
+  }, 300_000);
+
+  // One owner at a time: a token has one holder, and never comes back after a
+  // higher one. The next owner waited until the dead one's Lease had run out.
+  const seen = writes();
+  const history = JSON.stringify(seen);
+  const holders = new Map();
+  for (const [index, { token, holder }] of seen.entries()) {
+    assert.ok(index === 0 || token >= seen[index - 1].token, history);
+    if (!holder) continue;
+    assert.equal(holders.get(token) ?? holder, holder, history);
+    holders.set(token, holder);
+  }
+  const next = seen.findIndex(({ token }) => token > first.token);
+  assert.ok(seen[next].renewed - seen[next - 1].renewed >= 14_000, history);
+  // The Lease's 15 s, and a few for a slow runner. Waiting for the kubelet to
+  // start an exited container again would take longer.
+  assert.ok(seen[next].renewed - killed < 25_000, history);
+  t.diagnostic(`the next owner took the Lease ${seen[next].renewed - killed} ms after the kill`);
+  // What the first owner made is what the second one finished.
+  assert.deepEqual((await ours()).map(({ uid }) => uid), [namespace.uid]);
+  await destroyPassed("ci-crash");
 });
 
 // ADM-255: ArtifactFS's fsmonitor hook answers for the main checkout only, and

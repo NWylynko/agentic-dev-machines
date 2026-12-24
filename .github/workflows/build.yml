@@ -1,22 +1,35 @@
-# Verifies the CLI, runner, and terminal while building the linux/amd64
-# management-host distribution and the ADM role images in parallel, then
-# installs that build on a throwaway k3s + Longhorn cluster and runs real
-# workspaces (tests/cluster). Pull requests do all of this without publishing
-# anything (ADM-191). main publishes: it skips the tests when a green run already
-# ran every one of them on exactly its tree, and otherwise runs them all first
-# (scripts/ci-plan.mjs). With the switch useDejavu there, a pull request's verify
-# and cluster leave out the tests that Déjà vu knows have passed on its commit
-# (ADM-242); such a run releases nothing.
-# Only a tested build tags the images latest and becomes the GitHub release.
-# Markdown-only pushes do not run this workflow; Markdown-only pull requests run
+# Tests pull requests, builds the images of every merge, and releases ADM.
+#
+# - A pull request runs everything its changes can affect, tests on a throwaway
+#   k3s cluster (tests/cluster) included, and publishes nothing (ADM-191). It
+#   leaves out what Déjà vu knows has passed on its commit (ADM-242).
+# - A merge to main builds, smoke tests and pushes the images as sha-<commit>.
+#   It runs no tests and releases nothing, so sha- doesn't mean tested.
+# - A release run, four times a day or by hand with a reason, takes the newest
+#   commit on main that has images and runs every test on it, with those images.
+#   Only then do the images get `latest` and does the GitHub release appear
+#   (ADM-305, scripts/release-pick.mjs). A failed one starts again once
+#   (rerun-release.yml).
+# - A version tag builds, tests and publishes its own pinned release.
+# - A manual run without a reason tests a branch and publishes nothing.
+#
+# Markdown-only merges don't run this workflow; Markdown-only pull requests run
 # only plan, workflows-reviewed, secrets and tested, so that tested can be a
-# required check. A manual run tests a branch and publishes nothing. FUSE
-# repository tests stay local: this runner does not provide a usable /dev/fuse mount.
+# required check.
 
 name: Build
+# rerun-release.yml knows an urgent release by this name. It is there before the
+# reason is checked. A refused one is started again like any other failure, which
+# only refuses it again: plan checks it before any other job starts.
+run-name: >-
+  ${{ github.event_name == 'schedule' && 'Release window' ||
+  github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release-reason != '' && format('Urgent release: {0}', inputs.release-reason) || '' }}
 
 on:
   pull_request:
+  # UTC. GitHub may start one late or leave it out; the next takes what it left.
+  schedule:
+    - cron: "15 5,11,17,23 * * *"
   push:
     branches: [main]
     tags: ["v[0-9]*"]
@@ -24,6 +37,10 @@ on:
       - "**/*.md"
   workflow_dispatch:
     inputs:
+      release-reason:
+        description: "Only for an urgent release of main: why it can't wait for the next window. One plain line, PUBLIC, it opens the release notes"
+        required: false
+        default: ""
       cluster-test:
         description: "Also run the cluster tests whose names match this pattern again, cluster-test-runs times in a row (flake hunting)"
         required: false
@@ -36,13 +53,19 @@ on:
         description: "How many times to run the Kueue full-queue cluster test"
         required: false
         default: "1"
+      repositories-runs:
+        description: "How many times in a row to run the /repos file system tests, 1 to 30"
+        required: false
+        default: "1"
 
+# One release run at a time. Each merge has a group of its own: GitHub keeps only
+# the newest waiting run of a group, and a merge without images can't be released.
 concurrency:
-  group: build-${{ github.workflow }}-${{ github.ref }}
+  group: build-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.release-reason != '') && 'release' || github.ref == 'refs/heads/main' && github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Each job names what it needs, and only promote and release may write. verify
-# and cluster also get the login to Déjà vu (ADM-208, "CI's rules" in AGENTS.md).
+# Each job names what it needs, and only promote and release may write. The
+# jobs that run tests also get the login to Déjà vu (ADM-208, "CI's rules" in AGENTS.md).
 permissions: {}
 
 env:
@@ -54,28 +77,42 @@ jobs:
   plan:
     runs-on: ubuntu-24.04
     permissions:
-      actions: read
       contents: read
     outputs:
+      # Of a release run: its commit, and that commit's images. Empty for any other.
+      commit: ${{ steps.plan.outputs.commit }}
+      digests: ${{ steps.pick.outputs.digests }}
       tree: ${{ steps.plan.outputs.tree }}
-      build: ${{ steps.plan.outputs.build }}
+      image: ${{ steps.plan.outputs.image }}
+      binaries: ${{ steps.plan.outputs.binaries }}
       verify: ${{ steps.plan.outputs.verify }}
       cluster: ${{ steps.plan.outputs.cluster }}
       dejavu: ${{ steps.plan.outputs.dejavu }}
+      dev-image: ${{ steps.plan.outputs.dev-image }}
     steps:
-      # A pull request's commit is its merge with main; the parent is main.
+      # A pull request's commit is its merge with main; the parent is main. A
+      # release run needs main's history and the tags (the text '0', since the number is false).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.release-reason != '') && '0' || 2 }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      - id: plan
+      # When this run really starts, so one that waited takes the newest commit.
+      - id: pick
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.release-reason != ''
         env:
           GH_TOKEN: ${{ github.token }}
+          RELEASE_REASON: ${{ inputs.release-reason }}
+        run: node scripts/release-pick.mjs
+
+      - id: plan
+        env:
+          RELEASE: ${{ steps.pick.outcome == 'success' }}
+          RELEASE_COMMIT: ${{ steps.pick.outputs.commit }}
         run: node scripts/ci-plan.mjs
 
   # A pull request that changes how CI decides needs the workflows-reviewed label:
@@ -102,7 +139,7 @@ jobs:
         run: |
           set -eu
           changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
-            .github/workflows .github/actions '.gitleaks*' scripts/ci-plan.mjs)
+            .github/workflows .github/actions '.gitleaks*' scripts/ci-plan.mjs .dev-image)
           if [ -z "$changed" ]; then echo "Nothing here needs the label."; exit 0; fi
           echo "$changed"
           labels=$(gh api "repos/$REPO/issues/$PR/labels?per_page=100" --jq '.[].name')
@@ -113,7 +150,7 @@ jobs:
   # The whole history of what would be merged. A key found here is public
   # already: revoke it (ADM-208).
   secrets:
-    if: github.event_name != 'push'
+    if: github.event_name != 'push' && github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -149,18 +186,22 @@ jobs:
     needs: plan
     if: needs.plan.outputs.verify == 'true'
     runs-on: ubuntu-24.04
-    # A published adm-dev, by digest, so nothing pushed to GHCR changes what runs
-    # here. A pull request that changes image/ runs in this image too; its own is
-    # smoke tested by the image job. To move it, see "CI's image" in AGENTS.md.
+    # The published adm-dev that .dev-image names in the commit checked out below, by
+    # digest, so nothing pushed to GHCR changes what runs here. A pull request that
+    # changes image/ runs in this image too; its own is smoke tested by the image
+    # job. To move it, see "CI's image" in AGENTS.md.
     container:
-      image: ghcr.io/nwylynko/agentic-dev-machines/adm-dev:sha-9550c28269b4@sha256:76f36807166818ae1fd4bbf26383cfc35870622e402674b1b7f0d151b443bd81
+      image: ${{ needs.plan.outputs.dev-image }}
+      # What a workspace on ADM knows about itself too; scripts/dejavu compares it.
+      env:
+        DEV_IMAGE: ${{ needs.plan.outputs.dev-image }}
       # An init that reaps orphans, as in a workspace.
       options: --init
     # It takes 10 to 13 minutes; a test that hangs ends here (ADM-228).
     timeout-minutes: 25
     permissions:
       contents: read
-      # The login to Déjà vu. Only cluster has it too.
+      # The login to Déjà vu.
       id-token: write
     outputs:
       # Empty if a test was left out, or if that isn't certain.
@@ -168,10 +209,10 @@ jobs:
     steps:
       # With Déjà vu, a pull request's own commit, which its agent may have tested,
       # and not its merge with main. So do image, binaries and cluster, which belong
-      # together. Otherwise checkout's default.
+      # together. A release run's picked commit. Otherwise checkout's default.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || '' }}
+          ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || needs.plan.outputs.commit }}
           persist-credentials: false
 
       # Installs `dejavu`, and fails at once if a test already failed on this commit.
@@ -185,7 +226,7 @@ jobs:
           GIT_CONFIG_KEY_0: safe.directory
           GIT_CONFIG_VALUE_0: "*"
         with:
-          suites: rust,node,terminal,install,publish
+          suites: pi-patch,rust,node,terminal,install,publish
 
       # What npm ci, go and govulncheck download, where the image keeps it.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -209,8 +250,8 @@ jobs:
           install -d /workspace
           chown -R node:node . /workspace /var/lib/adm-node-cache /var/lib/adm-scratch
 
-      # Only a pull request leaves out what has passed. main, tags and manual runs
-      # run every test.
+      # Only a pull request leaves out what has passed. Release runs, tags and manual
+      # runs run every test.
       - run: npm run ci ${{ github.event_name != 'pull_request' && '-- --no-skip' || '' }}
         shell: setpriv --reuid=node --regid=node --init-groups env HOME=/home/node bash -e {0}
 
@@ -218,22 +259,112 @@ jobs:
       - id: every-test-ran
         run: if [ -f target/ci-ran-every-test ]; then echo "tree=$(cat target/ci-ran-every-test)" >> "$GITHUB_OUTPUT"; fi
 
+  # The /repos file system tests (ADM-288). They mount FUSE, which verify's container
+  # and a workspace can't, so npm run ci doesn't have them. They run in the sidecar's
+  # own image plus Go, on the merge with main. A pull request leaves them out if they
+  # passed on that same merge in the last 24 hours (ADM-304). Only the tests are
+  # privileged. As UID 1000 they hold no capabilities, like the sidecar in a Pod, and
+  # the container gets nothing of GitHub's environment.
+  repositories:
+    needs: plan
+    if: needs.plan.outputs.verify == 'true'
+    runs-on: ubuntu-24.04
+    # A manual run may ask for many runs in a row.
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 75 || 15 }}
+    permissions:
+      contents: read
+      # The login to Déjà vu, which only the step that runs the tests gets, as in cluster.
+      id-token: write
+    defaults:
+      run:
+        shell: env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN bash -e {0}
+    outputs:
+      # Empty if the tests were left out, or if that isn't certain.
+      fully-tested-tree: ${{ steps.test.outputs.repositories }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.commit }}
+          persist-credentials: false
+
+      # Fails at once if these tests already failed on this code.
+      - name: Ask Déjà vu
+        id: ask
+        if: needs.plan.outputs.dejavu == 'true'
+        uses: NWylynko/deja-vu@57ee9193b2e4f3e8a36d361ea7560b70bd98ceef # dejavu v0.3.0
+        with:
+          suites: repositories
+
+      # Release runs, tags and manual runs run every test.
+      - name: Leave the tests out
+        if: steps.ask.outputs.answer == 'passed' && github.event_name == 'pull_request'
+        run: |
+          echo "LEFT_OUT=true" >> "$GITHUB_ENV"
+          echo "::notice::The /repos tests have passed on this code, so none runs."
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: env.LEFT_OUT != 'true'
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: env.LEFT_OUT != 'true'
+
+      # Reads the roles' layer cache and writes none (image/docker-bake.hcl).
+      - uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        if: env.LEFT_OUT != 'true'
+        with:
+          source: .
+          files: image/docker-bake.hcl
+          targets: repositories-test
+          vars: CACHE=gha
+
+      # packages/repositories/test.sh: a skipped test fails here, and nothing is retried.
+      - name: Run the /repos tests
+        id: test
+        if: env.LEFT_OUT != 'true'
+        env:
+          NO_SKIP: ${{ github.event_name != 'pull_request' && '--no-skip' || '' }}
+        # With the login.
+        shell: bash -e {0}
+        run: node scripts/run-cluster-suite.mjs repositories $NO_SKIP
+
+      # To hunt a flake. Déjà vu isn't told: this isn't the suite's command.
+      - name: Repeat the /repos tests
+        if: github.event_name == 'workflow_dispatch' && inputs.repositories-runs != '1'
+        env:
+          RUNS: ${{ inputs.repositories-runs || '1' }}
+        run: docker run --rm --init --privileged --device /dev/fuse --user 1000:1000 repositories-test:ci "$RUNS"
+
   # Builds and smoke tests the role images alongside verify, and hands them on as
   # the files of a registry on this runner, in an artifact: the cluster job runs
   # them, and on main promote sends them to GHCR.
   image:
     needs: plan
-    if: needs.plan.outputs.build == 'true'
+    if: needs.plan.outputs.image == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      # The login to Déjà vu, which only the step that runs the tests gets, as in cluster.
+      id-token: write
+    defaults:
+      run:
+        shell: env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN bash -e {0}
     outputs:
       digests: ${{ steps.digests.outputs.digests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || '' }}
+          ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || needs.plan.outputs.commit }}
           persist-credentials: false
+
+      # Fails at once if a smoke test already failed on this code. The images are
+      # built whatever it says, because the cluster needs them.
+      - name: Ask Déjà vu
+        if: needs.plan.outputs.dejavu == 'true'
+        uses: NWylynko/deja-vu@57ee9193b2e4f3e8a36d361ea7560b70bd98ceef # dejavu v0.3.0
+        with:
+          suites: images
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -263,7 +394,7 @@ jobs:
           files: image/docker-bake.hcl
           vars: CACHE=gha
 
-      - name: Inspect and smoke test role images
+      - name: Inspect role images
         run: |
           set -eu
           for role in adm-control adm-repositories adm-workspace adm-code adm-bot adm-dev; do
@@ -274,9 +405,16 @@ jobs:
             docker export "$id" | tar -xf - -C "/tmp/$role-root"
             docker rm "$id" >/dev/null
             node image/scan-secrets.mjs "/tmp/$role-root"
-            npm run test:image -- "$role:ci" "$role"
           done
-          node --test image/secret-scan.test.mjs
+
+      # Only a pull request leaves them out, if they passed on this code in the last
+      # 24 hours (ADM-304).
+      - name: Smoke test role images
+        env:
+          NO_SKIP: ${{ github.event_name != 'pull_request' && '--no-skip' || '' }}
+        # With the login.
+        shell: bash -e {0}
+        run: node scripts/run-cluster-suite.mjs images $NO_SKIP
 
       - name: Start a registry on this runner
         if: github.event_name != 'pull_request' || needs.plan.outputs.cluster == 'true'
@@ -341,7 +479,7 @@ jobs:
   # changes/ (TASK-267).
   change-note:
     needs: plan
-    if: github.event_name == 'pull_request' && needs.plan.outputs.build == 'true'
+    if: github.event_name == 'pull_request' && needs.plan.outputs.image == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -360,14 +498,16 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: node scripts/release-notes.mjs --check "$BASE" --shipped src/,packages/,image/,deploy/,install.sh
 
-  # The only job that sends images to GHCR, after verify, which may be skipped
-  # only because its tree was tested already. It runs none of the repository's
-  # code: it copies the images that this run's image job recorded, by digest.
+  # The only job that sends images to GHCR: a merge's as soon as they are built and
+  # smoke tested, a version tag's after verify. A release run has none to send. It
+  # runs none of the repository's code: it copies the images that this run's image
+  # job recorded, by digest.
   promote:
     if: >-
       !cancelled() && github.event_name == 'push' && needs.image.result == 'success' &&
-      (needs.verify.result == 'success' || (needs.verify.result == 'skipped' && needs.plan.outputs.verify == 'false'))
-    needs: [plan, verify, image]
+      (needs.verify.result == 'success' || (needs.verify.result == 'skipped' && needs.plan.outputs.verify == 'false')) &&
+      (needs.repositories.result == 'success' || (needs.repositories.result == 'skipped' && needs.plan.outputs.verify == 'false'))
+    needs: [plan, verify, repositories, image]
     runs-on: ubuntu-24.04
     permissions:
       packages: write
@@ -381,7 +521,7 @@ jobs:
       - name: Say why there are no images
         if: failure() && steps.images.outcome == 'failure'
         run: |
-          echo "::error::This run's images (artifact role-images) could not be downloaded. They are kept for 7 days. If they have expired, choose Re-run all jobs, which builds them again."
+          echo "::error::This run's images (artifact role-images) could not be downloaded. They are kept for 7 days. If they have expired, choose Re-run all jobs. That works only if none of them was pushed yet."
 
       - name: Check the images against their digests
         env:
@@ -416,7 +556,9 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # latest and version tags wait for the cluster tests (release job).
+      # latest and version tags wait for every test (release job). An image that a
+      # merge pushed is never replaced: a release may name it, and nobody tested the
+      # new one.
       - name: Push and tag the tested images
         env:
           DIGESTS: ${{ needs.image.outputs.digests }}
@@ -427,6 +569,14 @@ jobs:
           for role in $(jq -r 'keys[]' <<<"$DIGESTS"); do
             digest=$(jq -r --arg role "$role" '.[$role]' <<<"$DIGESTS")
             image="ghcr.io/$repo/$role:sha-${GITHUB_SHA::12}"
+            if [ "$GITHUB_REF_TYPE" != tag ]; then
+              if there=$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}' 2>"$RUNNER_TEMP/inspect"); then
+                [ "$there" = "$digest" ] || { echo "::error::$image is in GHCR already, as $there. It isn't replaced."; exit 1; }
+              elif ! grep -q 'not found' "$RUNNER_TEMP/inspect"; then
+                cat "$RUNNER_TEMP/inspect" >&2
+                exit 1
+              fi
+            fi
             docker buildx imagetools create --tag "$image" "localhost:5000/$repo/$role@$digest"
             published=$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')
             [ "$published" = "$digest" ] || { echo "::error::$image is $published in GHCR, expected $digest"; exit 1; }
@@ -434,11 +584,11 @@ jobs:
             echo "tagged $image -> $digest"
           done
 
-  # Builds and checks the release binaries alongside verify; release waits on
-  # verify through promote before publishing them.
+  # Builds and checks the release binaries alongside verify; release waits for
+  # both before publishing them.
   binaries:
     needs: plan
-    if: needs.plan.outputs.build == 'true'
+    if: needs.plan.outputs.binaries == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -454,10 +604,12 @@ jobs:
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
+    env:
+      COMMIT: ${{ needs.plan.outputs.commit || github.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || '' }}
+          ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || needs.plan.outputs.commit }}
           persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -509,18 +661,18 @@ jobs:
       - name: Package native client release
         run: |
           set -eu
-          version="sha-${GITHUB_SHA::12}"
+          version="sha-${COMMIT::12}"
           image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
           if [ "$GITHUB_REF_TYPE" = tag ]; then version="$GITHUB_REF_NAME"; fi
           args=""
           if [ "${{ runner.os }}" = Linux ]; then args="--repositories /tmp/adm-repositories"; fi
           node scripts/build-release.mjs \
             --version "$version" \
-            --control-image "$image/adm-control:sha-${GITHUB_SHA::12}" \
-            --repositories-image "$image/adm-repositories:sha-${GITHUB_SHA::12}" \
-            --workspace-image "$image/adm-workspace:sha-${GITHUB_SHA::12}" \
-            --code-image "$image/adm-code:sha-${GITHUB_SHA::12}" \
-            --bot-image "$image/adm-bot:sha-${GITHUB_SHA::12}" \
+            --control-image "$image/adm-control:sha-${COMMIT::12}" \
+            --repositories-image "$image/adm-repositories:sha-${COMMIT::12}" \
+            --workspace-image "$image/adm-workspace:sha-${COMMIT::12}" \
+            --code-image "$image/adm-code:sha-${COMMIT::12}" \
+            --bot-image "$image/adm-bot:sha-${COMMIT::12}" \
             --adm target/release/adm $args \
             --output "dist/${{ matrix.platform }}"
           cp install.sh "dist/${{ matrix.platform }}/install.sh"
@@ -543,13 +695,15 @@ jobs:
   # This build's own release assets and images, installed with install.sh on
   # throwaway single-node clusters (tests/cluster/up.sh), one per part so they
   # run side by side (ADM-243). The images come from the image job, not from
-  # promote, so this doesn't wait for verify. The job's result covers all parts.
+  # promote, so this doesn't wait for verify. A release run has its merge's.
+  # The job's result covers all parts.
   # With the switch useDejavu, a pull request leaves out a part whose tests have
   # all passed on this code, before a cluster comes up (ADM-242).
   cluster:
     if: >-
       !cancelled() && needs.plan.outputs.cluster == 'true' &&
-      needs.image.result == 'success' && needs.binaries.result == 'success'
+      (needs.image.result == 'success' || needs.image.result == 'skipped' && needs.plan.outputs.commit != '') &&
+      needs.binaries.result == 'success'
     needs: [plan, image, binaries]
     strategy:
       fail-fast: false
@@ -584,11 +738,12 @@ jobs:
       storage: ${{ steps.test.outputs.storage }}
     env:
       ADM_RELEASE_BASE_URL: http://127.0.0.1:8765
+      COMMIT: ${{ needs.plan.outputs.commit || github.sha }}
       TESTS: ${{ matrix.tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || '' }}
+          ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || needs.plan.outputs.commit }}
           persist-credentials: false
 
       # Installs `dejavu`, and fails at once if a test of this part already failed
@@ -600,7 +755,7 @@ jobs:
         with:
           suites: ${{ matrix.part }}
 
-      # main, tags and manual runs run every test.
+      # Release runs, tags and manual runs run every test.
       - name: Leave this part out
         if: steps.ask.outputs.answer == 'passed' && github.event_name == 'pull_request'
         run: |
@@ -623,20 +778,34 @@ jobs:
         run: python3 -m http.server 8765 --bind 127.0.0.1 --directory dist >/dev/null 2>&1 &
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: env.LEFT_OUT != 'true'
+        if: env.LEFT_OUT != 'true' && needs.plan.outputs.commit == ''
         with:
           name: role-images
           path: ${{ runner.temp }}
 
-      # Under the tag this build's binaries name.
+      # Under the tag this build's binaries name. A release run copies them from
+      # GHCR by the digests that the release job tags, so what it tests is what
+      # it releases.
       - name: Serve this build's images on this runner
         if: env.LEFT_OUT != 'true'
+        env:
+          DIGESTS: ${{ needs.plan.outputs.digests || '{}' }}
         run: |
           set -eu
           mkdir "$RUNNER_TEMP/registry"
-          sudo tar -C "$RUNNER_TEMP/registry" -xf "$RUNNER_TEMP/images.tar"
-          rm "$RUNNER_TEMP/images.tar"
+          if [ "$DIGESTS" = '{}' ]; then
+            sudo tar -C "$RUNNER_TEMP/registry" -xf "$RUNNER_TEMP/images.tar"
+            rm "$RUNNER_TEMP/images.tar"
+          fi
           tests/cluster/registry.sh "$RUNNER_TEMP/registry"
+          repo=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          for role in $(jq -r 'keys[]' <<<"$DIGESTS"); do
+            digest=$(jq -r --arg role "$role" '.[$role]' <<<"$DIGESTS")
+            image="localhost:5000/$repo/$role:sha-${COMMIT::12}"
+            docker buildx imagetools create --tag "$image" "ghcr.io/$repo/$role@$digest"
+            [ "$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')" = "$digest" ] ||
+              { echo "::error::The copy of $role isn't $digest"; exit 1; }
+          done
           # k3s asks this registry before ghcr.io, where these tags are not.
           sudo mkdir -p /etc/rancher/k3s
           printf 'mirrors:\n  ghcr.io:\n    endpoint: ["http://127.0.0.1:5000"]\n' | sudo tee /etc/rancher/k3s/registries.yaml
@@ -684,26 +853,14 @@ jobs:
         run: tests/cluster/diagnose.sh
 
   # The one check to require before a merge: a job that plan left out counts as
-  # passed, any other job that didn't succeed fails it. When neither verify nor a
-  # cluster part left a test out, on this very tree, it records the tree, and main
-  # doesn't test it again.
+  # passed, any other job that didn't succeed fails it.
   tested:
     # The name main requires belongs to a pull request's run.
     name: ${{ github.event_name == 'pull_request' && 'tested' || 'tested (manual run)' }}
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
-    needs: [plan, workflows-reviewed, secrets, verify, image, change-note, binaries, cluster]
+    needs: [plan, workflows-reviewed, secrets, verify, repositories, image, change-note, binaries, cluster]
     runs-on: ubuntu-24.04
     permissions: {}
-    env:
-      TREE: ${{ needs.plan.outputs.tree }}
-      # verify and each cluster part name the tree they ran in full. One that left
-      # a test out, or says nothing, names none.
-      EVERY_TEST_RAN: >-
-        ${{ needs.cluster.result == 'success' &&
-        needs.verify.outputs.fully-tested-tree == needs.plan.outputs.tree &&
-        needs.cluster.outputs.workspaces == needs.plan.outputs.tree &&
-        needs.cluster.outputs.queue == needs.plan.outputs.tree &&
-        needs.cluster.outputs.storage == needs.plan.outputs.tree }}
     steps:
       - name: Require every planned job
         env:
@@ -712,45 +869,45 @@ jobs:
         run: |
           jq -e --arg event "$EVENT" '
             .plan.outputs as $plan
-            | { plan: true, "workflows-reviewed": ($event == "pull_request"), secrets: true, verify: ($plan.verify == "true"), image: ($plan.build == "true"),
-                "change-note": ($event == "pull_request" and $plan.build == "true"),
-                binaries: ($plan.build == "true"), cluster: ($plan.cluster == "true") } as $planned
+            | { plan: true, "workflows-reviewed": ($event == "pull_request"), secrets: true, verify: ($plan.verify == "true"), repositories: ($plan.verify == "true"), image: ($plan.image == "true"),
+                "change-note": ($event == "pull_request" and $plan.image == "true"),
+                binaries: ($plan.binaries == "true"), cluster: ($plan.cluster == "true") } as $planned
             | to_entries | map({ job: .key, result: .value.result, planned: $planned[.key] })
             | (.[] | "\(.job): \(.result)" | stderr | empty),
               all(.[]; .result == "success" or (.result == "skipped" and .planned == false))
           ' <<<"$NEEDS"
 
-      - name: Name the tested tree
-        if: env.EVERY_TEST_RAN == 'true'
-        run: echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > tested-tree
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: env.EVERY_TEST_RAN == 'true'
-        with:
-          name: tested-tree-${{ env.TREE }}
-          path: tested-tree
-          if-no-files-found: error
-          retention-days: 7
-          # A rerun of the same tree records it again.
-          overwrite: true
-
-  # cluster may be skipped only because its tree was tested already.
+  # The only job that makes a release: of a release run on main, or of a version
+  # tag. The images are on GHCR before any test ran, so it needs the tests of this
+  # very run, and verify, repositories and each cluster part must name the tree of
+  # this commit as run in full. One that left a test out, or can't say, names none.
   release:
     if: >-
-      !cancelled() && github.event_name == 'push' &&
-      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
-      needs.promote.result == 'success' && needs.binaries.result == 'success' &&
-      (needs.cluster.result == 'success' || (needs.cluster.result == 'skipped' && needs.plan.outputs.cluster == 'false'))
-    needs: [plan, promote, binaries, cluster]
+      !cancelled() &&
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.promote.result == 'success' ||
+      github.ref == 'refs/heads/main' && needs.plan.outputs.commit != '' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.release-reason != '')) &&
+      needs.plan.result == 'success' && needs.verify.result == 'success' && needs.repositories.result == 'success' &&
+      needs.binaries.result == 'success' && needs.cluster.result == 'success' &&
+      needs.plan.outputs.tree != '' &&
+      needs.verify.outputs.fully-tested-tree == needs.plan.outputs.tree &&
+      needs.repositories.outputs.fully-tested-tree == needs.plan.outputs.tree &&
+      needs.cluster.outputs.workspaces == needs.plan.outputs.tree &&
+      needs.cluster.outputs.queue == needs.plan.outputs.tree &&
+      needs.cluster.outputs.storage == needs.plan.outputs.tree
+    needs: [plan, verify, repositories, image, promote, binaries, cluster]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       packages: write
+    env:
+      COMMIT: ${{ needs.plan.outputs.commit || github.sha }}
     steps:
       # Full history and tags: the release notes cover every change note added
       # since the previous release tag (scripts/release-notes.mjs).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.plan.outputs.commit }}
           persist-credentials: false
           fetch-depth: 0
 
@@ -761,20 +918,78 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Tag cluster-tested role images latest
+      # One answer for the images and the GitHub release. It comes first, so an old
+      # run that is started again moves neither back (ADM-305).
+      - name: Decide whether this build becomes latest
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          repo="${GITHUB_REPOSITORY:?}"
+          api_error=$(mktemp)
+          trap 'rm -f "$api_error"' EXIT
+
+          # A commit on main becomes the installer's default only when it is
+          # ahead of the current latest release tag, or is that same commit.
+          # Compare the tag, not its recorded target: that target may be a moving
+          # branch name. Version tags stay pinned. An older or unrelated rerun
+          # keeps its own assets, unless the latest tag itself fell off main.
+          latest=false
+          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
+            set +e
+            latest_tag=$(gh api "repos/${repo}/releases/latest" --jq .tag_name 2>"$api_error")
+            status=$?
+            set -e
+            if [ "$status" -eq 0 ]; then
+              comparison=$(gh api "repos/${repo}/compare/${latest_tag}...${COMMIT}" --jq .status)
+              case "$comparison" in
+                ahead|identical) latest=true ;;
+                behind) latest=false ;;
+                diverged)
+                  # A history rewrite can leave the latest tag on a commit main no
+                  # longer contains; every later main build then diverges from it.
+                  # Take over only when this commit is on main and that tag is not.
+                  latest_on_main=$(gh api "repos/${repo}/compare/${latest_tag}...main" --jq .status)
+                  build_on_main=$(gh api "repos/${repo}/compare/${COMMIT}...main" --jq .status)
+                  case "${latest_on_main}:${build_on_main}" in
+                    diverged:ahead|diverged:identical) latest=true ;;
+                    *) latest=false ;;
+                  esac
+                  ;;
+                *)
+                  echo "Unexpected compare status '${comparison}' between ${latest_tag} and ${COMMIT}." >&2
+                  exit 1
+                  ;;
+              esac
+            elif grep -q "HTTP 404" "$api_error"; then
+              latest=true
+            else
+              cat "$api_error" >&2
+              exit "$status"
+            fi
+          fi
+          echo "latest=${latest}" >> "$GITHUB_OUTPUT"
+
+      # By digest: the images that were tested. A version tag never moves latest.
+      - name: Tag the released role images
+        env:
+          LATEST: ${{ steps.latest.outputs.latest }}
+          DIGESTS: ${{ needs.plan.outputs.digests || needs.image.outputs.digests }}
         run: |
           set -eu
           repo="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-          tags="latest"
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            tags="$tags ${GITHUB_REF_NAME#v} $GITHUB_REF_NAME"
-          fi
+          tags=""
+          if [ "$LATEST" = true ]; then tags="latest"; fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then tags="${GITHUB_REF_NAME#v} $GITHUB_REF_NAME"; fi
+          if [ -z "$tags" ]; then echo "A newer release is latest, so the images keep only their sha- tag."; exit 0; fi
           for role in adm-control adm-repositories adm-workspace adm-code adm-bot adm-dev; do
             image="$repo/$role"
             args=""
             for tag in $tags; do args="$args --tag $image:$tag"; done
-            docker buildx imagetools create $args "$image:sha-${GITHUB_SHA::12}"
-            echo "tagged $image:sha-${GITHUB_SHA::12} as $tags"
+            digest=$(jq -er --arg role "$role" '.[$role]' <<<"$DIGESTS")
+            docker buildx imagetools create $args "$image@$digest"
+            echo "tagged $image@$digest as $tags"
           done
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -793,11 +1008,14 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          LATEST: ${{ steps.latest.outputs.latest }}
+          # plan checked that it is one plain line.
+          REASON: ${{ inputs.release-reason }}
         run: |
           set -eu
           repo="${GITHUB_REPOSITORY:?}"
           image="ghcr.io/$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')"
-          sha_tag="sha-${GITHUB_SHA::12}"
+          sha_tag="sha-${COMMIT::12}"
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             tag="${GITHUB_REF_NAME}"
           else
@@ -823,49 +1041,9 @@ jobs:
             exit "$status"
           fi
 
-          # A main build becomes the installer's default only when this commit is
-          # ahead of the current latest release tag, or is that same commit.
-          # Compare the tag, not its recorded target: that target may be a moving
-          # branch name. Version tags stay pinned. An older or unrelated rerun
-          # keeps its own assets, unless the latest tag itself fell off main.
-          latest=false
-          if [ "${GITHUB_REF}" = "refs/heads/main" ]; then
-            set +e
-            latest_tag=$(gh api "repos/${repo}/releases/latest" --jq .tag_name 2>"$api_error")
-            status=$?
-            set -e
-            if [ "$status" -eq 0 ]; then
-              comparison=$(gh api "repos/${repo}/compare/${latest_tag}...${GITHUB_SHA}" --jq .status)
-              case "$comparison" in
-                ahead|identical) latest=true ;;
-                behind) latest=false ;;
-                diverged)
-                  # A history rewrite can leave the latest tag on a commit main no
-                  # longer contains; every later main build then diverges from it.
-                  # Take over only when this commit is on main and that tag is not.
-                  latest_on_main=$(gh api "repos/${repo}/compare/${latest_tag}...main" --jq .status)
-                  build_on_main=$(gh api "repos/${repo}/compare/${GITHUB_SHA}...main" --jq .status)
-                  case "${latest_on_main}:${build_on_main}" in
-                    diverged:ahead|diverged:identical) latest=true ;;
-                    *) latest=false ;;
-                  esac
-                  ;;
-                *)
-                  echo "Unexpected compare status '${comparison}' between ${latest_tag} and ${GITHUB_SHA}." >&2
-                  exit 1
-                  ;;
-              esac
-            elif grep -q "HTTP 404" "$api_error"; then
-              latest=true
-            else
-              cat "$api_error" >&2
-              exit "$status"
-            fi
-          fi
-
           # What's new (from the change notes) comes first; the full changelog is
           # attached as CHANGELOG.md and never committed by CI (TASK-267).
-          node scripts/release-notes.mjs --tag "$tag" > release-notes.md
+          node scripts/release-notes.mjs --tag "$tag" --reason="$REASON" > release-notes.md
           node scripts/release-notes.mjs --all --tag "$tag" > dist/release/CHANGELOG.md
           printf '\n' >> release-notes.md
           cat >> release-notes.md <<EOF
@@ -877,7 +1055,7 @@ jobs:
           curl -fsSL https://github.com/${repo}/releases/download/${tag}/install.sh | sh -s -- --version ${tag}
           \`\`\`
 
-          Omit \`--version\` to install or update to the latest successful main release while preserving settings and workspace state. First installation offers \`adm setup\`. ADM publishes separate linux/amd64 images for each role.
+          Omit \`--version\` to install or update to the latest release while preserving settings and workspace state. First installation offers \`adm setup\`. ADM publishes separate linux/amd64 images for each role.
 
           ## Role images
 
@@ -897,13 +1075,13 @@ jobs:
           If the GHCR package is private, the cluster needs a pull credential before Kubernetes can fetch it.
           EOF
 
-          echo "Publishing ${tag} at ${GITHUB_SHA} (latest=${latest})."
+          echo "Publishing ${tag} at ${COMMIT} (latest=${LATEST})."
           gh release create "$tag" \
             --repo "$repo" \
-            --target "$GITHUB_SHA" \
+            --target "$COMMIT" \
             --title "$tag" \
             --notes-file release-notes.md \
-            --latest="$latest" \
+            --latest="$LATEST" \
             dist/release/adm-linux-amd64.tar.gz \
             dist/release/adm-linux-arm64.tar.gz \
             dist/release/adm-darwin-amd64.tar.gz \
@@ -918,3 +1096,31 @@ jobs:
             dist/release/adm-repositories-linux-arm64 \
             dist/release/SHA256SUMS \
             dist/release/CHANGELOG.md
+
+  # Says what became of a release run, for whoever reads `gh run view RUN`: which
+  # job and test stopped it, or that it released nothing though every job was green.
+  release-report:
+    if: >-
+      always() &&
+      (github.event_name == 'schedule' || github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') ||
+      github.event_name == 'workflow_dispatch' && inputs.release-reason != '')
+    needs: [plan, verify, repositories, image, promote, binaries, cluster, release]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      # The logs of this run's failed jobs.
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/release-report.mjs

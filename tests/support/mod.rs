@@ -7,7 +7,10 @@
 #![allow(dead_code)]
 
 #[cfg(target_os = "linux")]
+pub mod api_proxy;
+#[cfg(target_os = "linux")]
 pub mod api_server;
+pub mod lease_stub;
 
 use std::{
     fs,
@@ -18,6 +21,43 @@ use std::{
     process::{Command, Output},
     thread::JoinHandle,
 };
+#[cfg(target_os = "linux")]
+use std::{
+    net::Ipv4Addr,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+};
+
+/// A port that stays this test's: bound but never listened on, so the system
+/// gives it to no other server (ADM-187), and every connection goes to the one
+/// that the test starts on it. `shared_by` is the option which that server
+/// binds with too: `SO_REUSEADDR` for Rust's `TcpListener`.
+#[cfg(target_os = "linux")]
+pub fn reserve_port(shared_by: libc::c_int) -> (u16, OwnedFd) {
+    unsafe {
+        let descriptor = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(descriptor >= 0, "{}", std::io::Error::last_os_error());
+        let socket = OwnedFd::from_raw_fd(descriptor);
+        let on: libc::c_int = 1;
+        let shared = libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            shared_by,
+            (&raw const on).cast(),
+            size_of_val(&on) as libc::socklen_t,
+        );
+        assert_eq!(shared, 0, "{}", std::io::Error::last_os_error());
+        let mut address: libc::sockaddr_in = std::mem::zeroed();
+        address.sin_family = libc::AF_INET as libc::sa_family_t;
+        address.sin_addr.s_addr = u32::from(Ipv4Addr::LOCALHOST).to_be();
+        let size = size_of_val(&address) as libc::socklen_t;
+        let bound = libc::bind(socket.as_raw_fd(), (&raw const address).cast(), size);
+        assert_eq!(bound, 0, "{}", std::io::Error::last_os_error());
+        // Only asks for the address: the socket doesn't listen.
+        let listener = TcpListener::from(socket);
+        let port = listener.local_addr().unwrap().port();
+        (port, listener.into())
+    }
+}
 
 /// A `kubectl` in `folder` for a command that needs nothing from the cluster
 /// but its own addresses, as `adm manifest` does (ADM-161).
