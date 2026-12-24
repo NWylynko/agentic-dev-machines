@@ -1631,9 +1631,15 @@ fn print_summary_errors(status: &Value) {
         workspace["name"].as_str().unwrap_or("unknown"),
         workspace["id"].as_str().unwrap_or("unknown")
     );
+    // The Pod wasn't read, so nothing is known about the agent either (ADM-315).
+    let unread = activity["status"] == "unavailable"
+        && activity["error"].is_string()
+        && activity["error"] == workspace["runtime_status"]["error"];
     if workspace["phase"] != "deleted" {
         if let Some(error) = workspace["runtime_status"]["error"].as_str() {
-            if workspace["runtime_status"]["podPhase"] == "Failed" {
+            if unread {
+                println!("State unknown for {identity}: {error}");
+            } else if workspace["runtime_status"]["podPhase"] == "Failed" {
                 println!("Runtime failure for {identity}: {error}");
             } else {
                 println!("Runtime unavailable for {identity}: {error}");
@@ -1644,13 +1650,13 @@ fn print_summary_errors(status: &Value) {
             println!("Runtime unavailable for {identity}: workspace Pod is missing");
         }
     }
-    if let Some(error) = activity["error"].as_str() {
+    if let Some(error) = activity["error"].as_str().filter(|_| !unread) {
         match activity["status"].as_str() {
             Some("unavailable") => println!("Agent unavailable for {identity}: {error}"),
             Some("error") => println!("Agent failure for {identity}: {error}"),
             _ => println!("Agent error for {identity}: {error}"),
         }
-    } else if activity["status"] == "unavailable" {
+    } else if activity["status"] == "unavailable" && !unread {
         println!("Agent unavailable for {identity}: workspace runtime did not report a cause");
     }
     if let Some(agents_file) = workspace["runtime_status"].get("agentsFile") {

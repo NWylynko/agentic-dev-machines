@@ -1218,7 +1218,7 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
 /// CPU cores and memory bytes each workspace uses now, from metrics-server:
 /// all its Pods and containers, so its Docker engine and `/repos` count too.
 fn namespace_usage(cli: &crate::Cli) -> Result<HashMap<String, (f64, f64)>> {
-    let metrics: Value = serde_json::from_slice(&crate::workspaces::kubectl_bounded(
+    let metrics: Value = serde_json::from_slice(&crate::workspaces::kubectl_for_list(
         cli,
         &["get", "--raw", POD_METRICS],
         None,
@@ -1239,8 +1239,7 @@ fn namespace_usage(cli: &crate::Cli) -> Result<HashMap<String, (f64, f64)>> {
 }
 
 fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Result<()> {
-    let deadline = Instant::now() + RUNTIME_STATUS_TIMEOUT;
-    let pods = crate::workspaces::kubectl_bounded(
+    let pods = crate::workspaces::kubectl_for_list(
         cli,
         &[
             "get",
@@ -1300,15 +1299,18 @@ fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> R
                     );
                 }
             }
+            // The runtimes' own second: a slow Pod list uses none of it (ADM-315).
+            let deadline = Instant::now() + RUNTIME_STATUS_TIMEOUT;
             collect_runtime_status(cli, workspaces, requests, deadline);
         }
         Err(error) => {
+            let cause = format!("Kubernetes did not list the workspace Pods, so no agent was asked for its status: {error:#}").chars().take(2000).collect::<String>();
             for workspace in workspaces
                 .iter_mut()
                 .filter(|workspace| workspace.phase != "deleted")
             {
                 workspace.runtime_status = Some(
-                    serde_json::json!({"error":format!("runtime status unavailable: {error:#}"),"activity":{"status":"unavailable","error":format!("workspace Pod list unavailable: {error:#}").chars().take(2000).collect::<String>()},"selectedModel":null}),
+                    serde_json::json!({"error":cause,"activity":{"status":"unavailable","error":cause},"selectedModel":null}),
                 );
             }
         }
