@@ -1,0 +1,57 @@
+{
+  "initialize": {
+    "2025-03-26": {
+      "protocolVersion": "2025-03-26",
+      "capabilities": {
+        "tools": {}
+      },
+      "serverInfo": {
+        "name": "adm",
+        "version": "1"
+      },
+      "instructions": "Drive this ADM installation with the execute tool: it runs adm commands in the cluster."
+    },
+    "2025-06-18": {
+      "protocolVersion": "2025-06-18",
+      "capabilities": {
+        "tools": {}
+      },
+      "serverInfo": {
+        "name": "adm",
+        "version": "1"
+      },
+      "instructions": "Drive this ADM installation with the execute tool: it runs adm commands in the cluster."
+    },
+    "2025-11-25": {
+      "protocolVersion": "2025-11-25",
+      "capabilities": {
+        "tools": {}
+      },
+      "serverInfo": {
+        "name": "adm",
+        "version": "1"
+      },
+      "instructions": "Drive this ADM installation with the execute tool: it runs adm commands in the cluster."
+    }
+  },
+  "toolsList": {
+    "tools": [
+      {
+        "name": "execute",
+        "description": "Run JavaScript that drives the ADM CLI (`adm`) of this installation, in its cluster. The code is the body of an async function: use await and return a value. The main capability is adm(args, options): it runs the real adm binary with the argument array (no shell), with no TTY and no stdin unless options.stdin is given, and returns {exitCode, stdout, stderr}. A non-zero exit is returned, not thrown, so read stderr for the CLI's own error. Calls time out after options.timeoutSeconds (default 120, at most 900) and are killed, with timedOut: true. Learn a command with adm help <command>, for example adm([\"help\", \"create\"]), and prefer --json where a command has it. Interactive commands (attach, port, claude, an interactive shell) and client-machine commands (setup, update, herdr, ...) are refused with the reason. To see a page or a file, call screenshot(workspace, url) or attachFile(workspace, path): the PNG or file is attached to this call's result as MCP content (up to 4 MiB each, 8 MiB per call; bigger files are refused) and the call returns only its size, so don't print or base64 files through adm exec. There is no fetch, process, require or timer. Example: return JSON.parse((await adm([\"list\", \"--json\"])).stdout).map(w => w.name)\n\n/** Runs adm with this argument array and returns its exit code and output. */\ndeclare function adm(args: string[], options?: { stdin?: string; timeoutSeconds?: number }): Promise<{ exitCode: number | null; stdout: string; stderr: string; timedOut?: true }>;\n\n/** Opens url in the coding workspace's headless browser and attaches a PNG of the page to this call's result, so you see the picture. Returns its size, not the bytes. */\ndeclare function screenshot(workspace: string, url: string): Promise<{ url: string; mimeType: string; bytes: number }>;\n\n/** Attaches a file from the workspace to this call's result: an image (png, jpeg, gif, webp) as a picture, any other file as an MCP resource (text when it is UTF-8). Files over the cap are refused. Returns its size, not the bytes. */\ndeclare function attachFile(workspace: string, path: string): Promise<{ path: string; mimeType: string; bytes: number }>;",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "description": "Body of an async JavaScript function; adm(args, options) is in scope."
+            }
+          },
+          "required": [
+            "code"
+          ]
+        }
+      }
+    ]
+  }
+}
