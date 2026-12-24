@@ -85,6 +85,15 @@ impl Lifecycle {
             .as_u16()
     }
 
+    /// Returns once it says that it waits for the Lease of another one.
+    fn waiting(&self) {
+        wait_for("the lifecycle to wait", || {
+            self.log()
+                .contains("held by another active owner")
+                .then_some(())
+        });
+    }
+
     fn terminate(&self) {
         assert_eq!(
             unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) },
@@ -255,34 +264,45 @@ fn a_deleted_lease_is_taken_again_with_a_higher_token_after_one_lease_time() {
 }
 
 /// A crashed lifecycle never frees its Lease. The next one waits for it to run
-/// out: it exits, and the Pod's restarts are the wait.
+/// out in its own process, and until then opens no database and no port. The
+/// API server restarts meanwhile.
 #[test]
-fn the_next_lifecycle_takes_over_when_the_lease_of_a_crashed_one_runs_out() {
-    let (api, folder) = cluster();
+fn the_next_lifecycle_waits_for_the_lease_of_a_crashed_one_and_takes_over_when_it_runs_out() {
+    let (mut api, folder) = cluster();
     let first = Lifecycle::start(folder.path(), &api.kubeconfig());
     let owned = taken(&api, "1");
+    assert_eq!(first.health(), 200);
     drop(first);
+    let crashed = Instant::now();
     let left = lease(&api).unwrap();
     assert_eq!(holder(&left), holder(&owned));
+    // Nothing can open a database that is a folder.
+    let database = folder.path().join("state/workspaces.sqlite");
+    let aside = folder.path().join("aside.sqlite");
+    fs::rename(&database, &aside).unwrap();
+    fs::create_dir(&database).unwrap();
 
-    let mut early = Lifecycle::start(folder.path(), &api.kubeconfig());
-    assert_eq!(early.end().code(), Some(1));
-    assert!(
-        early.log().contains("held by another active owner"),
-        "{}",
-        early.log()
-    );
+    let mut stopped = Lifecycle::start(folder.path(), &api.kubeconfig());
+    stopped.waiting();
+    stopped.terminate();
+    assert_eq!(stopped.end().code(), Some(0));
+
+    let mut next = Lifecycle::start(folder.path(), &api.kubeconfig());
+    next.waiting();
+    api.stop();
+    thread::sleep(Duration::from_secs(2));
+    api.start_again();
     assert_eq!(lease(&api).unwrap(), left, "a held Lease is not touched");
+    assert!(!next.log().contains("adm lifecycle ready on"));
+    assert!(next.child.try_wait().unwrap().is_none(), "it waits");
+    fs::remove_dir(&database).unwrap();
+    fs::rename(&aside, &database).unwrap();
 
-    let mut next = early;
-    let second = wait_for("the crashed owner's Lease to run out", || {
-        if next.child.try_wait().unwrap().is_some() {
-            next = Lifecycle::start(folder.path(), &api.kubeconfig());
-        }
-        lease(&api).filter(|now| fencing_token(now) == "2")
-    });
+    let second = taken(&api, "2");
     assert_ne!(holder(&second), holder(&owned));
     assert_eq!(next.health(), 200);
+    let took = crashed.elapsed();
+    assert!(took < Duration::from_secs(20), "took over after {took:?}");
 }
 
 /// The write is in the cluster, so the next try finds a newer Lease that is
