@@ -34,4 +34,4 @@ jobs:
       # The login to Déjà vu. It can change nothing in this repository.
       id-token: write
     steps:
-      - uses: NWylynko/deja-vu/deleted-branch@65fa8b596cd35fecc52b73cecf64d943762616ce # dejavu v0.2.0
+      - uses: NWylynko/deja-vu/deleted-branch@57ee9193b2e4f3e8a36d361ea7560b70bd98ceef # dejavu v0.3.0

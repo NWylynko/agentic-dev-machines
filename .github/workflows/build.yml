@@ -177,7 +177,7 @@ jobs:
       # Any other answer, or none, runs npm run ci.
       - name: Ask Déjà vu
         if: needs.plan.outputs.dejavu == 'true'
-        uses: NWylynko/deja-vu@65fa8b596cd35fecc52b73cecf64d943762616ce # dejavu v0.2.0
+        uses: NWylynko/deja-vu@57ee9193b2e4f3e8a36d361ea7560b70bd98ceef # dejavu v0.3.0
         env:
           # The checkout belongs to the runner's user, and this runs as root.
           GIT_CONFIG_COUNT: "1"

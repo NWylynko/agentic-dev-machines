@@ -2,11 +2,8 @@
 // from the environment the manifest sets (deploy/lifecycle/control-plane.yaml).
 import { mkdir, readFile } from "node:fs/promises";
 import { admEnvironment } from "./adm.ts";
-import {
-  createExternalMcpServer,
-  HttpError,
-  type Lifecycle,
-} from "./server.ts";
+import { HttpError, type Lifecycle } from "./http.ts";
+import { createExternalMcpServer } from "./server.ts";
 
 const publicUrl = process.env.ADM_EXTERNAL_MCP_URL ?? "";
 if (!publicUrl) {

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Copied from NWylynko/deja-vu at 65fa8b596cd35fecc52b73cecf64d943762616ce (dejavu 0.2.0).
+# Copied from NWylynko/deja-vu at 57ee9193b2e4f3e8a36d361ea7560b70bd98ceef (dejavu 0.3.0).
 # Change it only together with the workflows that use that commit (tests/dejavu.test.mjs).
 #
 # Runs tests through `dejavu`, without trusting it. Each project commits this file.
