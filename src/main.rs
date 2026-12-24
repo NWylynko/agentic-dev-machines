@@ -282,6 +282,17 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Empty a bot's chat; its files, loops, goals and wakeup stay.
+    ///
+    /// Refuses while the bot works, waits for an answer or has unsent text in
+    /// its input box. The old chat stays in /resume.
+    Clear {
+        /// Bot name or immutable ID.
+        name: String,
+        /// Print the answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print a session's persisted history, as JSON.
     History {
         name: String,
@@ -631,6 +642,7 @@ impl Cli {
             "port",
             "prompt",
             "abort",
+            "clear",
             "history",
             "loops",
             "browser",
@@ -1305,6 +1317,7 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
             "pendingQuestions": activity.get("pendingQuestions"),
             "selectedModel": workspace.runtime_status.as_ref().and_then(|status| status.get("selectedModel")),
             "wakeup": workspace.runtime_status.as_ref().and_then(|status| status.get("wakeup")).filter(|wakeup| !wakeup.is_null()),
+            "clears": workspace.runtime_status.as_ref().and_then(|status| status.get("clears")),
         })
     } else {
         json!({"status":"disabled"})
@@ -1452,6 +1465,11 @@ fn print_status(status: &Value) {
     if let Some(line) = wakeup_line(&status["agent"]["wakeup"], now_millis()) {
         println!("{line}");
     }
+    for clear in status["agent"]["clears"].as_array().into_iter().flatten() {
+        if let Some(line) = chat_cleared_line(clear) {
+            println!("{line}");
+        }
+    }
     if !status["disk"].is_null() {
         storage_report::print_workspace_disk(&status["disk"]);
     }
@@ -1516,6 +1534,16 @@ fn wakeup_line(wakeup: &Value, now_ms: u64) -> Option<String> {
             (now_ms - at) / 60_000
         ),
         _ => format!("Wakeup: due {due} ({target}): {reason}"),
+    })
+}
+
+/// When ADM emptied a bot's chat, and why (ADM-201).
+fn chat_cleared_line(clear: &Value) -> Option<String> {
+    let at = external_mcp::utc(clear["at"].as_u64()? / 1000);
+    Some(match clear["by"].as_str()? {
+        "idle" => format!("Chat cleared: {at}, because it was idle"),
+        "person" => format!("Chat cleared: {at}, with adm clear"),
+        by => format!("Chat cleared: {at} ({by})"),
     })
 }
 
@@ -2519,6 +2547,32 @@ fn run(cli: &Cli) -> Result<()> {
                     ""
                 }
             );
+            Ok(())
+        }
+        Action::Clear { name, json } => {
+            let workspace = cli.active_workspace(name)?;
+            anyhow::ensure!(
+                workspace.role == "bot",
+                "{0} is a coding agent: only a bot's chat can be cleared. Start its next task in a new chat with adm prompt {0} TEXT --clear",
+                workspace.name
+            );
+            let workspace = workspace_power::awake(cli, workspace)?;
+            let answer = cli.request(
+                "POST",
+                &format!("/v1/workspaces/{}/clear", workspace.id),
+                Some(&json!({})),
+            )?;
+            if *json {
+                return print_json(&answer);
+            }
+            if answer["cleared"] == true {
+                println!(
+                    "Cleared {}'s chat; the old one is in /resume",
+                    workspace.name
+                );
+            } else {
+                println!("{}'s chat is empty already", workspace.name);
+            }
             Ok(())
         }
         Action::History { name, after } => {

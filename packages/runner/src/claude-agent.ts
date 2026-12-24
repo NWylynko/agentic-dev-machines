@@ -23,6 +23,7 @@ import {
   claudeLoginResumes,
 } from "./claude-login.ts";
 import type { ClaudeRestart } from "./claude-resume.ts";
+import { isEmptyInputBox } from "./claude-input-box.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
 import type { WorkspaceConnectors } from "./connectors.ts";
 import { clockNote } from "./clock.ts";
@@ -160,6 +161,8 @@ export class ClaudeCodeSession {
   restart?: ClaudeRestart;
   /** What a conversation that /clear starts should know, besides its prompt. */
   newConversationNote?: (requestId?: string) => Promise<string | undefined>;
+  /** What an emptied chat's first prompt should know (ADM-201). */
+  clearedChatNote?: () => Promise<string | undefined>;
   // The workspace notes Pi gets as prompt sections, from the same renderers
   // and under the same conditions (packages/runner/src/workspace.ts).
   private readonly noteSources: [string, () => Promise<string | undefined>][];
@@ -182,7 +185,10 @@ export class ClaudeCodeSession {
       ]);
     // Pi's bots get it from clockExtension (ADM-116).
     if (config.role === "bot")
-      this.noteSources.push(["clock", async () => clockNote()]);
+      this.noteSources.push(
+        ["clock", async () => clockNote()],
+        ["cleared-chat", async () => this.clearedChatNote?.()],
+      );
     if (config.environment === "pod") {
       this.noteSources.push(["disk-full", diskFullNote()]);
       if (config.role === "coding" && process.env.DOCKER_HOST)
@@ -990,6 +996,12 @@ export class ClaudeCodeSession {
       );
     const pane = await this.pane();
     if (!pane) throw new Error("Claude Code's tmux session ended");
+    if (!(await this.hasEmptyInputBox()))
+      throw new ApiError(
+        409,
+        "CLAUDE_CODE_UNSENT_TEXT",
+        `Claude Code's input box is not empty, or another screen is open over it. Clearing the conversation could send or lose unsent text: open it with adm ${this.config.name}, send or delete the text or close the screen, then try again`,
+      );
     await this.tmux(
       "send-keys",
       "-t",
@@ -1031,6 +1043,60 @@ export class ClaudeCodeSession {
       `${JSON.stringify({ level: "info", event: "claude_conversation_cleared", workspace: this.config.id, previousSessionId: status.sessionId, sessionId })}\n`,
     );
     return sessionId;
+  }
+
+  /** Whether /clear can be typed without touching anyone's unsent text. */
+  private async hasEmptyInputBox() {
+    // One tmux call, so the cursor and the screen belong together.
+    const output = await this.tmux(
+      "display-message",
+      "-p",
+      "-t",
+      "=claude:",
+      "#{cursor_x} #{cursor_y} #{pane_in_mode}",
+      ";",
+      "capture-pane",
+      "-e",
+      "-p",
+      "-t",
+      "=claude:",
+    );
+    const end = output.indexOf("\n");
+    const [x, y, inMode] = output.slice(0, end).split(" ").map(Number);
+    // In tmux's copy mode keys don't reach Claude.
+    return (
+      inMode === 0 && isEmptyInputBox(output.slice(end + 1), { x: x!, y: y! })
+    );
+  }
+
+  /**
+   * Empties the bot's chat with no prompt to follow (ADM-201). Refuses while
+   * anything is unfinished. Undefined when the chat is empty already.
+   */
+  async clearChat() {
+    await this.whenStarted();
+    const work = await this.unfinishedWork();
+    if (work.length)
+      throw new ApiError(
+        409,
+        "AGENT_BUSY",
+        `${this.config.name} still has ${work.join(" and ")}: clear its chat once that is over, or stop it first with adm abort ${this.config.name}`,
+      );
+    if (await this.isEmptyChat()) return undefined;
+    const lastMessage = claudeTranscriptHistory(
+      await this.transcriptEntries(),
+    ).findLast((event) => event.kind === "assistant")?.text;
+    const chat = await this.clear();
+    // A turn that a restart cut off belongs to the old chat.
+    await this.restart?.drop();
+    return { chat, lastMessage };
+  }
+
+  /** Whether Claude has answered nothing yet, in `sessionId` if given. */
+  async isEmptyChat(sessionId?: string) {
+    if (sessionId && (await this.status()).sessionId !== sessionId)
+      return false;
+    return (await this.promptCache()).state === "empty";
   }
 
   async promptCache(): Promise<ClaudePromptCache> {

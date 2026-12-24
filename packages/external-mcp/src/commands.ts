@@ -20,6 +20,7 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   port: "blocked: interactive: it forwards a port to the caller's machine while it runs",
   prompt: "exposed",
   abort: "exposed",
+  clear: "exposed",
   history: "exposed",
   loops: "exposed",
   browser: "exposed",

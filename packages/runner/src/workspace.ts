@@ -97,9 +97,16 @@ import {
   FreshConversationDocument,
   promptCacheDecision,
   withFreshConversationNotice,
+  withNotes,
 } from "./fresh-conversation.ts";
 import { coalesced } from "./coalesce.ts";
 import { shortReason } from "./drain.ts";
+import {
+  type ChatClear,
+  chatClears,
+  clearedChatNote,
+  rememberChatClear,
+} from "./chat-clear.ts";
 import { IdleWatch } from "./idle.ts";
 import {
   ApiError,
@@ -280,6 +287,23 @@ export class Workspace {
           )?.wakeup,
           requestId,
         );
+      this.claudeCode.clearedChatNote = async () => {
+        const clear = (await chatClears(config)).at(-1);
+        if (!clear || !(await this.claudeCode!.isEmptyChat(clear.chat)))
+          return undefined;
+        const wakeup = (
+          await this.harness.snapshot(
+            scheduleDocument,
+            this.conversation.id,
+            context,
+          )
+        )?.wakeup;
+        return clearedChatNote(
+          clear,
+          // Not the wakeup being delivered: it is this prompt.
+          pendingWakeupNote(wakeup, wakeup?.pendingRequestId || undefined),
+        );
+      };
     }
     this.harness = harness;
     this.conversation = conversation;
@@ -1005,18 +1029,85 @@ export class Workspace {
     return owner.commit(async (tx) => {
       const doc = await tx.doc(FreshConversationDocument, owner.id);
       const notice = doc.noticePending;
+      const cleared = doc.cleared;
       doc.noticePending = false;
       if (!notice) return owner.submit(tx, draft);
       const { wakeup } = await tx.doc(scheduleDocument, owner.id);
       const requestId = "requestId" in draft ? draft.requestId : undefined;
+      const wakeupNote = pendingWakeupNote(wakeup, requestId);
       return owner.submit(
         tx,
-        withFreshConversationNotice(
-          draft,
-          pendingWakeupNote(wakeup, requestId),
-        ),
+        cleared
+          ? withNotes(draft, undefined, clearedChatNote(cleared, wakeupNote))
+          : withFreshConversationNotice(draft, wakeupNote),
       );
     }, call);
+  }
+
+  /**
+   * Empties the bot's chat (ADM-201), or says that it was empty already.
+   * Refuses while the bot has unfinished work.
+   */
+  async clearChat(by: ChatClear["by"]) {
+    if (this.config.role !== "bot")
+      throw new ApiError(
+        409,
+        "NOT_A_BOT",
+        `${this.config.name ?? this.config.id} is a coding agent: only a bot's chat can be cleared. Start its next task in a new chat with adm prompt ${this.config.name ?? "NAME"} TEXT --clear`,
+      );
+    const cleared = this.claudeCode
+      ? await this.claudeCode.clearChat()
+      : await this.clearPiChat(by);
+    if (!cleared) return { cleared: false };
+    const { chat, lastMessage } = cleared;
+    await rememberChatClear(this.config, {
+      at: Date.now(),
+      by,
+      chat,
+      ...(by === "idle" && lastMessage ? { lastMessage } : {}),
+    });
+    process.stderr.write(
+      `${JSON.stringify({ level: "info", event: "bot_chat_cleared", workspace: this.config.id, by, chat })}\n`,
+    );
+    return { cleared: true };
+  }
+
+  private async clearPiChat(by: ChatClear["by"]) {
+    return this.withAdmission(async () => {
+      await this.assertIdleForNavigation();
+      const from = this.conversation.id;
+      if (!(await this.lastModelCall())) return undefined;
+      const lastMessage = await this.lastPublishedMessage();
+      await this.startConversation(async (tx, conversationId) => {
+        await carrySchedule(
+          tx,
+          from,
+          conversationId,
+          this.loopTask,
+          this.wakeupTask,
+        );
+        const fresh = await tx.doc(FreshConversationDocument, conversationId);
+        fresh.noticePending = true;
+        fresh.cleared = {
+          at: Date.now(),
+          by,
+          ...(by === "idle" && lastMessage ? { lastMessage } : {}),
+        };
+      });
+      return { chat: String(this.conversation.id), lastMessage };
+    });
+  }
+
+  /** The newest sendMessage: a Pi bot's other output is private. */
+  private async lastPublishedMessage() {
+    const page = await this.conversation.entries(
+      { order: "descending" },
+      1000,
+      undefined,
+      context,
+    );
+    const entry = page.items.find((item) => item.kind === "adm.message");
+    return (entry?.data as { text?: string } | undefined)?.text;
   }
 
   /** The newest entry of the active conversation, 0 when it has none. */
@@ -2407,11 +2498,13 @@ export class Workspace {
 
   /**
    * What keeps the agent from counting as idle (ADM-198): what a stop waits
-   * for, and the loops and wakeup it would only hold back.
+   * for, and the loops and wakeup it would only hold back. A bot is never
+   * stopped for it but gets a new chat, and they move along (ADM-201).
    */
   async idleBlockers(): Promise<string[]> {
     if (this.claudeCode) return this.claudeCode.idleBlockers();
     const work = await this.unfinishedWork(false);
+    if (this.config.role === "bot") return work;
     const { loops, wakeup } = publicSchedule(
       await this.harness.snapshot(
         scheduleDocument,

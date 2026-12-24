@@ -34,10 +34,12 @@ export function startTuiFake({ log } = {}) {
   const requests = [];
   const listeners = new Set();
   let held = [];
-  const note = (entry) => {
+  const note = (entry, body) => {
     const line = { at: new Date().toISOString(), ...entry };
     requests.push(line);
     if (log) appendFileSync(log, JSON.stringify(line) + "\n");
+    // Everything Claude sent, for a test to look into; not in the log.
+    Object.defineProperty(line, "body", { value: body });
     listeners.forEach((listener) => listener(line));
   };
   const release = () => {
@@ -73,8 +75,9 @@ export function startTuiFake({ log } = {}) {
     // A request carrying a tool result continues a turn (a mid-turn message
     // may ride along with it): it never asks for TOOL/HOLD/ASK.
     const fresh = afterTool ? "" : text;
-    note({ model: body.model, effort: body.output_config?.effort, stream: !!body.stream, messages: body.messages.length, roles: body.messages.map((m) => m.role[0]).join(""), afterTool, text });
-    const reply = `ECHO: ${text}`;
+    note({ model: body.model, effort: body.output_config?.effort, stream: !!body.stream, messages: body.messages.length, roles: body.messages.map((m) => m.role[0]).join(""), afterTool, text }, body);
+    // Claude asks for the greyed-out next prompt it suggests in its input box.
+    const reply = text.includes("SUGGESTION MODE") ? "run the tests" : `ECHO: ${text}`;
     // A prompt containing BIGCONTEXT reports a 150k-token prompt written to
     // the one-hour cache, as a long conversation would: the size a bot must
     // pay to reload once the cache expired.

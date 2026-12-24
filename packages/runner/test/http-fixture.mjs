@@ -187,6 +187,8 @@ async function startBotLifecycle(
   const authorizations = [];
   const agentMessages = [];
   const operations = new Map();
+  // Added to what a lease renewal answers, and how many were answered.
+  const renewal = { answer: {}, count: 0 };
   const tokens = new Map([["fixture-runtime-token", "fixture-source"]]);
   const providerCatalogRequests = [];
   const heldProviderCatalogResponses = [];
@@ -466,8 +468,10 @@ async function startBotLifecycle(
           fencingToken: 1,
           expiresAt: Math.floor(Date.now() / 1000) + 60,
           valid: true,
+          ...(action === "lease/renew" ? renewal.answer : {}),
         }),
       );
+      if (action === "lease/renew") renewal.count++;
       return;
     }
     const authorize = /^\/v1\/workspaces\/([^/]+)\/runtime\/authorize$/.exec(
@@ -592,6 +596,7 @@ async function startBotLifecycle(
       });
     },
     authorizations,
+    renewal,
     agentMessages,
     operations,
     providerCatalogRequests,

@@ -12887,7 +12887,7 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                     })
                     .unwrap_or_default();
                 let wanted = match (method, action.as_str()) {
-                    ("POST", "input") => "prompt",
+                    ("POST", "input" | "clear") => "prompt",
                     ("POST", "agent-messages") => "message",
                     ("POST", "drain" | "agent-ready") => "lifecycle",
                     ("POST", "abort") => "abort",
@@ -12968,6 +12968,11 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                             thread::sleep(Duration::from_millis(20));
                         }
                         answer(&mut stream, 202, r#"{"status":"admitted"}"#.into());
+                    }
+                    "clear" => {
+                        log("clears", id.clone());
+                        let cleared = !root.join("empty-chat").exists();
+                        answer(&mut stream, 200, json!({"cleared":cleared}).to_string());
                     }
                     _ => answer(&mut stream, 200, r#"{"status":"idle"}"#.into()),
                 }
@@ -13648,6 +13653,74 @@ fn idle_stops_leave_bots_shells_and_a_switched_off_installation_alone() {
     let (status, refused) = fixture.operate("stop", id, json!({"idle":true}));
     assert_eq!(status, 400, "{refused}");
     assert_eq!(fixture.record(id)["phase"], "ready");
+}
+
+/// ADM-201: `adm clear` asks a bot's runner, starts a stopped bot for it, and
+/// refuses a coding agent before anything is asked. What the runner does is in
+/// packages/runner/test/bot-clear-chat.test.mjs.
+#[test]
+fn adm_clear_empties_a_bots_chat_and_refuses_coding_agents() {
+    let fixture = start_power_fixture();
+    let mut spec = workspace_spec("chatty-bot");
+    spec["role"] = "bot".into();
+    let (_, id) = fixture.stopped(spec);
+    let (stdout, stderr) = fixture.cli_ok(&["clear", "chatty-bot"]);
+    assert!(stderr.contains("starting chatty-bot…"), "{stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "Cleared chatty-bot's chat; the old one is in /resume"
+    );
+    fs::write(fixture.root.path().join("empty-chat"), "").unwrap();
+    let (stdout, _) = fixture.cli_ok(&["clear", "chatty-bot"]);
+    assert_eq!(stdout.trim(), "chatty-bot's chat is empty already");
+    let (stdout, _) = fixture.cli_ok(&["clear", "chatty-bot", "--json"]);
+    let answer: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(answer, json!({"cleared":false}));
+
+    fixture.ready_workspace(workspace_spec("a-coder"));
+    let output = fixture.cli(&["clear", "a-coder"]).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("adm prompt a-coder TEXT --clear"),
+        "{stderr}"
+    );
+    assert_eq!(fixture.lines("clears"), vec![id; 3]);
+}
+
+/// ADM-201: a renewal tells only a bot's runner when to empty an idle chat,
+/// and `adm settings` changes it or turns it off.
+#[test]
+fn bot_idle_clear_reaches_only_bots_and_can_be_changed_or_turned_off() {
+    let fixture = start_power_fixture();
+    let agent = fixture.ready_workspace(workspace_spec("no-bot"));
+    let mut spec = workspace_spec("tidy-bot");
+    spec["role"] = "bot".into();
+    let bot = fixture.ready_workspace(spec);
+    let limit = |workspace| {
+        fixture.as_pod(workspace, "lease/renew", json!({}))["idleClearAfterSeconds"].clone()
+    };
+    assert_eq!(limit(&bot), 3600, "the default");
+    assert_eq!(limit(&agent), Value::Null);
+    fixture.cli_ok(&["settings", "set", "bot-idle-clear", "10m"]);
+    assert_eq!(limit(&bot), 600);
+    assert_eq!(fixture.idle_limit(&agent), 7200, "the other setting stays");
+    fixture.cli_ok(&["settings", "set", "bot-idle-clear", "0"]);
+    assert_eq!(
+        fixture
+            .cli_ok(&["settings", "get", "bot-idle-clear"])
+            .0
+            .trim(),
+        "off"
+    );
+    assert_eq!(limit(&bot), Value::Null);
+    let output = fixture
+        .cli(&["settings", "set", "bot-idle-clear", "soon"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("bot-idle-clear must be"), "{stderr}");
 }
 
 /// Stopping an idle workspace scales both its Deployments to 0 and keeps its

@@ -72,7 +72,7 @@ export async function twoHoursPassFor(state) {
  * --model: ADM-192), its Claude Code started by adm-claude in a private tmux
  * server, and its bot MCP server, all against the fake Anthropic API.
  */
-export async function startClaudeBot(t, botId) {
+export async function startClaudeBot(t, botId, runnerEnv = {}) {
   const directory = await mkdtemp(join(tmpdir(), "adm-bot-claude-wakeup-"));
   const api = startTuiFake();
   await new Promise((resolve) => api.server.listen(0, "127.0.0.1", resolve));
@@ -98,7 +98,7 @@ export async function startClaudeBot(t, botId) {
     port,
     podUid: "11111111-1111-4111-8111-111111111111",
     harness: "claude",
-    env: podEnv,
+    env: { ...podEnv, ...runnerEnv },
     model: null,
   });
   const workspaceFile = join(directory, "bot-workspace.json");
@@ -199,6 +199,8 @@ export async function startClaudeBot(t, botId) {
     api,
     lifecycle,
     state,
+    env,
+    logs: () => bot.runner.errors,
     mcp,
     request,
     status,

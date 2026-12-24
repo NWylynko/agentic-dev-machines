@@ -46,6 +46,7 @@ import {
   agentMessageInput,
   type AgentMessageAuthorization,
 } from "./manager-messages.ts";
+import { chatClears } from "./chat-clear.ts";
 import {
   refuseNewScheduleWhileStopping,
   streamWorkspaceDrain,
@@ -421,6 +422,8 @@ async function lifecycleRuntimeCall(
     starting?: boolean;
     /** coding-agent-idle-stop (ADM-198); null when off or not for this one. */
     idleStopAfterSeconds?: number | null;
+    /** bot-idle-clear (ADM-201); null when off or not a bot. */
+    idleClearAfterSeconds?: number | null;
     /** The workspace's name now: adm rename changes it (ADM-86). */
     name?: string;
     /** The stop an idle-stop call began, if any. */
@@ -454,7 +457,7 @@ function runtimeAction(method: string, pathname: string): string {
   if (endpoint === "resume" || endpoint === "retry") return "resume";
   if (endpoint === "goals") return "goal";
   if (endpoint === "loops" || endpoint === "wakeup") return "loop";
-  if (endpoint === "queue/clear") return "prompt";
+  if (endpoint === "queue/clear" || endpoint === "clear") return "prompt";
   return "read";
 }
 async function authorizeRuntimeRequest(
@@ -795,6 +798,11 @@ function startRuntimeLeaseRenewal() {
       // Not awaited: a slow look at the agent never holds up a renewal.
       const agent = workspaces.get(workspaceId);
       if (renewed.name) agent?.renamed(renewed.name);
+      if (agent?.config.role === "bot") {
+        const limit = renewed.idleClearAfterSeconds;
+        void agent.idle.renewed(limit, () => clearIdleChat(agent, limit!));
+        return;
+      }
       if (agent?.config.role !== "coding") return;
       void agent.idle.renewed(renewed.idleStopAfterSeconds, async (seconds) => {
         const { operationId } = await lifecycleRuntimeCall(
@@ -1290,6 +1298,10 @@ async function claudeCodeEnabled(workspace: Workspace) {
 
 async function runtimeStatusReport(workspace: Workspace) {
   const wakeup = await runtimeWakeupReport(workspace);
+  const clears =
+    workspace.config.role === "bot"
+      ? (await chatClears(workspace.config)).slice(-3)
+      : [];
   return {
     ...(workspace.config.role === "coding"
       ? { idle: workspace.idle.report() }
@@ -1297,6 +1309,10 @@ async function runtimeStatusReport(workspace: Workspace) {
     ...(await runtimeActivityReport(workspace)),
     ...((await claudeCodeEnabled(workspace)) ? { claudeCode: true } : {}),
     ...(wakeup ? { wakeup } : {}),
+    // The last times ADM emptied a bot's chat, for adm status (ADM-201).
+    ...(clears.length
+      ? { clears: clears.map(({ at, by }) => ({ at, by })) }
+      : {}),
   };
 }
 
@@ -1413,6 +1429,35 @@ async function serialized<T>(operation: () => Promise<T>): Promise<T> {
     () => {},
   );
   return result;
+}
+
+const idleClearsPutOff = new Map<string, string>();
+/**
+ * Empties the chat of a bot idle for `seconds` (ADM-201). False when it was
+ * put off: the next lease renewal looks again.
+ */
+async function clearIdleChat(workspace: Workspace, seconds: number) {
+  const { id } = workspace.config;
+  return serialized(async () => {
+    try {
+      // Again, with every request that came before this one handled.
+      if (await workspace.idle.notIdleFor(seconds)) return false;
+      await assertActive(id);
+      await workspace.clearChat("idle");
+      idleClearsPutOff.delete(id);
+      return true;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      // Once per reason, not on every renewal.
+      if (idleClearsPutOff.get(id) !== reason) {
+        idleClearsPutOff.set(id, reason);
+        process.stderr.write(
+          `${JSON.stringify({ level: "warn", event: "idle_clear_put_off", workspace: id, reason })}\n`,
+        );
+      }
+      return false;
+    }
+  });
 }
 
 /**
@@ -1549,7 +1594,7 @@ const server = createServer(async (request, response) => {
         ),
       });
     const match =
-      /^\/v1\/workspaces\/([^/]+)(?:\/(input|agent-messages|agent-ready|drain|abort|events|entries|history|notes|goals|loops|wakeup|resume|retry|kubernetes-connection|model|models|branches|branch|tree|new|import|compact|reset|settings|queue\/clear|queue|tools|resources\/reload|resources|trust|extensions(?:\/.*)?|bash(?:\/[^/]+(?:\/events|\/abort)?)?))?$/.exec(
+      /^\/v1\/workspaces\/([^/]+)(?:\/(input|clear|agent-messages|agent-ready|drain|abort|events|entries|history|notes|goals|loops|wakeup|resume|retry|kubernetes-connection|model|models|branches|branch|tree|new|import|compact|reset|settings|queue\/clear|queue|tools|resources\/reload|resources|trust|extensions(?:\/.*)?|bash(?:\/[^/]+(?:\/events|\/abort)?)?))?$/.exec(
         url.pathname,
       );
     if (!match) throw new ApiError(404, "NOT_FOUND", "Unknown endpoint");
@@ -1637,6 +1682,17 @@ const server = createServer(async (request, response) => {
         "NOT_A_CLAUDE_AGENT",
         "Workspace notes are for a Claude Code agent's hook; a Pi agent has them in its prompt",
       );
+    // adm clear (ADM-201), for Claude and Pi bots alike.
+    if (request.method === "POST" && action === "clear") {
+      await body(request);
+      const workspace = workspaces.get(id);
+      if (!workspace)
+        throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
+      return await serialized(async () => {
+        await assertActive(id, requestSignal);
+        return json(response, 200, await workspace.clearChat("person"));
+      });
+    }
     if (claudeCode) {
       // A Claude bot keeps its wakeups (TASK-225), armed by its Claude
       // through the bot MCP server (target claude, checked below).

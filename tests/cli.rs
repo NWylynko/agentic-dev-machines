@@ -408,6 +408,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
         "port",
         "prompt",
         "abort",
+        "clear",
         "history",
         "loops",
         "browser",
@@ -3170,6 +3171,19 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
         text.contains("failed: Claude Code is not running (it was for: waiting on CI)"),
         "{text}"
     );
+
+    // ADM-201: when ADM emptied its chat.
+    fs::write(
+        &report,
+        r#"{"activity":{"status":"idle"},"clears":[{"at":1798078718569,"by":"person"},{"at":1798164000000,"by":"idle"}]}"#,
+    )
+    .unwrap();
+    let json = assert_ok(adm(root.path(), &["status", "boss", "--json"]));
+    assert_eq!(json["agent"]["clears"][1]["by"], "idle", "{json}");
+    let text = adm(root.path(), &["status", "boss"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains(", with adm clear"), "{text}");
+    assert!(text.contains(", because it was idle"), "{text}");
 
     // Delivered: the runner reports none, and so does adm status.
     fs::write(&report, r#"{"activity":{"status":"idle"}}"#).unwrap();

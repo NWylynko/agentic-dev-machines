@@ -51,7 +51,11 @@ export function promptCacheDecision(
  * Set on a conversation started for an expired cache, until its first input
  * is admitted with the notice in front.
  */
-export const FreshConversationDocument = defineDoc<{ noticePending: boolean }>({
+export const FreshConversationDocument = defineDoc<{
+  noticePending: boolean;
+  /** Instead of `freshConversationNotice`: ADM emptied the chat (ADM-201). */
+  cleared?: { at: number; by: "idle" | "person"; lastMessage?: string };
+}>({
   kind: "adm.fresh-conversation",
   checkpointWhen: admDocCheckpointWhen,
   version: 1,
@@ -66,17 +70,23 @@ export function withFreshConversationNotice(
   draft: SubmissionDraft,
   note?: string,
 ): SubmissionDraft {
+  return withNotes(draft, freshConversationNotice, note);
+}
+
+export function withNotes(
+  draft: SubmissionDraft,
+  notice: string | undefined,
+  note?: string,
+): SubmissionDraft {
   if (draft.type !== "input") return draft;
   const content = draft.content;
   return {
     ...draft,
     content:
       typeof content === "string"
-        ? [freshConversationNotice, content, ...(note ? [note] : [])].join(
-            "\n\n",
-          )
+        ? [notice, content, note].filter(Boolean).join("\n\n")
         : [
-            { type: "text", text: freshConversationNotice },
+            ...(notice ? [{ type: "text" as const, text: notice }] : []),
             ...content,
             ...(note ? [{ type: "text" as const, text: note }] : []),
           ],

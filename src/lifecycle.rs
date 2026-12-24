@@ -1360,6 +1360,10 @@ fn collect_runtime_status(
                         }
                         // The armed or failed wakeup (ADM-192); none clears it.
                         status["wakeup"] = report.get("wakeup").cloned().unwrap_or(Value::Null);
+                        // When ADM last emptied a bot's chat (ADM-201).
+                        if let Some(clears) = report.get("clears") {
+                            status["clears"] = clears.clone();
+                        }
                         if let Some(idle) = report.get("idle") {
                             status["idle"] = idle.clone();
                         }
@@ -1423,6 +1427,18 @@ fn valid_wakeup_report(wakeup: &Value) -> bool {
                 .as_str()
                 .is_some_and(|error| error.chars().count() <= 2000)
         })
+}
+
+/// When ADM last emptied a bot's chat, and why (ADM-201, `runtimeStatusReport`
+/// in packages/runner/src/main.ts).
+fn valid_clears_report(clears: &Value) -> bool {
+    clears.as_array().is_some_and(|clears| {
+        clears.len() <= 16
+            && clears.iter().all(|clear| {
+                clear["at"].as_u64().is_some()
+                    && clear["by"].as_str().is_some_and(|by| by.len() <= 32)
+            })
+    })
 }
 
 /// How long a coding agent has been idle, or what keeps it from counting as
@@ -1492,6 +1508,11 @@ fn valid_runtime_status_report(report: &Value) -> bool {
     }
     if let Some(wakeup) = report.get("wakeup")
         && !valid_wakeup_report(wakeup)
+    {
+        return false;
+    }
+    if let Some(clears) = report.get("clears")
+        && !valid_clears_report(clears)
     {
         return false;
     }
