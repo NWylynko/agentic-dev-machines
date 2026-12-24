@@ -42,6 +42,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/workspaces/{alpha}/resize", "{}"),
     ("POST", "/v1/workspaces/{alpha}/rename", "{}"),
     ("PUT", "/v1/workspaces/{alpha}/herdr", "{}"),
+    ("GET", "/v1/agent-states", ""),
     ("GET", "/v1/settings", ""),
     ("PUT", "/v1/settings/default-harness", "{}"),
     ("GET", "/v1/templates", ""),
@@ -129,6 +130,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/workspaces/{alpha}/runtime/lease/ack", "{}"),
     ("POST", "/v1/workspaces/{alpha}/runtime/check", "{}"),
     ("POST", "/v1/workspaces/{alpha}/runtime/idle-stop", "{}"),
+    ("POST", "/v1/workspaces/{alpha}/runtime/activity", "{}"),
 ];
 
 /// Requests no route takes, or takes only by a loose match.
@@ -173,6 +175,7 @@ const NEAR_MISSES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/workspaces/a/b/runtime/lease", "{}"),
     ("POST", "/v1/workspaces/a/b/runtime/message", "{}"),
     ("GET", "/v1/workspaces/{alpha}/runtime/adopt", ""),
+    ("GET", "/v1/agent-states?since=soon", ""),
     ("POST", "/v1/settings", "{}"),
     ("GET", "/v1/settings/", ""),
     ("GET", "/v1/settings/default-harness", ""),

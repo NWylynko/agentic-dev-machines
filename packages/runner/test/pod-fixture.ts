@@ -37,6 +37,15 @@ export async function startPodLifecycle({
   let rejectLeaseChecks = false;
   /** The workspaces' phase is `starting`: prompts may wait (ADM-68). */
   let starting = false;
+  /** What agents reported (ADM-248), and what each report is answered. */
+  const activityReports: {
+    sourceId: string;
+    status: number;
+    state: string;
+    reportId: string;
+    agoMs: number;
+  }[] = [];
+  let activityStatus = 200;
   const server = createServer(async (request, response) => {
     const headers = { "content-type": "application/json" };
     const source = identities.get(
@@ -104,7 +113,7 @@ export async function startPodLifecycle({
         .end(await upstream.text());
     }
     const runtime =
-      /^\/v1\/workspaces\/([^/]+)\/runtime\/(authorize|lease|lease\/renew|check)$/.exec(
+      /^\/v1\/workspaces\/([^/]+)\/runtime\/(authorize|lease|lease\/renew|check|activity)$/.exec(
         requestUrl,
       );
     if (request.method === "POST" && runtime) {
@@ -123,6 +132,12 @@ export async function startPodLifecycle({
             error: { message: "the lease moved to another" },
           }),
         );
+      if (runtime[2] === "activity") {
+        activityReports.push({ sourceId, status: activityStatus, ...value });
+        return response
+          .writeHead(activityStatus, headers)
+          .end(JSON.stringify({ recorded: true }));
+      }
       return response.writeHead(200, headers).end(
         JSON.stringify({
           workspaceId: sourceId,
@@ -146,6 +161,10 @@ export async function startPodLifecycle({
     identities,
     connectorRequests,
     agentsFileRequests,
+    activityReports,
+    set activityStatus(value: number) {
+      activityStatus = value;
+    },
     get failAgentsFile() {
       return failAgentsFile;
     },
