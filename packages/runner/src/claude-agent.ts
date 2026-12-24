@@ -38,6 +38,7 @@ import {
 } from "./claude-input-box.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
 import type { WorkspaceConnectors } from "./connectors.ts";
+import type { KeptMessages } from "./kept-messages.ts";
 import { clockNote } from "./clock.ts";
 import { shortReason } from "./drain.ts";
 import { diskFullNote } from "./disk-full.ts";
@@ -178,6 +179,8 @@ export class ClaudeCodeSession {
   readonly loginResumeEvents = new EventEmitter().setMaxListeners(0);
   /** The turn this Claude's restart cut off (ADM-180), once a runner looks. */
   restart?: ClaudeRestart;
+  /** A bot's: messages that wait for its Claude to start (ADM-260). */
+  kept?: KeptMessages;
   /** What a conversation that /clear starts should know, besides its prompt. */
   newConversationNote?: (requestId?: string) => Promise<string | undefined>;
   /** What an emptied chat's first prompt should know (ADM-201). */
@@ -869,7 +872,10 @@ export class ClaudeCodeSession {
     if (loginFailure && claudeLoginResumes(this, loginFailure))
       return ["the current turn, about to resume on the renewed Claude login"];
     return status.status === "idle"
-      ? ((await this.restart?.unfinishedWork()) ?? [])
+      ? [
+          ...((await this.restart?.unfinishedWork()) ?? []),
+          ...(this.kept?.count ? ["a message it has not been given yet"] : []),
+        ]
       : [];
   }
 
@@ -967,12 +973,16 @@ export class ClaudeCodeSession {
     );
   }
 
-  /** Waits for a Claude that is starting; one that isn't up is no wait. */
-  private async whenStarted() {
+  /** Claude is up and not ready yet. One that isn't up is not starting. */
+  async isStarting() {
     const pane = await this.pane();
     if (!pane || Date.now() - pane.createdAt >= CLAUDE_READY_DEADLINE_MS)
-      return;
-    if ((await this.record(pane))?.status === undefined) await this.whenReady();
+      return false;
+    return (await this.record(pane))?.status === undefined;
+  }
+
+  private async whenStarted() {
+    if (await this.isStarting()) await this.whenReady();
   }
 
   /** Escape to Claude, as a person would: ends the turn or Claude's question. */

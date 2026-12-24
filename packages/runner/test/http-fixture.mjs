@@ -199,6 +199,8 @@ async function startBotLifecycle(
   await writeFile(tokenFile, "fixture-runtime-token\n", { mode: 0o600 });
   const authorizations = [];
   const agentMessages = [];
+  // `loseAnswer`: the next message's answer never reaches its sender.
+  const messageFaults = { loseAnswer: false };
   const operations = new Map();
   // Added to what a lease renewal answers, how many were answered, and how far
   // this lifecycle's clock is ahead, for a runner whose clock is too.
@@ -419,12 +421,29 @@ async function startBotLifecycle(
                 : value.text,
               requestId: value.requestId,
             }),
+            // AGENT_MESSAGE_FORWARD_TIMEOUT in src/manager_messages.rs.
+            signal: AbortSignal.timeout(25_000),
           },
         );
-        response
-          .writeHead(forwarded.status, headers)
-          .end(await forwarded.text());
+        const answer = await forwarded.text();
+        if (messageFaults.loseAnswer) {
+          messageFaults.loseAnswer = false;
+          response.destroy();
+          return;
+        }
+        response.writeHead(forwarded.status, headers).end(answer);
       } catch (error) {
+        if (error.name === "TimeoutError") {
+          response.writeHead(504, headers).end(
+            JSON.stringify({
+              error: {
+                code: "MESSAGE_UNCONFIRMED",
+                message: `manager bot ${manager.name} (${managerId}) did not confirm the message; it may still have arrived`,
+              },
+            }),
+          );
+          return;
+        }
         response.writeHead(410, headers).end(
           JSON.stringify({
             error: {
@@ -612,6 +631,7 @@ async function startBotLifecycle(
     authorizations,
     renewal,
     agentMessages,
+    messageFaults,
     operations,
     providerCatalogRequests,
     directoryRequest,
