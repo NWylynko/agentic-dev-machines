@@ -93,6 +93,10 @@ fn adm_from(root: &Path, current_dir: Option<&Path>, arguments: &[&str]) -> Outp
 
 fn adm_in(root: &Path, current_dir: Option<&Path>, arguments: &[&str]) -> Command {
     let mut command = adm_command();
+    let mut kubectl = root.join("kubectl");
+    if !kubectl.exists() {
+        kubectl = support::cluster_addresses_kubectl(&root.join("no-cluster"));
+    }
     let herdr_bin = root.join("herdr-bin");
     let fixture_path = format!(
         "{}:{}",
@@ -105,7 +109,7 @@ fn adm_in(root: &Path, current_dir: Option<&Path>, arguments: &[&str]) -> Comman
         .arg("--state-dir")
         .arg(root.join("state"))
         .arg("--kubectl")
-        .arg(root.join("kubectl"))
+        .arg(kubectl)
         // Public CLI fixtures must not contact a host or shared runner.
         .args(["--runner-url"])
         .arg(
@@ -5992,6 +5996,8 @@ fn manifest_sets_the_workspace_timezone_from_the_flag_then_this_machine() {
             .env("HOME", root.path())
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("TZ", "Asia/Tokyo")
+            .arg("--kubectl")
+            .arg(root.path().join("no-cluster/kubectl"))
             .args(["manifest", "example"])
             .output()
             .unwrap(),

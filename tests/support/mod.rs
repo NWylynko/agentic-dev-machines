@@ -7,11 +7,35 @@
 #![allow(dead_code)]
 
 use std::{
+    fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     process::{Command, Output},
     thread::JoinHandle,
 };
+
+/// A `kubectl` in `folder` for a command that needs nothing from the cluster
+/// but its own addresses, as `adm manifest` does (ADM-161).
+pub fn cluster_addresses_kubectl(folder: &Path) -> PathBuf {
+    let kubectl = folder.join("kubectl");
+    fs::create_dir_all(folder).unwrap();
+    fs::write(
+        &kubectl,
+        r#"#!/bin/sh
+case "$*" in
+  "get nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services "*) ;;
+  *" get nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services "*) ;;
+  *) echo "this fixture has no cluster: kubectl $*" >&2; exit 1 ;;
+esac
+echo '{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
+    kubectl
+}
 
 /// The `adm` under test, without any `ADM_*` variable from the host.
 pub fn adm_command() -> Command {
@@ -21,11 +45,13 @@ pub fn adm_command() -> Command {
 }
 
 /// Removes every `ADM_*` variable this test process inherited from `command`'s
-/// environment. Call it before setting the test's own `ADM_*` values; use it
+/// environment, and those that lead a `kubectl` to a cluster: in a workspace
+/// that would be the one it runs in (ADM-161). Call it before setting the test's own `ADM_*` values; use it
 /// directly for commands (node, python) that start `adm` themselves.
 pub fn without_host_adm_environment(command: &mut Command) -> &mut Command {
     for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("ADM_") {
+        let host = name.to_string_lossy();
+        if host.starts_with("ADM_") || host.starts_with("KUBERNETES_") || host == "KUBECONFIG" {
             command.env_remove(name);
         }
     }
