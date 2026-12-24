@@ -549,7 +549,7 @@ adm infisical status
 adm infisical logout
 ```
 
-One Infisical [Universal Auth machine identity](https://infisical.com/docs/documentation/platform/identities/universal-auth) serves the whole installation: every new shell (zsh or bash, interactive or not, including Claude Code's and Pi's bash tools) in every coding workspace, including ones a bot creates, starts with a short-lived access token for it in `INFISICAL_TOKEN`. So `infisical run --projectId … --env=dev -- …` works with no per-workspace login, including a project's own npm `@infisical/cli` under `pnpm` (which a PATH wrapper could not reach). `--domain URL` points at a self-hosted Infisical; the default is `https://app.infisical.com`.
+One Infisical [Universal Auth machine identity](https://infisical.com/docs/documentation/platform/identities/universal-auth) serves the whole installation: every new shell (zsh or bash, interactive or not, including Claude Code's and Pi's bash tools) in every coding workspace, including ones a bot creates, starts with a short-lived access token for it in `INFISICAL_TOKEN`. The `infisical` command is in the coding image (not in a bot's), so `infisical run --projectId … --env=dev -- …` works with nothing to install and no per-workspace login. So does a project's own npm `@infisical/cli` under `pnpm` (which a PATH wrapper could not reach). `--domain URL` points at a self-hosted Infisical; the default is `https://app.infisical.com`.
 
 Set the identity up for development secrets only, because every coding workspace (and so every agent) can read whatever it can read:
 

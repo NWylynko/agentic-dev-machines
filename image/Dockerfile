@@ -101,6 +101,22 @@ RUN set -eux; case "${TARGETARCH:-amd64}" in \
     echo "$sha  /tmp/fnm.zip" | sha256sum --check; \
     unzip /tmp/fnm.zip -d /usr/local/bin; chmod 0755 /usr/local/bin/fnm; /usr/local/bin/fnm --version
 
+# The Infisical CLI, for `infisical run` with each shell's INFISICAL_TOKEN (TASK-138, ADM-271).
+FROM debian:bookworm-slim AS infisical-build
+ARG TARGETARCH
+ARG INFISICAL_VERSION=0.46.4
+ARG INFISICAL_SHA256_AMD64=552379d791af8b1ee1857caeaaddca2ec562ca0b1e20590608b7fdbbf9cca269
+ARG INFISICAL_SHA256_ARM64=f3462b46d1d3025bbdcdf55a25a7f00b6b3b06962d08c456739919d490b9514a
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN set -eux; arch="${TARGETARCH:-amd64}"; case "$arch" in \
+      amd64) sha="$INFISICAL_SHA256_AMD64" ;; \
+      arm64) sha="$INFISICAL_SHA256_ARM64" ;; \
+      *) echo "no infisical build for ${arch}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /tmp/infisical.tar.gz "https://github.com/Infisical/cli/releases/download/v${INFISICAL_VERSION}/cli_${INFISICAL_VERSION}_linux_${arch}.tar.gz"; \
+    echo "$sha  /tmp/infisical.tar.gz" | sha256sum --check; \
+    tar -xzf /tmp/infisical.tar.gz -C /usr/local/bin --no-same-owner infisical; infisical --version
+
 FROM debian:bookworm-slim AS workspace-tools
 ARG NODE_VERSION
 ARG OH_MY_ZSH_REVISION=4d4cfc287e9d887b81242c0e431b5f49f9cec5c1
@@ -202,6 +218,8 @@ COPY --chmod=755 --from=artifactfs-build /go/bin/artifact-fs /usr/local/lib/adm/
 # through DOCKER_HOST; same release as the engine image pinned in src/workspaces.rs.
 COPY --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
+# In /usr/bin: in /usr/local/bin it would make `npm install -g @infisical/cli` fail (EEXIST).
+COPY --from=infisical-build /usr/local/bin/infisical /usr/bin/infisical
 # These name files that the role copies in last. Every new zsh and bash exports a fresh
 # INFISICAL_TOKEN from `adm infisical login` (TASK-138).
 RUN printf '\n# ADM: INFISICAL_TOKEN from the cluster login (TASK-138).\n. /usr/local/share/adm/infisical-env.sh\n' | tee -a /etc/zsh/zshenv >> /etc/bash.bashrc \
