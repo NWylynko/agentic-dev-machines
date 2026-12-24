@@ -289,7 +289,7 @@ pub fn namespace_disk_use(cli: &Cli) -> Result<Vec<(String, u64)>> {
     namespace_disk_use_with(cli, workspaces::kubectl)
 }
 
-/// For `adm list`, inside the lifecycle's 1 s runtime-status bound.
+/// For `adm list`: ended after 5 s, like its other kubectl reads.
 pub fn namespace_disk_use_bounded(cli: &Cli) -> Result<Vec<(String, u64)>> {
     namespace_disk_use_with(cli, workspaces::kubectl_for_list)
 }
