@@ -19,7 +19,8 @@ use crate::{
     lifecycle_routes::Authorized,
     token_digest::TokenDigest,
     workspaces::{
-        READINESS_STAGE, Workspace, WorkspaceStore, kubectl, lifecycle_receipt, lifecycle_stage,
+        OVERTAKEN_START, READINESS_STAGE, Workspace, WorkspaceStore, kubectl, lifecycle_receipt,
+        lifecycle_stage,
     },
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -560,6 +561,41 @@ impl WorkspaceStore {
         )?;
         let rows = statement.query_map([workspace_id], |row| row.get(0))?;
         rows.map(|row| Ok(row?)).collect()
+    }
+
+    /// The other starts of this operation's workspace that nothing else wakes.
+    pub fn overtaken_starts(&self, operation_id: &str) -> Result<Vec<String>> {
+        let mut statement = self.connection.prepare(&format!(
+            "SELECT operation.operation_id FROM lifecycle_operations AS operation JOIN workspaces AS workspace ON workspace.id=operation.workspace_id
+             WHERE workspace.id=(SELECT workspace_id FROM lifecycle_operations WHERE operation_id=?1) AND {OVERTAKEN_START} ORDER BY operation.rowid"
+        ))?;
+        let rows = statement.query_map([operation_id], |row| row.get(0))?;
+        rows.map(|row| Ok(row?)).collect()
+    }
+
+    /// Leaves the operation waiting for a slot, only while its workspace waits
+    /// for one too, in one transaction. `false`: the workspace has moved on
+    /// since the operation looked, and it has to run again.
+    pub fn leave_queued(&self, operation_id: &str) -> Result<bool> {
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &self.connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        let waits: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM lifecycle_operations AS operation JOIN workspaces AS workspace ON workspace.id=operation.workspace_id WHERE operation.operation_id=?1 AND workspace.phase=?2)",
+            [operation_id, crate::agent_queue::QUEUED],
+            |row| row.get(0),
+        )?;
+        if waits {
+            self.update_lifecycle_operation(
+                operation_id,
+                crate::agent_queue::QUEUED,
+                "waiting for a slot",
+                None,
+            )?;
+            transaction.commit()?;
+        }
+        Ok(waits)
     }
 
     fn next_waiting_prompt(&self, workspace_id: &str) -> Result<Option<(i64, String)>> {
