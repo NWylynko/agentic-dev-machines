@@ -117,6 +117,19 @@ impl Cluster {
             }
             done(kubectl(&kubeconfig, &command, None));
         }
+        // Enough of Longhorn for setup to begin; it has no nodes of Longhorn's.
+        for command in [
+            &["create", "namespace", "longhorn-system"][..],
+            &[
+                "create",
+                "configmap",
+                "longhorn-default-setting",
+                "-n",
+                "longhorn-system",
+            ][..],
+        ] {
+            done(kubectl(&kubeconfig, command, None));
+        }
         for (index, (name, ready, spec)) in [
             ("good", "True", json!({"taints":null})),
             ("slow", "True", json!({"taints":null})),
@@ -145,7 +158,8 @@ impl Cluster {
                 &["patch", "node", name, "--type=merge", "-p", &spec],
                 None,
             ));
-            let status = json!({"status":{"addresses":[{"type":"InternalIP","address":format!("192.168.7.{}", index + 10)}],"conditions":[{"type":"Ready","status":ready,"reason":"Test","message":"","lastHeartbeatTime":null,"lastTransitionTime":null}]}}).to_string();
+            // What `adm setup` asks of a node (ADM-294).
+            let status = json!({"status":{"nodeInfo":{"kubeletVersion":"v1.36.5+k3s1","operatingSystem":"linux","architecture":"amd64","kernelVersion":"6.12.57+deb13-amd64","containerRuntimeVersion":"containerd://2.1.5-k3s1"},"runtimeHandlers":[{"name":"","features":{"userNamespaces":true}}],"addresses":[{"type":"InternalIP","address":format!("192.168.7.{}", index + 10)}],"conditions":[{"type":"Ready","status":ready,"reason":"Test","message":"","lastHeartbeatTime":null,"lastTransitionTime":null}]}}).to_string();
             done(kubectl(
                 &kubeconfig,
                 &[
@@ -264,7 +278,7 @@ impl Cluster {
         drop(stdin);
         let output = child.wait_with_output().unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
-        // This cluster has no Longhorn, so every run ends there at the latest.
+        // This cluster's Longhorn has no nodes, so every run ends there at the latest.
         assert!(!output.status.success(), "{stderr}");
         stderr
     }
@@ -502,9 +516,9 @@ fn a_new_controller_image_is_pulled_before_the_running_controller_stops() {
         "{told}"
     );
     assert!(told.contains("other-platform"), "{told}");
-    // Only then the controller's turn: this cluster has no Longhorn.
+    // Only then the controller's turn, which ends at Longhorn's nodes.
     assert!(
-        at("active workspace leases") < at("ADM requires Longhorn"),
+        at("active workspace leases") < at("count Longhorn nodes"),
         "{told}"
     );
     assert!(
@@ -535,7 +549,7 @@ fn a_new_controller_image_is_pulled_before_the_running_controller_stops() {
     let kubelet = Kubelet::start(&cluster, Pulls::Refused);
     let told = cluster.adm(&["setup"]);
     assert!(kubelet.stop().is_empty(), "{told}");
-    assert!(told.contains("ADM requires Longhorn"), "{told}");
+    assert!(told.contains("count Longhorn nodes"), "{told}");
     assert!(!told.contains("controller image"), "{told}");
     assert_eq!(cluster.get(&["daemonset", PULLER]), Value::Null, "{told}");
 }
