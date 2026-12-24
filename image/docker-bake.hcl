@@ -44,3 +44,16 @@ target "roles" {
   tags       = PUSH_REPO == "" ? ["${role}:ci"] : []
   output     = PUSH_REPO == "" ? ["type=docker"] : ["type=image,name=${PUSH_REPO}/${role},push-by-digest=true,name-canonical=true,push=true"]
 }
+
+# The /repos file system tests of CI's job `repositories` (ADM-288). Not in a group,
+# so only a build that names it makes it. It reads the roles' cache and writes none:
+# the Actions cache is full, and the roles' small downloads depend on theirs.
+target "repositories-test" {
+  context    = "."
+  dockerfile = "image/Dockerfile"
+  target     = "repositories-test"
+  platforms  = ["linux/amd64"]
+  cache-from = CACHE == "gha" ? ["type=gha,scope=adm-repositories", "type=gha,scope=adm-dev"] : []
+  tags       = ["repositories-test:ci"]
+  output     = ["type=docker"]
+}
