@@ -291,7 +291,7 @@ pub fn namespace_disk_use(cli: &Cli) -> Result<Vec<(String, u64)>> {
 
 /// For `adm list`, inside the lifecycle's 1 s runtime-status bound.
 pub fn namespace_disk_use_bounded(cli: &Cli) -> Result<Vec<(String, u64)>> {
-    namespace_disk_use_with(cli, workspaces::kubectl_bounded)
+    namespace_disk_use_with(cli, workspaces::kubectl_for_list)
 }
 
 type Kubectl = fn(&Cli, &[&str], Option<&[u8]>) -> Result<Vec<u8>>;
