@@ -26,7 +26,7 @@ This installs the release CLI, workspace runtime and terminal into `~/.local/bin
 
 ## Quick start
 
-You need `kubectl` access to a cluster with a [StorageClass](deploy/storage.md) configured.
+You need `kubectl` access to a cluster with Kubernetes 1.33 or later, Longhorn, and a network plugin that enforces network policy. [What the cluster needs](docs/installation.md#what-the-cluster-needs) has the whole list; `adm setup` checks it before it changes anything.
 
 ```sh
 adm setup                 # pick images and storage class; install the controller
