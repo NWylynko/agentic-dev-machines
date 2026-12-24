@@ -23,6 +23,22 @@ const { skip } = await claudeUnderTest();
 // The built-in tools a workspace's Claude keeps (Nick, 2026-11-16).
 const kept = ["Bash", "Read", "Edit", "Write", "Glob", "Grep", "ToolSearch", "Skill", "AskUserQuestion"];
 
+/**
+ * Skills with the names of claude.ai's synced ones and the Cloudflare
+ * connector's. Those need a real login and Claude's feature flags, so files
+ * stand in for them: skillOverrides goes by name, and Claude names a command
+ * in a folder FOLDER:NAME, as it names a connector's skill (ADM-144).
+ */
+async function addSkills(config) {
+  for (const name of ["android-widget-builder", "iphone-widget-builder"]) {
+    await mkdir(join(config, "skills", name), { recursive: true });
+    await writeFile(join(config, "skills", name, "SKILL.md"), `---\nname: ${name}\ndescription: Fixture of ${name}.\n---\nBuild it.\n`);
+  }
+  await mkdir(join(config, "commands", "cloudflare"), { recursive: true });
+  for (const name of ["wrangler", "durable-objects", "unlisted"])
+    await writeFile(join(config, "commands", "cloudflare", `${name}.md`), `---\ndescription: Fixture of ${name}.\n---\nDo it.\n`);
+}
+
 test(
   "adm claude offers only the kept built-in tools, no bundled skills, and still the repo's own skills",
   { timeout: 120000, skip },
@@ -44,6 +60,7 @@ test(
     );
     const state = join(directory, "state");
     await mkdir(state);
+    await addSkills(join(state, "config"));
     await writeFile(join(state, "mcp.json"), '{"mcpServers":{}}\n');
     const workspace = join(directory, "workspace.json");
     await writeFile(workspace, JSON.stringify({ name: "diet", cwd: checkout, repositories: true, manager: "manager-bot" }));
@@ -79,6 +96,9 @@ test(
     for (const bundled of ["dataviz", "claude-api", "keybindings-help", "fewer-permission-prompts", "plugin-authoring"])
       assert.ok(!sent.includes(bundled), `bundled skill ${bundled} is not listed`);
     assert.ok(sent.includes("repo-release"), "the repo's own skill is still listed");
+    assert.ok(!sent.includes("widget-builder"), "claude.ai's widget skills are not listed");
+    for (const name of ["cloudflare:wrangler", "cloudflare:durable-objects"])
+      assert.ok(sent.includes(name), `a coding agent keeps ${name}`);
     assert.ok(sent.includes("kept on this machine's local disk"), "the /repos note is in the prompt");
     // An agent with a manager bot, told as Pi's is (ADM-206, ADM-207).
     assert.ok(sent.includes(JSON.stringify(MANAGED_AGENT_NOTE).slice(1, -1)), "the managed-agent note is in the prompt");
@@ -103,6 +123,7 @@ test(
     await new Promise((resolve) => model.server.listen(0, "127.0.0.1", resolve));
     const state = join(directory, "state");
     await mkdir(state);
+    await addSkills(join(state, "config"));
     // The bot server as adm-claude-mcp config writes it, run from source.
     const botMcp = new URL("../packages/runner/src/bot-mcp.ts", import.meta.url).pathname;
     await writeFile(join(state, "mcp.json"), JSON.stringify({ mcpServers: { bot: { type: "stdio", command: "node", args: [botMcp] } } }));
@@ -134,6 +155,11 @@ test(
     const sent = JSON.stringify([turn.system, turn.messages]);
     assert.ok(sent.includes("own folder under ~"), "the storage note is in the prompt");
     assert.ok(!sent.includes("built-in browser"), "a bot has no browser");
+    assert.ok(!sent.includes("widget-builder"), "claude.ai's widget skills are not listed");
+    for (const name of ["cloudflare:wrangler", "cloudflare:durable-objects"])
+      assert.ok(!sent.includes(name), `a bot is not offered ${name}`);
+    // Only the skills named in adm-claude are off, not everything of the connector's.
+    assert.ok(sent.includes("cloudflare:unlisted"), "a skill adm-claude does not name is still listed");
     assert.ok(!sent.includes("kept on this machine's local disk"), "a bot has no /repos");
     // A Claude bot (TASK-255) gets every report, not only its own agents'.
     assert.ok(sent.includes("Every coding agent you manage"), "the bot's Claude is told its agents report to it");

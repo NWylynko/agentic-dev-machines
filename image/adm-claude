@@ -190,19 +190,27 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
     # image/adm-claude-notes) when their text changes; SessionStart (start,
     # resume, /clear) makes a new conversation get them again. Logs to
     # $state/notes.log.
+    # skillOverrides: exact names only, so a new claude.ai or Cloudflare skill
+    # is offered until it is added here. Bots keep the Cloudflare connector's
+    # tools but not its skills, which are for building on Cloudflare (ADM-144);
+    # Claude names a connector's skill CONNECTOR:SKILL.
     settings=$(node -e '
       const [home, state, config] = process.argv.slice(1);
-      const { hiddenTools = [] } = JSON.parse(require("fs").readFileSync(config, "utf8"));
+      const { hiddenTools = [], role } = JSON.parse(require("fs").readFileSync(config, "utf8"));
       const deny = hiddenTools.map((hidden) => {
         const [connector, ...tool] = hidden.split(":");
         return `mcp__${connector}__${tool.join(":").replace(/[^a-zA-Z0-9_-]/g, "_")}`;
       });
+      const skillsOff = ["android-widget-builder", "built-in-browser", "plugin-authoring", "chrome-browser", "computer-use", "deep-research", "docs", "docx", "iphone-widget-builder", "pdf", "pptx", "xlsx"];
+      if (role === "bot")
+        for (const name of ["agents-sdk", "artifacts", "basin", "cf-cli", "cloudflare", "cloudflare-app-bootstrap", "cloudflare-email-service", "cloudflare-one", "cloudflare-one-migrations", "durable-objects", "flagship", "frameworks-on-cloudflare", "gateway-workers", "k2", "nextjs-on-cloudflare", "programmable-flow-protection", "sandbox-migrate-to-next", "sandbox-next", "sandbox-stable", "turnstile-spin", "web-perf", "workers-best-practices", "workers-development", "workers-profiling", "wrangler"])
+          skillsOff.push(`cloudflare:${name}`);
       // Double quotes for the hook shell: ADM state paths have no $ or backquote.
       const quote = (value) => JSON.stringify(value);
       process.stdout.write(JSON.stringify({
         permissions: { additionalDirectories: [home], deny },
         skipDangerousModePermissionPrompt: true,
-        skillOverrides: Object.fromEntries(["built-in-browser", "plugin-authoring", "chrome-browser", "computer-use", "deep-research", "docs", "docx", "pdf", "pptx", "xlsx"].map((name) => [name, "off"])),
+        skillOverrides: Object.fromEntries(skillsOff.map((name) => [name, "off"])),
         hooks: {
           UserPromptSubmit: [{ hooks: [
             { type: "command", command: `adm-claude-agents-file turn ${quote(state)} 2>> ${quote(`${state}/agents-file.log`)}` },
