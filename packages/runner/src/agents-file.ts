@@ -5,6 +5,19 @@ import { readFile } from "node:fs/promises";
 import type { ConnectorLifecycle } from "./connectors.ts";
 import type { SharedAgentsFile } from "./resources.ts";
 
+/**
+ * The longest a model request waits for the document, the same as a turn's
+ * wait for its connector check. `image/adm-claude-agents-file` repeats it.
+ */
+const AGENTS_FILE_WAIT_MS = 5_000;
+/**
+ * How long after a read that got no answer in time the next requests go on
+ * without trying, so a hung lifecycle holds up a turn once and not once per
+ * request (ADM-235). A read that fails at once costs nothing and is tried
+ * again on the next request.
+ */
+export const AGENTS_FILE_PAUSE_MS = 30_000;
+
 export type AgentsFileStatus = {
   source: "installation";
   status: "current" | "unavailable";
@@ -20,6 +33,8 @@ export class WorkspaceAgentsFile {
   private lifecycle: ConnectorLifecycle;
   // Unset until the first provider request reads the document.
   private view: AgentsFileStatus | undefined;
+  /** When reads may start again after one timed out (monotonic). */
+  private pausedUntil = 0;
 
   constructor(lifecycle: ConnectorLifecycle) {
     this.lifecycle = lifecycle;
@@ -31,6 +46,8 @@ export class WorkspaceAgentsFile {
 
   /** Read the installation document for the next provider request. */
   async refresh(): Promise<SharedAgentsFile | undefined> {
+    if (performance.now() < this.pausedUntil) return undefined;
+    const timeout = AbortSignal.timeout(AGENTS_FILE_WAIT_MS);
     try {
       const token = (await readFile(this.lifecycle.tokenFile, "utf8")).trim();
       if (!token)
@@ -39,10 +56,13 @@ export class WorkspaceAgentsFile {
         `${this.lifecycle.url.replace(/\/$/, "")}/v1/runtime/agents-file`,
         {
           headers: { authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(15_000),
+          signal: timeout,
         },
       );
-      const value = (await response.json().catch(() => ({}))) as {
+      const value = (await response.json().catch(() => {
+        timeout.throwIfAborted();
+        return {};
+      })) as {
         revision?: unknown;
         content?: unknown;
         error?: { message?: string };
@@ -67,6 +87,8 @@ export class WorkspaceAgentsFile {
         content: value.content,
       };
     } catch (error) {
+      if (timeout.aborted)
+        this.pausedUntil = performance.now() + AGENTS_FILE_PAUSE_MS;
       const cause = causeOf(error);
       this.view = {
         source: "installation",

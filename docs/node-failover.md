@@ -62,4 +62,4 @@ Not yet run. Needs a release with this change on the cluster (`adm update`).
    - whether the workspace on the healthy node kept its turn running the whole time (target: uninterrupted); `adm system-log` should show no `held by another pod` crash loops and the lifecycle should log `revoked runtime lease of workspace … holder …` for each moved workspace;
    - anything left `Terminating` or attached to the dead node.
 6. Power the node back on. Its old Pods must not take any workspace back (they were force deleted; any old runtime gets 403).
-7. Write the numbers into this file and `docs/implementation-notes.md` under TASK-91.
+7. Write the numbers into this file and a new note, `docs/notes/TASK-91.md`.

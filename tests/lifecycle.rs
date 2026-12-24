@@ -729,7 +729,8 @@ elif args[:2] == ['get','workloads.kueue.x-k8s.io,localqueues.kueue.x-k8s.io']:
     print(json.dumps({'kind':'List','items':json.loads((root/'kueue-others.json').read_text())+items}))
 elif args[:2] == ['get','workloads.kueue.x-k8s.io'] and '--watch' in args:
     # The admission watcher: no event comes while a test keeps an agent queued.
-    while (root/'kueue-pending').exists(): time.sleep(.05)
+    # `kueue-watch-late`: Kueue has admitted them, but its event is still on its way (ADM-280).
+    while (root/'kueue-pending').exists() or (root/'kueue-watch-late').exists(): time.sleep(.05)
     # Kueue freed its slots: every agent waiting is admitted.
     with locked(): state=load_state()
     for namespace, item in state.items():
@@ -14325,6 +14326,151 @@ fn a_bots_prompts_to_a_queued_agent_are_kept_and_delivered_once_in_order() {
     thread::sleep(Duration::from_millis(300));
     assert_eq!(fixture.turn_messages(), ["first", "second"]);
     assert!(fixture.record(&id)["waiting_prompts"].is_null());
+}
+
+impl MaintenanceFixture {
+    /// A start of a stopped agent, waiting for a slot. Kueue has one from now
+    /// on, but the watcher hears of it only once `kueue-watch-late` is gone,
+    /// so another start gets it first.
+    fn start_waiting_for_a_slot(&mut self, id: &str, message: &str) -> String {
+        fs::write(self.file("kueue-pending"), "").unwrap();
+        let start = self.start_with_prompt(id, message);
+        self.operation_reaches(&start, "queued");
+        // Its worker asks Kueue once more after that, and would find the slot.
+        // A new lifecycle has no such worker.
+        self.restart();
+        fs::write(self.file("kueue-watch-late"), "").unwrap();
+        fs::remove_file(self.file("kueue-pending")).unwrap();
+        assert_eq!(self.operation(&start)["status"], "queued");
+        start
+    }
+
+    fn start_with_prompt(&self, id: &str, message: &str) -> String {
+        let prompt = json!({"prompt":{"message":message,"requestId":format!("bot:{message}"),"whenBusy":"followUp"}});
+        let (status, receipt) = self.bot_operates("start", id, prompt);
+        assert_eq!(status, 202, "{receipt}");
+        receipt["operationId"].as_str().unwrap().to_owned()
+    }
+}
+
+/// ADM-280: main went red on a start that stayed `queued` for ever, because
+/// another start of the same agent had taken the slot. Both end now, also when
+/// the lifecycle dies in between, and after one that left such a start behind.
+#[test]
+fn a_start_whose_slot_another_start_took_ends_with_it() {
+    let mut fixture = start_power_fixture();
+    fs::write(fixture.file("kueue-installed"), "").unwrap();
+    fixture.leased_bot("boss");
+    let (_, id) = fixture.stopped_ticket_agent("waits");
+    let first = fixture.start_waiting_for_a_slot(&id, "first");
+    let second = fixture.start_with_prompt(&id, "second");
+    fixture.operation_reaches(&second, "completed");
+    fixture.operation_reaches(&first, "completed");
+    assert_eq!(fixture.turn_messages(), ["first", "second"]);
+
+    // The same, but the lifecycle dies while the second start hands over the prompts.
+    let stop = fixture.admitted("stop", &id, json!({}));
+    fixture.operation_reaches(&stop, "completed");
+    let third = fixture.start_waiting_for_a_slot(&id, "third");
+    fs::write(fixture.file("hold-input"), "").unwrap();
+    let fourth = fixture.start_with_prompt(&id, "fourth");
+    wait_for(|| (fixture.turn_messages().len() == 3).then_some(()));
+    assert_eq!(fixture.operation(&third)["status"], "queued");
+    fixture.service.crash();
+    fs::remove_file(fixture.file("hold-input")).unwrap();
+    fixture.restart();
+    fixture.operation_reaches(&fourth, "completed");
+    fixture.operation_reaches(&third, "completed");
+    let all = ["first", "second", "third", "fourth"];
+    assert_eq!(fixture.turn_messages(), all);
+
+    // What a lifecycle from before ADM-280 left behind.
+    let left = fixture.database().execute(
+        "UPDATE lifecycle_operations SET status='queued',stage='waiting for a slot' WHERE operation_id=?1",
+        [&third],
+    );
+    assert_eq!(left.unwrap(), 1);
+    fixture.restart();
+    fixture.operation_reaches(&third, "completed");
+    assert_eq!(fixture.record(&id)["phase"], "ready");
+    assert_eq!(fixture.turn_messages(), all);
+}
+
+/// The start that took the slot fails: the one that waited is tried too, and
+/// ends with its reason. The next start brings the agent up with both prompts.
+#[test]
+fn a_waiting_start_ends_with_a_reason_when_the_one_that_got_the_slot_fails() {
+    let mut fixture = start_power_fixture();
+    fs::write(fixture.file("kueue-installed"), "").unwrap();
+    fixture.leased_bot("boss");
+    let (_, id) = fixture.stopped_ticket_agent("waits");
+    let first = fixture.start_waiting_for_a_slot(&id, "first");
+    fs::write(fixture.file("slow-pod.json"), pod_pulling("test-image", 3)).unwrap();
+    let second = fixture.start_with_prompt(&id, "second");
+    for start in [&second, &first] {
+        let failed = fixture.operation_reaches(start, "failed");
+        let reason = failed["lastError"].as_str().unwrap();
+        assert!(reason.contains("test-image"), "{failed}");
+    }
+    assert!(fixture.turn_messages().is_empty());
+    fs::remove_file(fixture.file("slow-pod.json")).unwrap();
+    let third = fixture.admitted("start", &id, json!({}));
+    fixture.operation_reaches(&third, "completed");
+    assert_eq!(fixture.turn_messages(), ["first", "second"]);
+}
+
+/// Between marking the workspace `queued` and recording the operation as
+/// `queued`, another operation can move the workspace on. A trigger does so at
+/// that very moment, since nothing outside can hold it open.
+#[test]
+fn an_operation_is_left_queued_only_while_its_workspace_is() {
+    let fixture = start_power_fixture();
+    fs::write(fixture.file("kueue-installed"), "").unwrap();
+    let (_, id) = fixture.stopped_ticket_agent("waits");
+    let moves_on_to = |phase: &str| {
+        fixture
+            .database()
+            .execute_batch(&format!(
+                "DROP TRIGGER IF EXISTS moves_on; DROP TABLE IF EXISTS moves_on_once;
+                 CREATE TABLE moves_on_once(once); INSERT INTO moves_on_once VALUES(1);
+                 CREATE TRIGGER moves_on AFTER UPDATE ON workspaces WHEN NEW.phase='queued' AND EXISTS(SELECT 1 FROM moves_on_once) BEGIN
+                   DELETE FROM moves_on_once;
+                   UPDATE workspaces SET phase='{phase}',spec=json_set(NEW.spec,'$.phase','{phase}') WHERE id=NEW.id;
+                 END;"
+            ))
+            .unwrap();
+    };
+    let moved_on = || {
+        let left: i64 = fixture
+            .database()
+            .query_row("SELECT COUNT(*) FROM moves_on_once", [], |row| row.get(0))
+            .unwrap();
+        (left == 0).then_some(())
+    };
+
+    // Another start took the slot and brought the agent up.
+    fs::write(fixture.file("kueue-pending"), "").unwrap();
+    moves_on_to("ready");
+    let start = fixture.admitted("start", &id, json!({}));
+    wait_for(moved_on);
+    fixture.operation_reaches(&start, "completed");
+
+    // A destroy, which fails only the creates it finds `queued`.
+    moves_on_to("deleted");
+    let create = uuid::Uuid::new_v4().to_string();
+    let (status, receipt) = fixture.admin(
+        "POST",
+        "/v1/operations",
+        Some(&json!({"operationId":create,"kind":"create","spec":ticket_spec("destroyed")})),
+    );
+    assert_eq!(status, 202, "{receipt}");
+    wait_for(moved_on);
+    let failed = fixture.operation_reaches(&create, "failed");
+    let reason = failed["lastError"].as_str().unwrap();
+    assert!(
+        reason.contains("was destroyed before its create"),
+        "{failed}"
+    );
 }
 
 /// What a runner refuses is reported on the start, and the agent is up; a

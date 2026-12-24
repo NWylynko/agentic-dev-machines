@@ -64,6 +64,8 @@ type ConnectorConnection = {
   accessToken?: string;
 };
 
+type ConnectAttempt = { url: string; revision: number; done: Promise<void> };
+
 export type ConnectorStatus = {
   name: string;
   status: ConnectorConnection["status"];
@@ -143,7 +145,9 @@ const unavailableLine = (connection: ConnectorConnection) =>
 
 export class WorkspaceConnectors {
   private connections = new Map<string, ConnectorConnection>();
-  private reconciling?: Promise<void>;
+  /** The sessions being opened, by connector name; a newer one replaces it. */
+  private connecting = new Map<string, ConnectAttempt>();
+  private reading?: Promise<void>;
   private catalogError?: string;
   private catalogRead = false;
   private closed = false;
@@ -198,13 +202,18 @@ export class WorkspaceConnectors {
     }
   }
 
-  /** Bring this runtime's connectors up to date with the installation. */
-  reconcile(): Promise<void> {
+  /**
+   * Bring this runtime's connectors up to date with the installation. Reading
+   * the catalog never waits for a session that is still being opened, so a
+   * slow connector server doesn't hide another connector's sign-out.
+   */
+  async reconcile(): Promise<void> {
     this.checkedAt = performance.now();
-    this.reconciling ??= this.reconcileOnce().finally(() => {
-      this.reconciling = undefined;
+    this.reading ??= this.applyCatalog().finally(() => {
+      this.reading = undefined;
     });
-    return this.reconciling;
+    await this.reading;
+    await Promise.all([...this.connecting.values()].map(({ done }) => done));
   }
 
   async close() {
@@ -270,10 +279,6 @@ export class WorkspaceConnectors {
       status: "sign_in_required",
       tools: [],
     };
-    if (!entry.signedIn) {
-      connection.error = `MCP connector ${entry.name} needs sign-in: run adm mcp login ${entry.name}${entry.error ? ` (${entry.error})` : ""}`;
-      return connection;
-    }
     if (!this.registry) {
       connection.status = "connected";
       return connection;
@@ -315,7 +320,31 @@ export class WorkspaceConnectors {
     return connection;
   }
 
-  private async reconcileOnce() {
+  /**
+   * Open a session and only then replace the one before it, so a turn that
+   * doesn't wait for this still has the connector (ADM-235).
+   */
+  private startConnecting(entry: CatalogEntry) {
+    const attempt: ConnectAttempt = {
+      url: entry.url,
+      revision: entry.revision,
+      done: Promise.resolve(),
+    };
+    this.connecting.set(entry.name, attempt);
+    attempt.done = this.connect(entry).then(async (connection) => {
+      if (this.closed || this.connecting.get(entry.name) !== attempt) {
+        await connection.client?.close().catch(() => {});
+        return;
+      }
+      this.connecting.delete(entry.name);
+      const previous = this.connections.get(entry.name);
+      this.connections.set(entry.name, connection);
+      this.install();
+      await previous?.client?.close().catch(() => {});
+    });
+  }
+
+  private async applyCatalog() {
     if (this.closed) return;
     let catalog: CatalogEntry[];
     try {
@@ -347,35 +376,45 @@ export class WorkspaceConnectors {
       this.install();
       return;
     }
+    if (this.closed) return;
     const wanted = new Map(catalog.map((entry) => [entry.name, entry]));
-    const stale = [...this.connections.values()].filter((connection) => {
+    for (const name of this.connecting.keys())
+      if (!wanted.get(name)?.signedIn) this.connecting.delete(name);
+    const withdrawn: ConnectorConnection[] = [];
+    for (const connection of [...this.connections.values()]) {
       const entry = wanted.get(connection.name);
-      return (
-        !entry ||
-        !entry.signedIn ||
-        (this.registry && !connection.client) ||
-        entry.url !== connection.url ||
-        entry.revision !== connection.revision
-      );
-    });
-    for (const connection of stale) this.connections.delete(connection.name);
-    await Promise.allSettled(
-      stale.map((connection) => connection.client?.close()),
-    );
-    const added = await Promise.all(
-      catalog
-        .filter((entry) => !this.connections.has(entry.name))
-        .map((entry) => this.connect(entry)),
-    );
-    if (this.closed) {
-      await Promise.allSettled(
-        added.map((connection) => connection.client?.close()),
-      );
-      return;
+      // Another URL is another connector under the same name: the session with
+      // the old server must never be given the new one's token.
+      if (entry?.signedIn && entry.url === connection.url) continue;
+      this.connections.delete(connection.name);
+      withdrawn.push(connection);
     }
-    for (const connection of added)
-      this.connections.set(connection.name, connection);
+    for (const entry of catalog) {
+      if (!entry.signedIn) {
+        this.connections.set(entry.name, {
+          name: entry.name,
+          url: entry.url,
+          revision: entry.revision,
+          status: "sign_in_required",
+          error: `MCP connector ${entry.name} needs sign-in: run adm mcp login ${entry.name}${entry.error ? ` (${entry.error})` : ""}`,
+          tools: [],
+        });
+        continue;
+      }
+      const connection = this.connections.get(entry.name);
+      if (
+        connection?.revision === entry.revision &&
+        (!this.registry || connection.client)
+      )
+        continue;
+      const attempt = this.connecting.get(entry.name);
+      if (attempt?.url !== entry.url || attempt.revision !== entry.revision)
+        this.startConnecting(entry);
+    }
     this.install();
+    // Not waited for: a turn needs nothing from a session that is going away.
+    for (const connection of withdrawn)
+      void connection.client?.close().catch(() => {});
   }
 
   private install() {

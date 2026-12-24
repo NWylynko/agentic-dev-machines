@@ -3,7 +3,7 @@
 // PATH, and ADM_REQUIRE_CLAUDE=1 so the Claude tests fail rather than skip
 // (image/claude-under-test.mjs). The version is installed once from npm into
 // node_modules/.cache/adm-claude-code/<version>.
-//   node scripts/pinned-claude.mjs npm run test:suite
+//   node scripts/pinned-claude.mjs node --test image/claude-agent.test.mjs
 import { execFileSync, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -12,6 +12,12 @@ import { pinnedClaudeVersion } from "../image/claude-under-test.mjs";
 const [command, ...args] = process.argv.slice(2);
 if (!command)
   throw new Error("usage: node scripts/pinned-claude.mjs COMMAND [ARGS...]");
+// Déjà vu's login is for the command below, not for npm or Claude (scripts/ci.mjs).
+const env = Object.fromEntries(
+  Object.entries(process.env).filter(
+    ([name]) => !/^(DEJAVU_|ACTIONS_ID_TOKEN_)/.test(name),
+  ),
+);
 const version = await pinnedClaudeVersion();
 const prefix = new URL(
   `../node_modules/.cache/adm-claude-code/${version}/`,
@@ -34,11 +40,11 @@ if (!existsSync(join(bin, "claude"))) {
       "--no-fund",
       `@anthropic-ai/claude-code@${version}`,
     ],
-    { stdio: "inherit" },
+    { stdio: "inherit", env },
   );
 }
 process.stderr.write(
-  `Claude Code under test: ${execFileSync(join(bin, "claude"), ["--version"], { encoding: "utf8" }).trim()}\n`,
+  `Claude Code under test: ${execFileSync(join(bin, "claude"), ["--version"], { encoding: "utf8", env }).trim()}\n`,
 );
 const child = spawn(command, args, {
   stdio: "inherit",

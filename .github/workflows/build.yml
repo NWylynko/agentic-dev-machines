@@ -3,7 +3,10 @@
 # installs that build on a throwaway k3s + Longhorn cluster and runs real
 # workspaces (tests/cluster). Pull requests do all of this without publishing
 # anything (ADM-191). main publishes: it skips the tests when a green run already
-# tested exactly its tree, and otherwise runs them first (scripts/ci-plan.mjs).
+# ran every one of them on exactly its tree, and otherwise runs them all first
+# (scripts/ci-plan.mjs). With the switch useDejavu there, a pull request's verify
+# leaves out the tests that Déjà vu knows have passed on its commit (ADM-242); such
+# a run releases nothing.
 # Only a tested build tags the images latest and becomes the GitHub release.
 # Markdown-only pushes do not run this workflow; Markdown-only pull requests run
 # only plan, workflows-reviewed, secrets and tested, so that tested can be a
@@ -38,8 +41,8 @@ concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# Each job names what it needs, and only promote and release may write
-# (ADM-208, "CI's rules" in AGENTS.md).
+# Each job names what it needs, and only promote and release may write. verify
+# also gets the login to Déjà vu (ADM-208, "CI's rules" in AGENTS.md).
 permissions: {}
 
 env:
@@ -58,6 +61,7 @@ jobs:
       build: ${{ steps.plan.outputs.build }}
       verify: ${{ steps.plan.outputs.verify }}
       cluster: ${{ steps.plan.outputs.cluster }}
+      dejavu: ${{ steps.plan.outputs.dejavu }}
     steps:
       # A pull request's commit is its merge with main; the parent is main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -138,7 +142,9 @@ jobs:
           "$RUNNER_TEMP/gitleaks" git --no-banner --no-color --verbose --redact=100 --ignore-gitleaks-allow --log-opts="--diff-merges=remerge HEAD" .
 
   # The same command in the same image as a coding agent's workspace on ADM: only
-  # `npm run ci` (scripts/ci.mjs), and no tools installed here (ADM-214).
+  # `npm run ci` (scripts/ci.mjs), and no tools installed here (ADM-214). With the
+  # switch useDejavu it leaves out the tests that already passed on this commit,
+  # there or here (ADM-242).
   verify:
     needs: plan
     if: needs.plan.outputs.verify == 'true'
@@ -154,10 +160,31 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: read
+      # The login to Déjà vu. No other job here has it.
+      id-token: write
+    outputs:
+      # Empty if a test was left out, or if that isn't certain.
+      fully-tested-tree: ${{ steps.every-test-ran.outputs.tree }}
     steps:
+      # With Déjà vu, a pull request's own commit, which its agent may have tested,
+      # and not its merge with main as in every other job. Otherwise checkout's default.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || '' }}
           persist-credentials: false
+
+      # Installs `dejavu`, and fails at once if a test already failed on this commit.
+      # Any other answer, or none, runs npm run ci.
+      - name: Ask Déjà vu
+        if: needs.plan.outputs.dejavu == 'true'
+        uses: NWylynko/deja-vu@57ee9193b2e4f3e8a36d361ea7560b70bd98ceef # dejavu v0.3.0
+        env:
+          # The checkout belongs to the runner's user, and this runs as root.
+          GIT_CONFIG_COUNT: "1"
+          GIT_CONFIG_KEY_0: safe.directory
+          GIT_CONFIG_VALUE_0: "*"
+        with:
+          suites: rust,node,terminal,install,publish
 
       # What npm ci, go and govulncheck download, where the image keeps it.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -171,11 +198,24 @@ jobs:
           key: adm-dev
 
       # GitHub runs a container job's actions as root. A workspace's user is node
-      # (1000), who owns the checkout, the caches and /workspace.
-      - run: install -d /workspace && chown -R node:node . /workspace /var/lib/adm-node-cache /var/lib/adm-scratch
+      # (1000), who owns the checkout, the caches, /workspace and `dejavu`. With
+      # Déjà vu a pull request is on its branch, as there: it keeps results by branch.
+      - run: |
+          if dejavu=$(command -v dejavu); then
+            if [ -n "$GITHUB_HEAD_REF" ]; then git -c safe.directory='*' checkout --quiet -B "$GITHUB_HEAD_REF"; fi
+            chown -R node:node "$(dirname "$dejavu")"
+          fi
+          install -d /workspace
+          chown -R node:node . /workspace /var/lib/adm-node-cache /var/lib/adm-scratch
 
-      - run: npm run ci
+      # Only a pull request leaves out what has passed. main, tags and manual runs
+      # run every test.
+      - run: npm run ci ${{ github.event_name != 'pull_request' && '-- --no-skip' || '' }}
         shell: setpriv --reuid=node --regid=node --init-groups env HOME=/home/node bash -e {0}
+
+      # scripts/ci.mjs writes the file, and node can't write to GITHUB_OUTPUT.
+      - id: every-test-ran
+        run: if [ -f target/ci-ran-every-test ]; then echo "tree=$(cat target/ci-ran-every-test)" >> "$GITHUB_OUTPUT"; fi
 
   # Builds and smoke tests the role images alongside verify, and hands them on as
   # the files of a registry on this runner, in an artifact: the cluster job runs
@@ -592,8 +632,9 @@ jobs:
         run: tests/cluster/diagnose.sh
 
   # The one check to require before a merge: a job that plan left out counts as
-  # passed, any other job that didn't succeed fails it. When everything ran, it
-  # records the tree, and main doesn't test that tree again.
+  # passed, any other job that didn't succeed fails it. When the cluster tests ran
+  # and verify left no test out, on this very tree, it records the tree, and main
+  # doesn't test it again.
   tested:
     # The name main requires belongs to a pull request's run.
     name: ${{ github.event_name == 'pull_request' && 'tested' || 'tested (manual run)' }}
@@ -620,11 +661,11 @@ jobs:
           ' <<<"$NEEDS"
 
       - name: Name the tested tree
-        if: needs.cluster.result == 'success'
+        if: needs.cluster.result == 'success' && needs.verify.outputs.fully-tested-tree == needs.plan.outputs.tree
         run: echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > tested-tree
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: needs.cluster.result == 'success'
+        if: needs.cluster.result == 'success' && needs.verify.outputs.fully-tested-tree == needs.plan.outputs.tree
         with:
           name: tested-tree-${{ env.TREE }}
           path: tested-tree

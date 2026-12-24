@@ -762,6 +762,19 @@ fn run_operations(cli: crate::Cli, work: mpsc::Receiver<String>, wake: mpsc::Sen
             let _worker = Worker;
             let run_again = run_operation(&cli, &operation_id);
             crate::workspace_power::notify_power_changed();
+            // However it ended, starts that waited for the slot it got run now
+            // (ADM-280): they find the agent up, or try it themselves.
+            match cli
+                .store()
+                .and_then(|store| store.overtaken_starts(&operation_id))
+            {
+                Ok(starts) => starts.into_iter().for_each(|start| {
+                    let _ = wake.send(start);
+                }),
+                Err(error) => eprintln!(
+                    "adm lifecycle: starts that waited with operation {operation_id} were not woken: {error:#}"
+                ),
+            }
             let mut active = active_operations.lock().unwrap_or_else(|p| p.into_inner());
             active.running.remove(&operation_id);
             if active.again.remove(&operation_id) || run_again {
@@ -771,9 +784,9 @@ fn run_operations(cli: crate::Cli, work: mpsc::Receiver<String>, wake: mpsc::Sen
     }
 }
 
-/// Returns whether to run it again: Kueue admitted the agent after the
-/// operation looked and before it was recorded as `queued`, so the admission
-/// watcher found nothing to wake.
+/// Returns whether to run it again: Kueue admitted the agent, or another
+/// operation moved the workspace on, after this one looked and before it was
+/// recorded as `queued`, so nothing was there to wake.
 fn run_operation(cli: &crate::Cli, operation_id: &str) -> bool {
     // Held until the outcome is recorded, so a newer update of the same
     // workspace starts only once this one has finished or stopped.
@@ -809,6 +822,9 @@ fn run_operation(cli: &crate::Cli, operation_id: &str) -> bool {
                 let existing = cli.store()?.find(&receipt.workspace_id);
                 match existing {
                     Ok(workspace) if workspace.phase == "ready" => workspace,
+                    Ok(workspace) if matches!(&*workspace.phase, "deleting" | "deleted") => {
+                        anyhow::bail!("workspace was destroyed before its create finished")
+                    }
                     Ok(workspace) => crate::workspaces::create_persisted(cli, workspace)?,
                     Err(_) => {
                         anyhow::bail!("admitted workspace {} is missing", receipt.workspace_id)
@@ -841,17 +857,19 @@ fn run_operation(cli: &crate::Cli, operation_id: &str) -> bool {
             "lifecycle operation workspace identity changed"
         );
         cli.check_lifecycle_fence()?;
-        // A create waiting for a Kueue slot stays open (ADM-184): the
-        // admission watcher sends it back here once Kueue admits it.
-        let (status, stage) = if workspace.phase == crate::agent_queue::QUEUED {
-            (crate::agent_queue::QUEUED, "waiting for a slot")
-        } else {
-            ("completed", workspace.phase.as_str())
-        };
-        cli.store()?
-            .update_lifecycle_operation(operation_id, status, stage, None)?;
-        Ok(status == crate::agent_queue::QUEUED
-            && crate::agent_queue::admitted(cli, &workspace).unwrap_or_else(|error| {
+        if workspace.phase != crate::agent_queue::QUEUED {
+            cli.store()?.update_lifecycle_operation(
+                operation_id,
+                "completed",
+                &workspace.phase,
+                None,
+            )?;
+            return Ok(false);
+        }
+        // One waiting for a Kueue slot stays open (ADM-184): the admission
+        // watcher sends it back here once Kueue admits it.
+        Ok(!cli.store()?.leave_queued(operation_id)?
+            || crate::agent_queue::admitted(cli, &workspace).unwrap_or_else(|error| {
                 eprintln!("adm lifecycle: {}: {error:#}", workspace.name);
                 false
             }))

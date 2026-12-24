@@ -6,7 +6,8 @@
 // "working... " and then holds the stream open until release() (or GET
 // /release). A prompt containing TOOL:<command> gets one Bash tool call,
 // CALL:<tool> <json input> one call of any tool (an MCP tool, say), and ASK
-// an AskUserQuestion. BIGCONTEXT anywhere in the conversation reports a
+// an AskUserQuestion. A SAY:<text> line beside one of these is text Claude
+// writes before the call, in the same turn. BIGCONTEXT anywhere in the conversation reports a
 // 150k-token cached prompt. Every /v1/messages request is kept in `requests` (and
 // appended to LOGFILE).
 import { createServer } from "node:http";
@@ -95,8 +96,8 @@ export function startTuiFake({ log } = {}) {
     }
     res.writeHead(200, { "content-type": "text/event-stream" });
     const event = (type, data) => res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...data })}\n\n`);
-    const finish = (stop_reason) => {
-      event("content_block_stop", { index: 0 });
+    const finish = (stop_reason, index = 0) => {
+      event("content_block_stop", { index });
       event("message_delta", { delta: { stop_reason, stop_sequence: null }, usage: { output_tokens: 1 } });
       event("message_stop", {});
       res.end();
@@ -106,14 +107,21 @@ export function startTuiFake({ log } = {}) {
     const call = fresh.match(/CALL:(\S+) (.*)$/m);
     const ask = fresh.includes("ASK");
     if (bash || call || ask) {
+      const said = fresh.match(/SAY:(.*)$/m);
+      const index = said ? 1 : 0;
+      if (said) {
+        event("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
+        event("content_block_delta", { index: 0, delta: { type: "text_delta", text: said[1] } });
+        event("content_block_stop", { index: 0 });
+      }
       const [name, input] = bash
         ? ["Bash", { command: bash[1], description: "spike tool call" }]
         : call
           ? [call[1], JSON.parse(call[2])]
           : ["AskUserQuestion", { questions: [{ question: "Which colour?", header: "Colour", multiSelect: false, options: [{ label: "Red", description: "red" }, { label: "Blue", description: "blue" }] }] }];
-      event("content_block_start", { index: 0, content_block: { type: "tool_use", id: `toolu_${requests.length}`, name, input: {} } });
-      event("content_block_delta", { index: 0, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } });
-      return finish("tool_use");
+      event("content_block_start", { index, content_block: { type: "tool_use", id: `toolu_${requests.length}`, name, input: {} } });
+      event("content_block_delta", { index, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } });
+      return finish("tool_use", index);
     }
     event("content_block_start", { index: 0, content_block: { type: "text", text: "" } });
     if (fresh.includes("HOLD")) {

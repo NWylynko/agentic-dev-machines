@@ -15,6 +15,7 @@ type FixtureEvent = {
   tool?: string;
   grant?: string | null;
   method?: string;
+  hint?: string | null;
   redirectUris?: string[];
 };
 
@@ -26,9 +27,13 @@ const PREREGISTERED_CLIENT = {
 export async function startMcpOAuthServer({
   accessTokenSeconds = 3600,
   dynamicRegistration = true,
+  revocation,
   onWait,
 }: {
-  accessTokenSeconds?: number;
+  /** null: the server doesn't say when its tokens expire. */
+  accessTokenSeconds?: number | null;
+  /** Offer RFC 7009 revocation, one that answers 500, or one that never answers. */
+  revocation?: "works" | "fails" | "hangs";
   dynamicRegistration?: boolean;
   /** Offer a `wait` tool whose call holds until the test releases it. */
   onWait?: (release: (text: string) => void) => void;
@@ -62,6 +67,8 @@ export async function startMcpOAuthServer({
   const events: FixtureEvent[] = [];
   let sequence = 0;
   let base = "";
+  let holdSessions: Promise<void> | undefined;
+  let holdRefresh: Promise<void> | undefined;
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", base);
     let raw = "";
@@ -97,6 +104,7 @@ export async function startMcpOAuthServer({
               token_endpoint_auth_methods_supported: ["none"],
             }
           : {}),
+        ...(revocation ? { revocation_endpoint: `${base}/revoke` } : {}),
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code", "refresh_token"],
         code_challenge_methods_supported: ["S256"],
@@ -130,7 +138,11 @@ export async function startMcpOAuthServer({
       events.push({ type: "authorize" });
       return response.writeHead(302, { location: String(location) }).end();
     }
-    if (request.method === "POST" && url.pathname === "/token") {
+    if (
+      request.method === "POST" &&
+      ["/token", "/revoke"].includes(url.pathname) &&
+      (url.pathname === "/token" || revocation)
+    ) {
       const form = new URLSearchParams(raw);
       // Client authentication: HTTP Basic or the form, as GitHub accepts both.
       const basic = /^Basic (.+)$/.exec(request.headers.authorization ?? "");
@@ -145,6 +157,17 @@ export async function startMcpOAuthServer({
       ) {
         events.push({ type: "client-rejected" });
         return json(401, { error: "invalid_client" });
+      }
+      if (url.pathname === "/revoke") {
+        const token = form.get("token") ?? "";
+        events.push({ type: "revoke", hint: form.get("token_type_hint") });
+        if (revocation === "hangs") return;
+        // As a careless server might: the token is in its error.
+        if (revocation === "fails")
+          return json(500, { error: "server_error", error_description: token });
+        accessTokens.delete(token);
+        refreshTokens.delete(token);
+        return response.writeHead(200).end();
       }
       let grant: string | undefined;
       if (form.get("grant_type") === "authorization_code") {
@@ -162,6 +185,7 @@ export async function startMcpOAuthServer({
           return json(400, { error: "invalid_grant" });
         grant = issued.clientId!;
       } else if (form.get("grant_type") === "refresh_token") {
+        events.push({ type: "refresh" });
         grant = refreshTokens.get(form.get("refresh_token") ?? "");
         refreshTokens.delete(form.get("refresh_token") ?? "");
         if (!grant) return json(400, { error: "invalid_grant" });
@@ -171,12 +195,15 @@ export async function startMcpOAuthServer({
       issuedTokens.push(access, refresh);
       accessTokens.set(access, grant);
       refreshTokens.set(refresh, grant);
+      if (form.get("grant_type") === "refresh_token") await holdRefresh;
       events.push({ type: "token", grant: form.get("grant_type") });
       return json(200, {
         access_token: access,
         refresh_token: refresh,
         token_type: "Bearer",
-        expires_in: accessTokenSeconds,
+        ...(accessTokenSeconds === null
+          ? {}
+          : { expires_in: accessTokenSeconds }),
       });
     }
     if (url.pathname === "/mcp") {
@@ -205,6 +232,7 @@ export async function startMcpOAuthServer({
         json(200, { jsonrpc: "2.0", id: message.id, result }, headers);
       if (message.method === "initialize") {
         events.push({ type: "initialize" });
+        await holdSessions;
         return reply(
           {
             protocolVersion: "2025-11-25",
@@ -283,6 +311,14 @@ export async function startMcpOAuthServer({
     issuedTokens,
     accessTokens,
     refreshTokens,
+    /** New sessions get no answer until it resolves: a slow server. */
+    set holdSessions(value: Promise<void> | undefined) {
+      holdSessions = value;
+    },
+    /** Token refreshes get no answer until it resolves; the new tokens work. */
+    set holdRefresh(value: Promise<void> | undefined) {
+      holdRefresh = value;
+    },
     /** Expire every issued access token, as an authorization server would. */
     expireAccessTokens() {
       accessTokens.clear();

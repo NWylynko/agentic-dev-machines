@@ -633,12 +633,17 @@ const LATEST_CREATE: &str = "operation.kind='create' AND NOT EXISTS (
     WHERE other.workspace_id=operation.workspace_id AND other.kind='create'
     AND (other.rowid>operation.rowid OR other.status IN ('accepted','running')))";
 
+/// A start left waiting for a slot its workspace no longer waits for: another
+/// start got it (ADM-280). No admission wakes it, so what ends that does.
+pub(crate) const OVERTAKEN_START: &str =
+    "operation.kind='start' AND operation.status='queued' AND workspace.phase!='queued'";
+
 /// `FROM … WHERE` for the operations a lifecycle may (re)run; see
 /// `WorkspaceStore::pending_lifecycle_operations`.
 fn replayable_operations() -> String {
     format!(
         "FROM lifecycle_operations AS operation LEFT JOIN workspaces AS workspace ON workspace.id=operation.workspace_id
-         WHERE operation.status IN ('accepted','running') OR (operation.status='failed' AND (
+         WHERE operation.status IN ('accepted','running') OR ({OVERTAKEN_START}) OR (operation.status='failed' AND (
              ({LATEST_CREATE} AND workspace.phase IN ('provisioning','failed'))
              OR (operation.kind='delete' AND workspace.phase!='deleted')))"
     )
@@ -1593,7 +1598,8 @@ impl WorkspaceStore {
     /// A failed create retries only while its workspace is still being made
     /// (`provisioning`/`failed`), and only the latest attempt, or provisioning
     /// would race on restart. A failed delete retries until the workspace is
-    /// deleted. A failed update never replays (TASK-163): it is resumed with
+    /// deleted. A start left `queued` runs once its workspace no longer is
+    /// (ADM-280). A failed update never replays (TASK-163): it is resumed with
     /// its operation ID or replaced by a newer update.
     pub fn pending_lifecycle_operations(&self) -> Result<Vec<(String, String)>> {
         let mut statement = self.connection.prepare(&format!(

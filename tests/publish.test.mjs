@@ -221,11 +221,14 @@ test("every workflow action is pinned to a full commit SHA", async () => {
 
 // ADM-208. A job's permissions can't depend on the event, so a job that may
 // write must not run at all for anything but a push to main or a version tag.
-test("only promote and release may write, only on a push, and every job names its permissions", async () => {
+// verify and the job for deleted branches also log in to Déjà vu, which changes
+// nothing in this repository (ADM-242).
+test("only promote and release may write, only on a push, only two jobs may log in to Déjà vu, and every job names its permissions", async () => {
   const directory = new URL("../.github/workflows/", import.meta.url);
   const writers = {};
   for (const file of (await readdir(directory)).filter((name) => /\.ya?ml$/.test(name))) {
-    const { jobs, permissions } = YAML.parse(await readFile(new URL(file, directory), "utf8"));
+    const { jobs, on, permissions } = YAML.parse(await readFile(new URL(file, directory), "utf8"));
+    assert.ok(!JSON.stringify(on).includes("pull_request_target"), `${file}: a stranger's code would get this repository's login`);
     assert.deepEqual(permissions, {}, `${file}: a job gets only what it asks for`);
     for (const [name, job] of Object.entries(jobs)) {
       assert.equal(typeof job.permissions, "object", `${file} job ${name} names its permissions`);
@@ -237,11 +240,17 @@ test("only promote and release may write, only on a push, and every job names it
     }
   }
   assert.deepEqual(writers, {
+    "build.yml verify": { "id-token": "write" },
+    "deleted-branches.yml report": { "id-token": "write" },
     "build.yml promote": { packages: "write" },
     "build.yml release": { contents: "write", packages: "write" },
   });
   for (const name of ["promote", "release"])
     assert.match(workflow.jobs[name].if, /^!cancelled\(\) && github\.event_name == 'push' &&/, name);
+  const { report, ...others } = YAML.parse(await readFile(new URL("deleted-branches.yml", directory), "utf8")).jobs;
+  assert.deepEqual(Object.keys(others), ["switch"]);
+  assert.deepEqual([report.needs, report.if], ["switch", "needs.switch.outputs.dejavu == 'true'"], "with the switch off, nothing is reported");
+  assert.deepEqual(report.steps.map((step) => step.uses?.split("@")[0]), ["NWylynko/deja-vu/deleted-branch"], "it runs none of this repository's code");
   assert.deepEqual(workflow.on.push.branches, ["main"]);
   assert.deepEqual(workflow.on.push.tags, ["v[0-9]*"]);
 });
