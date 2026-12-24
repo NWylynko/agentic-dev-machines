@@ -32,6 +32,7 @@ import {
 import { type ClaudeRestart, claudeTurnEnded } from "./claude-resume.ts";
 import {
   type InputBox,
+  isDraftBack,
   isEmptyInputBox,
   readInputBox,
 } from "./claude-input-box.ts";
@@ -723,9 +724,9 @@ export class ClaudeCodeSession {
    * sender would send it twice.
    */
   private async whenDraftIsBack(putAsideByAdm: boolean, requestId?: string) {
-    let problem = "it is still stashed: ctrl+s brings it back";
+    let problem = "if Claude shows `draft stashed`, ctrl+s brings it back";
     try {
-      if (await this.showsNoStash()) return;
+      if (await this.showsDraftBack(putAsideByAdm)) return;
       if (putAsideByAdm && (await this.bringDraftBack())) return;
     } catch (error) {
       problem = String(error);
@@ -736,11 +737,10 @@ export class ClaudeCodeSession {
   }
 
   /** Waits a moment for Claude to put its stashed draft back in the box. */
-  private async showsNoStash() {
+  private async showsDraftBack(putAsideByAdm: boolean) {
     const deadline = Date.now() + CLAUDE_SCREEN_SETTLE_MS;
     for (;;) {
-      const box = await this.inputBox();
-      if (typeof box === "string" || !box.stashed) return true;
+      if (isDraftBack(await this.inputBox(), putAsideByAdm)) return true;
       if (Date.now() >= deadline) return false;
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
@@ -755,7 +755,7 @@ export class ClaudeCodeSession {
     const box = await this.inputBox();
     if (typeof box === "string" || !box.empty || !box.stashed) return false;
     await this.tmux("send-keys", "-t", "=claude:", "C-s");
-    return this.showsNoStash();
+    return this.showsDraftBack(true);
   }
 
   /**

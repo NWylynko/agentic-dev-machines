@@ -4,6 +4,7 @@
 import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
+import { isDraftBack, readInputBox } from "../src/claude-input-box.ts";
 import {
   botWithTerminal,
   noClaude,
@@ -40,6 +41,36 @@ async function start(t, id) {
     },
   };
 }
+
+test("a draft counts as back only once it is seen in the box, not on a half-drawn screen", () => {
+  const border = "─".repeat(40);
+  const back = (lines, x, putAsideByAdm, windowRows = 40) =>
+    isDraftBack(
+      readInputBox(
+        lines.join("\n"),
+        { x, y: Math.max(lines.length - 2, 0) },
+        windowRows,
+      ),
+      putAsideByAdm,
+    );
+  const box = (text, notice = "") => [notice, border, `❯ ${text}`, border];
+  const notice = "          draft stashed";
+  // Each screen: back when ADM put the draft aside, and when it didn't.
+  const screens = [
+    ["nothing drawn yet", [""], 0, false, false],
+    ["only the upper border", ["", border, "", ""], 0, false, false],
+    ["an empty box without the notice", box(""), 2, false, true],
+    ["an empty box with the notice", box("", notice), 2, false, false],
+    ["new text beside the notice", box("new", notice), 5, false, false],
+    ["the draft in the box", box("half a thought"), 16, true, true],
+  ];
+  for (const [what, lines, x, ours, others] of screens) {
+    assert.equal(back(lines, x, true), ours, `${what}, put aside by ADM`);
+    assert.equal(back(lines, x, false), others, `${what}, not by ADM`);
+  }
+  assert.equal(back([""], 0, true, 4), false, "a window too low to see it");
+  assert.equal(back([""], 0, false, 4), false, "a window too low to see it");
+});
 
 // Side by side: each has a Claude of its own.
 describe("a draft and /clear", { concurrency: 2 }, () => {

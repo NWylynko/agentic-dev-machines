@@ -142,3 +142,14 @@ export function readInputBox(
     ),
   };
 }
+
+/**
+ * Whether the draft that was stashed is in the box again. After /clear Claude
+ * draws its whole screen anew: a box that isn't there yet, or is still empty,
+ * doesn't count, or the draft could come back into the prompt typed next.
+ */
+export function isDraftBack(box: InputBox, putAsideByAdm: boolean) {
+  return (
+    typeof box === "object" && !box.stashed && (box.draft || !putAsideByAdm)
+  );
+}
