@@ -424,7 +424,7 @@ struct PlaceInLine<'a> {
 /// Every Kueue Workload and LocalQueue in the cluster, not only ADM's: other
 /// Workloads can wait in the same ClusterQueue.
 fn workloads_and_local_queues(cli: &Cli) -> Result<Vec<Value>> {
-    let bytes = crate::workspaces::kubectl_bounded(
+    let bytes = crate::workspaces::kubectl_for_list(
         cli,
         &[
             "get",
