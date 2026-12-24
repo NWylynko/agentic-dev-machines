@@ -7595,6 +7595,74 @@ fn images_lists_cached_and_unpacked_images_and_prune_frees_them() {
     assert_eq!(listed["cache"]["repositories"], json!([]));
 }
 
+/// ADM-295: each disk report says that it needs Longhorn, instead of failing
+/// or showing zero.
+#[test]
+fn without_longhorn_the_disk_reports_say_that_they_need_it() {
+    let root = fixture();
+    let root = root.path();
+    fs::write(
+        root.join("scratch-class"),
+        r#"{"provisioner":"rancher.io/local-path"}"#,
+    )
+    .unwrap();
+    assert_ok(adm(
+        root,
+        &["create", "--json", "demo", "--no-repositories"],
+    ));
+    fs::write(
+        root.join("cache-catalog.json"),
+        r#"{"repositories":["library/busybox"]}"#,
+    )
+    .unwrap();
+    fs::remove_file(root.join("kubectl-all-calls")).unwrap();
+
+    let storage = adm(root, &["storage"]);
+    let stderr = String::from_utf8_lossy(&storage.stderr);
+    assert!(!storage.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("adm storage needs Longhorn, and this installation runs without it"),
+        "{stderr}"
+    );
+
+    let status = assert_ok_text(adm(root, &["status", "demo"]));
+    assert!(
+        status.contains("Disk: not available without Longhorn"),
+        "{status}"
+    );
+    let status = assert_ok(adm(root, &["status", "demo", "--json"]));
+    assert_eq!(status["disk"], json!({"diskUnavailable":"needs Longhorn"}));
+
+    let doctor = assert_ok_text(adm(root, &["doctor"]));
+    assert!(
+        doctor.contains(
+            "Disk:\n  not available: disk reports need Longhorn (deploy/storage.md)\nCaches:"
+        ),
+        "{doctor}"
+    );
+
+    let images = assert_ok_text(adm(root, &["images", "list"]));
+    assert!(
+        images.contains("Image cache: size unknown without Longhorn, 1 repositories"),
+        "{images}"
+    );
+    let images = assert_ok(adm(root, &["images", "list", "--json"]));
+    assert_eq!(images["cache"]["diskUnavailable"], "needs Longhorn");
+    assert!(images["cache"]["bytes"].is_null(), "{images}");
+    let pruned = assert_ok_text(adm(root, &["images", "prune"]));
+    assert_eq!(
+        pruned.trim(),
+        "Emptied the image cache. It refills as workspaces pull."
+    );
+
+    let calls = fs::read_to_string(root.join("kubectl-all-calls")).unwrap();
+    // `adm list` and doctor read volumes and nodes beside the question, to be
+    // no slower with Longhorn. The rest waits for the answer.
+    for kind in ["replicas", "settings", "recurringjobs"] {
+        assert!(!calls.contains(&format!("{kind}.longhorn.io")), "{kind}");
+    }
+}
+
 #[test]
 fn repos_clone_of_a_repository_the_github_login_cannot_reach_registers_nothing() {
     let root = fixture();

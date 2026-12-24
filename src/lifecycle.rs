@@ -1183,7 +1183,8 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
         }
         match &disk {
             _ if without_longhorn => {
-                status["diskUnavailable"] = serde_json::json!("needs Longhorn");
+                status["diskUnavailable"] =
+                    serde_json::json!(crate::longhorn_storage::NEEDS_LONGHORN);
             }
             Ok(totals) => {
                 status["diskBytes"] = serde_json::json!(

@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 
 pub const SCRATCH_STORAGE_CLASS: &str = "adm-scratch";
 const LONGHORN_PROVISIONER: &str = "driver.longhorn.io";
+/// Why a disk size is missing in `--json` on an installation without Longhorn.
+pub const NEEDS_LONGHORN: &str = "needs Longhorn";
 const LONGHORN_NAMESPACE: &str = "longhorn-system";
 const LONGHORN_DEFAULT_SETTING: &str = "longhorn-default-setting";
 const FILESYSTEM_TRIM_JOB: &str = "adm-filesystem-trim";
@@ -493,7 +495,14 @@ pub fn ensure_room_for_workspace(
 /// (85%) and k3s eviction (95%), the biggest workspaces, and drift in the
 /// Longhorn configuration setup and update apply.
 pub fn disk_report(cli: &Cli, workspace_name: impl Fn(&str) -> Option<String>) -> Value {
-    let disks = match node_disks(cli) {
+    let (disks, without_longhorn) = std::thread::scope(|scope| {
+        let without_longhorn = scope.spawn(|| runs_without_longhorn(cli));
+        (node_disks(cli), without_longhorn.join().unwrap_or(false))
+    });
+    if without_longhorn {
+        return json!({"status":"unavailable","diskUnavailable":NEEDS_LONGHORN});
+    }
+    let disks = match disks {
         Ok(disks) => disks,
         Err(error) => {
             return json!({"status":"unavailable","error":format!("{error:#}"),"action":"ADM requires Longhorn, see deploy/storage.md"});
@@ -593,6 +602,10 @@ pub fn disk_report(cli: &Cli, workspace_name: impl Fn(&str) -> Option<String>) -
 
 pub fn print_disk_report(disk: &Value) {
     println!("Disk:");
+    if disk["diskUnavailable"].is_string() {
+        println!("  not available: disk reports need Longhorn (deploy/storage.md)");
+        return;
+    }
     if let Some(error) = disk["error"].as_str() {
         println!("  unavailable: {error}");
         if let Some(action) = disk["action"].as_str() {
