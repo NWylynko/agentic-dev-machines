@@ -107,7 +107,8 @@ pub struct Workspace {
     pub repositories: bool,
     /// The shared repository bases volume this workspace mounts read-only
     /// (TASK-113). Set by the lifecycle when it creates a coding workspace
-    /// with the repositories sidecar; older workspaces have none.
+    /// with the repositories sidecar. Older workspaces have none, nor do those
+    /// created without Longhorn, which keep their own copy of a repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_bases: Option<RepositoryBasesVolume>,
     #[serde(default)]
@@ -226,9 +227,14 @@ pub fn repository_bases_volume_name(w: &Workspace) -> String {
     format!("{}-repository-bases", w.namespace)
 }
 
-/// Looks up the CSI volume of the lifecycle's shared bases claim. A coding
-/// workspace with the sidecar cannot start without it.
-fn resolve_repository_bases(cli: &Cli) -> Result<RepositoryBasesVolume> {
+/// Looks up the CSI volume of the lifecycle's shared bases claim. `None` when
+/// workspaces can't share it (ADM-295): without Longhorn, or when the claim
+/// was made before Longhorn was added. Each then clones its own copy.
+/// Otherwise a coding workspace with the sidecar cannot start without it.
+fn resolve_repository_bases(cli: &Cli) -> Result<Option<RepositoryBasesVolume>> {
+    if crate::longhorn_storage::runs_without_longhorn(cli) {
+        return Ok(None);
+    }
     let namespace =
         std::env::var("ADM_LIFECYCLE_NAMESPACE").unwrap_or_else(|_| "adm-system".to_owned());
     let claim: Value = serde_json::from_slice(&kubectl(
@@ -244,19 +250,28 @@ fn resolve_repository_bases(cli: &Cli) -> Result<RepositoryBasesVolume> {
         ],
         None,
     )?)?;
+    if claim["spec"]["accessModes"]
+        .as_array()
+        .is_some_and(|modes| !modes.contains(&json!("ReadWriteMany")))
+    {
+        return Ok(None);
+    }
     let volume = claim["spec"]["volumeName"].as_str().filter(|_| claim["status"]["phase"] == "Bound").with_context(|| format!("the shared repository bases volume (PersistentVolumeClaim adm-repository-bases in {namespace}) is not bound; it needs a ReadWriteMany StorageClass, see deploy/storage.md"))?;
     let volume: Value =
         serde_json::from_slice(&kubectl(cli, &["get", "pv", volume, "-o", "json"], None)?)?;
-    Ok(RepositoryBasesVolume {
-        driver: volume["spec"]["csi"]["driver"]
-            .as_str()
-            .context("the repository bases volume is not a CSI volume")?
-            .to_owned(),
+    let driver = volume["spec"]["csi"]["driver"]
+        .as_str()
+        .context("the repository bases volume is not a CSI volume")?;
+    if driver != crate::longhorn_storage::LONGHORN_PROVISIONER {
+        return Ok(None);
+    }
+    Ok(Some(RepositoryBasesVolume {
+        driver: driver.to_owned(),
         volume_handle: volume["spec"]["csi"]["volumeHandle"]
             .as_str()
             .context("the repository bases volume has no CSI volume handle")?
             .to_owned(),
-    })
+    }))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -2963,13 +2978,13 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
             Ok(())
         })?;
         if w.repositories && w.repository_bases.is_none() {
-            w.repository_bases = Some(lifecycle_stage(
+            w.repository_bases = lifecycle_stage(
                 cli,
                 "create",
                 &w.name,
                 "finding the shared repository bases",
                 || resolve_repository_bases(cli),
-            )?);
+            )?;
             if resuming {
                 store.save(&w)?;
             }
@@ -2992,16 +3007,18 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
     // Every work volume needs a Longhorn copy on as many nodes as it has
     // replicas, and Longhorn refuses new volumes on a node above 85% used,
     // so say so now instead of after a 180 s readiness timeout (TASK-87).
-    lifecycle_stage(cli, "create", &w.name, "checking node disk", || {
-        let names: std::collections::HashMap<String, String> = store
-            .list(false)?
-            .into_iter()
-            .map(|workspace| (workspace.namespace, workspace.name))
-            .collect();
-        crate::longhorn_storage::ensure_room_for_workspace(cli, |namespace| {
-            names.get(namespace).cloned()
-        })
-    })?;
+    if !crate::longhorn_storage::runs_without_longhorn(cli) {
+        lifecycle_stage(cli, "create", &w.name, "checking node disk", || {
+            let names: std::collections::HashMap<String, String> = store
+                .list(false)?
+                .into_iter()
+                .map(|workspace| (workspace.namespace, workspace.name))
+                .collect();
+            crate::longhorn_storage::ensure_room_for_workspace(cli, |namespace| {
+                names.get(namespace).cloned()
+            })
+        })?;
+    }
     if !resuming {
         store.insert(&w)?;
     }
