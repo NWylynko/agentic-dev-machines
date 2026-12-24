@@ -68,6 +68,28 @@ RUN set -eux; arch="${TARGETARCH:-amd64}"; \
     curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl.sha256"; \
     echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum --check; chmod 0755 /usr/local/bin/kubectl
 
+# A real Kubernetes API for the Rust tests, only in adm-dev (ADM-168). Kubernetes is the cluster
+# tests' version (K3S_VERSION in tests/cluster/up.sh), and etcd the one that release is built with.
+FROM debian:bookworm-slim AS kube-apiserver-build
+ARG TARGETARCH
+ARG KUBERNETES_VERSION=1.36.5
+ARG KUBERNETES_SHA256_AMD64=5132c822dd6f8b5713130a006117eb7b800738ac7d4e6d3f0cdd6d306bde14fb
+ARG KUBERNETES_SHA256_ARM64=36ce8c50ea7b8438d345c0c75b97a8ea302a35207c7b04ca34bd0a0fc25b0059
+ARG ETCD_VERSION=3.6.8
+ARG ETCD_SHA256_AMD64=cf9cfe91a4856cb90eed9c99e6aee4b708db2c7888b88a6f116281f04b0ea693
+ARG ETCD_SHA256_ARM64=438f56a700d17ce761510a3e63e6fa5c1d587b2dd4d7a22c179c09a649366760
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN set -eux; arch="${TARGETARCH:-amd64}"; case "$arch" in \
+      amd64) apiserver="$KUBERNETES_SHA256_AMD64"; etcd="$ETCD_SHA256_AMD64" ;; \
+      arm64) apiserver="$KUBERNETES_SHA256_ARM64"; etcd="$ETCD_SHA256_ARM64" ;; \
+      *) echo "no kube-apiserver pinned for ${arch}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /usr/local/bin/kube-apiserver "https://dl.k8s.io/release/v${KUBERNETES_VERSION}/bin/linux/${arch}/kube-apiserver"; \
+    curl -fsSLo /tmp/etcd.tar.gz "https://github.com/etcd-io/etcd/releases/download/v${ETCD_VERSION}/etcd-v${ETCD_VERSION}-linux-${arch}.tar.gz"; \
+    printf '%s\n' "$apiserver  /usr/local/bin/kube-apiserver" "$etcd  /tmp/etcd.tar.gz" | sha256sum --check; \
+    tar -xzf /tmp/etcd.tar.gz -C /usr/local/bin --strip-components=1 --no-same-owner "etcd-v${ETCD_VERSION}-linux-${arch}/etcd"; \
+    chmod 0755 /usr/local/bin/kube-apiserver /usr/local/bin/etcd; kube-apiserver --version; etcd --version
+
 # provider-auth's gh. Pinned, since the login needs --no-expiring (2.108.0 and later, ADM-238);
 # gh's apt repository only has the newest release.
 FROM debian:bookworm-slim AS gh-build
@@ -267,6 +289,7 @@ COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
 COPY --from=rust-toolchain /usr/local/cargo/bin /usr/local/cargo/bin
 COPY --from=go-toolchain /usr/local/go /usr/local/go
 COPY --from=kubectl-build /usr/local/bin/kubectl /usr/local/bin/kubectl
+COPY --from=kube-apiserver-build /usr/local/bin/kube-apiserver /usr/local/bin/etcd /usr/local/bin/
 # `cargo install`/`go install` binaries on the work volume.
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/var/lib/adm-scratch/cache/cargo \
