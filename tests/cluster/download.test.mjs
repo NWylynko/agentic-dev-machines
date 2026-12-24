@@ -122,12 +122,12 @@ test("curl inside an installer fails at once on a 404 and names the address", as
 
 test("the image registry's own image is pulled again after a failed pull", async (t) => {
   const server = await start(t, [200]);
-  server.fake("docker", `echo "$1" >> "${server.dir}/docker"
-[ "$1" != pull ] || [ "$(grep -c pull "${server.dir}/docker")" -ge 3 ] || { echo "503 Service Unavailable" >&2; exit 1; }`);
+  server.fake("docker", `echo "$1" >> "${server.dir}/docker-calls"
+[ "$1" != pull ] || [ "$(grep -c pull "${server.dir}/docker-calls")" -ge 3 ] || { echo "503 Service Unavailable" >&2; exit 1; }`);
   server.fake("curl", "exit 0");
   const run = await server.sh(`"${here}registry.sh" "${server.dir}"`);
   assert.equal(run.status, 0, run.stderr);
-  assert.deepEqual(lines(read(join(server.dir, "docker"))), ["pull", "pull", "pull", "run"]);
+  assert.deepEqual(lines(read(join(server.dir, "docker-calls"))), ["pull", "pull", "pull", "run"]);
   assert.equal(server.waits().length, 2);
 });
 
