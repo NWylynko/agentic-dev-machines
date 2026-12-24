@@ -1,0 +1,142 @@
+#!/bin/sh
+# Copied from NWylynko/deja-vu at 57ee9193b2e4f3e8a36d361ea7560b70bd98ceef (dejavu 0.3.0).
+# Change it only together with the workflows that use that commit (tests/dejavu.test.mjs).
+#
+# Runs tests through `dejavu`, without trusting it. Each project commits this file.
+#
+#   scripts/dejavu run --suite unit -- go test ./...
+#   scripts/dejavu check --suites unit,lint
+#
+# run:   the result of `dejavu` counts only if it leaves a verdict that says what happened and
+#        matches its exit status. If it is missing, crashes, hangs or leaves anything else, the
+#        plain command after `--` runs, and its result counts. docs/design.md explains the verdict.
+# check: prints `passed` if everything has passed on this code, and `run` if something has to run,
+#        also if `dejavu` doesn't work. Prints `failed` and exits 1 if a test failed on this code.
+set -u
+
+# Seconds `dejavu` may be busy without waiting for a program it started, such as `go test`.
+hang_limit=${DEJAVU_HANG_LIMIT:-30}
+
+case "${1:-} $* " in
+  run\ *" -- "*) ;;
+  check\ *) ;;
+  status\ *) exec dejavu "$@" ;;
+  *) echo "usage: scripts/dejavu run --suite NAME -- COMMAND, or check --suites NAME,NAME, or status" >&2; exit 64 ;;
+esac
+
+report=
+plain() {
+  [ -z "$report" ] || rm -rf "$report"
+  if [ "$1" = check ]; then echo run; exit 0; fi
+  while [ "$1" != "--" ]; do shift; done
+  shift
+  unset DEJAVU_TOKEN DEJAVU_URL DEJAVU_HANG_LIMIT ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+  exec "$@"
+}
+
+is_running() {
+  case "$(ps -o stat= -p "$1" 2>/dev/null)" in "" | Z*) return 1 ;; esac
+}
+
+# A process and everything it started. Stopping only `go test` would leave its test binaries
+# running. Each process is paused first, so that it can't react to losing the ones it started.
+kill_tree() {
+  kill -STOP "$1" 2>/dev/null
+  for started in $(ps -A -o pid= -o ppid= | awk -v parent="$1" '$2 == parent { print $1 }'); do
+    kill_tree "$started"
+  done
+  kill -KILL "$1" 2>/dev/null
+}
+
+# Sets `child` to the process `dejavu` says it waits for, or to nothing. Stopping 0 or this script ($$)
+# would stop ourselves, and stopping 1 everything on the machine, so those never count.
+read_child() {
+  child=$(cat "$report/child" 2>/dev/null)
+  case "$child" in *[!0-9]*) child= ;; esac
+  child=${child#"${child%%[!0]*}"} # without leading zeros
+  case "$child" in 1 | $$) child= ;; esac
+}
+
+stop_tests() {
+  read_child
+  [ -z "$child" ] || kill_tree "$child"
+}
+
+stop_all() {
+  kill_tree "$tool"
+  stop_tests
+}
+
+# Stops the tests first, so that `dejavu` can still save what passed. It gets 15 seconds.
+interrupted() {
+  trap '' INT TERM HUP
+  : > "$report/interrupted"
+  waited=0
+  while is_running "$tool" && [ "$waited" -lt 75 ]; do
+    stop_tests
+    sleep 0.2
+    waited=$((waited + 1))
+  done
+  stop_all
+  rm -rf "$report"
+  exit 130
+}
+
+for needed in dejavu ps awk; do
+  command -v "$needed" >/dev/null || plain "$@"
+done
+report=$(mktemp -d) || plain "$@"
+
+if [ "$1" = check ]; then
+  DEJAVU_REPORT_DIR="$report" dejavu "$@" > "$report/answer" &
+else
+  DEJAVU_REPORT_DIR="$report" dejavu "$@" &
+fi
+tool=$!
+trap interrupted INT TERM HUP
+
+ticks=0
+while is_running "$tool"; do
+  read_child
+  if [ -n "$child" ] && is_running "$child"; then ticks=0; else ticks=$((ticks + 1)); fi
+  if [ "$ticks" -gt $((hang_limit * 5)) ]; then
+    echo "scripts/dejavu: dejavu hangs" >&2
+    stop_all
+  fi
+  sleep 0.2
+done
+wait "$tool"
+status=$?
+
+if [ "$1" = check ]; then
+  # Exactly one word, with the exit status that belongs to it. od, because a shell drops some bytes.
+  answer=$(od -An -c "$report/answer" 2>/dev/null | tr -d ' \n')
+  rm -rf "$report"
+  case "$status $answer" in
+    '0 passed\n') echo passed; exit 0 ;;
+    '1 failed\n') echo failed; exit 1 ;;
+    '0 run\n') echo run; exit 0 ;;
+  esac
+  echo "scripts/dejavu: no usable answer from dejavu (exit status $status)" >&2
+  echo run
+  exit 0
+fi
+
+# One line, such as `dejavu-verdict-1 passed exit=0 ran=3 skipped=2`.
+verdict=$(cat "$report/verdict" 2>/dev/null)
+trusted=no
+if [ "$(printf '%s\n' "$verdict" | wc -l)" -eq 1 ] && printf '%s\n' "$verdict" | grep -Eqx \
+  "dejavu-verdict-1 (passed exit=0|failed exit=[1-9][0-9]{0,2}) ran=[0-9]{1,9} skipped=[0-9]{1,9}"; then
+  case "$verdict" in
+    *" passed "*" ran=0 skipped=0") ;; # A pass without a single test proves nothing.
+    *" exit=$status "*) trusted=yes ;;
+  esac
+fi
+
+if [ "$trusted" = yes ]; then
+  rm -rf "$report"
+  exit "$status"
+fi
+echo "scripts/dejavu: no usable verdict from dejavu (exit status $status), so the plain command runs" >&2
+stop_all
+plain "$@"

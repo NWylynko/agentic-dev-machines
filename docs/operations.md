@@ -685,7 +685,7 @@ Deletion writes a durable tombstone before cancellation and runtime cleanup. Rep
 
 ```sh
 cargo fmt --check
-cargo test
+npm run test:rust
 npm run check
 npm test
 npm run test:install

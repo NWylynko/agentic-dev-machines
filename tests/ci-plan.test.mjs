@@ -2,11 +2,12 @@
 // tested without testing it again (ADM-191).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readdir, readFile } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
-import { needsBuild, needsCluster, plan, recordName, testedBy } from "../scripts/ci-plan.mjs";
+import { useDejavu, needsBuild, needsCluster, plan, recordName, testedBy } from "../scripts/ci-plan.mjs";
 
 const { jobs, concurrency, on } = YAML.parse(await readFile(".github/workflows/build.yml", "utf8"));
 const main = { event: "push", ref: "refs/heads/main" };
@@ -34,6 +35,25 @@ test("a pull request runs what its changes can affect", () => {
   ])
     assert.deepEqual(pull("tests/cli.rs", path), { build: true, verify: true, cluster: true }, path);
   assert.equal(needsBuild(["docs/images/a.png"]), true);
+});
+
+// The switch is one committed value, and both workflows read it (ADM-242).
+test("both workflows get the Déjà vu switch from scripts/ci-plan.mjs", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "adm-ci-plan-"));
+  t.after(() => rm(folder, { recursive: true }));
+  const deleted = YAML.parse(await readFile(".github/workflows/deleted-branches.yml", "utf8")).jobs;
+  const steps = [
+    [jobs.plan, jobs.plan.steps.find((step) => step.id === "plan")],
+    [deleted.switch, deleted.switch.steps.find((step) => step.id === "switch")],
+  ];
+  assert.equal(typeof useDejavu, "boolean");
+  for (const [job, { id, run }] of steps) {
+    const output = join(folder, id);
+    const { status, stderr } = spawnSync("bash", ["-e", "-c", run], { encoding: "utf8", env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_EVENT_NAME: "workflow_dispatch" } });
+    assert.equal(status, 0, stderr);
+    assert.match(await readFile(output, "utf8"), new RegExp(`^dejavu=${useDejavu}$`, "m"));
+    assert.equal(job.outputs.dejavu, `\${{ steps.${id}.outputs.dejavu }}`);
+  }
 });
 
 test("everything the cluster tests import counts as a cluster change", async () => {
@@ -177,5 +197,16 @@ test("the tested check passes only when every planned job passed, and always rep
   // Only a run that passed the cluster tests records its tree, after that check.
   const record = steps.findIndex((step) => step.with?.name === "tested-tree-${{ env.TREE }}");
   assert.ok(record > steps.findIndex((step) => step.name === "Require every planned job"));
-  assert.equal(steps[record].if, "needs.cluster.result == 'success'");
+  // And only for the very tree that verify ran in full: it tests the branch's own
+  // commit, and may leave out what passed in a workspace, which releases nothing.
+  const records = (needs) => new Function("needs", `return Boolean(${steps[record].if.replaceAll(".fully-tested-tree", '["fully-tested-tree"]')});`)(needs);
+  const needs = ({ cluster = "success", verify = "success", ran = "abc" } = {}) => ({
+    plan: { result: "success", outputs: { tree: "abc" } },
+    cluster: { result: cluster, outputs: {} },
+    verify: { result: verify, outputs: ran === undefined ? {} : { "fully-tested-tree": ran } },
+  });
+  assert.equal(steps[record - 1].if, steps[record].if);
+  assert.equal(records(needs()), true);
+  for (const left of [{ ran: "" }, { ran: null }, { ran: "abd" }, { cluster: "skipped" }, { cluster: "failure" }, { verify: "skipped", ran: "" }])
+    assert.equal(records(needs(left)), false, JSON.stringify(left));
 });
