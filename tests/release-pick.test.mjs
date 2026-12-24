@@ -53,6 +53,7 @@ cat "${directory}/latest" || { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; }
     GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "test@example.invalid",
     GIT_CONFIG_NOSYSTEM: "1",
     GITHUB_REPOSITORY: "NWylynko/agentic-dev-machines",
+    GITHUB_REF: "refs/heads/main",
     ADM_GHCR_URL: `http://127.0.0.1:${server.address().port}`,
   };
   const git = async (...args) => (await execute("git", args, { cwd: work, env })).stdout.trim();
@@ -83,13 +84,13 @@ cat "${directory}/latest" || { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; }
     registry: (status) => (registryAnswers = status),
     forgetRelease: () => rm(join(directory, "latest")),
     /** Everything the workflow gets to see. */
-    async pick(reason) {
+    async pick(reason, more = {}) {
       const output = join(directory, "output"), summary = join(directory, "summary");
       await writeFile(output, "");
       await writeFile(summary, "");
       const result = await execute(process.execPath, [resolve("scripts/release-pick.mjs")], {
         cwd: work,
-        env: { ...env, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, ...(reason === undefined ? {} : { RELEASE_REASON: reason }) },
+        env: { ...env, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, ...(reason === undefined ? {} : { RELEASE_REASON: reason }), ...more },
       }).catch((error) => error);
       const outputs = Object.fromEntries((await readFile(output, "utf8")).split("\n").filter(Boolean).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
       return { status: result.code ?? 0, said: `${result.stdout}${result.stderr}`, summary: await readFile(summary, "utf8"), ...outputs };
@@ -133,7 +134,7 @@ test("a window takes the newest commit on main with its images' digests, and its
 
 test("a window with only documentation, tests and CI changes is empty, and an unknown path is not", async (t) => {
   const repo = await fixture(t);
-  await repo.merge({ "README.md": "x", "docs/images/a.png": "x", ".github/workflows/build.yml": "x" });
+  await repo.merge({ "README.md": "x", "docs/images/a.png": "x", ".github/workflows/build.yml": "x", ".dev-image": "x" });
   await repo.merge({ "tests/cluster/a.test.mjs": "x", "packages/runner/test/a.test.mjs": "x", "image/a.test.mjs": "x", "changes/ADM-5.md": "internal\nTests.\n" });
   assert.equal((await repo.pick()).commit, "");
   for (const path of ["image/Dockerfile", "deploy/x.yaml", "Cargo.lock", "packages/runner/src/a.ts", "new-folder/x"]) {
@@ -188,6 +189,9 @@ test("an urgent release says why, on one plain line that opens its notes", async
     assert.match(refused.said, /reason/);
     if (reason.trim()) assert.ok(!refused.said.includes(reason), "the refused text isn't printed");
   }
+  const elsewhere = await repo.pick("a trial", { GITHUB_REF: "refs/heads/feature" });
+  assert.notEqual(elsewhere.status, 0);
+  assert.match(elsewhere.said, /only from main/);
   const reason = "ADM-6: agents can't start since this morning (#12)";
   const picked = await repo.pick(reason);
   assert.equal(picked.commit, commit, picked.said);

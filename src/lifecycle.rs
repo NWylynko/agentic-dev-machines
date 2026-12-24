@@ -1738,7 +1738,7 @@ fn pod_runtime_status(pod: &Value) -> Value {
             .or_else(|| status["state"]["terminated"]["reason"].as_str())
     });
     let failed = pod["status"]["phase"] == "Failed";
-    serde_json::json!({
+    let mut status = serde_json::json!({
         "podName":pod["metadata"]["name"],
         "podIP":pod["status"]["podIP"],
         "nodeName":pod["spec"]["nodeName"],
@@ -1746,7 +1746,11 @@ fn pod_runtime_status(pod: &Value) -> Value {
         "ready":ready,
         "containerReason":container_reason,
         "error":if failed { pod["status"]["message"].as_str().or(pod["status"]["reason"].as_str()) } else { None },
-    })
+    });
+    if let Some(restart) = crate::last_restart::of_pod(pod) {
+        status["lastRestart"] = restart;
+    }
+    status
 }
 
 /// TASK-91: a workspace whose lease holder Pod no longer exists has moved

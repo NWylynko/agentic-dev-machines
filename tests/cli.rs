@@ -696,6 +696,10 @@ elif args[:2] == ['get','pods']:
             metadata['uid']='8b7dcaa0-fb7b-4e43-a668-23a2ae131a0a'
             spec['serviceAccountName']='adm-runtime'
             status.update({'podIP':'127.0.0.1','conditions':[{'type':'Ready','status':'True'}],'containerStatuses':[{'name':'dev','ready':True,'state':{'running':{}}}]})
+        # The Pod's containers as a test writes them (ADM-314).
+        containers=pathlib.Path(__file__).parent / 'pod-containers.json'
+        if containers.exists():
+            status['containerStatuses']=json.loads(containers.read_text())
         if pathlib.Path(__file__).parent.joinpath('runtime-status-'+str(workspace_id)+'.json').exists():
             # A runner answers this Pod's runtime status (TASK-161).
             status['podIP']='127.0.0.1'
@@ -3748,6 +3752,132 @@ fn failed_pod_summary_keeps_observed_node_and_failure_cause() {
     assert!(
         !output.contains("Runtime unavailable:"),
         "a reported Failed Pod is an observed runtime state: {output}"
+    );
+}
+
+/// ADM-314: what ended the agent's container is read from the Pod that the
+/// lifecycle lists anyway. Nothing reads a log or asks once more.
+#[test]
+fn status_says_when_the_agents_container_restarted_and_why() {
+    let root = fixture();
+    assert_ok(adm(
+        root.path(),
+        &["create", "--json", "helper", "--role", "bot"],
+    ));
+    // The agent's container next to a sidecar that restarted later and for
+    // another reason, which is not the agent's.
+    let pod = |state: Value, ended: Value, restarts: u64| {
+        fs::write(
+            root.path().join("pod-containers.json"),
+            json!([
+                {"name":"repositories","ready":true,"restartCount":7,"state":{"running":{"startedAt":"2026-12-24T18:00:00Z"}},
+                 "lastState":{"terminated":{"exitCode":3,"reason":"Error","finishedAt":"2026-12-24T17:59:59Z"}}},
+                {"name":"bot","ready":true,"restartCount":restarts,"state":state,"lastState":ended}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let running = json!({"running":{"startedAt":"2026-12-24T16:18:09Z"}});
+    let ended = |reason: &str, code: i64| {
+        json!({"terminated":{"exitCode":code,"reason":reason,"message":"TOKEN=made-up",
+            "startedAt":"2026-12-24T09:00:00Z","finishedAt":"2026-12-24T16:17:58Z"}})
+    };
+    let status = || {
+        let json = assert_ok(adm(root.path(), &["status", "helper", "--json"]));
+        let text = assert_ok_text(adm(root.path(), &["status", "helper"]));
+        assert!(!text.contains("made-up"), "{text}");
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Restarted: ") || line.starts_with("Not running: "))
+            .map(str::to_owned);
+        (
+            json["workspace"]["runtime_status"]["lastRestart"].clone(),
+            line,
+        )
+    };
+
+    pod(running.clone(), json!({}), 0);
+    assert_eq!(status(), (Value::Null, None));
+
+    // Over the container's memory limit.
+    pod(running.clone(), ended("OOMKilled", 137), 1);
+    let (json, line) = status();
+    assert_eq!(
+        json,
+        json!({"endedAt":"2026-12-24T16:17:58Z","startedAt":"2026-12-24T16:18:09Z",
+            "reason":"out of memory","exitCode":137,"restarts":1})
+    );
+    let line = line.unwrap();
+    assert!(
+        line.starts_with("Restarted: 2026-12-24 16:18Z (") && line.ends_with("): out of memory"),
+        "{line}"
+    );
+
+    // Node's own heap limit: a Pod shows only the exit code of an abort.
+    let heap = "probably out of memory: exit code 134, as when Node reaches its own memory limit";
+    pod(running.clone(), ended("Error", 134), 2);
+    let (json, line) = status();
+    assert_eq!(json["reason"], heap);
+    let line = line.unwrap();
+    assert!(
+        line.ends_with(&format!("{heap} (2 restarts of this Pod)")),
+        "{line}"
+    );
+
+    // One process went out of memory, but the container ended another way.
+    pod(running.clone(), ended("OOMKilled", 1), 1);
+    assert_eq!(status().0["reason"], "probably out of memory: exit code 1");
+
+    // Anything else is told as it is, without a guess.
+    for (reason, code, words) in [
+        ("Error", 137, "killed: exit code 137"),
+        ("Error", 1, "exit code 1"),
+        ("Completed", 0, "exit code 0"),
+        ("StartError", 128, "exit code 128 (StartError)"),
+    ] {
+        pod(running.clone(), ended(reason, code), 1);
+        assert_eq!(status().0["reason"], words);
+    }
+
+    // Not back yet, so it hasn't restarted.
+    pod(
+        json!({"waiting":{"reason":"CrashLoopBackOff"}}),
+        ended("OOMKilled", 137),
+        3,
+    );
+    let (json, line) = status();
+    assert_eq!(json["startedAt"], Value::Null);
+    let line = line.unwrap();
+    assert!(
+        line.starts_with("Not running: ended 2026-12-24 16:17Z (")
+            && line.ends_with("): out of memory (3 restarts of this Pod)"),
+        "{line}"
+    );
+
+    // A list has it too, from its one read of all Pods.
+    let calls = root.path().join("kubectl-all-calls");
+    fs::remove_file(&calls).unwrap();
+    let listed = assert_ok(adm(root.path(), &["list", "--json"]));
+    assert_eq!(
+        listed[0]["runtime_status"]["lastRestart"]["reason"],
+        "out of memory"
+    );
+    let calls = fs::read_to_string(&calls).unwrap();
+    let calls: Vec<Value> = calls
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let of = |verb: &str, what: &str| {
+        calls
+            .iter()
+            .filter(|call| call["args"][0] == verb && call["args"][1] == what)
+            .count()
+    };
+    assert_eq!(of("get", "pods"), 1, "{calls:?}");
+    assert!(
+        calls.iter().all(|call| call["args"][0] != "logs"),
+        "{calls:?}"
     );
 }
 
