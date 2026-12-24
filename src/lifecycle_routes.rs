@@ -704,6 +704,8 @@ struct RenewedLease {
     maintenance_id: Option<String>,
     /// How long the agent may sit idle; none never stops it (ADM-198).
     idle_stop_after_seconds: Option<u64>,
+    /// How long a bot may sit idle before its chat is emptied (ADM-201).
+    idle_clear_after_seconds: Option<u64>,
     /// The workspace's name now, since `adm rename` changes it (ADM-86).
     name: String,
 }
@@ -719,6 +721,7 @@ fn renew_lease(call: &Call) -> Answer<RenewedLease> {
     let maintenance_id = store.runtime_maintenance_for_lease(id, &request.holder, fencing_token)?;
     let workspace = store.find(id)?;
     let idle_stop_after_seconds = crate::workspace_power::idle_stop_limit(&store, &workspace)?;
+    let idle_clear_after_seconds = crate::workspace_power::idle_clear_limit(&store, &workspace)?;
     notify_runtime_maintenance_changed();
     crate::workspace_power::notify_power_changed();
     Ok((
@@ -733,6 +736,7 @@ fn renew_lease(call: &Call) -> Answer<RenewedLease> {
             },
             maintenance_id,
             idle_stop_after_seconds,
+            idle_clear_after_seconds,
             name: workspace.name,
         },
     ))

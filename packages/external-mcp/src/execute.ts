@@ -1,4 +1,5 @@
 // The one tool, `execute({code})`: a sandboxed script that runs the real `adm`.
+import type { CallToolResult } from "@modelcontextprotocol/server";
 import {
   CodemodeSandbox,
   renderDeclarations,
@@ -82,7 +83,7 @@ export function createExecuteTool(options: {
     clientId: string,
     code: unknown,
     signal: AbortSignal,
-  ) => {
+  ): Promise<CallToolResult> => {
     if (typeof code !== "string" || code.trim() === "")
       return {
         isError: true,
@@ -101,8 +102,12 @@ export function createExecuteTool(options: {
       const result = await sandbox.execute(code, { signal });
       const output = result.output.map((item) =>
         item.type === "text"
-          ? { type: "text", text: item.text }
-          : { type: "image", data: item.data, mimeType: item.mimeType },
+          ? { type: "text" as const, text: item.text }
+          : {
+              type: "image" as const,
+              data: item.data,
+              mimeType: item.mimeType,
+            },
       );
       if (!result.ok) {
         log({

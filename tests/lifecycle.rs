@@ -942,7 +942,8 @@ elif (args[0] == 'wait' or args[:2] == ['rollout','status']) and 'deployment/wor
     print('error: timed out waiting for the condition',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['get','pods,events']:
     with locked(): workspace_id=load_state()[args[args.index('-n')+1]]['metadata']['labels']['adm.dev/workspace-id']
-    pod=(root/'slow-pod.json').read_text() if (root/'slow-pod.json').exists() else '[]'
+    shown=next((name for name in ('slow-pod.json','ready-pod.json') if (root/name).exists()),None)
+    pod=(root/shown).read_text() if shown else '[]'
     print(json.dumps({'kind':'List','items':json.loads(pod.replace('WORKSPACE_ID',workspace_id))}))
 elif args[:3] == ['rollout','status','deployment/workspace']:
     if (root/'fail-wait').exists() and 'deployment/workspace' in args:
@@ -8407,9 +8408,26 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
         "a coding Pod cannot authorize agent messages itself; only the lifecycle delivers them"
     );
 
+    let other_bot_token = coding_token(&other_bot);
+    // ADM-202, ADM-201: a bot's schedule and chat are its own.
+    for action in ["loop", "prompt"] {
+        assert_eq!(
+            request_with_token(
+                &url,
+                "POST",
+                &format!("/v1/workspaces/{boss_id}/runtime/authorize"),
+                Some(&json!({"action":action})),
+                Some(&other_bot_token),
+            )
+            .unwrap()
+            .status(),
+            403,
+            "one bot's {action} on another"
+        );
+    }
+
     // TASK-161: a bot adopts an agent only once the agent's manager bot is
     // deleted, and only a bot can adopt.
-    let other_bot_token = coding_token(&other_bot);
     let adopt_path = |id: &str| format!("/v1/workspaces/{id}/runtime/adopt");
     let agent_id = agent["id"].as_str().unwrap().to_owned();
     let live_manager = request_with_token(
@@ -11197,6 +11215,84 @@ fn pod_pulling(image: &str, failed_pulls: u64) -> String {
     json!(objects).to_string()
 }
 
+/// ADM-100: a create says where the wait for its Pod went, from the Pod's own
+/// times. A time the Pod doesn't have leaves its part out.
+#[test]
+fn a_create_records_the_parts_of_the_wait_for_its_pod() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let condition = |kind: &str, time: &str| json!({"type":kind,"status":"True","lastTransitionTime":format!("2026-01-01T{time}Z")});
+    let ready_pod = |conditions: Value, restarts: u64| {
+        json!([
+            {"kind":"Event","involvedObject":{"uid":"pod"},"reason":"Pulled","count":1,
+             "message":"Container image \"r/init:1\" already present on machine"},
+            {"kind":"Event","involvedObject":{"uid":"pod"},"reason":"Pulled","count":1,
+             "message":"Successfully pulled image \"r/dev:1\" in 1m2.5s (1m3s including waiting). Image size: 9 bytes."},
+            {"kind":"Pod","metadata":{"uid":"pod","creationTimestamp":"2026-01-01T09:59:58Z","labels":{"adm.dev/workspace-id":"WORKSPACE_ID"}},
+             "status":{"phase":"Running","conditions":conditions,"containerStatuses":[
+                {"name":"repositories","image":"r/repos:1","ready":true,"restartCount":0,"state":{"running":{"startedAt":"2026-01-01T10:01:19Z"}}},
+                {"name":"dev","image":"r/dev:1","ready":true,"restartCount":restarts,"state":{"running":{"startedAt":"2026-01-01T10:01:20Z"}}}]}}
+        ])
+        .to_string()
+    };
+    let create = |name: &str, pod: String| {
+        fs::write(fixture.root.path().join("ready-pod.json"), pod).unwrap();
+        let output = run_released_adm(
+            &fixture,
+            "v9.9.9",
+            proxy,
+            &["create", name, "--json", "--no-attach"],
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(output.status.success(), "{stderr}");
+        let workspace: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let operation = workspace["creation_operation_id"].as_str().unwrap();
+        let (_, receipt) = fixture.admin("GET", &format!("/v1/operations/{operation}"), None);
+        (receipt["timings"]["podWait"].clone(), stderr)
+    };
+
+    let conditions = json!([
+        condition("Ready", "10:01:23"),
+        condition("Initialized", "10:01:18"),
+        condition("PodReadyToStartContainers", "10:00:13"),
+        condition("PodScheduled", "10:00:01"),
+    ]);
+    let (split, stderr) = create("split", ready_pod(conditions, 0));
+    assert_eq!(
+        split,
+        json!({
+            "parts":[
+                {"part":"making its volumes and choosing a node","seconds":3},
+                {"part":"attaching its volumes","seconds":12},
+                {"part":"init containers and their images","seconds":65},
+                {"part":"starting container dev","seconds":2},
+                {"part":"waiting for dev to be ready","seconds":3},
+            ],
+            "pulls":[{"image":"r/dev:1","seconds":62.5}],
+        })
+    );
+    assert!(
+        stderr.contains("adm: create split: Pod: making its volumes and choosing a node 3s, attaching its volumes 12s, init containers and their images 65s, starting container dev 2s, waiting for dev to be ready 3s; pulled r/dev:1 in 62.5s"),
+        "{stderr}"
+    );
+
+    // No time for the volumes, and a restarted container's start is a later one.
+    let conditions = json!([
+        condition("Ready", "10:01:23"),
+        condition("Initialized", "10:01:18"),
+        condition("PodScheduled", "10:00:01"),
+    ]);
+    let (partial, _) = create("partial", ready_pod(conditions, 1));
+    assert_eq!(
+        partial["parts"],
+        json!([{"part":"making its volumes and choosing a node","seconds":3}])
+    );
+    // Nothing known: nothing recorded, and the create is fine.
+    let (nothing, stderr) = create("nothing", "[]".to_owned());
+    assert_eq!(nothing, Value::Null);
+    assert!(!stderr.contains(" Pod: "), "{stderr}");
+}
+
 /// ADM-221: an image pull slower than the old 180 s limit only takes longer.
 /// Creates and updates wait for it and say so, more of them than there are
 /// workers don't hold up other operations, each Claude agent gets its task
@@ -12887,7 +12983,7 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                     })
                     .unwrap_or_default();
                 let wanted = match (method, action.as_str()) {
-                    ("POST", "input") => "prompt",
+                    ("POST", "input" | "clear") => "prompt",
                     ("POST", "agent-messages") => "message",
                     ("POST", "drain" | "agent-ready") => "lifecycle",
                     ("POST", "abort") => "abort",
@@ -12968,6 +13064,11 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                             thread::sleep(Duration::from_millis(20));
                         }
                         answer(&mut stream, 202, r#"{"status":"admitted"}"#.into());
+                    }
+                    "clear" => {
+                        log("clears", id.clone());
+                        let cleared = !root.join("empty-chat").exists();
+                        answer(&mut stream, 200, json!({"cleared":cleared}).to_string());
                     }
                     _ => answer(&mut stream, 200, r#"{"status":"idle"}"#.into()),
                 }
@@ -13648,6 +13749,79 @@ fn idle_stops_leave_bots_shells_and_a_switched_off_installation_alone() {
     let (status, refused) = fixture.operate("stop", id, json!({"idle":true}));
     assert_eq!(status, 400, "{refused}");
     assert_eq!(fixture.record(id)["phase"], "ready");
+}
+
+/// ADM-201: `adm clear` asks a bot's runner, starts a stopped bot for it, and
+/// refuses a coding agent before anything is asked. What the runner does is in
+/// packages/runner/test/bot-clear-chat.test.mjs.
+#[test]
+fn adm_clear_empties_a_bots_chat_and_refuses_coding_agents() {
+    let fixture = start_power_fixture();
+    let mut spec = workspace_spec("chatty-bot");
+    spec["role"] = "bot".into();
+    let (_, id) = fixture.stopped(spec);
+    // ADM-202: a stopped bot runs nothing, which the list of all bots says.
+    let (stdout, _) = fixture.cli_ok(&["loops", "list"]);
+    let row = stdout.lines().nth(1).unwrap_or_default();
+    assert!(row.starts_with("chatty-bot"), "{stdout}");
+    assert!(row.ends_with("stopped"), "{stdout}");
+    let (stdout, stderr) = fixture.cli_ok(&["clear", "chatty-bot"]);
+    assert!(stderr.contains("starting chatty-bot…"), "{stderr}");
+    assert_eq!(
+        stdout.trim(),
+        "Cleared chatty-bot's chat; the old one is in /resume"
+    );
+    fs::write(fixture.root.path().join("empty-chat"), "").unwrap();
+    let (stdout, _) = fixture.cli_ok(&["clear", "chatty-bot"]);
+    assert_eq!(stdout.trim(), "chatty-bot's chat is empty already");
+    let (stdout, _) = fixture.cli_ok(&["clear", "chatty-bot", "--json"]);
+    let answer: Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(answer, json!({"cleared":false}));
+
+    fixture.ready_workspace(workspace_spec("a-coder"));
+    let output = fixture.cli(&["clear", "a-coder"]).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("adm prompt a-coder TEXT --clear"),
+        "{stderr}"
+    );
+    assert_eq!(fixture.lines("clears"), vec![id; 3]);
+}
+
+/// ADM-201: a renewal tells only a bot's runner when to empty an idle chat,
+/// and `adm settings` changes it or turns it off.
+#[test]
+fn bot_idle_clear_reaches_only_bots_and_can_be_changed_or_turned_off() {
+    let fixture = start_power_fixture();
+    let agent = fixture.ready_workspace(workspace_spec("no-bot"));
+    let mut spec = workspace_spec("tidy-bot");
+    spec["role"] = "bot".into();
+    let bot = fixture.ready_workspace(spec);
+    let limit = |workspace| {
+        fixture.as_pod(workspace, "lease/renew", json!({}))["idleClearAfterSeconds"].clone()
+    };
+    assert_eq!(limit(&bot), 3600, "the default");
+    assert_eq!(limit(&agent), Value::Null);
+    fixture.cli_ok(&["settings", "set", "bot-idle-clear", "10m"]);
+    assert_eq!(limit(&bot), 600);
+    assert_eq!(fixture.idle_limit(&agent), 7200, "the other setting stays");
+    fixture.cli_ok(&["settings", "set", "bot-idle-clear", "0"]);
+    assert_eq!(
+        fixture
+            .cli_ok(&["settings", "get", "bot-idle-clear"])
+            .0
+            .trim(),
+        "off"
+    );
+    assert_eq!(limit(&bot), Value::Null);
+    let output = fixture
+        .cli(&["settings", "set", "bot-idle-clear", "soon"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("bot-idle-clear must be"), "{stderr}");
 }
 
 /// Stopping an idle workspace scales both its Deployments to 0 and keeps its
@@ -14941,9 +15115,12 @@ impl MaintenanceFixture {
         .unwrap();
     }
 
-    /// The agent's Workloads that hold a slot.
+    /// The agent's Workloads that hold a slot. Under the fake cluster's lock: it
+    /// changes a Workload and only then who holds a slot (ADM-277).
     fn holds(&self, workspace: &Value) -> usize {
         let namespace = workspace["namespace"].as_str().unwrap();
+        let lock = fs::File::open(self.file("fixture.lock")).unwrap();
+        lock.lock().unwrap();
         serde_json::from_slice::<Vec<String>>(
             &fs::read(self.file("kueue-admitted.json")).unwrap_or_else(|_| b"[]".to_vec()),
         )

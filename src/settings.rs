@@ -88,6 +88,12 @@ const SETTINGS: &[Setting] = &[
         default: Some("2h"),
     },
     Setting {
+        key: crate::workspace_power::IDLE_CLEAR,
+        description: "how long a bot may sit idle, with nobody attached, before ADM empties its chat, so its next turn doesn't reread a long one; its files, loops and wakeup stay. Such as 30m or 2h; off never does",
+        choices: &[],
+        default: Some("1h"),
+    },
+    Setting {
         key: crate::agent_queue::QUEUE_CLUSTER_QUEUE,
         description: "the Kueue ClusterQueue coding agents wait in for a slot; when the cluster has no such ClusterQueue (or no Kueue), agents start straight away",
         choices: &[],
@@ -141,8 +147,13 @@ fn validate(key: &str, value: &str) -> Result<String> {
             crate::setup::validate_timezone(value)?;
             return Ok(value.to_owned());
         }
-        if key == crate::workspace_power::IDLE_STOP {
-            return crate::workspace_power::idle_stop_setting(value);
+        if [
+            crate::workspace_power::IDLE_STOP,
+            crate::workspace_power::IDLE_CLEAR,
+        ]
+        .contains(&key)
+        {
+            return crate::workspace_power::idle_setting(key, value);
         }
         if key == crate::workspace_egress::ALLOWED_CIDRS {
             return crate::workspace_egress::allowed_cidrs_setting(value);
