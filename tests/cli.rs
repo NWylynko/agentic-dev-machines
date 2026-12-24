@@ -408,6 +408,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
         "port",
         "prompt",
         "abort",
+        "clear",
         "history",
         "loops",
         "browser",
@@ -3158,6 +3159,17 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
         "{text}"
     );
 
+    // ADM-201: put off, not lost.
+    let (json, text) = status_with(serde_json::json!({
+        "status":"pending","at":now_ms - 3_600_000,"target":"claude","reason":"waiting on CI",
+        "waitingFor":"the unsent text"
+    }));
+    assert_eq!(json["agent"]["wakeup"]["waitingFor"], "the unsent text");
+    assert!(
+        text.contains("(claude) waits for the unsent text; ADM delivers it once that is gone"),
+        "{text}"
+    );
+
     let (json, text) = status_with(serde_json::json!({
         "status":"failed","at":now_ms - 60_000,"target":"claude","reason":"waiting on CI",
         "error":"Claude Code is not running"
@@ -3168,6 +3180,38 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
     );
     assert!(
         text.contains("failed: Claude Code is not running (it was for: waiting on CI)"),
+        "{text}"
+    );
+
+    // ADM-201: when ADM emptied its chat.
+    fs::write(
+        &report,
+        r#"{"activity":{"status":"idle"},"clears":[{"at":1798078718569,"by":"person"},{"at":1798164000000,"by":"idle"},{"at":1798164100000,"by":"bot","reason":"a new job"}]}"#,
+    )
+    .unwrap();
+    let json = assert_ok(adm(root.path(), &["status", "boss", "--json"]));
+    assert_eq!(json["agent"]["clears"][1]["by"], "idle", "{json}");
+    let text = adm(root.path(), &["status", "boss"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains(", with adm clear"), "{text}");
+    assert!(text.contains(", because it was idle"), "{text}");
+    // ADM-211: and when the bot did it itself, with its reason.
+    assert!(text.contains(", by the bot itself: a new job"), "{text}");
+
+    // ADM-202: a loop's run that waits, and one that failed.
+    fs::write(
+        &report,
+        r#"{"activity":{"status":"waiting"},"loops":[{"id":"l1","prompt":"morning report","waitingFor":"an answer to the bot's question"},{"id":"l2","prompt":"tidy up","error":"no luck"}]}"#,
+    )
+    .unwrap();
+    let text = adm(root.path(), &["status", "boss"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("Loop due, waits for an answer to the bot's question: morning report"),
+        "{text}"
+    );
+    assert!(
+        text.contains("the last run of a loop failed: no luck (it is for: tidy up)"),
         "{text}"
     );
 

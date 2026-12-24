@@ -72,7 +72,7 @@ export async function twoHoursPassFor(state) {
  * --model: ADM-192), its Claude Code started by adm-claude in a private tmux
  * server, and its bot MCP server, all against the fake Anthropic API.
  */
-export async function startClaudeBot(t, botId) {
+export async function startClaudeBot(t, botId, runnerEnv = {}) {
   const directory = await mkdtemp(join(tmpdir(), "adm-bot-claude-wakeup-"));
   const api = startTuiFake();
   await new Promise((resolve) => api.server.listen(0, "127.0.0.1", resolve));
@@ -90,17 +90,19 @@ export async function startClaudeBot(t, botId) {
     TMUX_TMPDIR: join(directory, "tmux"),
     ADM_CLAUDE_STATE: state,
   };
-  const bot = await startPodRunner(directory, lifecycle, {
-    id: botId,
-    name: botId,
-    role: "bot",
-    host: "127.0.0.1",
-    port,
-    podUid: "11111111-1111-4111-8111-111111111111",
-    harness: "claude",
-    env: podEnv,
-    model: null,
-  });
+  const startPod = () =>
+    startPodRunner(directory, lifecycle, {
+      id: botId,
+      name: botId,
+      role: "bot",
+      host: "127.0.0.1",
+      port,
+      podUid: "11111111-1111-4111-8111-111111111111",
+      harness: "claude",
+      env: { ...podEnv, ...runnerEnv },
+      model: null,
+    });
+  const bot = await startPod();
   const workspaceFile = join(directory, "bot-workspace.json");
   await mkdir(home, { recursive: true });
   await writeFile(
@@ -199,6 +201,13 @@ export async function startClaudeBot(t, botId) {
     api,
     lifecycle,
     state,
+    env,
+    logs: () => bot.runner.errors,
+    // The runner alone, as after a crash of its process; Claude goes on.
+    restartRunner: async () => {
+      await bot.runner.stop();
+      bot.runner = (await startPod()).runner;
+    },
     mcp,
     request,
     status,
@@ -212,6 +221,26 @@ export async function startClaudeBot(t, botId) {
         async () => (await status()).status === "idle",
         "the bot's Claude is idle",
       ),
+    // Claude writes a turn to its transcript a moment after it is idle.
+    turnWritten: (text) =>
+      until(async () => {
+        const projects = join(state, "config", "projects");
+        for (const project of await readdir(projects))
+          for (const name of await readdir(join(projects, project))) {
+            if (!name.endsWith(".jsonl")) continue;
+            const lines = (
+              await readFile(join(projects, project, name), "utf8")
+            ).split("\n");
+            const prompt = lines.findLastIndex(
+              (line) => line.includes('"type":"user"') && line.includes(text),
+            );
+            if (
+              prompt >= 0 &&
+              lines.slice(prompt).some((line) => line.includes("turn_duration"))
+            )
+              return true;
+          }
+      }, `the turn of ${text} is in the transcript`),
     // A wakeup due in half a second, as the MCP server arms it but sooner.
     armDue: (prompt) =>
       request(`/v1/workspaces/${botId}/wakeup`, "POST", {
