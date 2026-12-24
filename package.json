@@ -22,7 +22,7 @@
     "test:install": "node scripts/run-suites.mjs install",
     "test:release": "node --test tests/release.test.mjs",
     "test:publish": "node scripts/run-suites.mjs publish",
-    "test:pi-patch": "node scripts/test-pi-interactive-patch.mjs",
+    "test:pi-patch": "node scripts/run-suites.mjs pi-patch",
     "test:repositories": "packages/repositories/test.sh",
     "test:cluster": "node tests/live-cluster.mjs",
     "test:cluster-contract": "node tests/cluster-contract.mjs",
