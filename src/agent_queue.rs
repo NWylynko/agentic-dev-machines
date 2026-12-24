@@ -216,7 +216,9 @@ pub(crate) fn absent(error: &anyhow::Error) -> bool {
 /// no such ClusterQueue (the agent starts straight away). Any other kubectl
 /// failure fails the create: guessing "no queue" would start agents past the
 /// limit whenever the API server hiccups.
-pub fn plan(cli: &Cli, w: &Workspace) -> Result<Option<QueueTicket>> {
+///
+/// With it comes the ticket's own address, as Tracker gave it (ADM-265).
+pub fn plan(cli: &Cli, w: &Workspace) -> Result<(Option<QueueTicket>, Option<String>)> {
     let settings = cli.store()?.installation_settings()?;
     let setting = |key: &str| -> Result<String> {
         settings
@@ -241,7 +243,7 @@ pub fn plan(cli: &Cli, w: &Workspace) -> Result<Option<QueueTicket>> {
                 "adm lifecycle: {} starts straight away: no Kueue ClusterQueue {cluster_queue} in the cluster",
                 w.name
             );
-            return Ok(None);
+            return Ok((None, None));
         }
         Err(error) => {
             return Err(error.context("check for the Kueue ClusterQueue coding agents wait in"));
@@ -279,9 +281,19 @@ pub fn plan(cli: &Cli, w: &Workspace) -> Result<Option<QueueTicket>> {
             Err(error) => return Err(error.context(format!("read project weight {class}"))),
         },
     };
-    let (priority, priority_from) = match &w.ticket {
+    let item = w
+        .ticket
+        .as_deref()
+        .map(|ticket| {
+            Ok::<_, anyhow::Error>(tracker_ticket(&setting(QUEUE_TRACKER_CONNECTOR)?, ticket))
+        })
+        .transpose()?;
+    let ticket_url = item
+        .as_ref()
+        .and_then(|item| ticket_address(item.as_ref().ok()?));
+    let (priority, priority_from) = match w.ticket.as_ref().zip(item) {
         None => (weight, weight_from),
-        Some(ticket) => match tracker_ticket_priority(&setting(QUEUE_TRACKER_CONNECTOR)?, ticket) {
+        Some((ticket, item)) => match item.and_then(|item| ticket_priority(ticket, &item)) {
             Ok(level) if level == "urgent" => (URGENT_PRIORITY, format!("{ticket} is urgent")),
             Ok(level) => {
                 let rank = match level.as_str() {
@@ -307,7 +319,7 @@ pub fn plan(cli: &Cli, w: &Workspace) -> Result<Option<QueueTicket>> {
             }
         },
     };
-    Ok(Some(QueueTicket {
+    let queue = QueueTicket {
         cluster_queue,
         local_queue: project.unwrap_or_else(|| "agents".to_owned()),
         slot_resource: setting(QUEUE_SLOT_RESOURCE)?,
@@ -316,7 +328,8 @@ pub fn plan(cli: &Cli, w: &Workspace) -> Result<Option<QueueTicket>> {
         cpu: Some(w.cpu.clone()),
         memory: Some(w.memory.clone()),
         workload: None,
-    }))
+    };
+    Ok((Some(queue), ticket_url))
 }
 
 /// The LocalQueue and Workload a queued agent adds to its manifest.
@@ -571,9 +584,9 @@ pub fn status_lines(workspace: &Value, activity: &Value) -> Vec<String> {
 
 // --- Tracker (read only) ---------------------------------------------------
 
-/// The ticket's priority (`urgent`, `high`, `medium`, `low` or `none`) from
-/// Tracker's `get_item`, through the installation MCP connector `connector`.
-fn tracker_ticket_priority(connector: &str, ticket: &str) -> Result<String> {
+/// The ticket, from Tracker's `get_item`, through the installation MCP
+/// connector `connector`.
+fn tracker_ticket(connector: &str, ticket: &str) -> Result<Value> {
     let (status, catalog) = crate::provider_auth_routes::proxy_provider_auth(
         &reqwest::Method::POST,
         "/v1/runtime/connectors/catalog",
@@ -600,7 +613,11 @@ fn tracker_ticket_priority(connector: &str, ticket: &str) -> Result<String> {
     let token = token["accessToken"]
         .as_str()
         .context("MCP connector token response has no accessToken")?;
-    let item = mcp_tool_call(&url, token, "get_item", json!({"key":ticket}))?;
+    mcp_tool_call(&url, token, "get_item", json!({"key":ticket}))
+}
+
+/// `urgent`, `high`, `medium`, `low` or `none`.
+fn ticket_priority(ticket: &str, item: &Value) -> Result<String> {
     let priority = item["priority"].as_str().with_context(|| {
         format!(
             "get_item's answer for {ticket} has no priority: {}",
@@ -608,6 +625,14 @@ fn tracker_ticket_priority(connector: &str, ticket: &str) -> Result<String> {
         )
     })?;
     Ok(priority.to_owned())
+}
+
+/// The ticket's page, for `adm list` to link to. It ends up in a terminal's
+/// escape sequence, so only an https address, as the URL parser writes it:
+/// with no control characters or spaces.
+fn ticket_address(item: &Value) -> Option<String> {
+    let url = reqwest::Url::parse(item["url"].as_str()?).ok()?;
+    (url.scheme() == "https" && url.as_str().len() <= 2000).then(|| url.into())
 }
 
 /// One MCP tool call over streamable HTTP: initialize, then `tools/call`;

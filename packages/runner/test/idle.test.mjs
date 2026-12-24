@@ -220,6 +220,7 @@ test(
     for (let tries = 0; (await ask()).notIdle && tries < 50; tries++)
       await new Promise((resolve) => setTimeout(resolve, 50));
     await idle("after the turn");
+    const answered = Date.now();
     assert.match((await ask(3600)).notIdle, /^it worked \d+ s ago$/);
     const goal = await post("/goals", { description: "Ship it" });
     await busy(/^the goal "Ship it"$/);
@@ -316,6 +317,15 @@ test(
     await rm(proc, { recursive: true });
     await busy(/^not being able to tell: .*ENOENT/);
     assert.deepEqual(asked, [], "never asked while the setting is off");
+    // For adm list (ADM-263): since its last answer, whatever keeps it from
+    // being stopped, and people who only looked.
+    const report = (await runner.request(`${path}/runtime-status`)).body;
+    assert.equal(report.activity.status, "idle");
+    const sinceLate = Math.ceil((Date.now() - answered) / 1000);
+    assert.ok(
+      report.idleSeconds > 0 && report.idleSeconds <= sinceLate,
+      `${report.idleSeconds} of ${sinceLate}`,
+    );
 
     // The renewals themselves, every 10 s.
     const status = async () =>

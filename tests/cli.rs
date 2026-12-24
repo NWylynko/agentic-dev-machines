@@ -730,6 +730,9 @@ elif args[:2] == ['get','nodes.longhorn.io']:
 elif args[:2] == ['get','replicas.longhorn.io']:
     replicas=pathlib.Path(__file__).parent / 'longhorn-replicas.json'
     print(replicas.read_text() if replicas.exists() else json.dumps({'items':[]}))
+elif args[:2] == ['get','--raw'] and args[2].startswith('/apis/metrics.k8s.io/v1beta1/pods?'):
+    metrics=pathlib.Path(__file__).parent / 'pod-metrics.json'
+    print(metrics.read_text() if metrics.exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','--raw'] and args[2].endswith('/proxy/stats/summary'):
     images=pathlib.Path(__file__).parent / 'node-images.json'
     node=args[2].split('/')[4]
@@ -1217,29 +1220,15 @@ fn list_uses_the_directory_and_keeps_full_records_with_json() {
         1,
         "list should collect one bounded Pod inventory for all workspaces"
     );
-    assert!(
-        table.contains("NAME")
-            && table.contains("ROLE")
-            && table.contains("PHASE")
-            && table.contains("AGENT")
-            && table.contains("ACTIVITY")
-            && table.contains("ID"),
-        "{table}"
-    );
-    for (name, role, agent, record) in [
-        ("coding-agent", "coding", "unavailable", &coding),
-        ("shell-only", "coding", "unavailable", &shell),
-        ("observer", "bot", "unavailable", &bot),
-    ] {
-        assert!(table.contains(name), "{table}");
-        assert!(table.contains(role), "{table}");
-        assert!(table.contains(agent), "{table}");
-        assert!(
-            table.contains(record["id"].as_str().unwrap()),
-            "full immutable ID missing from table: {table}"
-        );
-        assert!(table.contains(record["phase"].as_str().unwrap()), "{table}");
+    // Coding agents and bots apart, and no IDs: those are in --json (ADM-265).
+    let (agents, bots) = table.split_once("\nBOTS ").unwrap();
+    assert!(agents.starts_with("CODING AGENTS "), "{table}");
+    for name in ["coding-agent", "shell-only"] {
+        assert!(agents.contains(&format!("\n{name} ")), "{table}");
     }
+    assert!(bots.contains("\nobserver "), "{table}");
+    let (tables, _) = bots.split_once("Agent unavailable").unwrap();
+    assert!(!tables.contains(bot["id"].as_str().unwrap()), "{table}");
 
     let listed = assert_ok(adm(root.path(), &["list", "--json"]));
     assert_eq!(listed.as_array().unwrap().len(), 3);
@@ -3253,20 +3242,15 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
     // ADM-256: the list names each agent's bot, and nothing for a person's
     // agent or for a bot.
     let table = assert_ok_text(adm(root.path(), &["list"]));
-    let start = table.lines().next().unwrap().find("MANAGER").unwrap();
+    assert!(table.lines().next().unwrap().ends_with(" MANAGER"));
     let manager = |name: &str| {
         let row = table
             .lines()
             .find(|line| line.split_whitespace().next() == Some(name))
             .unwrap_or_else(|| panic!("{name}: {table}"));
-        row[start..].split("  ").next().unwrap().to_owned()
+        row.rsplit("  ").next().unwrap().to_owned()
     };
-    for (name, expected) in [
-        ("worker", "boss"),
-        ("worker-two", "boss"),
-        ("solo", "—"),
-        ("boss", "—"),
-    ] {
+    for (name, expected) in [("worker", "boss"), ("worker-two", "boss"), ("solo", "—")] {
         assert_eq!(manager(name), expected, "{name}: {table}");
     }
     let listed = listed_workspace(root.path(), "worker");
@@ -3323,7 +3307,7 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
 }
 
 #[test]
-fn list_and_status_render_the_same_core_workspace_observation() {
+fn list_and_status_show_what_a_workspace_is_and_uses() {
     let root = fixture();
     let workspace = assert_ok(adm(
         root.path(),
@@ -3346,6 +3330,22 @@ fn list_and_status_render_the_same_core_workspace_observation() {
     )
     .unwrap();
 
+    // ADM-265: every container of all its Pods, the Docker engine's too.
+    let pod = |namespace: &Value, containers: Value| json!({"metadata":{"namespace":namespace},"containers":containers});
+    fs::write(
+        root.path().join("pod-metrics.json"),
+        json!({"items":[
+            pod(&workspace["namespace"], json!([
+                {"usage":{"cpu":"250m","memory":"512Mi"}},
+                {"usage":{"cpu":"100000000n","memory":"256Mi"}},
+            ])),
+            pod(&workspace["namespace"], json!([{"usage":{"cpu":"1","memory":"1Gi"}}])),
+            pod(&json!("adm-someone-else"), json!([{"usage":{"cpu":"5","memory":"9Gi"}}])),
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+
     let list = adm(root.path(), &["list"]);
     assert!(list.status.success(), "{list:?}");
     let list = String::from_utf8_lossy(&list.stdout);
@@ -3353,7 +3353,7 @@ fn list_and_status_render_the_same_core_workspace_observation() {
     assert!(status.status.success(), "{status:?}");
     let status = String::from_utf8_lossy(&status.stdout);
 
-    let expected_headers = [
+    let status_expected = [
         "NAME",
         "ROLE",
         "HARNESS",
@@ -3367,53 +3367,67 @@ fn list_and_status_render_the_same_core_workspace_observation() {
         "NODE",
         "ID",
     ];
-    let list_headers = list
-        .lines()
-        .next()
-        .unwrap()
-        .split("  ")
-        .map(str::trim)
-        .filter(|column| !column.is_empty())
-        .collect::<Vec<_>>();
-    let status_headers = status
-        .lines()
-        .next()
-        .unwrap()
-        .split("  ")
-        .map(str::trim)
-        .filter(|column| !column.is_empty())
-        .collect::<Vec<_>>();
-    assert_eq!(list_headers, expected_headers);
-    assert_eq!(status_headers, expected_headers);
-
-    let list_row = list
-        .lines()
-        .nth(1)
-        .unwrap()
-        .split_whitespace()
-        .collect::<Vec<_>>();
-    let status_row = status
-        .lines()
-        .nth(1)
-        .unwrap()
-        .split_whitespace()
-        .collect::<Vec<_>>();
-    assert_eq!(list_row, status_row);
-    assert_eq!(list_row[0], "demo");
-    assert_eq!(list_row[1], "coding");
-    assert_eq!(list_row[2], "pi");
-    assert_eq!(list_row[3], workspace["phase"]);
-    assert_eq!(list_row[4], "enabled");
-    assert_eq!(list_row[5], "Ready");
-    assert_eq!(list_row[6], "unavailable");
-    assert_eq!(list_row[7], "—", "a person's agent has no manager");
-    assert_eq!(list_row[8], "1.5Gi");
+    let table = |text: &str| -> Vec<Vec<String>> {
+        text.lines()
+            .take(2)
+            .map(|line| {
+                line.split("  ")
+                    .map(|cell| cell.trim().to_owned())
+                    .filter(|cell| !cell.is_empty())
+                    .collect()
+            })
+            .collect()
+    };
+    let shown = table(&status);
+    assert_eq!(shown[0], status_expected);
+    let id = workspace["id"].as_str().unwrap();
     assert_eq!(
-        list_row[9], "latest",
-        "the tag of the default workspace image"
+        shown[1],
+        [
+            "demo",
+            "coding",
+            "pi",
+            "ready",
+            "enabled",
+            "Ready",
+            "unavailable",
+            "—",
+            "1.5Gi",
+            "latest",
+            "node-a",
+            id
+        ]
     );
-    assert_eq!(list_row[10], "node-a");
-    assert_eq!(list_row[11], workspace["id"]);
+    let shown = table(&list);
+    assert_eq!(
+        shown[0],
+        [
+            "CODING AGENTS",
+            "TICKET",
+            "ACTIVITY",
+            "AGE",
+            "CPU",
+            "RAM",
+            "DISK",
+            "VERSION",
+            "NODE",
+            "MANAGER"
+        ]
+    );
+    assert!(shown[1][3].ends_with('s'), "just created: {list}");
+    assert_eq!(shown[1][..3], ["demo", "—", "unavailable"]);
+    assert_eq!(
+        shown[1][4..],
+        ["1.4", "1.8Gi", "1.5Gi", "latest", "node-a", "—"]
+    );
+    // Without metrics-server there are dashes and the reason, and still a list.
+    fs::write(root.path().join("pod-metrics.json"), "no metrics").unwrap();
+    let blind = assert_ok_text(adm(root.path(), &["list"]));
+    assert_eq!(table(&blind)[1][4..7], ["—", "—", "1.5Gi"], "{blind}");
+    assert!(
+        blind.contains("CPU and RAM are unavailable: decode Pod metrics"),
+        "{blind}"
+    );
     let listed = assert_ok(adm(root.path(), &["list", "--json"]));
     assert_eq!(listed[0]["runtime_status"]["diskBytes"], gib + gib / 2);
     assert!(status.contains("workspace Pod has no valid IP address"));
@@ -3793,7 +3807,7 @@ fn retrying_a_partially_applied_creation_resumes_the_same_workspace() {
         .split_whitespace()
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    assert_eq!(failed_list_row, failed_status_row);
+    assert_eq!(failed_list_row[..3], ["retry-me", "—", "failed"]);
     assert_eq!(failed_status_row[3], "failed");
     assert_eq!(failed_status_row[5], "Ready");
 
@@ -5765,26 +5779,18 @@ fn list_shows_the_release_each_workspace_runs() {
     let table = adm(root.path(), &["list"]);
     assert!(table.status.success(), "{table:?}");
     let table = String::from_utf8_lossy(&table.stdout);
-    let headers = table
-        .lines()
-        .next()
-        .unwrap()
-        .split("  ")
-        .map(str::trim)
-        .filter(|column| !column.is_empty())
-        .collect::<Vec<_>>();
-    let release_column = headers
-        .iter()
-        .position(|header| *header == "RELEASE")
-        .unwrap_or_else(|| panic!("{table}"));
+    // This lifecycle wasn't installed from a release, so there is nothing to
+    // compare with: VERSION names the release itself (ADM-265).
+    assert!(
+        table.lines().next().unwrap().contains(" VERSION "),
+        "{table}"
+    );
     for (name, release) in releases {
         let row = table
             .lines()
             .find(|line| line.starts_with(&format!("{name} ")))
-            .unwrap_or_else(|| panic!("{table}"))
-            .split_whitespace()
-            .collect::<Vec<_>>();
-        assert_eq!(row[release_column], release, "{table}");
+            .unwrap_or_else(|| panic!("{table}"));
+        assert!(row.contains(&format!("  {release}  ")), "{table}");
     }
 }
 
@@ -8245,28 +8251,6 @@ fn list_status_and_inspect_show_which_workspaces_run_claude_code() {
     assert_eq!(harness_of(&listed, "plain-bot"), "pi", "{listed}");
     assert_eq!(harness_of(&listed, "claude-bot"), "claude+pi", "{listed}");
 
-    let table = adm(root.path(), &["list"]);
-    let table = String::from_utf8_lossy(&table.stdout).into_owned();
-    let headers = table
-        .lines()
-        .next()
-        .unwrap()
-        .split_whitespace()
-        .collect::<Vec<_>>();
-    let column = headers
-        .iter()
-        .position(|header| *header == "HARNESS")
-        .unwrap_or_else(|| panic!("{table}"));
-    for (name, harness) in [("plain-bot", "pi"), ("claude-bot", "claude+pi")] {
-        let row = table
-            .lines()
-            .find(|line| line.starts_with(&format!("{name} ")))
-            .unwrap_or_else(|| panic!("{table}"))
-            .split_whitespace()
-            .collect::<Vec<_>>();
-        assert_eq!(row[column], harness, "{table}");
-    }
-
     let status = adm(root.path(), &["status", "claude-bot"]);
     let status = String::from_utf8_lossy(&status.stdout).into_owned();
     assert!(
@@ -8721,7 +8705,8 @@ fn adm_name_opens_a_shell_in_a_workspace_with_no_agent() {
         .find(|line| line.starts_with("shell-only"))
         .unwrap_or_else(|| panic!("{table}"));
     let columns: Vec<&str> = row.split_whitespace().collect();
-    assert_eq!(columns[2], "none", "HARNESS: {table}");
+    assert_eq!(columns[1], "ready", "{table}");
+    assert!(table.starts_with("WORKSPACES "), "{table}");
     assert_eq!(
         listed_workspace(root.path(), "shell-only")["harness"],
         "none"

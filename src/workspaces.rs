@@ -155,6 +155,10 @@ pub struct Workspace {
     /// project and priority place the agent in Kueue's line (ADM-184).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<String>,
+    /// That ticket's page, as Tracker gave it when its priority was read; what
+    /// `adm list` links the key to (ADM-265).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_url: Option<String>,
     /// `adm create --skip-queue` (ADM-197): never waits in the agent queue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_queue: bool,
@@ -588,6 +592,7 @@ impl CreateOptions {
             effort: self.effort.clone(),
             connectors: self.mcp.clone(),
             ticket: self.ticket.clone(),
+            ticket_url: None,
             skip_queue: self.skip_queue,
             queue: None,
             lost_node: None,
@@ -2880,9 +2885,10 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
     // Kueue decides when a coding agent starts, if the cluster has a queue
     // for them (ADM-184). Asked once: a resumed create keeps its place.
     if w.queue.is_none() && crate::agent_queue::takes_a_slot(&w) {
-        w.queue = lifecycle_stage(cli, "create", &w.name, "checking the agent queue", || {
-            crate::agent_queue::plan(cli, &w)
-        })?;
+        (w.queue, w.ticket_url) =
+            lifecycle_stage(cli, "create", &w.name, "checking the agent queue", || {
+                crate::agent_queue::plan(cli, &w)
+            })?;
         if w.queue.is_some() {
             store.save(&w)?;
             crate::agent_queue::notify_queued();

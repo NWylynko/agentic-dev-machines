@@ -21,6 +21,7 @@ import {
   claudeLoginFailure,
   claudeLoginFailureText,
   claudeLoginResumes,
+  mainThreadMessage,
 } from "./claude-login.ts";
 import type { ClaudeRestart } from "./claude-resume.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
@@ -1114,6 +1115,32 @@ export class ClaudeCodeSession {
     } finally {
       await handle.close();
     }
+  }
+
+  /**
+   * When Claude last worked (ADM-263): its conversation's newest message. A
+   * conversation just cleared has none, so then the newest file before it; both
+   * are on the volume, so a Pod restart changes nothing.
+   */
+  async lastWorkedAt(): Promise<number | undefined> {
+    const last = (await this.transcriptTail()).findLast(
+      (entry) => mainThreadMessage(entry) && entry.type === "assistant",
+    );
+    const at = Date.parse(last?.timestamp ?? "");
+    if (!Number.isNaN(at)) return at;
+    const current = await this.transcriptFile();
+    const directory = this.transcriptDirectory();
+    const names = await readdir(directory).catch((error) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    const written = await Promise.all(
+      names
+        .map((name) => join(directory, name))
+        .filter((file) => file.endsWith(".jsonl") && file !== current)
+        .map(async (file) => (await stat(file)).mtimeMs),
+    );
+    return written.length ? Math.max(...written) : undefined;
   }
 
   /** How many history events the current conversation has. */

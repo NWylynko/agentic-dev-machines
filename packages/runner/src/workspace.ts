@@ -213,6 +213,7 @@ export class Workspace {
   >();
   closed = false;
   passive = false;
+  private readonly openedAt = Date.now();
   /** Since when the agent has been idle (ADM-198). */
   readonly idle = new IdleWatch(this);
   /** Open attach streams, and when work last began: what `idle` looks at. */
@@ -961,6 +962,26 @@ export class Workspace {
   }
 
   private unknownCacheProviders = new Set<string>();
+
+  /**
+   * When the agent last worked (ADM-263): its newest answer, which a Pod
+   * restart keeps. Before any, when this runner started.
+   */
+  async lastWorkedAt() {
+    if (this.claudeCode)
+      return (await this.claudeCode.lastWorkedAt()) ?? this.openedAt;
+    const page = await this.conversation.entries(
+      { order: "descending" },
+      1000,
+      undefined,
+      context,
+    );
+    for (const entry of page.items) {
+      const message = entry.model?.find((item) => item.role === "assistant");
+      if (message?.role === "assistant") return message.timestamp;
+    }
+    return this.openedAt;
+  }
 
   /** The active conversation's newest model call: an answer or a cache warm. */
   private async lastModelCall() {

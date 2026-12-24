@@ -1288,13 +1288,22 @@ async function claudeCodeEnabled(workspace: Workspace) {
   }
 }
 
+const secondsSince = (at: number) =>
+  Math.max(0, Math.floor((Date.now() - at) / 1000));
+
 async function runtimeStatusReport(workspace: Workspace) {
   const wakeup = await runtimeWakeupReport(workspace);
+  const report = await runtimeActivityReport(workspace);
+  // For `adm list`; what stops an agent for being idle is `idle` (ADM-263).
+  const working = ["running", "waiting"].includes(report.activity.status);
   return {
     ...(workspace.config.role === "coding"
       ? { idle: workspace.idle.report() }
       : {}),
-    ...(await runtimeActivityReport(workspace)),
+    ...(working
+      ? {}
+      : { idleSeconds: secondsSince(await workspace.lastWorkedAt()) }),
+    ...report,
     ...((await claudeCodeEnabled(workspace)) ? { claudeCode: true } : {}),
     ...(wakeup ? { wakeup } : {}),
   };

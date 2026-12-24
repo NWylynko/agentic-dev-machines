@@ -198,9 +198,13 @@ fn start_service(root: &Path, port: u16) -> ServiceProcess {
         .append(true)
         .open(&log_path)
         .unwrap();
+    // One installed from a release asks GitHub for the published ones
+    // (ADM-265): never the real one.
+    let installed = env.iter().any(|(name, _)| name == "ADM_RELEASE");
     ServiceProcess(
         adm_command()
             .process_group(0)
+            .envs(installed.then_some(("ADM_GITHUB_API_URL", "http://127.0.0.1:9")))
             .env("ADM_PROVIDER_AUTH_URL", logged_out_authority_url())
             .envs(env)
             .args(["--state-dir"])
@@ -755,6 +759,8 @@ elif args[:2] == ['get','nodes.longhorn.io']:
         disk=lambda: {'d':{'storageMaximum':100*2**30,'storageAvailable':80*2**30}}
         print(json.dumps({'items':[{'metadata':{'name':'node-'+str(i)},'status':{'diskStatus':disk()}} for i in range(3)]}))
 elif args[:2] == ['get','replicas.longhorn.io']:
+    print(json.dumps({'items':[]}))
+elif args[:2] == ['get','--raw'] and args[2].startswith('/apis/metrics.k8s.io/'):
     print(json.dumps({'items':[]}))
 elif args[:2] == ['get','volumes.longhorn.io']:
     volumes=root/'longhorn-volumes.json'
@@ -8573,7 +8579,7 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
             .unwrap_or_else(|| panic!("{name}: {table}"))
     };
     assert!(
-        row("emails-131").contains("  other-bot (from first-bot)  "),
+        row("emails-131").ends_with("  other-bot (from first-bot)"),
         "{table}"
     );
     assert!(!row("loner").contains("bot"), "{table}");
@@ -9492,14 +9498,8 @@ fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
     assert_eq!(bot_start["stdin"], "watch the agents");
     let list = adm(&["list"]);
     let table = String::from_utf8_lossy(&list.stdout);
-    let row = table
-        .lines()
-        .find(|line| line.starts_with("boss-bot"))
-        .unwrap_or_else(|| panic!("{table}"));
-    assert!(
-        row.contains("claude") && !row.contains("claude+pi"),
-        "{row}"
-    );
+    let (_, bots) = table.split_once("BOTS ").unwrap();
+    assert!(bots.contains("\nboss-bot "), "{table}");
 
     // A bot's createAgent follows the setting too, and needs a task for it.
     let bot_id = bot["id"].as_str().unwrap().to_owned();
@@ -11546,8 +11546,8 @@ fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
         root.path().join("tracker-answers.json"),
         json!({
             "ADM-1":{"content":[{"type":"text","text":markdown}],
-                "structuredContent":{"key":"ADM-1","priority":"high"}},
-            "ADM-2":{"content":[{"type":"text","text":r#"{"key":"ADM-2","priority":"urgent"}"#}]},
+                "structuredContent":{"key":"ADM-1","priority":"high","url":"https://tracker.example/ADM-1"}},
+            "ADM-2":{"content":[{"type":"text","text":r#"{"key":"ADM-2","priority":"urgent","url":"http://tracker.example/ADM-2"}"#}]},
             "ADM-3":{"content":[{"type":"text","text":"# ADM-3\n\nHigh bug."}]},
             "ADM-4":{"content":[{"type":"text","text":"# ADM-4"}],"structuredContent":{"key":"ADM-4"}},
             "ADM-5":{"content":[{"type":"text","text":"item ADM-5 not found"}],"isError":true},
@@ -11632,6 +11632,13 @@ fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
         .unwrap();
         assert_eq!(created["phase"], "ready", "{created}");
         assert_eq!(created["queue"]["priority"], priority, "{created}");
+        // `adm list` links the key there (ADM-265): https only.
+        let link = json!("https://tracker.example/ADM-1");
+        assert_eq!(
+            created.get("ticket_url"),
+            (ticket == "ADM-1").then_some(&link),
+            "{created}"
+        );
         let live: Value =
             serde_json::from_slice(&fs::read(root.path().join("live.json")).unwrap()).unwrap();
         let workload = &live[format!(
@@ -11985,7 +11992,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
         .lines()
         .find(|line| line.starts_with("shell-only"))
         .unwrap_or_else(|| panic!("{table}"));
-    assert!(row.split_whitespace().nth(2) == Some("none"), "{table}");
+    assert!(row.split_whitespace().nth(1) == Some("ready"), "{table}");
     let listed = adm(&["list", "--json"]);
     let listed: Value = serde_json::from_slice(&listed.stdout).unwrap();
     let listed = listed
@@ -12875,6 +12882,9 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                         if let Ok(idle) = fs::read_to_string(root.join(format!("idle-{id}"))) {
                             report["idle"] = serde_json::from_str(&idle).unwrap();
                         }
+                        if let Ok(ago) = fs::read_to_string(root.join(format!("worked-{id}"))) {
+                            report["idleSeconds"] = serde_json::from_str(&ago).unwrap();
+                        }
                         report.to_string()
                     });
                 }
@@ -13286,13 +13296,13 @@ fn an_agent_idle_past_the_limit_is_stopped_and_a_prompt_brings_it_back() {
         assert!(out.contains(text), "{text}: {out}");
     };
     let status = ["status", "quiet-agent"];
-    shows(&["list"], "idle 1h 5m");
+    shows(&["list"], " idle 1h ");
     shows(&status, "Idle: for 1h 5m; stopped by itself after 2h idle");
     // A Pi agent with no model picked, or whose last turn failed, does nothing
     // either: its state stays visible beside the idle time.
     for state in ["needs_model", "error"] {
         fs::write(fixture.file(&format!("activity-{id}")), state).unwrap();
-        shows(&["list"], &format!("{state}, idle 1h 5m"));
+        shows(&["list"], &format!("{state}, idle 1h "));
         shows(&status, "Idle: for 1h 5m");
     }
     let report =
@@ -13362,6 +13372,107 @@ fn an_agent_idle_past_the_limit_is_stopped_and_a_prompt_brings_it_back() {
     let started = fixture.record(id);
     assert_eq!(started["phase"], "ready", "{started}");
     assert!(started.get("idle_stop").is_none(), "{started}");
+}
+
+/// ADM-263: `adm list` shows how long a bot has been idle, in one unit, and a
+/// bot is never stopped for it.
+#[test]
+fn an_idle_bot_shows_since_when_and_is_never_stopped() {
+    let fixture = start_power_fixture();
+    let mut spec = workspace_spec("quiet-bot");
+    spec["role"] = "bot".into();
+    let bot = fixture.ready_workspace(spec);
+    let id = bot["id"].as_str().unwrap();
+    for (seconds, shown) in [("7", " idle 7s "), ("432000", " idle 5d ")] {
+        fs::write(fixture.file(&format!("worked-{id}")), seconds).unwrap();
+        // A runner on a busy machine can miss the 1 s it has to answer.
+        let list = wait_for(|| {
+            Some(fixture.cli_ok(&["list"]).0).filter(|out| !out.contains("unavailable"))
+        });
+        assert!(list.contains(shown), "{shown}: {list}");
+    }
+    let status = wait_for(|| {
+        Some(fixture.cli_ok(&["status", "quiet-bot"]).0).filter(|out| !out.contains("unavailable "))
+    });
+    assert!(status.contains("idle 5d"), "{status}");
+    fixture.cli_ok(&["settings", "set", "coding-agent-idle-stop", "1s"]);
+    assert_eq!(fixture.idle_limit(&bot), Value::Null);
+    assert_eq!(fixture.reports_idle(&bot, 432_000), None);
+    assert_eq!(fixture.record(id)["phase"], "ready");
+}
+
+/// ADM-265: each workspace says how many published releases it is behind, and
+/// one on a build that was never published is a beta. GitHub is asked by the
+/// lifecycle on its own, so when it doesn't answer the list still comes.
+#[test]
+fn workspaces_say_how_many_published_releases_they_are_behind() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let github = thread::spawn(move || {
+        let release = |tag: &str, day: u8| json!({"tag_name":tag,"created_at":format!("2026-12-{day}T00:00:00Z"),"draft":false,"prerelease":false});
+        for mut stream in listener.incoming().flatten() {
+            let Some(FakeServerRequest { first_line, .. }) = read_fake_server_request(&mut stream)
+            else {
+                continue;
+            };
+            let path = first_line.split(' ').nth(1).unwrap();
+            if path == "/shutdown" {
+                break;
+            }
+            let releases = "/repos/NWylynko/agentic-dev-machines/releases";
+            let (status, body) = match path.strip_prefix(releases).unwrap() {
+                "?per_page=100" => (
+                    "200 OK",
+                    json!([
+                        release("sha-new", 23),
+                        release("sha-old", 21),
+                        release("sha-mid", 22)
+                    ]),
+                ),
+                "/tags/sha-branch" => ("404 Not Found", json!({"message":"Not Found"})),
+                other => panic!("GitHub was asked for {other}"),
+            };
+            answer_fake_server_request(&mut stream, status, body.to_string());
+        }
+    });
+    let api = format!("http://127.0.0.1:{port}");
+    let fixture =
+        start_maintenance_fixture_with_env(Some("sha-mid"), &[("ADM_GITHUB_API_URL", &api)]);
+    let on = |fixture: &MaintenanceFixture, name: &str, release: &str| {
+        let mut spec = workspace_spec(name);
+        spec["workspace_image"] = json!(format!("ghcr.io/example/adm-workspace:{release}"));
+        fixture.ready_workspace(spec);
+    };
+    for release in ["sha-new", "sha-old", "sha-branch"] {
+        on(&fixture, &format!("on-{release}"), release);
+    }
+    let versions = |fixture: &MaintenanceFixture| -> Vec<Value> {
+        let (_, listed) = fixture.admin("GET", "/v1/workspaces", None);
+        let version = |workspace: &Value| workspace["runtime_status"]["version"].clone();
+        listed.as_array().unwrap().iter().map(version).collect()
+    };
+    // The unknown release is looked up within seconds of the list that met it.
+    let shown = wait_for(|| {
+        Some(versions(&fixture)).filter(|all| all.iter().all(|v| v.get("error").is_none()))
+    });
+    assert_eq!(
+        shown,
+        [
+            json!({"behind":0}),
+            json!({"behind":2}),
+            json!({"beta":true})
+        ]
+    );
+    stop_http_stub(port, github);
+
+    let offline = start_maintenance_fixture_on_release(Some("sha-mid"));
+    on(&offline, "same", "sha-mid");
+    on(&offline, "other", "sha-old");
+    let shown = wait_for(|| {
+        Some(versions(&offline)).filter(|all| all[0].to_string().contains("ask GitHub"))
+    });
+    assert_eq!(shown[0]["installed"], true, "{shown:?}");
+    assert_eq!(shown[1]["installed"], false, "{shown:?}");
 }
 
 /// ADM-198: before anything is scaled down the runner is asked once more. A

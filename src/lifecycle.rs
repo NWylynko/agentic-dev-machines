@@ -22,6 +22,8 @@ const MAX_RUNTIME_STATUS_BYTES: u64 = 64 * 1024;
 pub(crate) const MAX_UPDATE_MAINTENANCE_SECONDS: u64 = 300;
 const UPDATE_MAINTENANCE_ACK_TIMEOUT: Duration = Duration::from_secs(25);
 static RUNTIME_MAINTENANCE_SIGNAL: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+const POD_METRICS: &str =
+    "/apis/metrics.k8s.io/v1beta1/pods?labelSelector=app.kubernetes.io%2Fmanaged-by%3Dadm";
 pub const INSTALLATION_GUIDE: &str = "https://github.com/NWylynko/agentic-dev-machines/blob/main/docs/installation.md#in-cluster-lifecycle-owner";
 
 pub fn setup_guidance(cli: &crate::Cli) -> String {
@@ -370,6 +372,7 @@ impl CreateIntent {
             effort: self.effort,
             connectors: Some(connectors),
             ticket: self.ticket,
+            ticket_url: None,
             skip_queue: self.skip_queue,
             queue: None,
             lost_node: None,
@@ -613,6 +616,7 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     }
     // Starts queued coding agents once Kueue admits them (ADM-184).
     crate::agent_queue::spawn_admission_watcher(cli.clone_for_lifecycle(), wake.clone());
+    crate::published_releases::spawn_watcher(cli.clone_for_lifecycle());
     // Keeps workspaces from the addresses of nodes that join (ADM-161).
     crate::workspace_egress::spawn_cluster_watchers(&cli);
     // Puts a dead node's agents back in line (ADM-250).
@@ -1121,13 +1125,16 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
         return Ok(());
     }
     // Real bytes on disk per workspace (work + scratch, per copy) from
-    // Longhorn, read alongside the Pods and runtimes (TASK-87, TASK-114).
-    let (result, disk) = thread::scope(|scope| {
+    // Longhorn, and the CPU and memory in use from metrics-server, read
+    // alongside the Pods and runtimes (TASK-87, TASK-114, ADM-265).
+    let (result, disk, usage) = thread::scope(|scope| {
         let disk = scope.spawn(|| crate::longhorn_storage::namespace_disk_use_bounded(cli));
+        let usage = scope.spawn(|| namespace_usage(cli));
         let result = enrich_pods_and_runtimes(cli, workspaces);
-        (result, disk.join())
+        (result, disk.join(), usage.join())
     });
     let disk = disk.unwrap_or_else(|_| Err(anyhow::anyhow!("Longhorn disk read panicked")));
+    let usage = usage.unwrap_or_else(|_| Err(anyhow::anyhow!("metrics read panicked")));
     // A queued agent has no Pod yet: its activity is its place in line.
     crate::agent_queue::show_places_in_line(cli, workspaces);
     crate::workspace_power::show_power_phases(cli, workspaces)?;
@@ -1154,8 +1161,42 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
             }
             Err(error) => status["diskError"] = serde_json::json!(format!("{error:#}")),
         }
+        match &usage {
+            // None yet for a Pod that just started, and never for one that isn't there.
+            Ok(totals) => {
+                if let Some((cpu, memory)) = totals.get(&workspace.namespace) {
+                    status["cpuCores"] = serde_json::json!(cpu);
+                    status["memoryBytes"] = serde_json::json!(*memory as u64);
+                }
+            }
+            Err(error) => status["usageError"] = serde_json::json!(format!("{error:#}")),
+        }
     }
+    crate::published_releases::show_versions(workspaces);
     result
+}
+
+/// CPU cores and memory bytes each workspace uses now, from metrics-server:
+/// all its Pods and containers, so its Docker engine and `/repos` count too.
+fn namespace_usage(cli: &crate::Cli) -> Result<HashMap<String, (f64, f64)>> {
+    let metrics: Value = serde_json::from_slice(&crate::workspaces::kubectl_bounded(
+        cli,
+        &["get", "--raw", POD_METRICS],
+        None,
+    )?)
+    .context("decode Pod metrics")?;
+    let mut totals: HashMap<String, (f64, f64)> = HashMap::new();
+    for pod in metrics["items"].as_array().into_iter().flatten() {
+        let Some(namespace) = pod["metadata"]["namespace"].as_str() else {
+            continue;
+        };
+        let total = totals.entry(namespace.to_owned()).or_default();
+        for container in pod["containers"].as_array().into_iter().flatten() {
+            total.0 += crate::workspace_size::quantity(&container["usage"]["cpu"]);
+            total.1 += crate::workspace_size::quantity(&container["usage"]["memory"]);
+        }
+    }
+    Ok(totals)
 }
 
 fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Result<()> {
@@ -1363,6 +1404,10 @@ fn collect_runtime_status(
                         if let Some(idle) = report.get("idle") {
                             status["idle"] = idle.clone();
                         }
+                        // Since the agent last worked, bots too (ADM-263).
+                        if let Some(seconds) = report.get("idleSeconds") {
+                            status["idleSeconds"] = seconds.clone();
+                        }
                         // Claude Code runs here (the in-Pod marker, TASK-240).
                         if report["claudeCode"] == true {
                             status["claudeCode"] = Value::Bool(true);
@@ -1497,6 +1542,12 @@ fn valid_runtime_status_report(report: &Value) -> bool {
     }
     if let Some(idle) = report.get("idle")
         && !valid_idle_report(idle)
+    {
+        return false;
+    }
+    if report
+        .get("idleSeconds")
+        .is_some_and(|seconds| seconds.as_u64().is_none())
     {
         return false;
     }
