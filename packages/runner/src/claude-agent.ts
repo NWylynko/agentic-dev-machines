@@ -1528,29 +1528,31 @@ export class ClaudeCodeSession {
    * small. `seq` is the position in that list.
    */
   async history(page: { after: number; limit: number } | { last: number }) {
-    const { events, from, total } = (await this.transcript(
+    // A page with too much text comes back shorter: whether there is more is
+    // told from the events it has.
+    const { events, total } = (await this.transcript(
       async ({ index, page: read }) => {
         const total = index.events.length;
         const from =
-          "last" in page ? Math.max(0, total - page.last) : page.after;
-        const to = "last" in page ? total : page.after + page.limit;
-        return { events: await read(from, to), from, total };
+          "last" in page
+            ? Math.max(0, total - page.last)
+            : Math.min(page.after, total);
+        const to =
+          "last" in page ? total : Math.min(page.after + page.limit, total);
+        const keep = "last" in page ? "newest" : "oldest";
+        return { events: await read(from, to, keep), total };
       },
-    )) ?? { events: [], from: 0, total: 0 };
+    )) ?? { events: [], total: 0 };
     if ("last" in page)
       return {
         harness: "claude",
         events,
         nextAfter: events.at(-1)?.seq ?? 0,
         hasMore: false,
-        hasEarlier: from > 0,
+        hasEarlier: events.length < total,
       };
-    return {
-      harness: "claude",
-      events,
-      nextAfter: events.at(-1)?.seq ?? page.after,
-      hasMore: page.after + page.limit < total,
-    };
+    const nextAfter = events.at(-1)?.seq ?? page.after;
+    return { harness: "claude", events, nextAfter, hasMore: nextAfter < total };
   }
 
   /** Claude keeps a conversation per physical cwd (/repos is a symlink). */

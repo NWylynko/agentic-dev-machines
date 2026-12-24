@@ -15,7 +15,7 @@ import { ApiError } from "./types.ts";
 const PIECE_BYTES = 256 * 1024;
 /** Far above what Claude writes. A longer line is passed over, not read. */
 const LONGEST_LINE_BYTES = 32 * 1024 * 1024;
-/** The most text one page of history may have. */
+/** A page of history with more text than this gets shorter. */
 const LONGEST_PAGE_CHARACTERS = 4 * 1024 * 1024;
 
 /** Where a line is: its first byte, and the one after its line end. */
@@ -221,8 +221,15 @@ export type TranscriptView = {
   /** The entries of the lines that are there. */
   entries(...lines: (Line | undefined)[]): Promise<TranscriptEntry[]>;
   event(event: IndexedEvent): Promise<HistoryEvent>;
-  /** Events `from` up to `to` in the list, with their `seq`. */
-  page(from: number, to: number): Promise<({ seq: number } & HistoryEvent)[]>;
+  /**
+   * Events `from` up to `to` in the list, with their `seq`. Of a page with too
+   * much text the `keep` ones that fit, and always at least one.
+   */
+  page(
+    from: number,
+    to: number,
+    keep: "oldest" | "newest",
+  ): Promise<({ seq: number } & HistoryEvent)[]>;
 };
 
 /**
@@ -313,23 +320,22 @@ function viewOf(index: TranscriptIndex, handle: FileHandle): TranscriptView {
       for (const line of lines) if (line) found.push(await entry(line));
       return found;
     },
-    async page(from, to) {
+    async page(from, to, keep) {
       // It may have been an event, so every `seq` after it may be wrong.
       if (index.tooLong) throw lineTooLong(index.tooLong);
-      const wanted = index.events.slice(from, to);
-      const characters = wanted.reduce(
-        (sum, { characters }) => sum + characters,
-        0,
-      );
-      if (characters > LONGEST_PAGE_CHARACTERS)
-        throw new ApiError(
-          413,
-          "HISTORY_PAGE_TOO_LARGE",
-          `These ${wanted.length} history events have ${megabytes(characters)} of text, and one answer has up to ${megabytes(LONGEST_PAGE_CHARACTERS)}. Ask for fewer events: a smaller last or limit, or a later start with adm history NAME --after SEQ (the newest is ${index.events.length})`,
-        );
+      let start = keep === "oldest" ? from : to;
+      let end = start;
+      let characters = 0;
+      while (end - start < to - from) {
+        const next = keep === "oldest" ? end : start - 1;
+        characters += index.events[next]!.characters;
+        if (end > start && characters > LONGEST_PAGE_CHARACTERS) break;
+        if (keep === "oldest") end++;
+        else start--;
+      }
       const events: ({ seq: number } & HistoryEvent)[] = [];
-      for (const [position, indexed] of wanted.entries())
-        events.push({ seq: from + position + 1, ...(await event(indexed)) });
+      for (let at = start; at < end; at++)
+        events.push({ seq: at + 1, ...(await event(index.events[at]!)) });
       return events;
     },
   };

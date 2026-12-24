@@ -209,39 +209,56 @@ test(
       "Claude writes that it was interrupted, a moment after it is idle",
     );
 
-    // An answer that can't be given in little memory is refused, alone.
     const said = (text) =>
       appendFile(
         transcript,
         `${JSON.stringify({ type: "user", uuid: "big", message: { content: "again" } })}\n${JSON.stringify({ type: "assistant", uuid: "big-reply", message: { stop_reason: "end_turn", content: [{ type: "text", text }] } })}\n`,
       );
-    const refused = async (query, code) => {
-      const page = await bot.request(`${path}/history?${query}`);
-      assert.equal(page.status, 413, JSON.stringify(page.body).slice(0, 500));
-      assert.equal(page.body.error.code, code);
-      return page.body.error.message;
-    };
+    // A page of more text than one answer may have gets shorter, and a reader
+    // that follows it misses nothing. An event larger than that comes alone.
     const { nextAfter } = await history("last=1");
     for (let index = 0; index < 5; index++) await said("x".repeat(MiB));
-    assert.match(
-      await refused("last=20", "HISTORY_PAGE_TOO_LARGE"),
-      /fewer events/,
+    await said("y".repeat(6 * MiB));
+    const read = [];
+    const lengths = [];
+    for (let page = { nextAfter, hasMore: true }; page.hasMore;) {
+      page = await history(`after=${page.nextAfter}`);
+      lengths.push(page.events.length);
+      read.push(...page.events);
+    }
+    assert.deepEqual(lengths, [7, 4, 1]);
+    assert.deepEqual(
+      read.map(({ seq, text }) => [seq, text.length]),
+      Array.from({ length: 12 }, (_, index) => [
+        nextAfter + index + 1,
+        index % 2 === 0 ? "again".length : index === 11 ? 6 * MiB : MiB,
+      ]),
     );
-    assert.equal(
-      (await history("last=1")).events[0].text.length,
-      MiB,
-      "a smaller page is answered",
-    );
-    assert.equal(
-      (await history(`after=${nextAfter - 1}&limit=1`)).events[0].seq,
-      nextAfter,
-    );
+    const newest = async () => {
+      const { events, hasEarlier, hasMore } = await history("last=20");
+      return { seqs: events.map(({ seq }) => seq), hasEarlier, hasMore };
+    };
+    assert.deepEqual(await newest(), {
+      seqs: [nextAfter + 12],
+      hasEarlier: true,
+      hasMore: false,
+    });
+    for (let index = 0; index < 5; index++) await said("x".repeat(MiB));
+    assert.deepEqual(await newest(), {
+      seqs: Array.from({ length: 6 }, (_, index) => nextAfter + 17 + index),
+      hasEarlier: true,
+      hasMore: false,
+    });
+
     // One line that no runner could read: the rest of the chat goes on.
     await said("x".repeat(40 * MiB));
-    assert.match(
-      await refused("last=1", "CLAUDE_CODE_TRANSCRIPT_LINE_TOO_LONG"),
-      /adm clear/,
+    const refused = await bot.request(`${path}/history?last=1`);
+    assert.equal(refused.status, 413);
+    assert.equal(
+      refused.body.error.code,
+      "CLAUDE_CODE_TRANSCRIPT_LINE_TOO_LONG",
     );
+    assert.match(refused.body.error.message, /adm clear/);
     const after = await say("after the long line", { waitMs: 30_000 });
     assert.match(after.turn.reply, /^ECHO: .*after the long line$/s);
     assert.equal(pid, bot.runnerPid(), "the runner never restarted");
