@@ -23,6 +23,7 @@
 //! `bot_messages.rs` has what is different.
 
 use crate::{
+    lifecycle::PODS_NOT_LISTED,
     lifecycle_http::{Answer, Call, Refusal},
     lifecycle_routes::{Authorized, Speaker},
     token_digest::TokenDigest,
@@ -31,12 +32,18 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io::Read, net::IpAddr, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    net::IpAddr,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 /// Prefix of the bearer a bot runner receives with one agent message.
 const AGENT_MESSAGE_DELIVERY_BEARER_PREFIX: &str = "adm-agent-message-delivery.";
-/// Under the 30 s that the sender waits. A receiver may first start a new
-/// conversation.
+/// Under the 30 s that the sender waits, the list of the receiver's Pods
+/// included. A receiver may first start a new conversation.
 const AGENT_MESSAGE_FORWARD_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_AGENT_MESSAGE_RESPONSE_BYTES: u64 = 64 * 1024;
 
@@ -261,14 +268,26 @@ fn hand_over(
             receiver.name, receiver.id
         ))
     };
-    let ip = workspace_pod_ip(cli, receiver).map_err(|error| not_running(format!("{error:#}")))?;
+    let asked_at = Instant::now();
+    let pods = workspace_pods(cli, receiver, crate::workspaces::kubectl_for_list).map_err(|error| {
+        // kubectl's own words can name cluster addresses: only for the log.
+        eprintln!(
+            "adm lifecycle: {speaker} {} ({}) message {request_id} not delivered to {called} {} ({}): its Pods were not listed: {error:#}",
+            sender.name, sender.id, receiver.name, receiver.id
+        );
+        Refusal::new(410, "WORKSPACE_UNAVAILABLE").because(format!(
+            "{PODS_NOT_LISTED}, so this message was not delivered to {called} {} ({}), which may be running. If an earlier try got no answer, that one may still have arrived.",
+            receiver.name, receiver.id
+        ))
+    })?;
+    let ip = one_pod_ip(&pods, receiver).map_err(|error| not_running(format!("{error:#}")))?;
     let host = match ip {
         IpAddr::V4(ip) => ip.to_string(),
         IpAddr::V6(ip) => format!("[{ip}]"),
     };
     let response = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(2))
-        .timeout(AGENT_MESSAGE_FORWARD_TIMEOUT)
+        .timeout(AGENT_MESSAGE_FORWARD_TIMEOUT.saturating_sub(asked_at.elapsed()))
         .build()?
         .post(format!(
             "http://{host}:{}/v1/workspaces/{}/agent-messages",
@@ -319,9 +338,20 @@ fn hand_over(
     Ok((status, reply))
 }
 
-/// The address of a workspace's one Pod.
+/// The address of a workspace's one Pod. The list has no time limit: a stop
+/// takes a failed one for a runner that can't be asked, and `adm stop --force`
+/// then goes on without waiting for the agent's work.
 pub(crate) fn workspace_pod_ip(cli: &crate::Cli, workspace: &Workspace) -> Result<IpAddr> {
-    let pods: Value = serde_json::from_slice(&crate::workspaces::kubectl(
+    let pods = workspace_pods(cli, workspace, crate::workspaces::kubectl)?;
+    one_pod_ip(&pods, workspace)
+}
+
+fn workspace_pods(
+    cli: &crate::Cli,
+    workspace: &Workspace,
+    kubectl: fn(&crate::Cli, &[&str], Option<&[u8]>) -> Result<Vec<u8>>,
+) -> Result<Value> {
+    serde_json::from_slice(&kubectl(
         cli,
         &[
             "get",
@@ -335,7 +365,10 @@ pub(crate) fn workspace_pod_ip(cli: &crate::Cli, workspace: &Workspace) -> Resul
         ],
         None,
     )?)
-    .context("decode workspace Pod list")?;
+    .context("decode workspace Pod list")
+}
+
+fn one_pod_ip(pods: &Value, workspace: &Workspace) -> Result<IpAddr> {
     let ips = pods["items"]
         .as_array()
         .into_iter()

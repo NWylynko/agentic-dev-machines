@@ -788,6 +788,10 @@ elif args[:2] == ['get','pods']:
     if '--all-namespaces' in args and (root/'slow-pod-list').exists(): time.sleep(float((root/'slow-pod-list').read_text()))
     # ADM-317: a list of every workspace's Pods that fails, with this on stderr.
     if '--all-namespaces' in args and (root/'failing-pod-list').exists(): sys.exit((root/'failing-pod-list').read_text())
+    # ADM-324: the same for the list of one workspace's Pods.
+    one=args[args.index('-n')+1] if '-n' in args else ''
+    if (root/('slow-pod-list-'+one)).exists(): time.sleep(float((root/('slow-pod-list-'+one)).read_text()))
+    if (root/('failing-pod-list-'+one)).exists(): sys.exit((root/('failing-pod-list-'+one)).read_text())
     count_path=root/'pod-list-requests'
     with locked():
         count=int(count_path.read_text()) if count_path.exists() else 0
@@ -14926,6 +14930,93 @@ fn a_bots_message_wakes_a_stopped_bot() {
             sender["id"].as_str().unwrap()
         )]
     );
+}
+
+/// ADM-324: a report or message whose receiver's Pods Kubernetes didn't list says
+/// so. The receiver may be running, and the sender must not take it for gone.
+#[test]
+fn a_message_whose_pod_list_failed_says_so_and_not_that_the_receiver_is_gone() {
+    let fixture = start_power_fixture();
+    fs::write(fixture.file("expected-namespace"), "adm-none").unwrap();
+    let (boss, other) = (fixture.bot("boss"), fixture.bot("other"));
+    let agent = fixture.ready_workspace(workspace_spec("reporter"));
+    let boss_id = boss["id"].as_str().unwrap();
+    fixture
+        .database()
+        .execute(
+            "UPDATE workspaces SET spec=json_set(spec,'$.manager',?2) WHERE id=?1",
+            [agent["id"].as_str().unwrap(), boss_id],
+        )
+        .unwrap();
+    let senders = [
+        (fixture.leased_pod_token(&agent), "manager bot"),
+        (fixture.leased_pod_token(&other), "bot"),
+    ];
+    // Each sender's request IDs are its own; the runner admits one once.
+    let send = |token: &str, id: &str| {
+        fixture.message_bot(token, boss_id, &format!("{id}."), &format!("{id}-{token}"))
+    };
+    let counted = || -> i64 {
+        fixture
+            .database()
+            .query_row("SELECT COUNT(*) FROM bot_messages", [], |row| row.get(0))
+            .unwrap()
+    };
+    for (token, _) in &senders {
+        assert_eq!(send(token, "first").0, 202);
+    }
+    let not_listed = |called: &str| {
+        json!({"error":{"code":"WORKSPACE_UNAVAILABLE","message":format!(
+            "Kubernetes did not list the workspace Pods, so this message was not delivered to {called} boss ({boss_id}), which may be running. If an earlier try got no answer, that one may still have arrived."
+        )}})
+    };
+
+    let namespace = boss["namespace"].as_str().unwrap();
+    let failing = fixture.file(&format!("failing-pod-list-{namespace}"));
+    let raw = "Unable to connect to the server: dial tcp 10.0.0.9:6443: i/o timeout";
+    fs::write(&failing, raw).unwrap();
+    for (token, called) in &senders {
+        assert_eq!(send(token, "second"), (410, not_listed(called)));
+    }
+    assert!(
+        fixture
+            .lines("service.log")
+            .iter()
+            .any(|line| line.contains("boss") && line.contains(raw)),
+        "the lifecycle's log has kubectl's own words"
+    );
+    fs::remove_file(&failing).unwrap();
+
+    // Far longer than the list may take: it only comes back if kubectl is ended.
+    let slow = fixture.file(&format!("slow-pod-list-{namespace}"));
+    fs::write(&slow, "600").unwrap();
+    assert_eq!(
+        send(&senders[0].0, "second"),
+        (410, not_listed(senders[0].1))
+    );
+    fs::remove_file(&slow).unwrap();
+    assert_eq!(fixture.lines("turns").len(), 2, "no failed one arrived");
+    assert_eq!(counted(), 1, "nor does one count for the pair's limit");
+
+    // The same request goes through once the list works again.
+    for (token, _) in &senders {
+        assert_eq!(send(token, "second").0, 202);
+    }
+    assert_eq!(fixture.lines("turns").len(), 4);
+
+    // A Pod that is listed and isn't there is told as before.
+    fs::remove_file(fixture.file("runtime-ip")).unwrap();
+    for (token, called) in &senders {
+        assert_eq!(
+            send(token, "third"),
+            (
+                410,
+                json!({"error":{"code":"WORKSPACE_UNAVAILABLE","message":format!(
+                    "{called} boss ({boss_id}) is not running: its workspace Pod is missing or has no IP"
+                )}})
+            )
+        );
+    }
 }
 
 /// `adm update` passes a stopped workspace by; `adm update-workspace` records
