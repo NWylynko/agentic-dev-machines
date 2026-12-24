@@ -111,6 +111,12 @@ function endsTurn(entry: TranscriptEntry) {
   return true;
 }
 
+/** Whether the conversation's newest message ends a turn. */
+export function claudeTurnEnded(entries: TranscriptEntry[]) {
+  const last = conversation(entries).at(-1);
+  return last !== undefined && endsTurn(last);
+}
+
 const unreadable = (what: string) =>
   new Error(
     `its transcript has ${what}, which this ADM release does not know: Claude changed its transcript`,
