@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// Runs one cluster suite of dejavu.json on the cluster that tests/cluster/up.sh
-// brought up, in build.yml and in cluster-tests.yml (ADM-242). With the switch
+// Runs one suite of dejavu.json that a workflow's job has to prepare: a cluster
+// suite on the cluster that tests/cluster/up.sh brought up, in build.yml and in
+// cluster-tests.yml (ADM-242), or one that tests what the job built (ADM-304). With the switch
 // useDejavu it leaves out what has passed on this commit, unless --no-skip.
 // If every test ran and passed, it hands on the tree they ran on as the output
 // `SUITE=TREE`. Anything less certain hands on nothing.
@@ -10,11 +11,11 @@ import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { clusterSuites, login, watchDejavu } from "./ci.mjs";
+import { jobSuites, login, watchDejavu } from "./ci.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const [suite, ...options] = process.argv.slice(2);
-if (!clusterSuites.includes(suite)) throw new Error(`${suite} is not a cluster suite: ${clusterSuites.join(", ")}`);
+if (!jobSuites.includes(suite)) throw new Error(`${suite} is not a suite of a job: ${jobSuites.join(", ")}`);
 
 const env = { ...process.env };
 // Running a test many times to find a flake says nothing new about the code:
