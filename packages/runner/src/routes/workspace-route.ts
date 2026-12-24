@@ -38,10 +38,11 @@ type WorkspaceVariables = RunnerVariables & {
   /** Set by `activeWorkspace` and `presentWorkspace`. */
   workspace: Workspace;
 };
-type WorkspaceContext = Context<{
+type WorkspaceEnvironment = {
   Bindings: HttpBindings;
   Variables: WorkspaceVariables;
-}>;
+};
+type WorkspaceContext = Context<WorkspaceEnvironment>;
 
 /** Mounted at /v1/workspaces/:id, after authorization. */
 export const workspaceRoutes = () => createApp<WorkspaceVariables>();
@@ -163,14 +164,33 @@ export const activeWorkspace =
     await next();
   };
 
+/**
+ * After `workspaceId`: a Claude agent's own answer, before the checks of a Pi
+ * agent's.
+ */
+export const claudeAnswer =
+  (
+    runner: Runner,
+    answer: (
+      c: WorkspaceContext,
+      claudeCode: NonNullable<Workspace["claudeCode"]>,
+    ) => Promise<Response>,
+  ): MiddlewareHandler<WorkspaceEnvironment> =>
+  async (c, next) => {
+    const claudeCode = runner.workspaces.get(c.get("id"))?.claudeCode;
+    if (claudeCode) return answer(c, claudeCode);
+    await next();
+  };
+
 /** Answers with what `operation` returns, once every change before it is done. */
 export const change = (
   runner: Runner,
   c: WorkspaceContext,
   operation: (workspace: Workspace) => Promise<unknown>,
+  status = 200,
 ) =>
   runner.serialized(async () => {
     const workspace = c.get("workspace");
     await runner.assertActive(workspace.config.id, c.get("signal"));
-    return reply(c, 200, await operation(workspace));
+    return reply(c, status, await operation(workspace));
   });

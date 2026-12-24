@@ -22,11 +22,11 @@ On macOS (x86_64/arm64) or Linux (amd64/arm64) with Node.js 24+:
 curl -fsSL https://raw.githubusercontent.com/NWylynko/agentic-dev-machines/main/install.sh | sh
 ```
 
-This installs the release CLI, workspace runtime and terminal into `~/.local/bin`. Add that directory to your PATH. You don't need a clone, Rust, Go or npm. Run `adm update` later to update the CLI and controller. Running workspaces keep going; `adm update-workspace NAME` moves one onto the installed release. See [installation](docs/installation.md) for pinned versions, prerequisites and updates.
+This installs the release CLI, workspace runtime and terminal into `~/.local/bin`. Add that directory to your PATH. You don't need a clone, Rust, Go or npm. Run `adm update` later to update the CLI and controller; there is a new release up to four times a day, each after a full test run. Running workspaces keep going; `adm update-workspace NAME` moves one onto the installed release. See [installation](docs/installation.md) for pinned versions, prerequisites and updates.
 
 ## Quick start
 
-You need `kubectl` access to a cluster with Kubernetes 1.33 or later, Longhorn, and a network plugin that enforces network policy. [What the cluster needs](docs/installation.md#what-the-cluster-needs) has the whole list; `adm setup` checks it before it changes anything.
+You need `kubectl` access to a cluster with Kubernetes 1.33 or later, Longhorn (or [less without it](deploy/storage.md#without-longhorn)), and a network plugin that enforces network policy. [What the cluster needs](docs/installation.md#what-the-cluster-needs) has the whole list; `adm setup` checks it before it changes anything.
 
 ```sh
 adm setup                 # pick images and storage class; install the controller

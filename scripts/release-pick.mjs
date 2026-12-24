@@ -15,7 +15,7 @@ const roles = ["adm-bot", "adm-code", "adm-control", "adm-dev", "adm-repositorie
 
 // What a user never gets. An unknown path ships.
 const staysHere = (path) =>
-  path.endsWith(".md") || /^(docs|changes|tests|\.github)\//.test(path) || /^packages\/[^/]+\/test\//.test(path) || /^image\/[^/]+\.test\.mjs$/.test(path);
+  path.endsWith(".md") || path === ".dev-image" || /^(docs|changes|tests|\.github)\//.test(path) || /^packages\/[^/]+\/test\//.test(path) || /^image\/[^/]+\.test\.mjs$/.test(path);
 
 const run = (command, ...args) => execFileSync(command, args, { encoding: "utf8", maxBuffer: 64 << 20 }).trimEnd();
 const lines = (text) => text.split("\n").filter(Boolean);
@@ -38,6 +38,7 @@ function checkedReason(reason) {
   if (!reason) return "";
   if (!reason.trim() || reason.length > 200 || /[\p{Cc}\u2028\u2029@<>`[\]]/u.test(reason))
     throw new Error("The reason must be one plain line of at most 200 characters, without @ < > ` [ ]");
+  if (process.env.GITHUB_REF !== "refs/heads/main") throw new Error("An urgent release is made only from main");
   return reason.trim();
 }
 
@@ -92,6 +93,7 @@ if (!commit || !ships(last, commit)) {
   const nothing = `Nothing to release: nothing that ships has changed since ${lastTag}${leftBehind.length ? " in a commit with images" : ""}.`;
   if (reason) throw new Error(nothing);
   summary(nothing);
+  console.log(`::notice::${nothing}`);
   output({ commit: "", digests: "{}" });
 } else {
   if (reason) summary(`**Urgent release:** ${reason}\n`);

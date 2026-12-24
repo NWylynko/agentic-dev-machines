@@ -768,14 +768,17 @@ pub(crate) fn insert_operation(
     Ok(())
 }
 
+pub(crate) fn store_exists(path: &Path) -> bool {
+    path.join("workspaces.sqlite").exists()
+}
+
 /// The highest fencing token a lifecycle has opened this store with; 0 for a
 /// store that isn't there yet.
 pub(crate) fn stored_fencing_token(path: &Path) -> Result<u64> {
-    let database = path.join("workspaces.sqlite");
-    if !database.exists() {
+    if !store_exists(path) {
         return Ok(0);
     }
-    let connection = Connection::open(database)?;
+    let connection = Connection::open(path.join("workspaces.sqlite"))?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
     if !connection.table_exists(None, "lifecycle_owner")? {
         return Ok(0);
@@ -2968,7 +2971,9 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
                 .context("portable storage class unavailable; create StorageClass adm-replicated as described in deploy/storage.md, or pass --storage-class")?,
             )?;
             ensure!(
-                allow_node_local_storage || storage["provisioner"] != "rancher.io/local-path",
+                allow_node_local_storage
+                    || storage["provisioner"] != "rancher.io/local-path"
+                    || crate::storage_classes::node_local_accepted(&storage),
                 "node-local storage cannot recover on another node; select replicated storage or explicitly acknowledge --allow-node-local-storage"
             );
             Ok(())

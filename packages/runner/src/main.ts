@@ -41,14 +41,13 @@ import { watchClaudeRestart } from "./claude-resume.ts";
 import { claudeUsageReport } from "./claude-usage.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
 import { KeptMessages } from "./kept-messages.ts";
-import {
-  agentMessageInput,
-  type AgentMessageAuthorization,
-} from "./manager-messages.ts";
+import { type AgentMessageAuthorization } from "./manager-messages.ts";
 import { chatClears } from "./chat-clear.ts";
 import { createApp, serveApp } from "./http-app.ts";
 import { ApiError, workspaceIdPattern, type WorkspaceConfig } from "./types.ts";
 import { bashRoutes } from "./routes/bash.ts";
+import { conversationRoutes } from "./routes/conversations.ts";
+import { inputRoutes } from "./routes/input.ts";
 import { scheduleRoutes } from "./routes/schedule.ts";
 import { settingsRoutes } from "./routes/settings.ts";
 import { lifecycleRoutes } from "./routes/lifecycle.ts";
@@ -63,7 +62,6 @@ import {
 } from "./routes/workspace-route.ts";
 import { RESPONSE_ALREADY_SENT } from "@hono/node-server/utils/response";
 import type { Context } from "hono";
-import type { Message } from "@earendil-works/pi-ai";
 
 const { values } = parseArgs({
   options: {
@@ -1033,264 +1031,6 @@ function validateConfig(id: string, input: unknown): WorkspaceConfig {
     config.model = { provider: values.provider, id: values.model ?? "faux-1" };
   return config;
 }
-function importedPiMessages(value: unknown): Message[] {
-  if (!Array.isArray(value) || value.length < 1 || value.length > 1000)
-    throw new ApiError(
-      400,
-      "INVALID_IMPORT",
-      "Pi transcript import requires one to 1000 messages",
-    );
-  let totalBytes = 0;
-  const availableToolCalls = new Set<string>();
-  const messages = value.map((item) => {
-    if (!item || typeof item !== "object" || Array.isArray(item))
-      throw new ApiError(
-        400,
-        "INVALID_IMPORT",
-        "Imported message must be an object",
-      );
-    const message = item as Record<string, any>;
-    if (!["user", "assistant", "toolResult"].includes(message.role))
-      throw new ApiError(
-        400,
-        "INVALID_IMPORT",
-        "Imported messages must be Pi user, assistant, or tool-result messages",
-      );
-    if (
-      message.role === "user" &&
-      typeof message.content !== "string" &&
-      (!Array.isArray(message.content) ||
-        message.content.some(
-          (part: any) =>
-            !part ||
-            typeof part !== "object" ||
-            Array.isArray(part) ||
-            (part.type === "text" && typeof part.text !== "string") ||
-            !["text", "image"].includes(part.type),
-        ))
-    )
-      throw new ApiError(
-        400,
-        "INVALID_IMPORT",
-        "Imported user content is invalid",
-      );
-    if (
-      message.role !== "user" &&
-      (!Array.isArray(message.content) ||
-        (message.role === "assistant" &&
-          (typeof message.api !== "string" ||
-            typeof message.provider !== "string" ||
-            typeof message.model !== "string" ||
-            ![
-              "pending",
-              "stop",
-              "length",
-              "toolUse",
-              "error",
-              "aborted",
-              "deferred",
-            ].includes(message.stopReason) ||
-            !message.usage ||
-            typeof message.usage !== "object" ||
-            ["input", "output", "cacheRead", "cacheWrite"].some(
-              (field) =>
-                !Number.isFinite(message.usage[field]) ||
-                message.usage[field] < 0,
-            ))) ||
-        (message.role === "toolResult" &&
-          (typeof message.toolCallId !== "string" ||
-            !availableToolCalls.has(message.toolCallId) ||
-            typeof message.toolName !== "string" ||
-            typeof message.isError !== "boolean")))
-    )
-      throw new ApiError(
-        400,
-        "INVALID_IMPORT",
-        "Imported message metadata or content is invalid",
-      );
-    if (message.role === "toolResult")
-      availableToolCalls.delete(message.toolCallId);
-    if (
-      message.timestamp !== undefined &&
-      (!Number.isFinite(message.timestamp) ||
-        typeof message.timestamp !== "number")
-    )
-      throw new ApiError(
-        400,
-        "INVALID_IMPORT",
-        "Message timestamp must be numeric",
-      );
-    for (const part of message.content) {
-      if (typeof message.content === "string") break;
-      if (!part || typeof part !== "object" || Array.isArray(part))
-        throw new ApiError(
-          400,
-          "INVALID_IMPORT",
-          "Message content part must be an object",
-        );
-      if (
-        (part.type === "text" && typeof part.text !== "string") ||
-        (part.type === "thinking" &&
-          (message.role !== "assistant" ||
-            typeof part.thinking !== "string")) ||
-        (part.type === "toolCall" &&
-          (message.role !== "assistant" ||
-            typeof part.id !== "string" ||
-            !part.id ||
-            typeof part.name !== "string" ||
-            !part.name ||
-            !part.arguments ||
-            typeof part.arguments !== "object" ||
-            Array.isArray(part.arguments) ||
-            availableToolCalls.has(part.id))) ||
-        (part.type === "image" &&
-          !["user", "assistant", "toolResult"].includes(message.role)) ||
-        (message.role === "toolResult" &&
-          !["text", "image"].includes(part.type)) ||
-        !["text", "thinking", "toolCall", "image"].includes(part.type)
-      )
-        throw new ApiError(
-          400,
-          "INVALID_IMPORT",
-          "Message content part is invalid for its role",
-        );
-      if (part.type === "toolCall") availableToolCalls.add(part.id);
-      if (part.type === "image") {
-        if (
-          !["image/png", "image/jpeg", "image/webp"].includes(part.mimeType) ||
-          typeof part.data !== "string" ||
-          !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
-            part.data,
-          )
-        )
-          throw new ApiError(
-            400,
-            "INVALID_IMPORT_IMAGE",
-            "Imported image must use base64 PNG, JPEG, or WebP content",
-          );
-        const image = Buffer.from(part.data, "base64");
-        const signatureMatches =
-          (part.mimeType === "image/png" &&
-            image
-              .subarray(0, 8)
-              .equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ||
-          (part.mimeType === "image/jpeg" &&
-            image[0] === 255 &&
-            image[1] === 216 &&
-            image[2] === 255) ||
-          (part.mimeType === "image/webp" &&
-            image.toString("ascii", 0, 4) === "RIFF" &&
-            image.toString("ascii", 8, 12) === "WEBP");
-        if (
-          !image.length ||
-          image.length > 4 * 1024 * 1024 ||
-          !signatureMatches
-        )
-          throw new ApiError(
-            400,
-            "INVALID_IMPORT_IMAGE",
-            "Imported image is invalid or exceeds 4 MiB",
-          );
-      }
-    }
-    totalBytes += Buffer.byteLength(JSON.stringify(message));
-    if (totalBytes > 8 * 1024 * 1024)
-      throw new ApiError(
-        413,
-        "IMPORT_TOO_LARGE",
-        "Imported message history exceeds 8 MiB",
-      );
-    return message as Message;
-  });
-  return messages;
-}
-
-function importedPiTree(value: unknown, selectedLeafId: unknown) {
-  if (
-    !Array.isArray(value) ||
-    value.length < 1 ||
-    value.length > 1000 ||
-    typeof selectedLeafId !== "string"
-  )
-    throw new ApiError(
-      400,
-      "INVALID_IMPORT",
-      "Pi tree import requires one to 1000 entries and a selected leaf",
-    );
-  const byId = new Map<
-    string,
-    { id: string; parentId: string | null; message: unknown }
-  >();
-  const roots = new Set<string>();
-  const children = new Set<string>();
-  for (const item of value) {
-    if (!item || typeof item !== "object" || Array.isArray(item))
-      throw new ApiError(
-        400,
-        "INVALID_IMPORT",
-        "Imported entry must be an object",
-      );
-    const entry = item as Record<string, unknown>;
-    if (
-      typeof entry.id !== "string" ||
-      !entry.id ||
-      entry.id.length > 128 ||
-      (entry.parentId !== null && typeof entry.parentId !== "string") ||
-      byId.has(entry.id)
-    )
-      throw new ApiError(
-        400,
-        "INVALID_IMPORT",
-        "Imported entry identity is invalid",
-      );
-    const parentId = entry.parentId as string | null;
-    if (parentId === null) roots.add(entry.id);
-    else {
-      if (!byId.has(parentId))
-        throw new ApiError(
-          400,
-          "INVALID_IMPORT",
-          "Imported entry parent is missing or out of order",
-        );
-      children.add(parentId);
-    }
-    byId.set(entry.id, { id: entry.id, parentId, message: entry.message });
-  }
-  if (roots.size !== 1)
-    throw new ApiError(
-      400,
-      "INVALID_IMPORT",
-      "Imported branches must share one history root",
-    );
-  const leaves = [...byId.keys()].filter((id) => !children.has(id));
-  if (!leaves.includes(selectedLeafId))
-    throw new ApiError(
-      400,
-      "INVALID_IMPORT",
-      "Selected imported leaf does not exist",
-    );
-  const branches = leaves.map((leafId) => {
-    const path: { id: string; parentId: string | null; message: unknown }[] =
-      [];
-    let current:
-      | { id: string; parentId: string | null; message: unknown }
-      | undefined = byId.get(leafId);
-    while (current) {
-      path.push(current);
-      current = current.parentId ? byId.get(current.parentId) : undefined;
-    }
-    path.reverse();
-    const messages = importedPiMessages(path.map((entry) => entry.message));
-    return {
-      leafId,
-      entries: path.map((entry, index) => ({
-        ...entry,
-        message: messages[index],
-      })),
-    };
-  });
-  return { branches, selectedLeafId };
-}
 /**
  * Whether Claude Code was ever started here (a Claude agent, or the removed
  * `adm claude`/`--claude`, which adm update now refuses to run past (TASK-255)):
@@ -1441,23 +1181,6 @@ async function runtimeActivityReport(workspace: Workspace) {
       : {}),
   };
 }
-/** `waitMs` of an input that waits for its turn (TASK-244): 1 ms to 1 h. */
-function turnWaitMs(value: unknown) {
-  if (value === undefined) return undefined;
-  if (
-    typeof value !== "number" ||
-    !Number.isInteger(value) ||
-    value < 1 ||
-    value > 3_600_000
-  )
-    throw new ApiError(
-      400,
-      "INVALID_WAIT",
-      "waitMs must be a whole number of milliseconds from 1 to 3600000",
-    );
-  return value;
-}
-
 function json(response: ServerResponse, status: number, value: unknown) {
   response.writeHead(status, {
     "content-type": "application/json",
@@ -1669,6 +1392,8 @@ for (const routes of [
   lifecycleRoutes,
   bashRoutes,
   viewRoutes,
+  inputRoutes,
+  conversationRoutes,
   settingsRoutes,
   scheduleRoutes,
 ])
@@ -1701,67 +1426,9 @@ async function workspaceRoute(
   const action = match[2];
   const extensionOperationRoute =
     /^extensions\/commands\/([^/]+)\/(events|ui|cancel)$/.exec(action ?? "");
-  // A message to this bot from an agent it manages (TASK-140) or another
-  // bot (ADM-185): a follow-up turn after the current one, never a steer.
-  if (action === "agent-messages" && request.method === "POST") {
-    const data = await body(request);
-    const workspace = workspaces.get(id);
-    if (!workspace || workspace.config.role !== "bot")
-      throw new ApiError(
-        404,
-        "WORKSPACE_NOT_FOUND",
-        "Agent messages go to a bot workspace on this runner",
-      );
-    const { content, requestId } = agentMessageInput(authorization, data);
-    // One harness per workspace (TASK-255): a Claude bot gets every
-    // report typed into its Claude session, a Pi bot as a follow-up turn.
-    // Before `serialized`, which a prompt may hold until Claude is up.
-    if (workspace.claudeCode?.kept) {
-      await assertActive(id, requestSignal);
-      if (await workspace.claudeCode.kept.keep(content, requestId))
-        return json(response, 202, { status: "waiting" });
-    }
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      if (workspace.claudeCode) {
-        return json(
-          response,
-          202,
-          await workspace.claudeCode.message(content, requestId),
-        );
-      }
-      return json(
-        response,
-        202,
-        await workspace.input(content, requestId, "followUp"),
-      );
-    });
-  }
   // A Claude Code agent (TASK-141/142): Claude in tmux answers status;
   // routes that would run Pi refuse.
   const claudeCode = workspaces.get(id)?.claudeCode;
-  if (action === "notes" && !claudeCode)
-    throw new ApiError(
-      409,
-      "NOT_A_CLAUDE_AGENT",
-      "Workspace notes are for a Claude Code agent's hook; a Pi agent has them in its prompt",
-    );
-  // adm clear (ADM-201), for Claude and Pi bots alike.
-  if (request.method === "POST" && action === "clear") {
-    const { value } = await body(request);
-    const workspace = workspaces.get(id);
-    if (!workspace)
-      throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
-    // A Claude bot's own clearChat (ADM-211), in the middle of its turn.
-    if (value !== undefined) {
-      await assertActive(id, requestSignal);
-      return json(response, 200, await workspace.askNewChat(value));
-    }
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(response, 200, await workspace.clearChat("person"));
-    });
-  }
   if (action) refuseClaudeUnsupported(workspaces.get(id), action);
   if (claudeCode) {
     if (request.method === "GET" && !action)
@@ -1779,64 +1446,6 @@ async function workspaceRoute(
               .then(({ loops, wakeup }) => ({ loops, wakeup }))
           : {}),
       });
-    // The workspace notes Pi has as prompt sections, for Claude's
-    // UserPromptSubmit hook (TASK-314, image/adm-claude-notes).
-    if (request.method === "GET" && action === "notes")
-      return json(response, 200, { notes: await claudeCode.notes() });
-    if (request.method === "POST" && action === "input") {
-      const data = await body(request);
-      if (typeof data.message !== "string" || data.images !== undefined)
-        throw new ApiError(
-          400,
-          "INVALID_MESSAGE",
-          "A Claude Code agent takes text input only",
-        );
-      if (data.requestId !== undefined && typeof data.requestId !== "string")
-        throw new ApiError(
-          400,
-          "INVALID_REQUEST_ID",
-          "requestId must be a string",
-        );
-      const whenBusy = data.whenBusy ?? "steer";
-      if (!["steer", "followUp", "reject"].includes(whenBusy as string))
-        throw new ApiError(400, "INVALID_QUEUE_MODE", "Invalid whenBusy");
-      const conversation = conversationChoice(data.conversation);
-      const waitMs = turnWaitMs(data.waitMs);
-      const { admitted, before, clearedSession } = await serialized(
-        async () => {
-          await assertActive(id, requestSignal);
-          // After /clear the turn is everything in the new conversation.
-          const before =
-            waitMs !== undefined && conversation !== "clear"
-              ? await claudeCode.historyLength()
-              : 0;
-          const { clearedSession, ...admitted } = await claudeCode.input(
-            data.message as string,
-            data.requestId as string | undefined,
-            whenBusy as "steer" | "followUp" | "reject",
-            conversation,
-          );
-          return { admitted, before, clearedSession };
-        },
-      );
-      if (waitMs === undefined) return json(response, 202, admitted);
-      return json(response, 200, {
-        ...admitted,
-        turn: await claudeCode.waitForTurn(before, waitMs, clearedSession),
-      });
-    }
-    if (request.method === "POST" && action === "abort") {
-      await body(request);
-      return await serialized(async () => {
-        await assertActive(id, requestSignal);
-        return json(response, 200, {
-          id,
-          name: claudeCode.config.name,
-          harness: "claude",
-          ...(await claudeCode.abort()),
-        });
-      });
-    }
   }
   if (request.method === "PUT" && !action) {
     const config = validateConfig(id, await body(request));
@@ -1962,155 +1571,6 @@ async function workspaceRoute(
     });
   }
   await assertActive(id, requestSignal);
-  if (request.method === "GET" && action === "branches")
-    return json(response, 200, await workspace.branches());
-  if (request.method === "POST" && action === "new") {
-    await body(request);
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(response, 200, await workspace.newSession());
-    });
-  }
-  if (request.method === "POST" && action === "import") {
-    const data = await body(request, 9 * 1024 * 1024);
-    const imported = importedPiTree(data.entries, data.selectedLeafId);
-    let sourceSession: { id?: string; cwd?: string } | undefined;
-    if (data.session !== undefined) {
-      if (
-        !data.session ||
-        typeof data.session !== "object" ||
-        Array.isArray(data.session)
-      )
-        throw new ApiError(
-          400,
-          "INVALID_IMPORT",
-          "Pi session header must be an object",
-        );
-      const session = data.session as Record<string, unknown>;
-      if (
-        (session.id !== undefined &&
-          (typeof session.id !== "string" || session.id.length > 128)) ||
-        (session.cwd !== undefined &&
-          (typeof session.cwd !== "string" || session.cwd.length > 4096))
-      )
-        throw new ApiError(
-          400,
-          "INVALID_IMPORT",
-          "Pi session header fields are invalid",
-        );
-      sourceSession = {
-        ...(typeof session.id === "string" ? { id: session.id } : {}),
-        ...(typeof session.cwd === "string" ? { cwd: session.cwd } : {}),
-      };
-    }
-    return await serialized(async () => {
-      await assertActive(id);
-      return json(
-        response,
-        201,
-        await workspace.importMessages(
-          imported.branches,
-          imported.selectedLeafId,
-          sourceSession,
-        ),
-      );
-    });
-  }
-  if (request.method === "PUT" && action === "branch") {
-    const data = await body(request);
-    if (
-      !Number.isSafeInteger(data.conversationId) ||
-      (data.conversationId as number) < 1
-    )
-      throw new ApiError(
-        400,
-        "INVALID_CONVERSATION_ID",
-        "conversationId must be a positive Durable conversation ID",
-      );
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(
-        response,
-        200,
-        await workspace.selectBranch(data.conversationId as number),
-      );
-    });
-  }
-  if (request.method === "GET" && action === "tree") {
-    const after = Number(url.searchParams.get("after") ?? 0);
-    const limit = Number(url.searchParams.get("limit") ?? 200);
-    if (
-      !Number.isSafeInteger(after) ||
-      after < 0 ||
-      !Number.isInteger(limit) ||
-      limit < 1 ||
-      limit > 1000
-    )
-      throw new ApiError(
-        400,
-        "INVALID_CURSOR",
-        "after must be nonnegative; limit must be 1..1000",
-      );
-    return json(
-      response,
-      200,
-      await workspace.tree(
-        after,
-        limit,
-        url.searchParams.get("diagnostics") === "true",
-      ),
-    );
-  }
-  if (request.method === "POST" && action === "tree") {
-    const data = await body(request);
-    if (!Number.isSafeInteger(data.entryId) || (data.entryId as number) < 1)
-      throw new ApiError(
-        400,
-        "INVALID_ENTRY_ID",
-        "entryId must be a positive Durable entry ID",
-      );
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(
-        response,
-        200,
-        await workspace.forkBranch(data.entryId as number),
-      );
-    });
-  }
-  if (request.method === "POST" && action === "compact") {
-    const data = await body(request);
-    if (
-      data.instructions !== undefined &&
-      typeof data.instructions !== "string"
-    )
-      throw new ApiError(
-        400,
-        "INVALID_COMPACTION_INSTRUCTIONS",
-        "instructions must be text",
-      );
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(
-        response,
-        202,
-        await workspace.compact(data.instructions as string | undefined),
-      );
-    });
-  }
-  if (request.method === "POST" && action === "reset") {
-    const data = await body(request);
-    if (data.handoff !== undefined && typeof data.handoff !== "string")
-      throw new ApiError(400, "INVALID_HANDOFF", "handoff must be text");
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(
-        response,
-        202,
-        await workspace.reset(data.handoff as string | undefined),
-      );
-    });
-  }
   if (
     action === "resources" ||
     action === "resources/reload" ||
@@ -2306,174 +1766,8 @@ async function workspaceRoute(
         return json(response, 200, await workspace.reloadResources());
       });
   }
-  if (request.method === "GET" && action === "queue")
-    return json(response, 200, await workspace.inputQueue());
-  if (request.method === "POST" && action === "queue/clear") {
-    await body(request);
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(response, 200, await workspace.clearInputQueue());
-    });
-  }
   if (request.method === "GET" && !action)
     return json(response, 200, await workspace.status());
-  if (request.method === "POST" && action === "input") {
-    const data = await body(request, 6 * 1024 * 1024);
-    const message = data.message,
-      images = data.images,
-      requestId = data.requestId,
-      whenBusy = data.whenBusy;
-    if (
-      typeof message !== "string" ||
-      (!message.trim() && images === undefined)
-    )
-      throw new ApiError(
-        400,
-        "INVALID_MESSAGE",
-        "Input requires text or image content",
-      );
-    if (
-      images !== undefined &&
-      (!Array.isArray(images) || images.length < 1 || images.length > 4)
-    )
-      throw new ApiError(
-        400,
-        "INVALID_IMAGES",
-        "Input images must contain one to four images",
-      );
-    let imageBytes = 0;
-    const content =
-      images === undefined
-        ? message
-        : [
-            ...(message.trim()
-              ? [{ type: "text" as const, text: message }]
-              : []),
-            ...images.map((image) => {
-              if (!image || typeof image !== "object" || Array.isArray(image))
-                throw new ApiError(
-                  400,
-                  "INVALID_IMAGE",
-                  "Image content must be an object",
-                );
-              const candidate = image as Record<string, unknown>;
-              if (
-                candidate.type !== "image" ||
-                !["image/png", "image/jpeg", "image/webp"].includes(
-                  String(candidate.mimeType),
-                ) ||
-                typeof candidate.data !== "string" ||
-                !/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(
-                  candidate.data,
-                )
-              )
-                throw new ApiError(
-                  400,
-                  "INVALID_IMAGE",
-                  "Image must use base64 PNG, JPEG, or WebP content",
-                );
-              const bytes = Buffer.from(candidate.data, "base64");
-              if (!bytes.length || bytes.toString("base64") !== candidate.data)
-                throw new ApiError(
-                  400,
-                  "INVALID_IMAGE",
-                  "Image data must be canonical base64",
-                );
-              const signatureMatches =
-                (candidate.mimeType === "image/png" &&
-                  bytes.length >= 8 &&
-                  bytes
-                    .subarray(0, 8)
-                    .equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) ||
-                (candidate.mimeType === "image/jpeg" &&
-                  bytes.length >= 3 &&
-                  bytes[0] === 255 &&
-                  bytes[1] === 216 &&
-                  bytes[2] === 255) ||
-                (candidate.mimeType === "image/webp" &&
-                  bytes.length >= 12 &&
-                  bytes.toString("ascii", 0, 4) === "RIFF" &&
-                  bytes.toString("ascii", 8, 12) === "WEBP");
-              if (!signatureMatches)
-                throw new ApiError(
-                  400,
-                  "IMAGE_MIME_MISMATCH",
-                  "Image bytes do not match their declared PNG, JPEG, or WebP MIME type",
-                );
-              imageBytes += bytes.length;
-              if (imageBytes > 4 * 1024 * 1024)
-                throw new ApiError(
-                  413,
-                  "IMAGES_TOO_LARGE",
-                  "Prompt images must total at most 4 MiB",
-                );
-              return {
-                type: "image" as const,
-                mimeType: candidate.mimeType as string,
-                data: candidate.data,
-              };
-            }),
-          ];
-    if (requestId !== undefined && typeof requestId !== "string")
-      throw new ApiError(
-        400,
-        "INVALID_REQUEST_ID",
-        "requestId must be a string",
-      );
-    if (
-      whenBusy !== undefined &&
-      whenBusy !== "steer" &&
-      whenBusy !== "followUp" &&
-      whenBusy !== "reject"
-    )
-      throw new ApiError(400, "INVALID_QUEUE_MODE", "Invalid whenBusy");
-    const conversation = conversationChoice(data.conversation);
-    const waitMs = turnWaitMs(data.waitMs);
-    const { admitted, after } = await serialized(async () => {
-      await assertActive(id, requestSignal);
-      // A new conversation's turn is everything in it.
-      const after =
-        waitMs !== undefined && conversation !== "clear"
-          ? await workspace.latestEntryId()
-          : 0;
-      const admitted =
-        conversation === "clear"
-          ? await workspace.inputInNewConversation(
-              content,
-              requestId,
-              whenBusy ?? "steer",
-            )
-          : await workspace.input(content, requestId, whenBusy);
-      return { admitted, after };
-    });
-    if (waitMs === undefined) return json(response, 202, admitted);
-    // Outside `serialized`: waiting must not hold up other requests.
-    return json(response, 200, {
-      ...admitted,
-      turn: await workspace.waitForTurn(after, waitMs, requestSignal),
-    });
-  }
-  if (request.method === "POST" && action === "abort") {
-    const data = await body(request);
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      await workspace.conversation.abort(
-        (await import("@earendil-works/chord/context")).BACKGROUND_CONTEXT,
-        { background: data.background === true },
-      );
-      return json(response, 200, await workspace.status());
-    });
-  }
-  if (
-    request.method === "POST" &&
-    (action === "resume" || action === "retry")
-  ) {
-    await body(request);
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(response, 202, await workspace.resume());
-    });
-  }
   throw new ApiError(404, "NOT_FOUND", "Endpoint is not implemented");
 }
 
@@ -2580,16 +1874,4 @@ if (!stopping) {
         pid: process.pid,
       }),
     );
-}
-
-/** Input's `conversation`: keep it ("continue") or start fresh ("clear"). */
-function conversationChoice(value: unknown) {
-  if (value === undefined) return undefined;
-  if (value !== "continue" && value !== "clear")
-    throw new ApiError(
-      400,
-      "INVALID_CONVERSATION",
-      'conversation must be "continue" or "clear"',
-    );
-  return value;
 }
