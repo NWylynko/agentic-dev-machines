@@ -571,6 +571,7 @@ test("when the lifecycle is killed during a create, its replacement takes over w
   // The Lease's 15 s, and what the kubelet adds before it starts a container
   // again that found the Lease held.
   assert.ok(seen[next].renewed - killed < 60_000, history);
+  t.diagnostic(`the next owner took the Lease ${seen[next].renewed - killed} ms after the kill`);
   // What the first owner made is what the second one finished.
   assert.deepEqual((await ours()).map(({ uid }) => uid), [namespace.uid]);
   await destroyPassed("ci-crash");
