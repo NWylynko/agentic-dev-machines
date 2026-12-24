@@ -39,12 +39,14 @@ async function startRunner(
     lifecycleUrl,
     podUid,
     afterLeaseCommand,
+    nodeArgs = [],
   } = {},
 ) {
   if (testsEnded) throw new Error("The test that starts this runner is over");
   const child = spawn(
     process.execPath,
     [
+      ...nodeArgs,
       main.pathname,
       "--port",
       String(port),
@@ -138,6 +140,7 @@ async function startPodRunner(
     env = {},
     // null: no Pi model, as a Claude workspace created with no model has.
     model = { provider: "faux", id: "faux-1" },
+    nodeArgs,
   },
 ) {
   const workspace = {
@@ -183,6 +186,7 @@ async function startPodRunner(
       podUid,
       // The Pod entrypoint passes no --model: a null model stays null.
       defaultModel: model !== null,
+      nodeArgs,
     },
   );
   return { runner, token, workspace };

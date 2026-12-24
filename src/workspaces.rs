@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::Path,
-    process::Stdio,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    process::{Child, Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -764,6 +766,28 @@ pub(crate) fn insert_operation(
         params![request.operation_id(), request.kind(), serde_json::to_string(request)?, workspace_id, now() as i64, fence],
     )?;
     Ok(())
+}
+
+/// The highest fencing token a lifecycle has opened this store with; 0 for a
+/// store that isn't there yet.
+pub(crate) fn stored_fencing_token(path: &Path) -> Result<u64> {
+    let database = path.join("workspaces.sqlite");
+    if !database.exists() {
+        return Ok(0);
+    }
+    let connection = Connection::open(database)?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    if !connection.table_exists(None, "lifecycle_owner")? {
+        return Ok(0);
+    }
+    let token = connection
+        .query_row(
+            "SELECT fencing_token FROM lifecycle_owner WHERE singleton=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    Ok(token.unwrap_or(0) as u64)
 }
 
 pub(crate) fn ensure_store_fence(connection: &Connection, fencing_token: u64) -> Result<()> {
@@ -2166,11 +2190,48 @@ impl WorkspaceStore {
 }
 
 pub fn kubectl(cli: &Cli, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
-    kubectl_with_timeout(cli, args, input, false)
+    kubectl_with_timeout(cli, args, input, false, None)
 }
 
 pub fn kubectl_bounded(cli: &Cli, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
-    kubectl_with_timeout(cli, args, input, true)
+    kubectl_with_timeout(cli, args, input, true, None)
+}
+
+/// How long `adm list` waits for one kubectl. `--request-timeout` limits a
+/// request to the API and not the process, which a busy node can hold up for
+/// longer (ADM-315).
+const LIST_READ_LIMIT: Duration = Duration::from_secs(5);
+
+/// `kubectl_bounded` for what a list of workspaces reads: ended after
+/// `LIST_READ_LIMIT`.
+pub fn kubectl_for_list(cli: &Cli, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+    kubectl_with_timeout(cli, args, input, true, Some(LIST_READ_LIMIT))
+}
+
+/// The output of a child with piped stdout and stderr, or None when it was
+/// still running after `limit` and has been killed.
+fn output_within(mut child: Child, limit: Duration) -> Result<Option<Output>> {
+    fn read(mut pipe: impl Read, _open: mpsc::Sender<()>) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+    let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    // Nothing is ever sent: the channel closes when both pipes have ended.
+    let (open, ended) = mpsc::channel();
+    let also_open = open.clone();
+    let stdout = thread::spawn(move || read(stdout, open));
+    let stderr = thread::spawn(move || read(stderr, also_open));
+    if ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+        child.kill()?;
+        child.wait()?;
+        return Ok(None);
+    }
+    Ok(Some(Output {
+        status: child.wait()?,
+        stdout: stdout.join().expect("read kubectl's stdout")?,
+        stderr: stderr.join().expect("read kubectl's stderr")?,
+    }))
 }
 
 fn kubectl_with_timeout(
@@ -2178,6 +2239,7 @@ fn kubectl_with_timeout(
     args: &[&str],
     input: Option<&[u8]>,
     bounded: bool,
+    limit: Option<Duration>,
 ) -> Result<Vec<u8>> {
     cli.check_lifecycle_fence()?;
     let mut command = cli.kubectl_command()?;
@@ -2201,7 +2263,6 @@ fn kubectl_with_timeout(
     if let Some(input) = input {
         child.stdin.take().unwrap().write_all(input)?;
     }
-    let output = child.wait_with_output()?;
     let display_args = args
         .iter()
         .map(|argument| {
@@ -2213,6 +2274,15 @@ fn kubectl_with_timeout(
         })
         .collect::<Vec<_>>()
         .join(" ");
+    let output = match limit {
+        None => child.wait_with_output()?,
+        Some(limit) => output_within(child, limit)?.with_context(|| {
+            format!(
+                "kubectl {display_args}: gave no answer within {} s",
+                limit.as_secs()
+            )
+        })?,
+    };
     ensure!(
         output.status.success(),
         "kubectl {}: {}",
@@ -2558,6 +2628,8 @@ pub(crate) fn manifest(
         env.push(json!({"name":"DOCKER_HOST","value":DOCKER_SOCKET}));
         // Testcontainers otherwise looks for published ports on localhost.
         env.push(json!({"name":"TESTCONTAINERS_HOST_OVERRIDE","value":"docker"}));
+        // The project's scripts/dejavu compares this with the repo's .dev-image.
+        env.push(json!({"name":"DEV_IMAGE","value":w.image}));
     }
     for reference in &w.credential_env {
         dev["env"].as_array_mut().unwrap().push(json!({"name":reference.name,"valueFrom":{"secretKeyRef":{"name":reference.secret_name,"key":reference.key}}}));
