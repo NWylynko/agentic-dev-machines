@@ -58,7 +58,8 @@
       `${base.replace(/\/$/, "")}/v1/runtime/agents-file`,
       {
         headers: { authorization: `Bearer ${identity}` },
-        signal: AbortSignal.timeout(15_000),
+        // As long as Pi waits (packages/runner/src/agents-file.ts).
+        signal: AbortSignal.timeout(5_000),
       },
     );
     const value = await response.json().catch(() => ({}));

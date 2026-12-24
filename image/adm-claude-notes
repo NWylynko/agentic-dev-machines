@@ -56,7 +56,9 @@
       `http://127.0.0.1:${port}/v1/workspaces/${encodeURIComponent(config.id)}/notes`,
       {
         headers: { authorization: `Bearer ${identity}` },
-        signal: AbortSignal.timeout(15_000),
+        // The runner's connector check waits up to 5 s (CONNECTOR_CHECK_WAIT_MS
+        // in packages/runner/src/connectors.ts); the rest is for its answer.
+        signal: AbortSignal.timeout(6_000),
       },
     );
     const value = await response.json().catch(() => ({}));

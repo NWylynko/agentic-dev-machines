@@ -14,6 +14,7 @@ import {
   type McpOAuthState,
   type McpOAuthStateStore,
 } from "@earendil-works/pi-mcp/oauth";
+import { revokeConnectorLogin } from "./connector-revocation.ts";
 
 /** Whether a new workspace gets the connector without asking (ADM-218). */
 type ConnectorAccess = "default" | "opt-in";
@@ -61,6 +62,9 @@ class ConnectorError extends Error {
     this.code = code;
   }
 }
+
+/** The longest a logout waits for the connector's server. */
+const REVOCATION_WAIT_MS = 10_000;
 
 /** The MCP tool-name prefix for a connector: `mcp_<name>_`. */
 export function connectorToolPrefix(name: string) {
@@ -442,6 +446,38 @@ export async function createConnectorAuthority({
     return running;
   }
 
+  /**
+   * Drop the login here, then revoke it at the server: from the first step on
+   * no Pod gets a token, and the server can't make a logout fail.
+   */
+  async function logOut(name: string) {
+    const signal = AbortSignal.timeout(REVOCATION_WAIT_MS);
+    // A refresh under way replaces both tokens, and would save them after.
+    await Promise.race([
+      refreshes.get(name)?.catch(() => {}),
+      new Promise((resolve) => signal.addEventListener("abort", resolve)),
+    ]);
+    let login: ConnectorRecord | undefined;
+    await persist((draft) => {
+      const target = draft.connectors[name];
+      if (!target) return;
+      login = structuredClone(target);
+      if (target.oauth) delete target.oauth.tokens;
+      delete target.error;
+    });
+    const remains = login?.oauth?.tokens
+      ? await revokeConnectorLogin(
+          login.oauth,
+          login.client ?? login.oauth.clientInformation,
+          signal,
+        )
+      : undefined;
+    return {
+      ...publicConnector(name, record(name)),
+      ...(remains ? { remains } : {}),
+    };
+  }
+
   async function handle(
     request: IncomingMessage,
     response: ServerResponse,
@@ -582,16 +618,7 @@ export async function createConnectorAuthority({
       }
       if (request.method === "POST" && action === "logout") {
         record(name);
-        await persist((draft) => {
-          const target = draft.connectors[name]!;
-          if (target.oauth) delete target.oauth.tokens;
-          delete target.error;
-        });
-        return send(
-          response,
-          200,
-          publicConnector(name, state.connectors[name]!),
-        );
+        return send(response, 200, await logOut(name));
       }
       if (request.method === "POST" && action === "sign-in")
         return send(
