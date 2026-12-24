@@ -22,7 +22,12 @@ import {
   claudeLoginFailureText,
   claudeLoginResumes,
 } from "./claude-login.ts";
-import type { ChatClear } from "./chat-clear.ts";
+import {
+  type ChatClear,
+  cameFirst,
+  firstMessageError,
+  messageWithFileError,
+} from "./chat-clear.ts";
 import type { ClaudeRestart } from "./claude-resume.ts";
 import { isEmptyInputBox } from "./claude-input-box.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
@@ -1118,6 +1123,53 @@ export class ClaudeCodeSession {
     return { chat, lastMessage };
   }
 
+  /**
+   * The newest message Claude has read, for the call of clearChat it is in
+   * (ADM-211). Claude writes its transcript in batches: once the call is
+   * there, so is every message before it.
+   */
+  async newestMessage() {
+    const entries = await whenDirectoryShows(
+      this.transcriptDirectory(),
+      async () => {
+        const all = (await this.transcriptEntries()).filter(
+          (entry) => !entry.isSidechain,
+        );
+        const at = all.findLastIndex(callsClearChat);
+        const answered = JSON.stringify(all.slice(at + 1)).includes(
+          '"tool_result"',
+        );
+        return at >= 0 && !answered ? all.slice(0, at) : undefined;
+      },
+      async () =>
+        new ApiError(
+          504,
+          "CLAUDE_CODE_CALL_UNCONFIRMED",
+          "Claude Code's transcript does not show the call of clearChat",
+        ),
+      CLAUDE_INPUT_DEADLINE_MS,
+    );
+    const history = claudeTranscriptHistory(entries);
+    const at = history.findLastIndex((event) => event.kind === "user");
+    const newest = history[at];
+    if (
+      newest?.kind !== "user" ||
+      cameFirst(
+        newest.text,
+        history.slice(0, at).some((event) => event.kind === "assistant"),
+      )
+    )
+      throw firstMessageError();
+    const source = entries.findLast(
+      (entry) => entry.type === "user" && userText(entry) === newest.text,
+    );
+    if (
+      JSON.stringify(source?.message?.content ?? "").includes('"type":"image"')
+    )
+      throw messageWithFileError();
+    return newest.text;
+  }
+
   /** Whether Claude has answered nothing yet, in `sessionId` if given. */
   async isEmptyChat(sessionId?: string) {
     if (sessionId && (await this.status()).sessionId !== sessionId)
@@ -1430,6 +1482,14 @@ const CLAUDE_INPUT_DEADLINE_MS = 15_000;
 const CLAUDE_SCREEN_SETTLE_MS = 2_000;
 /** Claude's 250 ms answer grace on a new question, plus timer slack. */
 const CLAUDE_QUESTION_ANSWER_GRACE_MS = 300;
+
+const callsClearChat = (entry: TranscriptEntry) =>
+  entry.type === "assistant" &&
+  Array.isArray(entry.message?.content) &&
+  entry.message.content.some(
+    (block) =>
+      block.type === "tool_use" && block.name === "mcp__bot__clearChat",
+  );
 
 export function parseTranscript(text: string) {
   return text

@@ -35,6 +35,11 @@ export type LoopRecord = {
   daily?: string;
   /** A bot's loop: each run starts in an empty chat. */
   newChat?: boolean;
+  /**
+   * The bot asked for a new chat (ADM-211, `clearChat`): one run, as soon as
+   * its turn is over, of the message that goes along, or of none.
+   */
+  once?: { reason: string; cleared?: boolean };
   nextAt: number;
   /** When its prompt was last delivered. */
   lastAt?: number;
@@ -162,6 +167,14 @@ export function loopRunOver(
   now: number,
   error?: string,
 ) {
+  const once = doc.loops.findIndex(
+    (loop) =>
+      loop.id === loopId && loop.once && loop.pendingRequestId === requestId,
+  );
+  if (once >= 0) {
+    doc.loops.splice(once, 1);
+    return;
+  }
   replaceLoop(doc.loops, loopId, (item) =>
     item.pendingRequestId === requestId
       ? stored({
@@ -180,7 +193,7 @@ export function loopRunOver(
 const nextRun = (
   { daily, intervalMs }: Pick<LoopRecord, "daily" | "intervalMs">,
   after: number,
-) => (daily ? nextDaily(daily, after) : after + intervalMs!);
+) => (daily ? nextDaily(daily, after) : after + (intervalMs ?? 0));
 
 function requestIdFor(loopId: string, scheduledAt: number) {
   return `loop:${loopId}:${scheduledAt}`;
@@ -620,6 +633,7 @@ function publicLoop(loop: LoopRecord) {
     intervalMs: loop.intervalMs,
     daily: loop.daily,
     newChat: loop.newChat,
+    ...(loop.once ? { once: true } : {}),
     nextAt: loop.nextAt,
     lastAt: loop.lastAt,
     status: loop.status,
@@ -854,6 +868,12 @@ async function saveLoop(
   const current = doc.loops[index];
   // The tool call that made it, replayed.
   if (current && body.id === undefined) return publicLoop(current);
+  if (current?.once) {
+    if (fields.status !== "cancelled")
+      throw invalidLoop("A new chat that was asked for can only be cancelled");
+    doc.loops.splice(index, 1);
+    return publicLoop({ ...current, status: "cancelled" });
+  }
   if (!current) {
     if (body.id !== undefined)
       throw new ApiError(404, "LOOP_NOT_FOUND", "Loop not found");
@@ -914,6 +934,73 @@ async function saveLoop(
   return publicLoop(next);
 }
 
+/** The one new chat a bot can have asked for; asking again replaces it. */
+export const CLEAR_CHAT_LOOP = "clear-chat";
+
+/** Asks for a new chat once this turn is over, with `message` first in it. */
+export async function askNewChat(
+  tx: Tx,
+  conversationId: ConversationId,
+  reason: string,
+  message: string,
+  loopTask: ReturnType<typeof createLoopTask>,
+) {
+  const doc = await tx.doc(Schedule, conversationId);
+  const index = doc.loops.findIndex((loop) => loop.id === CLEAR_CHAT_LOOP);
+  const generation = (doc.loops[index]?.generation ?? 0) + 1;
+  if (index >= 0) doc.loops.splice(index, 1);
+  doc.loops.push({
+    id: CLEAR_CHAT_LOOP,
+    prompt: message,
+    newChat: true,
+    once: { reason },
+    nextAt: Date.now(),
+    status: "active",
+    generation,
+    taskStatus: "running",
+    pendingRequestId: "",
+  });
+  await tx.createTask(
+    loopTask,
+    { loopId: CLEAR_CHAT_LOOP, generation },
+    { ownership: { kind: "conversation" }, conversationId, background: true },
+  );
+}
+
+export function checkClearChat(input: unknown) {
+  const body = objectBody(input, "INVALID_CLEAR");
+  const reason = text(body.reason, "reason", "INVALID_CLEAR")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (body.continueWith !== "message" && body.continueWith !== "nothing")
+    throw new ApiError(
+      400,
+      "INVALID_CLEAR",
+      'continueWith must be "message" or "nothing"',
+    );
+  return {
+    reason: [...reason].slice(0, 300).join(""),
+    withMessage: body.continueWith === "message",
+  };
+}
+
+export const clearChatAnswer = (withMessage: boolean) =>
+  withMessage
+    ? "Your chat is emptied once this turn, and anything queued behind it, is over. The newest message then comes first in the new chat, word for word. End your turn now, without answering that message here."
+    : "Your chat is emptied once this turn, and anything queued behind it, is over. End your turn now.";
+
+/** Shared with the bot MCP server's clearChat. */
+export const clearChatDescription = `Start a new, empty chat for yourself once this turn is over. A long chat makes every message cost more and mixes old context into new work, so do it between unrelated jobs.
+- When the newest message starts a job that has nothing to do with this chat: call this first, with continueWith "message", and end your turn. That message comes first in the new chat and you answer it there.
+- When a job is finished and nothing is open: continueWith "nothing".
+- Not for a follow-up, not in the middle of a job, and not while you wait for an answer or a report that you could only understand with this chat.
+The new chat knows nothing of this one. First write down what must survive: in a file, or on the ticket. Files, loops, goals and a pending wakeup stay. reason: one short line that the user sees.`;
+
+export const clearChatParameters = {
+  reason: str({ minLength: 1, maxLength: 300 }),
+  continueWith: oneOf(["message", "nothing"]),
+};
+
 /** Shared with the bot MCP server's saveLoop. */
 export const saveLoopDescription = `Repeat a prompt to yourself at fixed times, durably; for one next check that you time yourself, use scheduleWakeup instead. Call it with nothing to list your loops.
 - To make one, pass prompt and either daily, a time of day as HH:MM on the user's clock, or intervalMs. nextAt, in Unix milliseconds, moves the first run.
@@ -940,6 +1027,8 @@ export function createScheduleExtension(
   isBot: boolean,
   admit: AdmitLoop,
   admitWakeup: AdmitWakeup,
+  /** The message that a new chat starts with (ADM-211). */
+  newestMessage: () => Promise<string>,
 ) {
   const LoopTask = createLoopTask(admit);
   const WakeupTask = createWakeupTask(admitWakeup);
@@ -947,6 +1036,36 @@ export function createScheduleExtension(
     name: "adm-schedule",
     tasks: [LoopTask, WakeupTask],
     tools: [
+      ...(isBot
+        ? [
+            defineTool({
+              name: "clearChat",
+              description: clearChatDescription,
+              parameters: obj(clearChatParameters),
+              replay: "safe",
+              execute: async (args, api, call) => {
+                const { reason, withMessage } = checkClearChat(args);
+                const message = withMessage ? await newestMessage() : "";
+                await api.commit(
+                  (tx) =>
+                    askNewChat(
+                      tx,
+                      api.conversationId,
+                      reason,
+                      message,
+                      LoopTask,
+                    ),
+                  call,
+                );
+                return {
+                  output: [
+                    { type: "text", text: clearChatAnswer(withMessage) },
+                  ],
+                };
+              },
+            }),
+          ]
+        : []),
       defineTool({
         name: "scheduleWakeup",
         description: scheduleWakeupDescription,
@@ -1035,9 +1154,9 @@ export function createScheduleExtension(
           const newId = await api.memo("loop-id", randomUUID(), call);
           const answer = await api.commit(async (tx) => {
             if (!Object.keys(args).length)
-              return publicSchedule(
-                await tx.doc(Schedule, api.conversationId),
-              ).loops.map(loopForModel);
+              return publicSchedule(await tx.doc(Schedule, api.conversationId))
+                .loops.filter((loop) => !loop.once)
+                .map(loopForModel);
             return loopForModel(
               await saveLoop(
                 tx,

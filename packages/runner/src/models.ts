@@ -192,7 +192,9 @@ export async function workspaceModels(
       });
     }
     if (text.startsWith(planPrefix)) {
-      const plan = JSON.parse(text.slice(planPrefix.length)) as {
+      // A plan is one line; ADM's notes come below it.
+      const [line] = text.slice(planPrefix.length).split("\n");
+      const plan = JSON.parse(line!) as {
         calls?: { tool: string; args: Record<string, JsonValue> }[];
         answer?: string;
         /** When the model call happened, for tests of an idle prompt cache (TASK-149). */

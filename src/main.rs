@@ -1556,6 +1556,10 @@ fn chat_cleared_line(clear: &Value) -> Option<String> {
         "idle" => format!("Chat cleared: {at}, because it was idle"),
         "person" => format!("Chat cleared: {at}, with adm clear"),
         "schedule" => format!("Chat cleared: {at}, for a loop's run"),
+        "bot" => format!(
+            "Chat cleared: {at}, by the bot itself: {}",
+            clear["reason"].as_str().unwrap_or("no reason given")
+        ),
         by => format!("Chat cleared: {at} ({by})"),
     })
 }

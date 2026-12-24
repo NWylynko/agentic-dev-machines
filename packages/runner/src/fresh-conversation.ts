@@ -55,7 +55,7 @@ export function promptCacheDecision(
 export const FreshConversationDocument = defineDoc<{
   noticePending: boolean;
   /** Instead of `freshConversationNotice`: ADM emptied the chat (ADM-201). */
-  cleared?: { at: number; by: ChatClear["by"]; lastMessage?: string };
+  cleared?: Pick<ChatClear, "at" | "by" | "reason" | "lastMessage">;
 }>({
   kind: "adm.fresh-conversation",
   checkpointWhen: admDocCheckpointWhen,

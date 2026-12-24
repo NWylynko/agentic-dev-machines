@@ -15,6 +15,8 @@ import { obj } from "@earendil-works/pi-schema";
 import { botAgentManagementFromEnvironment } from "./bot-management.ts";
 import { botExtension } from "./bot.ts";
 import {
+  clearChatDescription,
+  clearChatParameters,
   maximumWakeupDelaySeconds,
   loopForModel,
   minimumWakeupDelaySeconds,
@@ -134,8 +136,20 @@ const saveClaudeLoop: BotTool = {
   execute: async (args) => {
     const answer = Object.keys((args ?? {}) as object).length
       ? loopForModel(await ownWorkspace("saveLoop", "/loops", args))
-      : (await ownWorkspace("saveLoop")).loops.map(loopForModel);
+      : (await ownWorkspace("saveLoop")).loops
+          .filter((loop: { once?: boolean }) => !loop.once)
+          .map(loopForModel);
     return { output: [{ type: "text", text: JSON.stringify(answer) }] };
+  },
+};
+
+const clearClaudeChat: BotTool = {
+  name: "clearChat",
+  description: clearChatDescription,
+  parameters: obj(clearChatParameters) as unknown as Record<string, unknown>,
+  execute: async (args) => {
+    const { answer } = await ownWorkspace("clearChat", "/clear", args);
+    return { output: [{ type: "text", text: answer }] };
   },
 };
 
@@ -144,6 +158,7 @@ const tools = new Map(
     ...extension.tools.filter((tool) => !PI_ONLY_BOT_TOOLS.has(tool.name)),
     scheduleClaudeWakeup,
     saveClaudeLoop,
+    clearClaudeChat,
   ].map((tool) => [tool.name, tool]),
 );
 

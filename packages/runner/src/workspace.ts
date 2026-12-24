@@ -96,7 +96,11 @@ import {
   pendingWakeupNote,
   scheduleDocument,
   applyWakeup,
+  askNewChat,
   carrySchedule,
+  checkClearChat,
+  CLEAR_CHAT_LOOP,
+  clearChatAnswer,
   loopRunOver,
   type WakeupRecord,
 } from "./schedule.ts";
@@ -110,8 +114,11 @@ import { coalesced } from "./coalesce.ts";
 import { shortReason } from "./drain.ts";
 import {
   type ChatClear,
+  cameFirst,
   chatClears,
   clearedChatNote,
+  firstMessageError,
+  messageWithFileError,
   rememberChatClear,
 } from "./chat-clear.ts";
 import { IdleWatch } from "./idle.ts";
@@ -216,6 +223,19 @@ function agentIsBusy(task: TaskInspection) {
 const isScheduleTask = (task: TaskInspection) =>
   task.record.kind === "adm.loop" || task.record.kind === "adm.wakeup";
 
+/** Whose clear a run in a new chat is. */
+const clearedBy = ({
+  once,
+  prompt,
+}: LoopRecord): Omit<ChatClear, "at" | "chat"> =>
+  once
+    ? {
+        by: "bot",
+        reason: once.reason,
+        ...(prompt ? { continued: true } : {}),
+      }
+    : { by: "schedule" };
+
 export class Workspace {
   config: WorkspaceConfig;
   resources?: WorkspaceResources;
@@ -296,23 +316,27 @@ export class Workspace {
     this.config = config;
     if (config.harness === "claude") {
       this.claudeCode = new ClaudeCodeSession(config, connectors);
-      this.claudeCode.newConversationNote = async (requestId) =>
-        pendingWakeupNote(
-          (
-            await this.harness.snapshot(
-              scheduleDocument,
-              this.conversation.id,
-              context,
-            )
-          )?.wakeup,
-          requestId,
+      this.claudeCode.newConversationNote = async (requestId) => {
+        const schedule = await this.harness.snapshot(
+          scheduleDocument,
+          this.conversation.id,
+          context,
         );
+        const wakeup = pendingWakeupNote(schedule?.wakeup, requestId);
+        const once = schedule?.loops.find(
+          (loop) => loop.once && loop.pendingRequestId === requestId,
+        )?.once;
+        return once
+          ? clearedChatNote({ at: Date.now(), by: "bot", ...once }, wakeup)
+          : wakeup;
+      };
       this.claudeCode.clearedChatNote = async () => {
         const clear = (await chatClears(config)).at(-1);
-        // A schedule's own prompt says all of it (newConversationNote).
+        // The prompt that came along says all of it (newConversationNote).
         if (
           !clear ||
           clear.by === "schedule" ||
+          clear.continued ||
           !(await this.claudeCode!.isEmptyChat(clear.chat))
         )
           return undefined;
@@ -532,6 +556,7 @@ export class Workspace {
           throw new Error("Workspace is not ready to admit a wakeup");
         return openedWorkspace.admitWakeupInput(wakeup, conversationId, call);
       },
+      () => openedWorkspace!.newestMessage(),
     );
     registry.install(schedule.extension);
     let localEnv: NodeExecutionEnv | undefined;
@@ -1097,7 +1122,7 @@ export class Workspace {
   private async chatCleared(clear: Omit<ChatClear, "at">) {
     await rememberChatClear(this.config, { at: Date.now(), ...clear });
     process.stderr.write(
-      `${JSON.stringify({ level: "info", event: "bot_chat_cleared", workspace: this.config.id, by: clear.by, chat: clear.chat })}\n`,
+      `${JSON.stringify({ level: "info", event: "bot_chat_cleared", workspace: this.config.id, by: clear.by, reason: clear.reason, chat: clear.chat })}\n`,
     );
   }
 
@@ -1109,8 +1134,54 @@ export class Workspace {
     });
   }
 
+  /**
+   * The bot asks for a new chat (ADM-211), which starts with the message that
+   * it is working on, or empty. Done by `admitLoopInput` once the turn is over.
+   */
+  async askNewChat(input: unknown) {
+    const { reason, withMessage } = checkClearChat(input);
+    const message = withMessage ? await this.newestMessage() : "";
+    await this.withAdmission(() =>
+      this.conversation.commit(
+        (tx) =>
+          askNewChat(tx, this.conversation.id, reason, message, this.loopTask),
+        context,
+      ),
+    );
+    return { answer: clearChatAnswer(withMessage) };
+  }
+
+  /** The newest message the bot has read, unless its chat began with it. */
+  async newestMessage() {
+    if (this.claudeCode) return this.claudeCode.newestMessage();
+    const { items } = await this.conversation.entries(
+      { order: "descending" },
+      1000,
+      undefined,
+      context,
+    );
+    const messages = items.flatMap((entry) => entry.model ?? []);
+    const at = messages.findIndex((message) => message.role === "user");
+    const newest = messages[at];
+    if (newest?.role !== "user") throw firstMessageError();
+    const parts =
+      typeof newest.content === "string"
+        ? [{ type: "text" as const, text: newest.content }]
+        : newest.content;
+    const text = parts
+      .map((part) => (part.type === "text" ? part.text : ""))
+      .join("");
+    const answeredBefore = messages
+      .slice(at)
+      .some((message) => message.role === "assistant");
+    if (cameFirst(text, answeredBefore)) throw firstMessageError();
+    if (parts.some((part) => part.type !== "text"))
+      throw messageWithFileError();
+    return text;
+  }
+
   /** A Pi bot's new chat for a clear. Runs while admitted. */
-  private async startClearedChat(by: ChatClear["by"]) {
+  private async startClearedChat(by: ChatClear["by"], reason?: string) {
     const lastMessage = await this.lastPublishedMessage();
     await this.startConversation(async (tx, conversationId) => {
       const fresh = await tx.doc(FreshConversationDocument, conversationId);
@@ -1118,8 +1189,13 @@ export class Workspace {
       fresh.cleared = {
         at: Date.now(),
         by,
+        ...(reason ? { reason } : {}),
         ...(by === "idle" && lastMessage ? { lastMessage } : {}),
       };
+      // A message may come in before the one that goes along: no second clear.
+      const { loops } = await tx.doc(scheduleDocument, conversationId);
+      const asked = loops.find((loop) => loop.once);
+      if (by === "bot" && asked) asked.once = { ...asked.once!, cleared: true };
     });
     return { chat: String(this.conversation.id), lastMessage };
   }
@@ -1616,11 +1692,19 @@ export class Workspace {
         // A loop that moves to a new chat has a task there, which delivers
         // this run: its pendingRequestId moved along.
         if (loop.newChat) {
-          await this.assertIdleForNavigation({ exceptSchedule: true });
-          if (await this.lastModelCall()) {
-            const { chat } = await this.startClearedChat("schedule");
-            return this.chatCleared({ by: "schedule", chat });
+          if (!loop.once?.cleared) {
+            await this.assertIdleForNavigation({ exceptSchedule: true });
+            if (await this.lastModelCall()) {
+              const cleared = clearedBy(loop);
+              const { chat } = await this.startClearedChat(
+                cleared.by,
+                cleared.reason,
+              );
+              return this.chatCleared({ ...cleared, chat });
+            }
           }
+          // The bot wanted an empty chat, and this is it.
+          if (!loop.prompt) return;
         } else if (await this.freshConversationIfCacheExpired(conversationId))
           return;
         const owner = await this.harness.conversation(conversationId, call);
@@ -1651,12 +1735,19 @@ export class Workspace {
             error instanceof ApiError && [409, 503].includes(error.status)
             ? (LOOP_WAITS_FOR[error.code] ?? error.message)
             : undefined,
+      loopId === CLEAR_CHAT_LOOP,
     );
   }
 
   /** Types a loop's run into the bot's Claude, in a new chat if it wants one. */
   private async typeLoop(loop: LoopRecord) {
     const claude = this.botClaude();
+    const cleared = clearedBy(loop);
+    if (!loop.prompt) {
+      const done = await claude.clearChat("bot");
+      if (done) await this.chatCleared({ ...cleared, chat: done.chat });
+      return;
+    }
     const empty = async () =>
       (await claude.status()).status === "idle" && (await claude.isEmptyChat());
     const { clearedSession } = await claude.input(
@@ -1670,7 +1761,7 @@ export class Workspace {
           : "clear",
     );
     if (loop.newChat && clearedSession)
-      await this.chatCleared({ by: "schedule", chat: clearedSession });
+      await this.chatCleared({ ...cleared, chat: clearedSession });
   }
 
   async resume() {
@@ -2575,14 +2666,22 @@ export class Workspace {
   /** On every lease renewal: scheduled work that was put off is tried again. */
   lookAgain() {
     this.events.emit("look-again");
+    this.workChanged();
   }
+
+  private workChanges = 0;
+  private workChanged = () => {
+    this.workChanges++;
+    this.events.emit("work-changed");
+  };
 
   /** Due wakeups and loops that wait, by ID, and what for (ADM-201, ADM-202). */
   private readonly putOff = new Map<string, string>();
 
   /**
    * Delivers a due wakeup or loop. While `waitsFor` names what is in the way,
-   * it stays due and is tried again on every lease renewal.
+   * it stays due and is tried again on every lease renewal; `promptly`, as
+   * soon as the bot's work changes too, since the bot itself waits for it.
    */
   private async deliverScheduled(
     what: string,
@@ -2590,10 +2689,18 @@ export class Workspace {
     call: Context,
     deliver: () => Promise<void>,
     waitsFor: (error: unknown) => string | undefined,
+    promptly = false,
   ) {
+    const unwatch = promptly
+      ? await this.whenWorkChanges(this.workChanged)
+      : undefined;
     try {
       for (;;) {
+        const seen = this.workChanges;
         try {
+          // Cheaper than an admission, which asks the lifecycle.
+          if (promptly && !this.claudeCode)
+            await this.assertIdleForNavigation({ exceptSchedule: true });
           return await this.admitScheduled(call, deliver);
         } catch (error) {
           const waitingFor = waitsFor(error);
@@ -2604,9 +2711,12 @@ export class Workspace {
             );
           this.putOff.set(id, waitingFor);
         }
-        await this.nextEvent("look-again", call);
+        await (promptly
+          ? this.nextEvent("work-changed", call, () => this.workChanges > seen)
+          : this.nextEvent("look-again", call));
       }
     } finally {
+      unwatch?.();
       this.putOff.delete(id);
     }
   }

@@ -175,7 +175,7 @@ adm loops set toronto-events --id ID --daily 08:15   # change only what you name
 - **`--new-chat`** empties the chat before each run, so a run costs no more than the job itself. The prompt must then stand on its own; files, other loops and the wakeup stay.
 - **A run is put off, not dropped,** while the bot works, waits for an answer or has unsent text in its input box (a run without `--new-chat` queues behind a turn). `adm status BOT` and `adm loops list` say what it waits for.
 - **Missed runs** count as one. A bot that is stopped runs nothing until it is started; runs missed while a loop was stopped are not made up for.
-- **The bot itself** has the same with its tool `saveLoop`, for its own loops only. `scheduleWakeup` is for the one next check that it times itself.
+- **The bot itself** has the same with its tool `saveLoop`, for its own loops only. `scheduleWakeup` is for the one next check that it times itself. With `clearChat` it empties its own chat between unrelated jobs; `adm status BOT` shows when and why.
 
 The loops belong to the bot, so they follow it into every chat. Pi coding agents have loops too, without `--new-chat`. Bots from before this release need `adm update-workspace BOT` first.
 

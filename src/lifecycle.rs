@@ -1457,6 +1457,11 @@ fn valid_clears_report(clears: &Value) -> bool {
             && clears.iter().all(|clear| {
                 clear["at"].as_u64().is_some()
                     && clear["by"].as_str().is_some_and(|by| by.len() <= 32)
+                    && clear.get("reason").is_none_or(|reason| {
+                        reason
+                            .as_str()
+                            .is_some_and(|reason| reason.chars().count() <= 500)
+                    })
             })
     })
 }

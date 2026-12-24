@@ -3186,7 +3186,7 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
     // ADM-201: when ADM emptied its chat.
     fs::write(
         &report,
-        r#"{"activity":{"status":"idle"},"clears":[{"at":1798078718569,"by":"person"},{"at":1798164000000,"by":"idle"}]}"#,
+        r#"{"activity":{"status":"idle"},"clears":[{"at":1798078718569,"by":"person"},{"at":1798164000000,"by":"idle"},{"at":1798164100000,"by":"bot","reason":"a new job"}]}"#,
     )
     .unwrap();
     let json = assert_ok(adm(root.path(), &["status", "boss", "--json"]));
@@ -3195,6 +3195,8 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(text.contains(", with adm clear"), "{text}");
     assert!(text.contains(", because it was idle"), "{text}");
+    // ADM-211: and when the bot did it itself, with its reason.
+    assert!(text.contains(", by the bot itself: a new job"), "{text}");
 
     // ADM-202: a loop's run that waits, and one that failed.
     fs::write(

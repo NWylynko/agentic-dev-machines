@@ -1313,7 +1313,13 @@ async function runtimeStatusReport(workspace: Workspace) {
     ...(loops.length ? { loops } : {}),
     // The last times ADM emptied a bot's chat, for adm status (ADM-201).
     ...(clears.length
-      ? { clears: clears.map(({ at, by }) => ({ at, by })) }
+      ? {
+          clears: clears.map(({ at, by, reason }) => ({
+            at,
+            by,
+            ...(reason ? { reason } : {}),
+          })),
+        }
       : {}),
   };
 }
@@ -1702,10 +1708,15 @@ const server = createServer(async (request, response) => {
       );
     // adm clear (ADM-201), for Claude and Pi bots alike.
     if (request.method === "POST" && action === "clear") {
-      await body(request);
+      const { value } = await body(request);
       const workspace = workspaces.get(id);
       if (!workspace)
         throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
+      // A Claude bot's own clearChat (ADM-211), in the middle of its turn.
+      if (value !== undefined) {
+        await assertActive(id, requestSignal);
+        return json(response, 200, await workspace.askNewChat(value));
+      }
       return await serialized(async () => {
         await assertActive(id, requestSignal);
         return json(response, 200, await workspace.clearChat("person"));

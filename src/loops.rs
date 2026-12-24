@@ -221,6 +221,8 @@ fn when(record: &Value) -> String {
                 || format!("every {}s", ms as f64 / 1000.0),
                 |(name, unit)| format!("every {}{name}", ms / unit),
             ),
+        // The bot asked for a new chat (ADM-211).
+        _ if record["once"] == true => "once".to_owned(),
         _ => return "-".to_owned(),
     };
     if record["newChat"] == true {
