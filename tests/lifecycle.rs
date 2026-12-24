@@ -6146,6 +6146,66 @@ fn update_workspace_leaves_a_stock_workspace_on_the_installed_release_running() 
     fixture.update_workspace(proxy, &names, &all, &all);
 }
 
+/// ADM-303: a workspace learns its image build from `DEV_IMAGE`. One that an
+/// older release started has none: a new lifecycle and `adm update` leave it
+/// running, and only `adm update-workspace` replaces it.
+#[test]
+fn a_running_workspace_without_dev_image_gets_it_only_from_update_workspace() {
+    let registry = FakeRegistry::start();
+    let mut fixture = registry.fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let path = "nwylynko/homelab-workspace";
+    let digest = registry.publish(path, &["latest"], json!({}));
+    let image = format!("{HOMELAB}@{digest}");
+    let workspace = fixture.ready_workspace(on_installed_release(custom_workspace_spec(
+        "pinned", &image,
+    )));
+    let dev_image = |deployment: &Value| {
+        deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "DEV_IMAGE")
+            .map(|entry| entry["value"].clone())
+    };
+    assert_eq!(
+        dev_image(&fixture.applied_deployment(&workspace)),
+        Some(json!(image))
+    );
+
+    let live_path = fixture.root.path().join("live.json");
+    let mut live: Value = serde_json::from_str(&fs::read_to_string(&live_path).unwrap()).unwrap();
+    let namespace = workspace["namespace"].as_str().unwrap();
+    live[format!("apps.v1.Deployment.{namespace}.workspace")]["spec"]["template"]["spec"]
+        ["containers"][0]["env"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| entry["name"] != "DEV_IMAGE");
+    fs::write(&live_path, live.to_string()).unwrap();
+    let older = fixture.applied_deployment(&workspace);
+    assert_eq!(dev_image(&older), None);
+
+    let output = run_released_adm(&fixture, "v9.9.9", proxy, &["__update-services"]);
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    fixture.restart();
+    let (_, after) = fixture.admin(
+        "GET",
+        &format!("/v1/workspaces/{}", workspace["id"].as_str().unwrap()),
+        None,
+    );
+    assert_eq!(after["phase"], "ready", "{after}");
+    assert_eq!(fixture.applied_deployment(&workspace), older, "{report}");
+
+    let names = ["pinned"];
+    fixture.update_workspace(proxy, &names, &[&workspace], &[&workspace]);
+    assert_eq!(
+        dev_image(&fixture.applied_deployment(&workspace)),
+        Some(json!(image))
+    );
+    fixture.update_workspace(proxy, &names, &[&workspace], &[]);
+}
+
 /// ADM-215: a custom workspace whose latest build can't be looked up (no
 /// `latest` tag, a package the login can't read, a registry that never
 /// answers) is left alone with the reason and `--image`; every other selected
