@@ -671,21 +671,7 @@ def wait_for_release(stage):
     entered.write_text('waiting')
     while not release.exists():
         __import__('time').sleep(0.01)
-if args[:2] == ['get','lease']:
-    lease=pathlib.Path(__file__).parent / 'lease.json'
-    if not lease.exists(): print('Error from server (NotFound): leases not found',file=sys.stderr);sys.exit(1)
-    print(lease.read_text())
-elif args[:2] == ['create','-f']:
-    lease=json.load(sys.stdin); lease['metadata']['resourceVersion']='1'
-    put(pathlib.Path(__file__).parent / 'lease.json', json.dumps(lease));print(json.dumps(lease))
-elif args[:2] == ['replace','-f']:
-    lease=json.load(sys.stdin); leasepath=pathlib.Path(__file__).parent / 'lease.json'
-    current=json.loads(leasepath.read_text())
-    if lease['metadata'].get('resourceVersion') != current['metadata']['resourceVersion']:
-        print('Error from server (Conflict): resourceVersion conflict',file=sys.stderr);sys.exit(1)
-    lease['metadata']['resourceVersion']=str(int(current['metadata']['resourceVersion'])+1)
-    put(leasepath, json.dumps(lease));print(json.dumps(lease))
-elif args[:2] == ['get','pods'] and '-n' in args:
+if args[:2] == ['get','pods'] and '-n' in args:
     ready = (pathlib.Path(__file__).parent / 'ready-pod').exists()
     init_waiting = (pathlib.Path(__file__).parent / 'init-waiting').exists()
     condition = {'type':'Ready','status':'True' if ready else 'False','reason':'ContainersNotReady'}
@@ -929,6 +915,8 @@ else: print('unexpected kubectl arguments: '+repr(args),file=sys.stderr);sys.exi
         .arg(root.path().join("lifecycle-state"))
         .args(["--kubectl"])
         .arg(root.path().join("kubectl"))
+        .arg("--kubeconfig")
+        .arg(support::lease_stub::serve(root.path()))
         .args(["--runner-url", runner_url])
         .args(["--lifecycle-token-file"])
         .arg(root.path().join("lifecycle-token"))

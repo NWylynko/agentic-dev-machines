@@ -13,6 +13,7 @@ import { createServer } from "node:http";
 import { dirname, join } from "node:path";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
+import { serveLease } from "./support/lease-stub.mjs";
 
 const adm = process.argv[2];
 assert.ok(adm, "pass the public adm executable");
@@ -40,7 +41,6 @@ const root = await mkdtemp(join(tmpdir(), "adm-managed-shell-"));
   git("-C", seed, "push", bare, "main");
 }
 const stateFile = join(root, "cluster.json");
-const leaseFile = join(root, "lifecycle-lease.json");
 const execLog = join(root, "exec.jsonl");
 const envLog = join(root, "remote-env.jsonl");
 const requestLog = join(root, "requests.jsonl");
@@ -54,6 +54,7 @@ let abortCount = 0;
 let releaseHeldRequest;
 let releaseHeldClose;
 let lifecycleProcess;
+let stopLease;
 const heldRequest = new Promise((resolve) => (releaseHeldRequest = resolve));
 const heldClose = new Promise((resolve) => (releaseHeldClose = resolve));
 async function waitFor(promise, message) {
@@ -162,7 +163,7 @@ try {
   await writeFile(join(root, "package.json"), '{"type":"module"}');
   await mkdir(join(root, "remote-tmp"));
   await writeFile(wrongKubeconfig, "parent context");
-  await writeFile(selectedKubeconfig, "selected context");
+  stopLease = await serveLease(selectedKubeconfig);
   await mkdir(mappedRepository, { recursive: true });
   await writeFile(join(mappedRepository, "README.md"), "selected repository\n");
   await writeFile(
@@ -175,7 +176,6 @@ import { dirname, join } from "node:path";
 const args = process.argv.slice(2);
 await appendFile(${JSON.stringify(execLog)}, JSON.stringify({ args, kubeconfig: process.env.KUBECONFIG ?? "<unset>" }) + "\\n");
 const statePath = ${JSON.stringify(stateFile)};
-const leasePath = ${JSON.stringify(leaseFile)};
 const shellPidPath = ${JSON.stringify(join(root, "shell.pid"))};
 const runtimePodUid = "00000000-0000-4000-8000-000000000002";
 const runtimeToken = "fixture-pod-runtime-token";
@@ -202,14 +202,7 @@ const pods = Object.entries(state).map(([namespace, resource]) => ({
     conditions: [{ type: "Ready", status: "True" }],
     containerStatuses: [{ name: "dev", ready: true }] },
 }));
-if (args[0] === "get" && args[1] === "lease") {
-  try { process.stdout.write(await readFile(leasePath, "utf8")); }
-  catch { process.stderr.write("Error from server (NotFound): leases.coordination.k8s.io \\\"adm-lifecycle-owner\\\" not found\\n"); process.exitCode = 1; }
-} else if ((args[0] === "create" || args[0] === "replace") && args[1] === "-f" && args[2] === "-") {
-  let input = ""; for await (const chunk of process.stdin) input += chunk;
-  await writeFile(leasePath, input);
-  process.stdout.write("lease saved\\n");
-} else if (args[0] === "get" && args[1] === "clusterqueues.kueue.x-k8s.io") {
+if (args[0] === "get" && args[1] === "clusterqueues.kueue.x-k8s.io") {
   // No Kueue in this cluster (ADM-184): coding agents start straight away.
   process.stderr.write("error: the server doesn't have a resource type \\"clusterqueues\\"\\n"); process.exitCode = 1;
 } else if (args[0] === "get" && args[1] === "storageclass") process.stdout.write(JSON.stringify({provisioner:"driver.longhorn.io"}));
@@ -672,6 +665,7 @@ if adm destroy sibling-workspace 2>/dev/null; then exit 42; else echo VERB_DENIE
     Promise.all(gone),
     "a process outlived the adm that started it",
   );
+  stopLease?.();
   await new Promise((resolve) => server.close(resolve));
   await rm(root, { recursive: true });
 }

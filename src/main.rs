@@ -7,6 +7,8 @@ mod bot_messages;
 mod claude_agents;
 mod claude_login;
 mod client_release;
+mod cluster;
+mod cluster_requirements;
 mod connectors;
 mod create_dialogue;
 mod dev_images;
