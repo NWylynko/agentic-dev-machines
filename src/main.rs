@@ -1,5 +1,6 @@
 mod agent_queue;
 mod agent_slots;
+mod agent_states;
 mod agents_file;
 mod auto_name;
 mod bot_messages;
@@ -388,6 +389,20 @@ pub enum Action {
     /// Show each node's memory and CPU: what it has, what is used now, and what workspaces reserve and may use.
     Nodes {
         /// Print the report as JSON, in bytes and cores.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show where coding agents' time went: queued, starting, working, idle, stopped, with averages per project.
+    ///
+    /// Destroyed agents are included. With NAME, lists each change and when it happened.
+    Timeline {
+        /// Only these agents, by name or ID.
+        #[arg(value_name = "NAME|ID")]
+        names: Vec<String>,
+        /// Agents that changed within this time, such as 24h or 7d [default: 7d, or any time with NAME]
+        #[arg(long, value_parser = loops::parse_interval)]
+        since: Option<u64>,
+        /// Print every agent's states, and the averages, as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -2638,6 +2653,7 @@ fn run(cli: &Cli) -> Result<()> {
         } => diagnostics::doctor(cli, storage_class, *json),
         Action::Storage { json } => storage_report::run_storage(cli, *json),
         Action::Nodes { json } => node_report::run(cli, *json),
+        Action::Timeline { names, since, json } => agent_states::run(cli, names, *since, *json),
         Action::Images { command } => images::run_images(cli, command),
         Action::SystemLog {
             service,

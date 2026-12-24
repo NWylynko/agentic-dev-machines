@@ -79,6 +79,27 @@ Kubernetes credentials stay on each client. `adm create` records the selected `K
 
 The default CLI state directory is `$XDG_DATA_HOME/adm`, or `$HOME/.local/share/adm` when XDG_DATA_HOME is unset. Lifecycle state and deletion work are owned by the in-cluster service on its persistent volume. See [controller installation](installation.md#in-cluster-lifecycle-owner) and [the lifecycle API](lifecycle-api.md) for the management connection and authentication boundary.
 
+#### Where agents' time goes
+
+`adm timeline` lists the coding agents that changed in the last 7 days, destroyed ones too, with how long each was queued, starting, working, idle and stopped. Below them is the average (and median) per project, the part of the ticket's name before the number:
+
+```
+AGENT   TICKET   QUEUED  STARTING  WORKING  IDLE  STOPPED  OTHER  NOW
+worker  ADM-248  12m     24s       1h 10m   35m   —        —      destroyed
+
+Time per agent, over destroyed agents: average (median)
+PROJECT  AGENTS  QUEUED     STARTING   WORKING          IDLE       STOPPED  OTHER  TOTAL
+ADM      1       12m (12m)  24s (24s)  1h 10m (1h 10m)  35m (35m)  — (—)    — (—)  1h 57m (1h 57m)
+```
+
+`adm timeline NAME` lists each change of one agent and when it happened. `--since 24h` or `30d` picks another period, and `--json` prints every state with its time in milliseconds, for a script.
+
+- Averages count only agents that are destroyed, because a running one's times still grow. The line below them says how many were left out and why.
+- **Idle** is any time without a turn, waiting for an answer included. ADM can't tell what an agent waits for (its CI, a review). A command Claude Code left running in the background counts as idle too.
+- Work is reported by the workspace's own runner, so an agent on an image from before this release shows its time up as **other** until `adm update-workspace`.
+- An agent whose node or Pod dies in the middle of a turn counts as working until its new Pod reports.
+- Only times, states, names and ticket numbers are kept: nothing an agent was told or wrote. ADM records from the update to this release on, and removes nothing.
+
 ## Published builds
 
 `.github/workflows/build.yml` checks pull requests in full, tests on a throwaway cluster included, and publishes nothing from them. `main` publishes: it skips the tests when a green run in the last 7 days already tested exactly the same files, and otherwise runs them before it releases. Markdown-only changes skip the tests. FUSE repository tests stay on a machine with `/dev/fuse`. Pushes to `main` that change the build and version tags (`v*`) publish the `linux/amd64` image to `ghcr.io/nwylynko/agentic-dev-machines`:
