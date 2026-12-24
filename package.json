@@ -40,17 +40,17 @@
     "@earendil-works/pi-durable": "1.5.0",
     "@earendil-works/pi-mcp": "1.5.0",
     "@earendil-works/pi-tui": "1.5.0",
-    "@playwright/mcp": "0.0.84",
+    "@playwright/mcp": "0.0.88",
     "@earendil-works/pi-schema": "1.5.0"
   },
   "devDependencies": {
-    "@types/node": "24.10.1",
+    "@types/node": "26.6.12",
     "@xterm/headless": "6.0.0",
     "esbuild": "0.28.2",
-    "prettier": "3.8.2",
-    "tsx": "4.23.15",
-    "typescript": "5.9.3",
-    "yaml": "2.9.0"
+    "prettier": "3.10.3",
+    "tsx": "4.23.16",
+    "typescript": "7.1.2",
+    "yaml": "2.9.1"
   },
   "//overrides": "Patch releases of what Pi 1.5.0 pins exactly (ADM-162). Remove these when Pi is upgraded.",
   "overrides": {
