@@ -3222,6 +3222,123 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
 }
 
 #[test]
+fn usage_shows_the_newest_claude_limits_and_never_an_old_number_as_current() {
+    // ADM-320: runners report what Claude Code's status line got.
+    let root = fixture();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let usage = || {
+        let json = assert_ok(adm(root.path(), &["usage", "--json"]));
+        (json, assert_ok_text(adm(root.path(), &["usage"])))
+    };
+    // None yet is an answer of its own.
+    let (json, text) = usage();
+    assert!(json["ageSeconds"].is_null(), "{json}");
+    assert!(json["fiveHour"]["usedPercentage"].is_null(), "{json}");
+    assert!(json["sevenDay"]["usedPercentage"].is_null(), "{json}");
+    assert!(text.starts_with("No numbers yet"), "{text}");
+    assert!(!text.contains('%'), "{text}");
+
+    let mut reports = Vec::new();
+    for name in ["one", "two"] {
+        let bot = assert_ok(adm(
+            root.path(),
+            &["create", "--json", name, "--role", "bot"],
+        ));
+        let id = bot["id"].as_str().unwrap().to_owned();
+        reports.push(root.path().join(format!("runtime-status-{id}.json")));
+    }
+    let report = |bot: usize, usage: Value| {
+        let status = serde_json::json!({"activity":{"status":"idle"},"claudeUsage":usage});
+        fs::write(&reports[bot], status.to_string()).unwrap();
+    };
+    let window =
+        |used: f64, resets_at: u64| serde_json::json!({"usedPercentage":used,"resetsAt":resets_at});
+
+    // Fresh: the newest reading of all agents, and nothing else they sent.
+    let (five, seven) = (now + 7_230, now + 259_300);
+    report(
+        0,
+        serde_json::json!({"ageSeconds":3_000,"fiveHour":window(11.0, five),"sevenDay":window(12.0, seven)}),
+    );
+    report(
+        1,
+        serde_json::json!({"ageSeconds":5,"fiveHour":window(21.5, five),"sevenDay":window(22.0, seven),"email":"someone"}),
+    );
+    let (json, text) = usage();
+    assert_eq!(json["workspace"], "two", "{json}");
+    assert!(json["ageSeconds"].as_u64().unwrap() < 60, "{json}");
+    assert_eq!(json["fiveHour"]["usedPercentage"], 21.5);
+    assert_eq!(json["fiveHour"]["resetsAt"], five);
+    assert_eq!(json["sevenDay"]["usedPercentage"], 22.0);
+    assert!(
+        text.contains("5-hour limit: 21.5 % used, resets in 2h"),
+        "{text}"
+    );
+    assert!(
+        text.contains("7-day limit:  22 % used, resets in 3d"),
+        "{text}"
+    );
+    assert!(text.contains("s ago, by Claude in two"), "{text}");
+    assert!(!text.contains("isn't in them"), "{text}");
+    let listed = assert_ok(adm(root.path(), &["list", "--json"]));
+    assert!(!listed.to_string().contains("someone"), "{listed}");
+
+    // Wrong numbers are dropped, and the agent's status stays.
+    for wrong in [
+        serde_json::json!({"ageSeconds":0,"fiveHour":window(101.0, five)}),
+        serde_json::json!({"ageSeconds":0,"fiveHour":window(-1.0, five)}),
+        serde_json::json!({"ageSeconds":0,"fiveHour":window(1.0, now + 9 * 3_600)}),
+        serde_json::json!({"ageSeconds":0,"sevenDay":window(1.0, now + 9 * 86_400)}),
+        serde_json::json!({"ageSeconds":0,"fiveHour":window(1.0, 5)}),
+        serde_json::json!({"ageSeconds":-5,"fiveHour":window(1.0, five)}),
+        serde_json::json!({"ageSeconds":u64::MAX,"fiveHour":window(1.0, five)}),
+        serde_json::json!({"ageSeconds":0,"fiveHour":{"usedPercentage":"1","resetsAt":five}}),
+        serde_json::json!({"ageSeconds":0}),
+        serde_json::json!("nonsense"),
+    ] {
+        report(1, wrong.clone());
+        let (json, _) = usage();
+        assert_eq!(json["workspace"], "one", "{wrong}: {json}");
+        let status = assert_ok(adm(root.path(), &["status", "two", "--json"]));
+        assert_eq!(status["agent"]["status"], "idle", "{wrong}: {status}");
+    }
+
+    // Old: the number stays, with its age and what that means.
+    let (json, text) = usage();
+    assert!(json["ageSeconds"].as_u64().unwrap() >= 3_000, "{json}");
+    assert!(text.contains("Read 50m ago, by Claude in one"), "{text}");
+    assert!(text.contains("isn't in them"), "{text}");
+
+    // Past its reset, and a window Claude Code left out: unknown, not 0 %.
+    report(
+        1,
+        serde_json::json!({"ageSeconds":600,"fiveHour":window(80.0, now - 60)}),
+    );
+    let (json, text) = usage();
+    assert_eq!(json["workspace"], "two", "{json}");
+    for (window, reason) in [
+        ("fiveHour", "it has reset since"),
+        ("sevenDay", "Claude Code didn't give it"),
+    ] {
+        assert!(json[window]["usedPercentage"].is_null(), "{json}");
+        assert!(json[window]["resetsAt"].is_null(), "{json}");
+        assert_eq!(json[window]["unknown"], reason, "{json}");
+    }
+    assert!(
+        text.contains("5-hour limit: unknown, it has reset since"),
+        "{text}"
+    );
+    assert!(
+        text.contains("7-day limit:  unknown, Claude Code didn't give it"),
+        "{text}"
+    );
+    assert!(!text.contains('%'), "{text}");
+}
+
+#[test]
 fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_bot() {
     let root = fixture();
     let bot = assert_ok(adm(

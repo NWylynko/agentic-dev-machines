@@ -42,6 +42,7 @@ adm create my-project --repo OWNER/REPO   # or just adm create: it asks for what
 adm list                     # every workspace, its node and what the agent is doing
 adm my-project               # talk to the agent (Pi or Claude Code); same as adm attach my-project
 adm timeline                 # where agents' time went: queued, starting, working, idle
+adm usage                    # how much of the Claude limits is used, and when they reset
 adm shell my-project         # zsh in the workspace, starting in the repo
 adm login claude             # once: Claude Code's login for every workspace
 adm settings set default-harness claude  # optional: new agents run Claude Code instead of Pi

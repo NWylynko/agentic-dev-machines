@@ -1436,6 +1436,14 @@ fn collect_runtime_status(
                             .get("connectors")
                             .cloned()
                             .unwrap_or_else(|| Value::Array(Vec::new()));
+                        // The Claude limits (ADM-320). Wrong numbers are only
+                        // left out: they say nothing about the agent.
+                        if let Some(usage) = report
+                            .get("claudeUsage")
+                            .and_then(crate::claude_usage::checked)
+                        {
+                            status["claudeUsage"] = usage;
+                        }
                         if let Some(browser) = report.get("browser") {
                             status["browser"] = browser.clone();
                         }
