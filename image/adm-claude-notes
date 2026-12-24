@@ -36,6 +36,8 @@
   // When a note it was given stops applying (the disk has room again).
   const cleared = {
     "disk-full": "This workspace's disks are no longer nearly full.",
+    // Only for a new chat's first prompt (ADM-201): nothing to take back.
+    "cleared-chat": "",
   };
   try {
     const config = JSON.parse(
@@ -79,12 +81,12 @@
         context.push(
           cleared[key] ?? `The earlier ${key} note no longer applies.`,
         );
-    if (!context.length) return;
+    if (!context.some(Boolean)) return;
     process.stdout.write(
       JSON.stringify({
         hookSpecificOutput: {
           hookEventName: "UserPromptSubmit",
-          additionalContext: context.join("\n\n"),
+          additionalContext: context.filter(Boolean).join("\n\n"),
         },
       }),
     );

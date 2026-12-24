@@ -203,6 +203,7 @@ test(
     bot.api.release();
     await claudeReads(fromPeer("next"));
     await bot.idle();
+    await bot.turnWritten("next");
 
     const armed = await bot.mcp("tools/call", {
       name: "scheduleWakeup",
@@ -228,6 +229,7 @@ test(
       assert.equal(line.roles.replace(/s/g, ""), "u", "nothing was reloaded");
       assert.match(line.text, wakeupNote);
       await bot.idle();
+      await bot.turnWritten(text);
       const after = await bot.status();
       assert.notEqual(after.sessionId, before);
       assert.equal(after.wakeup.prompt, wakeup.prompt, "still pending");
