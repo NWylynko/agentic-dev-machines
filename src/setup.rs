@@ -241,14 +241,16 @@ pub fn run(cli: &Cli) -> Result<()> {
                 *path = std::env::current_dir()?.join(&*path);
             }
             crate::setup_connection::preflight(&connection)?;
+            let storage_class = config
+                .storage_class
+                .as_deref()
+                .expect("configured storage class");
+            crate::cluster_requirements::before_setup(&connection, storage_class)?;
             crate::workspace_egress::before_setup(&connection)?;
             crate::setup_control_plane::install(
                 &connection,
                 &default_role_image(cli, "CONTROL_IMAGE")?,
-                config
-                    .storage_class
-                    .as_deref()
-                    .expect("configured storage class"),
+                storage_class,
             )?;
             // Kept until every request below is done: dropping it closes the
             // port-forward.

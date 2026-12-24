@@ -256,6 +256,11 @@ jobs:
       - name: Name the release the images are labelled with
         run: echo "ADM_IMAGE_RELEASE=sha-${GITHUB_SHA::12}" >> "$GITHUB_ENV"
 
+      # Once for both bake steps too, so a run over midnight on Sunday has one week.
+      # UTC, and the ISO year with the ISO week (ADM-276).
+      - name: Name the week the images' Debian packages are from
+        run: echo "ADM_PACKAGES_WEEK=$(date -u +%G-W%V)" >> "$GITHUB_ENV"
+
       - name: Build role images
         uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
         with:

@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 // The one switch for Déjà vu (ADM-242). false: nothing asks it or tells it anything,
 // in CI or in a workspace, whatever tokens there are, so every test runs. verify then
 // tests a pull request's merge with main. adm-dev, the bot that merges, decides on it.
-export const useDejavu = false;
+export const useDejavu = true;
 
 // The one line of .dev-image: this repository's own image, by digest. A pull request
 // can change the file, so nothing else gets through, and an error doesn't quote it.
