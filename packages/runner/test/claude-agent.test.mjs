@@ -855,6 +855,41 @@ for (const role of ["coding", "bot"])
         "idle once the command ended",
       );
       assert.equal((await c.runtimeStatus()).waitsFor, undefined);
+
+      // Claude is restarted while a command is left. Its transcript still has
+      // the command open, but a Claude that comes up is starting (ADM-299) and
+      // waits for nothing, and the command ended with the one before.
+      await ask(`go again\nCALL:Bash ${call}`, { waitMs: 15000 });
+      assert.equal((await c.runtimeStatus()).waitsFor?.kind, "command");
+      const pid = (
+        await c.tmux("display-message", "-p", "-t", "=claude:", "#{pane_pid}")
+      ).trim();
+      await c.tmux("kill-server");
+      await run("tail", ["--pid", pid, "-f", "/dev/null"]);
+      // "r+" never blocks, whether or not the command outlived its Claude.
+      await writeFile(fifo, "done\n", { flag: "r+" });
+      const bin = join(c.state, "..", "held-bin");
+      const held = join(bin, "held");
+      await mkdir(bin, { recursive: true });
+      await writeFile(held, "");
+      const { stdout: claude } = await run("sh", ["-c", "command -v claude"]);
+      await writeFile(
+        join(bin, "claude"),
+        `#!/bin/sh\nwhile [ -e '${held}' ]; do sleep 0.1; done\nexec '${claude.trim()}' "$@"\n`,
+        { mode: 0o755 },
+      );
+      await c.admClaude(["boot"], "", {
+        PATH: `${bin}:${imageDir}:${process.env.PATH}`,
+      });
+      const starting = await c.runtimeStatus();
+      assert.deepEqual(starting.activity, { status: "starting" });
+      assert.equal(starting.waitsFor, undefined, JSON.stringify(starting));
+      await rm(held);
+      await c.within(
+        c.activityUntil((a) => a.status === "idle"),
+        "idle after the restart",
+      );
+      assert.equal((await c.runtimeStatus()).waitsFor, undefined);
     },
   );
 

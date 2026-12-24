@@ -3307,6 +3307,28 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
     );
     let table = assert_ok_text(adm(root.path(), &["list"]));
     assert!(table.contains("  waiting 35m (command)  "), "{table}");
+    // Its Claude is restarted (ADM-299): starting, and it waits for nothing.
+    fs::write(
+        &runtime_status,
+        json!({"activity":{"status":"starting"},"idleSeconds":2100}).to_string(),
+    )
+    .unwrap();
+    let status = assert_ok(adm(root.path(), &["status", "worker", "--json"]));
+    assert_eq!(status["agent"]["status"], "starting", "{status}");
+    assert!(status["agent"]["waitsFor"].is_null(), "{status}");
+    let listed = listed_workspace(root.path(), "worker");
+    assert!(
+        listed["runtime_status"].get("waitsFor").is_none(),
+        "{listed}"
+    );
+    for command in [&["status", "worker"][..], &["list"]] {
+        let shown = assert_ok_text(adm(root.path(), command));
+        let row = shown.lines().find(|line| line.starts_with("worker"));
+        assert!(row.is_some_and(|row| row.contains(" starting ")), "{shown}");
+        for wrong in ["35m", "Waits for", "Agent unavailable for worker ("] {
+            assert!(!shown.contains(wrong), "{wrong}: {shown}");
+        }
+    }
     let unmanaged = assert_ok(adm(
         root.path(),
         &["create", "--json", "solo", "--no-repositories"],
