@@ -319,6 +319,9 @@ test(
     assert.deepEqual(asked, [], "never asked while the setting is off");
     // For adm list (ADM-263): since its last answer, whatever keeps it from
     // being stopped, and people who only looked.
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.max(0, answered + 1100 - Date.now())),
+    );
     const report = (await runner.request(`${path}/runtime-status`)).body;
     assert.equal(report.activity.status, "idle");
     const sinceLate = Math.ceil((Date.now() - answered) / 1000);
