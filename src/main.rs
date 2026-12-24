@@ -888,6 +888,9 @@ impl Cli {
                         }
                     }
                 }
+                if let Some(split) = pod_wait::describe_split(&receipt["timings"]["podWait"]) {
+                    eprintln!("adm: {action} {name}: Pod: {split}");
+                }
                 if let Some(elapsed) = receipt["timings"]["elapsedSeconds"].as_f64() {
                     eprintln!("adm: {action} {name}: {stage} in {elapsed:.3}s");
                 }
