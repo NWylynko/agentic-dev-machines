@@ -246,10 +246,9 @@ test(
     assert.equal(status.harness, "claude", JSON.stringify(status));
 
     // Pi-only routes refuse; a Pi wakeup too (Claude's own, target claude,
-    // is test/bot-wakeup.test.mjs).
+    // is test/bot-wakeup.test.mjs; its loops are test/bot-loops.test.mjs).
     for (const [path, payload] of [
       ["goals", { value: { objective: "x" } }],
-      ["loops", { value: { prompt: "x", intervalMs: 60000 } }],
       ["model", { provider: "faux", modelId: "faux-1" }],
       ["wakeup", { delaySeconds: 60, reason: "x", prompt: "x" }],
     ]) {

@@ -180,7 +180,9 @@ test("through MCP Claude creates, prompts, reads and destroys a workspace with t
     return result.value;
   };
 
-  const created = await call('return await adm(["create","--json","from-claude"])');
+  const created = await call(
+    'return await adm(["create","--json","from-claude"])',
+  );
   assert.equal(created.exitCode, 0, created.stderr);
   const workspace = JSON.parse(created.stdout);
   assert.equal(workspace.name, "from-claude");
@@ -203,10 +205,7 @@ test("through MCP Claude creates, prompts, reads and destroys a workspace with t
   );
   assert.equal(destroyed.exitCode, 0, destroyed.stderr);
   // One line, not the whole record, goes into Claude's context (ADM-82).
-  assert.equal(
-    destroyed.stdout,
-    `Destroyed from-claude (${workspace.id})\n`,
-  );
+  assert.equal(destroyed.stdout, `Destroyed from-claude (${workspace.id})\n`);
   const listed = await call('return await adm(["list","--json"])');
   assert.deepEqual(JSON.parse(listed.stdout), []);
 
@@ -470,9 +469,16 @@ test("adm loops lists an agent's goals, loops and wakeup and stops them, from a 
   assert.deepEqual(
     lines.map((line) => line.trim().split(/ {2,}/)).slice(0, 3),
     [
-      ["KIND", "ID", "STATUS", "NEXT", "PROMPT"],
-      ["goal", "goal-1", "active", "-", "ship it"],
-      ["loop", "loop-1", "active", "2027-01-02 15:04 UTC", "check CI"],
+      ["KIND", "ID", "STATUS", "WHEN", "NEXT", "PROMPT"],
+      ["goal", "goal-1", "active", "-", "-", "ship it"],
+      [
+        "loop",
+        "loop-1",
+        "active",
+        "every 1h",
+        "2027-01-02 15:04 UTC",
+        "check CI",
+      ],
     ],
   );
   assert.match(
@@ -487,16 +493,18 @@ test("adm loops lists an agent's goals, loops and wakeup and stops them, from a 
         "wakeup",
         "wakeup",
         "pending",
+        "wakeup",
         "2027-01-02 15:05 UTC",
         "see if the review came",
       ],
       ["reason: waiting on a review"],
       ["target: claude"],
+      ["1 stopped; --all shows them, and adm loops resume starts a loop again"],
     ],
   );
   const everything = await adm("loops", "list", "busy", "--all");
-  assert.match(everything.stdout, /goal-0 +completed +- +old/);
-  assert.match(everything.stdout, /loop-0 +cancelled +- +gone/);
+  assert.match(everything.stdout, /goal-0 +completed +- +- +old/);
+  assert.match(everything.stdout, /loop-0 +stopped +every 1h +- +gone/);
   const json = JSON.parse(
     (await adm("loops", "list", "busy", "--json")).stdout,
   );
@@ -551,7 +559,7 @@ test("adm loops lists an agent's goals, loops and wakeup and stops them, from a 
     error: "Claude Code is waiting on a question",
   };
   const failed = await adm("loops", "list", "busy");
-  assert.match(failed.stdout, /wakeup +wakeup +failed +- /);
+  assert.match(failed.stdout, /wakeup +wakeup +failed +wakeup +- /);
   assert.match(failed.stdout, /error: Claude Code is waiting on a question/);
 
   const rest = await adm("loops", "stop", "busy", "--all");
@@ -569,6 +577,103 @@ test("adm loops lists an agent's goals, loops and wakeup and stops them, from a 
   assert.equal(again.stdout, "busy has nothing to stop\n");
   assert.equal(again.code, 0);
 });
+
+// ADM-202: a person sets, runs and pauses a bot's schedule, and sees every
+// bot's in one list. What the bot does with it is in
+// packages/runner/test/bot-loops.test.mjs.
+test(
+  "adm loops sets, runs, resumes and changes a bot's loop, and lists every bot",
+  { timeout: 45000 },
+  async (t) => {
+    const cluster = await startCluster(t);
+    const adm = (...args) => cluster.client(args, { env: { TZ: "UTC" } });
+    const bots = {};
+    for (const name of ["morning", "quiet"]) {
+      const made = await adm("create", "--json", name, "--role", "bot");
+      assert.equal(made.code, 0, made.stderr);
+      bots[name] = JSON.parse(made.stdout).id;
+      cluster.schedules.set(bots[name], { goals: [], loops: [], wakeup: null });
+    }
+    const changes = () => cluster.scheduleChanges.splice(0);
+
+    const set = await adm(
+      ...["loops", "set", "morning", "--daily", "07:00", "--new-chat"],
+      "write the report",
+    );
+    assert.equal(set.code, 0, set.stderr);
+    assert.equal(
+      set.stdout,
+      "Set loop new-1 (daily 07:00, new chat), next run 2027-01-02 15:04 UTC\n",
+    );
+    await adm("loops", "set", "morning", "--every", "90m", "look at the queue");
+    assert.deepEqual(changes(), [
+      ["loops", { prompt: "write the report", daily: "07:00", newChat: true }],
+      ["loops", { prompt: "look at the queue", intervalMs: 5_400_000 }],
+    ]);
+    for (const args of [
+      ["morning", "no time"],
+      ["morning", "--daily", "07:00"],
+      ["morning", "--daily", "07:00", "--every", "1h", "both"],
+      ["morning", "--every", "soon", "no number"],
+    ])
+      assert.equal(
+        (await adm("loops", "set", ...args)).code,
+        2,
+        args.join(" "),
+      );
+
+    await adm("loops", "run", "morning", "new-1");
+    await adm("loops", "stop", "morning", "new-2");
+    const resumed = await adm("loops", "resume", "morning", "new-2");
+    assert.match(
+      resumed.stdout,
+      /^Resumed loop new-2 \(every 90m\), next run /,
+    );
+    await adm(
+      ...["loops", "set", "morning", "--id", "new-1"],
+      ...["--daily", "08:15", "--new-chat=false"],
+    );
+    assert.deepEqual(changes(), [
+      ["loops", { id: "new-1", run: true }],
+      ["loops", { id: "new-2", status: "cancelled" }],
+      ["loops", { id: "new-2", status: "active" }],
+      ["loops", { id: "new-1", daily: "08:15", newChat: false }],
+    ]);
+
+    const [first] = cluster.schedules.get(bots.morning).loops;
+    first.lastAt = Date.UTC(2027, 0, 1, 8, 15);
+    first.waitingFor = "an answer to the bot's question";
+    const every = await adm("loops", "list");
+    assert.equal(every.code, 0, every.stderr);
+    assert.deepEqual(
+      every.stdout
+        .trimEnd()
+        .split("\n")
+        .map((line) => line.trim().split(/ {2,}/)),
+      [
+        ["BOT", "WHEN", "LAST", "NEXT", "STATUS", "PROMPT"],
+        [
+          ...["morning", "daily 08:15", "2027-01-01 08:15 UTC"],
+          ...["2027-01-02 15:04 UTC", "active", "write the report"],
+        ],
+        ["waits for: an answer to the bot's question"],
+        [
+          ...["morning", "every 90m", "-"],
+          ...["2027-01-02 15:04 UTC", "active", "look at the queue"],
+        ],
+        ["quiet", "-", "-", "-", "nothing scheduled"],
+      ],
+    );
+    const json = JSON.parse((await adm("loops", "list", "--json")).stdout);
+    assert.deepEqual(
+      json.map(({ bot, loops }) => [bot, loops?.length]),
+      [
+        ["morning", 2],
+        ["quiet", 0],
+      ],
+    );
+  },
+);
 
 // TASK-245: screenshots and files come back as MCP content blocks, so Claude
 // sees the picture or the file instead of base64 text, capped, and nothing

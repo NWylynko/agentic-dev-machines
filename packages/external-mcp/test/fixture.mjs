@@ -114,8 +114,18 @@ async function startRunnerStub() {
     if (schedule && ["goals", "loops"].includes(match[2])) {
       const body = JSON.parse(raw);
       scheduleChanges.push([match[2], body]);
-      const record = schedule[match[2]].find((item) => item.id === body.id);
-      record.status = body.status;
+      const records = schedule[match[2]];
+      let record = records.find((item) => item.id === body.id);
+      if (!record) {
+        record = {
+          id: `new-${records.length + 1}`,
+          status: "active",
+          nextAt: Date.UTC(2027, 0, 2, 15, 4),
+        };
+        records.push(record);
+      }
+      const { run: _, ...fields } = body;
+      Object.assign(record, fields);
       return reply(200, record);
     }
     const whole = /^\/v1\/workspaces\/([^/]+)$/.exec(path);

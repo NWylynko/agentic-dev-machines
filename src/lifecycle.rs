@@ -1370,6 +1370,12 @@ fn collect_runtime_status(
                         }
                         // The armed or failed wakeup (ADM-192); none clears it.
                         status["wakeup"] = report.get("wakeup").cloned().unwrap_or(Value::Null);
+                        // Loops that wait or failed (ADM-202); none clears them.
+                        status["loops"] = report.get("loops").cloned().unwrap_or(Value::Null);
+                        // When ADM last emptied a bot's chat (ADM-201).
+                        if let Some(clears) = report.get("clears") {
+                            status["clears"] = clears.clone();
+                        }
                         if let Some(idle) = report.get("idle") {
                             status["idle"] = idle.clone();
                         }
@@ -1419,20 +1425,55 @@ fn valid_agents_file_report(agents_file: &Value) -> bool {
 /// packages/runner/src/main.ts).
 fn valid_wakeup_report(wakeup: &Value) -> bool {
     wakeup.as_object().is_some_and(|object| {
-        object
-            .keys()
-            .all(|key| ["status", "at", "target", "reason", "error"].contains(&key.as_str()))
+        object.keys().all(|key| {
+            ["status", "at", "target", "reason", "error", "waitingFor"].contains(&key.as_str())
+        })
     }) && ["pending", "failed"].contains(&wakeup["status"].as_str().unwrap_or(""))
         && wakeup["at"].as_u64().is_some()
         && ["pi", "claude"].contains(&wakeup["target"].as_str().unwrap_or(""))
         && wakeup["reason"]
             .as_str()
             .is_some_and(|reason| reason.chars().count() <= 1000)
-        && wakeup.get("error").is_none_or(|error| {
-            error
-                .as_str()
-                .is_some_and(|error| error.chars().count() <= 2000)
+        && ["error", "waitingFor"].iter().all(|key| {
+            wakeup.get(key).is_none_or(|text| {
+                text.as_str()
+                    .is_some_and(|text| text.chars().count() <= 2000)
+            })
         })
+}
+
+/// Loops whose run waits or failed (ADM-202, `runtimeScheduleReport` in
+/// packages/runner/src/main.ts).
+fn valid_loops_report(loops: &Value) -> bool {
+    loops.as_array().is_some_and(|loops| {
+        loops.len() <= 16
+            && loops.iter().all(|entry| {
+                ["id", "prompt"].iter().all(|key| entry[key].is_string())
+                    && ["prompt", "waitingFor", "error"].iter().all(|key| {
+                        entry.get(key).is_none_or(|text| {
+                            text.as_str()
+                                .is_some_and(|text| text.chars().count() <= 500)
+                        })
+                    })
+            })
+    })
+}
+
+/// When ADM last emptied a bot's chat, and why (ADM-201, `runtimeStatusReport`
+/// in packages/runner/src/main.ts).
+fn valid_clears_report(clears: &Value) -> bool {
+    clears.as_array().is_some_and(|clears| {
+        clears.len() <= 16
+            && clears.iter().all(|clear| {
+                clear["at"].as_u64().is_some()
+                    && clear["by"].as_str().is_some_and(|by| by.len() <= 32)
+                    && clear.get("reason").is_none_or(|reason| {
+                        reason
+                            .as_str()
+                            .is_some_and(|reason| reason.chars().count() <= 500)
+                    })
+            })
+    })
 }
 
 /// How long a coding agent has been idle, or what keeps it from counting as
@@ -1502,6 +1543,16 @@ fn valid_runtime_status_report(report: &Value) -> bool {
     }
     if let Some(wakeup) = report.get("wakeup")
         && !valid_wakeup_report(wakeup)
+    {
+        return false;
+    }
+    if let Some(loops) = report.get("loops")
+        && !valid_loops_report(loops)
+    {
+        return false;
+    }
+    if let Some(clears) = report.get("clears")
+        && !valid_clears_report(clears)
     {
         return false;
     }

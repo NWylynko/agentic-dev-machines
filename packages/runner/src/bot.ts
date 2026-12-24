@@ -530,12 +530,13 @@ export function botExtension(
       defineTool({
         name: "saveAgentLoop",
         description:
-          "Create or update recurring work for a coding agent. Loop creation is durable and deduplicated after a lost acknowledgement.",
+          "Create or update recurring work for a coding agent: every intervalMs, or daily at a time of day (HH:MM). Loop creation is durable and deduplicated after a lost acknowledgement.",
         parameters: obj({
           agentId: str(),
           loop: obj({
             prompt: opt(str({ minLength: 1, maxLength: 100000 })),
             intervalMs: opt(int({ minimum: 1000 })),
+            daily: opt(str({ minLength: 5, maxLength: 5 })),
             nextAt: opt(int()),
             id: opt(str()),
             status: opt(oneOf(["active", "cancelled"])),

@@ -217,6 +217,10 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
     # additionalDirectories: ~ is where agents keep non-repository work, so it
     # is a working directory and reading it never stops a session on a prompt.
     # Not --add-dir, which asks to trust the directory first.
+    # ADM tells Claude's own suggestion from a person's draft by its dim text
+    # (claude-input-box.ts). Each of these can make Claude draw without styling.
+    # Never set FORCE_COLOR instead: every command Claude runs would inherit it.
+    unset CI NO_COLOR FORCE_COLOR
     exec claude --mcp-config "$state/mcp.json" --no-chrome \
       --tools "Bash,Read,Edit,Write,Glob,Grep,ToolSearch,Skill,AskUserQuestion" \
       --settings "$settings" \
