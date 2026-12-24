@@ -1,0 +1,88 @@
+# Installs a published release of ADM on a throwaway cluster and runs a script
+# on it, to break ADM on purpose and see what it does (ADM-262). How to start it
+# and what a script can use: docs/operations.md, "Try a release on a throwaway cluster".
+# It publishes nothing and holds no secret; tests/cluster/throwaway-cluster.test.mjs
+# fails if that changes.
+name: Throwaway cluster
+run-name: Throwaway cluster with ${{ inputs.release }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: The published release to install, sha- and 12 hex characters
+        type: string
+        required: true
+      script:
+        description: The bash script to run. PUBLIC, like everything it prints. Never put anything private in it
+        type: string
+        required: true
+      storage:
+        description: light starts sooner, longhorn is what a real installation has
+        type: choice
+        options: [light, longhorn]
+        default: light
+
+permissions: {}
+
+jobs:
+  throwaway-cluster:
+    name: throwaway cluster
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      # Before the minutes that a cluster takes.
+      - name: Check the release and the script
+        env:
+          RELEASE: ${{ inputs.release }}
+          SCRIPT: ${{ inputs.script }}
+        run: |
+          refuse() { echo "::error::$1"; exit 1; }
+          [[ $RELEASE =~ ^sha-[0-9a-f]{12}$ ]] ||
+            refuse "The release must be sha- and 12 hex characters, like sha-0123456789ab. Nothing was installed."
+          url=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases
+          status=$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' "$url/download/$RELEASE/install.sh") || true
+          case "$status" in
+            200 | 302) ;;
+            404) refuse "There is no published release $RELEASE. The releases are on $url" ;;
+            *) refuse "GitHub answered $status when asked for release $RELEASE. Try again." ;;
+          esac
+          [[ $SCRIPT =~ [^[:space:]] ]] || refuse "The script is empty."
+          printf '%s\n' "$SCRIPT" > "$RUNNER_TEMP/script.sh"
+          bash -n "$RUNNER_TEMP/script.sh" || refuse "The script is not valid bash, see above."
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start a cluster with the release
+        id: cluster
+        env:
+          CLUSTER_GITHUB_TOKEN: ${{ github.token }}
+          CLUSTER_STORAGE: ${{ inputs.storage }}
+          RELEASE: ${{ inputs.release }}
+        run: tests/cluster/run-on-throwaway-machine.sh --throwaway-machine --release "$RELEASE"
+
+      - name: Diagnose the cluster
+        if: failure() && steps.cluster.outcome == 'failure'
+        run: cat ~/adm-cluster-tests/logs/diagnose.log
+
+      - name: Name the installed release
+        env:
+          RELEASE: ${{ inputs.release }}
+        run: |
+          installed=$("$HOME/.local/bin/adm" --version)
+          image=$(kubectl -n adm-system get deploy/adm-lifecycle -o 'jsonpath={.spec.template.spec.containers[0].image}')
+          echo "adm --version: $installed"
+          echo "in the cluster: $image"
+          [[ $installed == *"($RELEASE)"* && $image == *":$RELEASE"* ]] ||
+            { echo "::error::This is not release $RELEASE, so the script was not run."; exit 1; }
+
+      # Nothing may come after it: the script can change the environment and the
+      # files of later steps.
+      - name: Run the script
+        run: |
+          export PATH="$HOME/.local/bin:$PATH" KUBECONFIG="$HOME/.kube/config"
+          bash "$RUNNER_TEMP/script.sh"
