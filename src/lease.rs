@@ -1,9 +1,15 @@
 use crate::Cli;
-use anyhow::{Context, Result, ensure};
-use serde_json::{Value, json};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use k8s_openapi::{
+    api::coordination::v1::Lease,
+    apimachinery::pkg::apis::meta::v1::{MicroTime, ObjectMeta},
+    jiff::Timestamp,
+};
+use kube::{Api, api::PostParams};
 use std::{
+    future::Future,
     os::unix::process::CommandExt,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -18,11 +24,17 @@ const DURATION_SECONDS: u64 = 15;
 /// Lease as expired. It covers the whole-second `adm.dev/renew-unix` stamp and
 /// clock skew between nodes.
 const LEASE_FENCE_MARGIN: Duration = Duration::from_secs(3);
+/// A renewal makes two requests, so one that hangs leaves time for another try.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
+const RETRY: Duration = Duration::from_secs(1);
+const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+const FENCING_TOKEN: &str = "adm.dev/fencing-token";
+const RENEWED: &str = "adm.dev/renew-unix";
 
 /// The lifecycle's Kubernetes Lease ownership, held in memory (TASK-96). Only the
 /// renewal loop reads the Lease. `verify` checks `owned` and `valid_until` (start
-/// of the last successful renewal + Lease duration - margin), so fencing starts
-/// no kubectl process.
+/// of the last answered renewal + Lease duration - margin), so fencing asks
+/// Kubernetes nothing.
 #[derive(Clone)]
 pub struct LeaseFence {
     holder: String,
@@ -42,6 +54,15 @@ impl LeaseFence {
     pub fn epoch(&self) -> u64 {
         self.epoch
     }
+    fn valid_until(&self) -> Instant {
+        *self.valid_until.lock().unwrap_or_else(|p| p.into_inner())
+    }
+    /// Final: a lifecycle that lost its Lease never acts again.
+    fn lose(&self, why: &str) {
+        if self.owned.swap(false, Ordering::AcqRel) {
+            eprintln!("adm lifecycle lost Kubernetes Lease ownership: {why}");
+        }
+    }
 }
 
 fn unix_now() -> u64 {
@@ -51,169 +72,226 @@ fn unix_now() -> u64 {
         .as_secs()
 }
 
-fn run(cli: &Cli, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
-    let mut command = cli.kubectl_command()?;
-    command
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if input.is_some() {
-        command.stdin(Stdio::piped());
-    } else {
-        command.stdin(Stdio::null());
-    }
-    let mut child = command
-        .spawn()
-        .context("start kubectl for lifecycle Lease")?;
-    if let Some(input) = input {
-        use std::io::Write;
-        child.stdin.take().unwrap().write_all(input)?;
-    }
-    let output = child.wait_with_output()?;
-    ensure!(
-        output.status.success(),
-        "kubectl {}: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&output.stderr).trim()
-    );
-    Ok(output.stdout)
+fn annotation(lease: &Lease, name: &str) -> u64 {
+    lease
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|annotations| annotations.get(name))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
 }
 
-fn get(cli: &Cli) -> Result<Value> {
-    Ok(serde_json::from_slice(&run(
-        cli,
-        &[
-            "get",
-            "lease",
-            NAME,
-            "-n",
-            &cli.lifecycle_namespace,
-            "-o",
-            "json",
-        ],
-        None,
-    )?)?)
+fn holder(lease: &Lease) -> &str {
+    lease
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.holder_identity.as_deref())
+        .unwrap_or("")
 }
 
-fn timestamp() -> String {
-    let seconds = unix_now() as libc::time_t;
-    let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
-    unsafe { libc::gmtime_r(&seconds, &mut tm) };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.000000Z",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
+/// Whether its owner may still be acting, by this node's clock.
+fn is_fresh(lease: &Lease) -> bool {
+    let duration = lease
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.lease_duration_seconds)
+        .and_then(|seconds| u64::try_from(seconds).ok())
+        .unwrap_or(DURATION_SECONDS);
+    annotation(lease, RENEWED).saturating_add(duration) > unix_now()
+}
+
+/// `lease` as `holder` writes it now. A release from before ADM-168 reads both
+/// annotations, and takes a Lease without a fresh `RENEWED` for a free one.
+fn stamped(mut lease: Lease, holder: &str, epoch: u64) -> Lease {
+    let now = MicroTime(Timestamp::now());
+    let annotations = lease.metadata.annotations.get_or_insert_default();
+    annotations.insert(FENCING_TOKEN.into(), epoch.to_string());
+    annotations.insert(RENEWED.into(), unix_now().to_string());
+    let spec = lease.spec.get_or_insert_default();
+    spec.holder_identity = Some(holder.into());
+    spec.lease_duration_seconds = Some(DURATION_SECONDS as i32);
+    spec.renew_time = Some(now.clone());
+    spec.acquire_time.get_or_insert(now);
+    lease
+}
+
+/// A request that failed or wasn't answered in time. A write may have been
+/// applied all the same.
+async fn answered<T>(limit: Duration, request: impl Future<Output = kube::Result<T>>) -> Result<T> {
+    match tokio::time::timeout(limit, request).await {
+        Ok(answer) => Ok(answer?),
+        Err(_) => bail!("the Kubernetes API didn't answer within {limit:?}"),
+    }
+}
+
+/// Why this process doesn't hold the Lease, or may not hold it.
+enum NotHeld {
+    /// Another owner has it, or nobody can: asking again changes nothing.
+    Lost(anyhow::Error),
+    /// Unknown, so worth asking again while the last renewal still counts.
+    Unanswered(anyhow::Error),
+}
+
+/// One renewal. It reads the Lease first, so a write of this owner's own that
+/// was applied without an answer is no conflict the next time.
+async fn renew(api: &Api<Lease>, owner: &str, epoch: u64, limit: Duration) -> Result<(), NotHeld> {
+    let lease = answered(limit, api.get_opt(NAME))
+        .await
+        .map_err(NotHeld::Unanswered)?
+        .ok_or_else(|| NotHeld::Lost(anyhow!("the lifecycle Lease is gone")))?;
+    if holder(&lease) != owner || annotation(&lease, FENCING_TOKEN) != epoch {
+        return Err(NotHeld::Lost(anyhow!(
+            "lifecycle Lease fencing token changed"
+        )));
+    }
+    answered(
+        limit,
+        api.replace(NAME, &PostParams::default(), &stamped(lease, owner, epoch)),
     )
-}
-
-fn lease_document(namespace: &str, holder: &str, epoch: u64) -> Value {
-    json!({
-        "apiVersion":"coordination.k8s.io/v1","kind":"Lease",
-        "metadata":{"name":NAME,"namespace":namespace,"annotations":{"adm.dev/fencing-token":epoch.to_string(),"adm.dev/renew-unix":unix_now().to_string()}},
-        "spec":{"holderIdentity":holder,"leaseDurationSeconds":DURATION_SECONDS,"acquireTime":timestamp(),"renewTime":timestamp(),"leaseTransitions":epoch.saturating_sub(1)}
-    })
-}
-
-fn replace(cli: &Cli, mut lease: Value, holder: &str, epoch: u64) -> Result<()> {
-    lease["spec"]["holderIdentity"] = holder.into();
-    lease["spec"]["leaseDurationSeconds"] = DURATION_SECONDS.into();
-    lease["spec"]["renewTime"] = timestamp().into();
-    lease["metadata"]["annotations"]["adm.dev/fencing-token"] = epoch.to_string().into();
-    lease["metadata"]["annotations"]["adm.dev/renew-unix"] = unix_now().to_string().into();
-    run(
-        cli,
-        &["replace", "-f", "-"],
-        Some(&serde_json::to_vec(&lease)?),
-    )?;
+    .await
+    .map_err(NotHeld::Unanswered)?;
     Ok(())
 }
 
-fn lease_is_fresh(lease: &Value) -> bool {
-    let renewed = lease["metadata"]["annotations"]["adm.dev/renew-unix"]
-        .as_str()
-        .unwrap_or("0")
-        .parse::<u64>()
-        .unwrap_or(0);
-    let duration = lease["spec"]["leaseDurationSeconds"]
-        .as_u64()
-        .unwrap_or(DURATION_SECONDS);
-    renewed.saturating_add(duration) > unix_now()
+/// Takes the Lease if it is free, with a token above every earlier owner's:
+/// the Lease's own, and `stored`, the highest the database has seen. The
+/// result says when the write that took it began.
+async fn take(api: &Api<Lease>, owner: &str, stored: u64) -> Result<(u64, Instant)> {
+    let mut found = answered(REQUEST_TIMEOUT, api.get_opt(NAME))
+        .await
+        .context("read lifecycle Lease")?;
+    if found.is_none() && stored > 0 {
+        eprintln!(
+            "adm lifecycle: its Lease is gone, but the database has had an owner; waiting {DURATION_SECONDS} s for that one to stop"
+        );
+        tokio::time::sleep(Duration::from_secs(DURATION_SECONDS)).await;
+        found = answered(REQUEST_TIMEOUT, api.get_opt(NAME))
+            .await
+            .context("read lifecycle Lease")?;
+    }
+    let started = Instant::now();
+    let Some(mut lease) = found else {
+        let epoch = stored + 1;
+        let lease = Lease {
+            metadata: ObjectMeta {
+                name: Some(NAME.into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        answered(
+            REQUEST_TIMEOUT,
+            api.create(&PostParams::default(), &stamped(lease, owner, epoch)),
+        )
+        .await
+        .context("create lifecycle Lease")?;
+        return Ok((epoch, started));
+    };
+    ensure!(
+        holder(&lease).is_empty() || !is_fresh(&lease),
+        "lifecycle Lease is held by another active owner"
+    );
+    let epoch = annotation(&lease, FENCING_TOKEN).max(stored) + 1;
+    lease.spec.get_or_insert_default().acquire_time = None;
+    answered(
+        REQUEST_TIMEOUT,
+        api.replace(NAME, &PostParams::default(), &stamped(lease, owner, epoch)),
+    )
+    .await
+    .context("take lifecycle Lease")?;
+    Ok((epoch, started))
 }
 
+/// Takes the Lease and keeps it, on a thread, runtime and connection of its
+/// own: nothing else the lifecycle does can hold up a renewal.
 pub fn acquire(cli: &Cli) -> Result<LeaseFence> {
-    let holder = uuid::Uuid::new_v4().to_string();
-    let acquisition_started = Instant::now();
-    let current = get(cli);
-    let epoch = match current {
-        Ok(mut lease) => {
-            let prior_holder = lease["spec"]["holderIdentity"].as_str().unwrap_or("");
-            let prior_epoch = lease["metadata"]["annotations"]["adm.dev/fencing-token"]
-                .as_str()
-                .unwrap_or("0")
-                .parse::<u64>()
-                .unwrap_or(0);
-            ensure!(
-                prior_holder.is_empty() || !lease_is_fresh(&lease),
-                "lifecycle Lease is held by another active owner"
-            );
-            let epoch = prior_epoch.saturating_add(1);
-            replace(cli, lease.take(), &holder, epoch)?;
-            epoch
-        }
-        Err(error) if format!("{error:#}").contains("NotFound") => {
-            let document = lease_document(&cli.lifecycle_namespace, &holder, 1);
-            run(
-                cli,
-                &["create", "-f", "-"],
-                Some(&serde_json::to_vec(&document)?),
-            )?;
-            1
-        }
-        Err(error) => return Err(error).context("read lifecycle Lease"),
-    };
-    let fence = LeaseFence {
-        holder: holder.clone(),
-        epoch,
-        owned: Arc::new(AtomicBool::new(true)),
-        valid_until: Arc::new(Mutex::new(lease_fence_deadline(acquisition_started))),
-    };
-    let renew_cli = cli.clone_for_lifecycle();
-    let renew_fence = fence.clone();
+    let stored = crate::workspaces::stored_fencing_token(&cli.state_path())?;
+    let cli = cli.clone_for_lifecycle();
+    let (acquired, result) = std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
-        while renew_fence.is_owned() {
-            thread::sleep(Duration::from_secs(DURATION_SECONDS / 3));
-            if !renew_fence.is_owned() {
-                break;
+        let run = async {
+            let owner = uuid::Uuid::new_v4().to_string();
+            let taken = async {
+                let api = lease_api(&cli).await?;
+                let (epoch, started) = take(&api, &owner, stored).await?;
+                Ok((api, epoch, started))
+            };
+            let (api, epoch, started) = match taken.await {
+                Ok(taken) => taken,
+                Err(error) => {
+                    let _ = acquired.send(Err(error));
+                    return;
+                }
+            };
+            let fence = LeaseFence {
+                holder: owner,
+                epoch,
+                owned: Arc::new(AtomicBool::new(true)),
+                valid_until: Arc::new(Mutex::new(lease_fence_deadline(started))),
+            };
+            if acquired.send(Ok(fence.clone())).is_ok() {
+                keep(&api, &fence).await;
             }
-            let renewal_started = Instant::now();
-            let result = get(&renew_cli).and_then(|lease| {
-                ensure!(
-                    lease["spec"]["holderIdentity"] == renew_fence.holder
-                        && lease["metadata"]["annotations"]["adm.dev/fencing-token"]
-                            .as_str()
-                            .and_then(|token| token.parse::<u64>().ok())
-                            == Some(renew_fence.epoch)
-                        && lease_is_fresh(&lease),
-                    "lifecycle Lease fencing token changed"
-                );
-                replace(&renew_cli, lease, &renew_fence.holder, renew_fence.epoch)
-            });
-            if let Err(error) = result {
-                eprintln!("adm lifecycle lost Kubernetes Lease ownership: {error:#}");
-                renew_fence.owned.store(false, Ordering::Release);
-                break;
+        };
+        match crate::cluster::runtime() {
+            Ok(runtime) => runtime.block_on(run),
+            Err(error) => {
+                let _ = acquired.send(Err(error));
             }
-            *renew_fence
-                .valid_until
-                .lock()
-                .expect("lifecycle Lease deadline lock") = lease_fence_deadline(renewal_started);
         }
     });
-    Ok(fence)
+    result.recv().context("take the lifecycle Lease")?
+}
+
+/// Renews until the Lease is lost. A renewal that failed is tried again for as
+/// long as the last good one still counts: a restart of the API server takes
+/// seconds, and the Lease outlives it.
+async fn keep(api: &Api<Lease>, fence: &LeaseFence) {
+    let mut failure = None;
+    let mut wait = Duration::from_secs(DURATION_SECONDS / 3);
+    while fence.is_owned() {
+        let left = fence
+            .valid_until()
+            .saturating_duration_since(Instant::now());
+        tokio::time::sleep(wait.min(left)).await;
+        let started = Instant::now();
+        let left = fence.valid_until().saturating_duration_since(started);
+        if left.is_zero() {
+            let error = failure.unwrap_or_else(|| anyhow!("no renewal in time"));
+            return fence.lose(&format!("{error:#}"));
+        }
+        match renew(api, &fence.holder, fence.epoch, REQUEST_TIMEOUT.min(left)).await {
+            // An answer after the deadline comes too late: `verify` may have
+            // refused work already, and lost is final.
+            Ok(()) if Instant::now() < fence.valid_until() => {
+                *fence.valid_until.lock().unwrap_or_else(|p| p.into_inner()) =
+                    lease_fence_deadline(started);
+                if failure.take().is_some() {
+                    eprintln!("adm lifecycle renewed its Kubernetes Lease again");
+                }
+                wait = Duration::from_secs(DURATION_SECONDS / 3);
+            }
+            Ok(()) => failure = Some(anyhow!("the renewal took too long")),
+            Err(NotHeld::Lost(error)) => return fence.lose(&format!("{error:#}")),
+            Err(NotHeld::Unanswered(error)) => {
+                if failure.is_none() {
+                    eprintln!(
+                        "adm lifecycle could not renew its Kubernetes Lease, trying again: {error:#}"
+                    );
+                }
+                failure = Some(error);
+                wait = RETRY;
+            }
+        }
+    }
+}
+
+async fn lease_api(cli: &Cli) -> Result<Api<Lease>> {
+    Ok(Api::namespaced(
+        crate::cluster::client(cli).await?,
+        &cli.lifecycle_namespace,
+    ))
 }
 
 /// Hands the Lease over when Kubernetes stops this lifecycle (ADM-243), so the
@@ -227,7 +305,6 @@ pub fn hand_over(cli: &Cli, fence: &LeaseFence) -> std::io::Error {
         Err(error) => return error,
     };
     let mut command = Command::new(program);
-    command.arg("--kubectl").arg(&cli.kubectl);
     if let Some(kubeconfig) = &cli.kubeconfig {
         command.arg("--kubeconfig").arg(kubeconfig);
     }
@@ -241,15 +318,33 @@ pub fn hand_over(cli: &Cli, fence: &LeaseFence) -> std::io::Error {
 }
 
 /// The second half of `hand_over`: ends every kubectl the lifecycle left
-/// running, then clears the Lease's holder.
-pub fn release(cli: &Cli, holder: &str, epoch: u64) -> Result<()> {
+/// running, then clears the Lease's holder. While the API doesn't answer, the
+/// Lease is left to run out, well inside the Pod's 30 s.
+pub fn release(cli: &Cli, owner: &str, epoch: u64) -> Result<()> {
     end_children()?;
-    let lease = get(cli)?;
-    ensure!(
-        lease["spec"]["holderIdentity"] == holder,
-        "another lifecycle holds the Lease"
-    );
-    replace(cli, lease, "", epoch)
+    crate::cluster::runtime()?.block_on(async {
+        let api = lease_api(cli).await?;
+        let clear = async {
+            loop {
+                let lease = api.get(NAME).await?;
+                ensure!(
+                    holder(&lease) == owner && annotation(&lease, FENCING_TOKEN) == epoch,
+                    "another lifecycle holds the Lease"
+                );
+                let free = stamped(lease, "", epoch);
+                match api.replace(NAME, &PostParams::default(), &free).await {
+                    // The lifecycle's last renewal, sent just before it stopped.
+                    Err(kube::Error::Api(status)) if status.is_conflict() => continue,
+                    answer => return answer.map(drop).map_err(anyhow::Error::from),
+                }
+            }
+        };
+        tokio::time::timeout(RELEASE_TIMEOUT, clear)
+            .await
+            .unwrap_or_else(|_| {
+                bail!("the Kubernetes API didn't answer within {RELEASE_TIMEOUT:?}")
+            })
+    })
 }
 
 /// Kills this process's children and waits until none is left.
@@ -305,18 +400,12 @@ pub fn verify(fence: &LeaseFence) -> Result<()> {
         fence.is_owned(),
         LifecycleOwnershipLost("lifecycle service lost its Kubernetes Lease".into())
     );
-    let valid_until = *fence
-        .valid_until
-        .lock()
-        .expect("lifecycle Lease deadline lock");
-    if Instant::now() >= valid_until {
+    if Instant::now() >= fence.valid_until() {
         let error = format!(
             "lifecycle service has not renewed its Kubernetes Lease within {DURATION_SECONDS}s minus a {}s margin",
             LEASE_FENCE_MARGIN.as_secs()
         );
-        if fence.owned.swap(false, Ordering::AcqRel) {
-            eprintln!("adm lifecycle lost Kubernetes Lease ownership: {error}");
-        }
+        fence.lose(&error);
         return Err(LifecycleOwnershipLost(error).into());
     }
     Ok(())
