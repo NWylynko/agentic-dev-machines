@@ -32,6 +32,37 @@ test("an external MCP without a public URL does not start and says why", async (
   assert.match(log.stderr, /adm external-mcp url https:\/\/HOST\/mcp/);
 });
 
+/**
+ * Binds as a server that takes any free port does, but with only `port` on
+ * offer, so that chance has no part in it.
+ */
+const anyFreePortOutOf = (port) =>
+  run("python3", [
+    "-c",
+    `import socket, struct, sys
+port = int(sys.argv[1])
+server = socket.socket()
+server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+IP_LOCAL_PORT_RANGE = 51
+server.setsockopt(socket.IPPROTO_IP, IP_LOCAL_PORT_RANGE, struct.pack("I", port << 16 | port))
+server.bind(("127.0.0.1", 0))`,
+    String(port),
+  ]);
+
+test(
+  "no other server gets the port that the public URL names before the server starts (ADM-321)",
+  { skip: process.platform !== "linux" },
+  async (t) => {
+    const cluster = await startCluster(t);
+    const port = await cluster.holdPort();
+    await assert.rejects(anyFreePortOutOf(port), /Address already in use/);
+    const publicUrl = `http://127.0.0.1:${port}/mcp`;
+    const { url } = await cluster.startServer({ publicUrl, port });
+    assert.equal(url, publicUrl);
+    assert.equal((await mcp(url, undefined, "tools/list")).status, 401);
+  },
+);
+
 test("MCP calls without a token get 401 pointing at metadata that meets Claude's connector requirements", async (t) => {
   const cluster = await startCluster(t);
   const { publicUrl, replicas } = await cluster.startServers();

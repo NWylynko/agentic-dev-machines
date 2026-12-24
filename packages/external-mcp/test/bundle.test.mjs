@@ -5,7 +5,6 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm, symlink } from "node:fs/promises";
-import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -56,17 +55,8 @@ before(async () => {
 });
 after(() => rm(built, { recursive: true, force: true }));
 
-async function freePort() {
-  const server = createServer().listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const { port } = server.address();
-  server.close();
-  await once(server, "close");
-  return port;
-}
-
 async function startBundle(t, cluster) {
-  const port = await freePort();
+  const port = await cluster.holdPort();
   const publicUrl = `http://127.0.0.1:${port}/mcp`;
   const home = join(cluster.root, "bundle-home");
   const child = spawn(process.execPath, [bundle], {
