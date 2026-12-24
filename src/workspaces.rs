@@ -768,14 +768,17 @@ pub(crate) fn insert_operation(
     Ok(())
 }
 
+pub(crate) fn store_exists(path: &Path) -> bool {
+    path.join("workspaces.sqlite").exists()
+}
+
 /// The highest fencing token a lifecycle has opened this store with; 0 for a
 /// store that isn't there yet.
 pub(crate) fn stored_fencing_token(path: &Path) -> Result<u64> {
-    let database = path.join("workspaces.sqlite");
-    if !database.exists() {
+    if !store_exists(path) {
         return Ok(0);
     }
-    let connection = Connection::open(database)?;
+    let connection = Connection::open(path.join("workspaces.sqlite"))?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
     if !connection.table_exists(None, "lifecycle_owner")? {
         return Ok(0);

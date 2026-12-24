@@ -9,6 +9,7 @@ use kube::{Api, api::PostParams};
 use std::{
     future::Future,
     os::unix::process::CommandExt,
+    path::Path,
     process::Command,
     sync::{
         Arc, Mutex,
@@ -154,59 +155,99 @@ async fn renew(api: &Api<Lease>, owner: &str, epoch: u64, limit: Duration) -> Re
     Ok(())
 }
 
-/// Takes the Lease if it is free, with a token above every earlier owner's:
-/// the Lease's own, and `stored`, the highest the database has seen. The
-/// result says when the write that took it began.
-async fn take(api: &Api<Lease>, owner: &str, stored: u64) -> Result<(u64, Instant)> {
-    let mut found = answered(REQUEST_TIMEOUT, api.get_opt(NAME))
-        .await
-        .context("read lifecycle Lease")?;
-    if found.is_none() && stored > 0 {
-        eprintln!(
-            "adm lifecycle: its Lease is gone, but the database has had an owner; waiting {DURATION_SECONDS} s for that one to stop"
-        );
-        tokio::time::sleep(Duration::from_secs(DURATION_SECONDS)).await;
-        found = answered(REQUEST_TIMEOUT, api.get_opt(NAME))
-            .await
-            .context("read lifecycle Lease")?;
-    }
-    let started = Instant::now();
-    let Some(mut lease) = found else {
-        let epoch = stored + 1;
-        let lease = Lease {
-            metadata: ObjectMeta {
-                name: Some(NAME.into()),
-                ..Default::default()
-            },
-            ..Default::default()
+/// Takes the Lease once it is free, with a token above every earlier owner's:
+/// the Lease's own, and the highest the database has seen. The result says when
+/// the write that took it began. The database is not opened before that, since
+/// an owner may still be writing to it.
+async fn take(api: &Api<Lease>, owner: &str, state: &Path) -> Result<(u64, Instant)> {
+    loop {
+        let found = when_free(api, state).await?;
+        let stored = crate::workspaces::stored_fencing_token(state)?;
+        let started = Instant::now();
+        let options = PostParams::default();
+        let (epoch, answer) = match found {
+            Some(mut lease) => {
+                let epoch = annotation(&lease, FENCING_TOKEN).max(stored) + 1;
+                lease.spec.get_or_insert_default().acquire_time = None;
+                let lease = stamped(lease, owner, epoch);
+                let write = api.replace(NAME, &options, &lease);
+                (epoch, answered(REQUEST_TIMEOUT, write).await)
+            }
+            None => {
+                let lease = Lease {
+                    metadata: ObjectMeta {
+                        name: Some(NAME.into()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let lease = stamped(lease, owner, stored + 1);
+                let write = api.create(&options, &lease);
+                (stored + 1, answered(REQUEST_TIMEOUT, write).await)
+            }
         };
-        answered(
-            REQUEST_TIMEOUT,
-            api.create(&PostParams::default(), &stamped(lease, owner, epoch)),
-        )
-        .await
-        .context("create lifecycle Lease")?;
-        return Ok((epoch, started));
-    };
-    ensure!(
-        holder(&lease).is_empty() || !is_fresh(&lease),
-        "lifecycle Lease is held by another active owner"
-    );
-    let epoch = annotation(&lease, FENCING_TOKEN).max(stored) + 1;
-    lease.spec.get_or_insert_default().acquire_time = None;
-    answered(
-        REQUEST_TIMEOUT,
-        api.replace(NAME, &PostParams::default(), &stamped(lease, owner, epoch)),
+        match answer {
+            Ok(_) => return Ok((epoch, started)),
+            // Another lifecycle was faster: wait for that one.
+            Err(error) if is_conflict(&error) => continue,
+            Err(error) => return Err(error).context("take lifecycle Lease"),
+        }
+    }
+}
+
+fn is_conflict(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(kube::Error::Api(status)) if status.is_conflict() || status.is_already_exists()
     )
-    .await
-    .context("take lifecycle Lease")?;
-    Ok((epoch, started))
+}
+
+/// The Lease, or that there is none, once no other lifecycle can be the owner.
+/// This process waits for that instead of exiting: the kubelet would start it
+/// again only after 10, 20 or 40 s, however soon the Lease is free.
+async fn when_free(api: &Api<Lease>, state: &Path) -> Result<Option<Lease>> {
+    let mut gone_since = None;
+    let mut waiting = false;
+    loop {
+        let why = match answered(REQUEST_TIMEOUT, api.get_opt(NAME)).await {
+            Ok(Some(lease)) if holder(&lease).is_empty() || !is_fresh(&lease) => {
+                return Ok(Some(lease));
+            }
+            Ok(Some(lease)) => {
+                gone_since = None;
+                format!(
+                    "the lifecycle Lease is held by another active owner, {}",
+                    holder(&lease)
+                )
+            }
+            Ok(None) => {
+                let since = *gone_since.get_or_insert_with(Instant::now);
+                if !crate::workspaces::store_exists(state)
+                    || since.elapsed() >= Duration::from_secs(DURATION_SECONDS)
+                {
+                    return Ok(None);
+                }
+                "the lifecycle Lease is gone, and its last owner may not have noticed yet".into()
+            }
+            // The API server can restart while this one waits.
+            Err(_) if waiting => {
+                tokio::time::sleep(RETRY).await;
+                continue;
+            }
+            Err(error) => return Err(error).context("read lifecycle Lease"),
+        };
+        if !waiting {
+            eprintln!("adm lifecycle waits to become the owner: {why}");
+            waiting = true;
+        }
+        tokio::time::sleep(RETRY).await;
+    }
 }
 
 /// Takes the Lease and keeps it, on a thread, runtime and connection of its
-/// own: nothing else the lifecycle does can hold up a renewal.
+/// own: nothing else the lifecycle does can hold up a renewal. Returns once
+/// this process is the owner.
 pub fn acquire(cli: &Cli) -> Result<LeaseFence> {
-    let stored = crate::workspaces::stored_fencing_token(&cli.state_path())?;
     let cli = cli.clone_for_lifecycle();
     let (acquired, result) = std::sync::mpsc::sync_channel(1);
     thread::spawn(move || {
@@ -214,7 +255,7 @@ pub fn acquire(cli: &Cli) -> Result<LeaseFence> {
             let owner = uuid::Uuid::new_v4().to_string();
             let taken = async {
                 let api = lease_api(&cli).await?;
-                let (epoch, started) = take(&api, &owner, stored).await?;
+                let (epoch, started) = take(&api, &owner, &cli.state_path()).await?;
                 Ok((api, epoch, started))
             };
             let (api, epoch, started) = match taken.await {
