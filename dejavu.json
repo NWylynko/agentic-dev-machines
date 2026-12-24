@@ -46,6 +46,7 @@
         "node",
         "--test",
         "tests/ci.test.mjs",
+        "tests/image-layers.test.mjs",
         "tests/ci-plan.test.mjs",
         "tests/publish.test.mjs",
         "tests/assemble-release.test.mjs",
