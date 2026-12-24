@@ -6,7 +6,7 @@ use std::{
     net::TcpListener,
     os::unix::fs::PermissionsExt,
 };
-use support::{FakeHttpServer, adm_command};
+use support::{FakeHttpServer, adm_command, held_port};
 
 #[test]
 fn disconnected_lifecycle_guides_the_operator_through_control_plane_setup() {
@@ -25,9 +25,7 @@ else: sys.exit(2)
     )
     .unwrap();
     fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    let url = format!("http://127.0.0.1:{}", held_port());
     let invoke = |arguments: &[&str]| {
         adm_command()
             .env("XDG_CONFIG_HOME", root.path().join("config"))
@@ -701,9 +699,7 @@ else: print('unexpected '+repr(a),file=sys.stderr); sys.exit(2)
     )
     .unwrap();
     fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    let url = format!("http://127.0.0.1:{}", held_port());
     let invoke = |arguments: &[&str]| {
         adm_command()
             .env("XDG_CONFIG_HOME", root.path().join("config"))
@@ -796,9 +792,7 @@ else: sys.exit(2)
     .unwrap();
     fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
     // Read through kubectl alone: it still works while the lifecycle is down.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    let url = format!("http://127.0.0.1:{}", held_port());
     let invoke = |arguments: &[&str]| {
         let output = adm_command()
             .env("XDG_CONFIG_HOME", root.path().join("config"))

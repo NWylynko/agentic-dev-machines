@@ -2700,16 +2700,6 @@ fn public_cli_rejects_unsafe_names_before_touching_the_cluster() {
     }
 }
 
-/// A free loopback port for a test's `--local-port` (TASK-317: `adm port`
-/// binds it itself).
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// A running `adm port`, killed when dropped; its stderr goes to a file.
 struct PortSession {
     child: std::process::Child,
@@ -2718,7 +2708,7 @@ struct PortSession {
 
 impl PortSession {
     fn start(root: &Path, arguments: &[&str]) -> Self {
-        let stderr = root.join(format!("port-stderr-{}", free_port()));
+        let stderr = root.join(format!("port-stderr-{}", uuid::Uuid::new_v4()));
         let child = adm_in(root, None, arguments)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -2825,7 +2815,7 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
     ));
 
     // adm binds the address itself; kubectl only forwards on loopback behind it.
-    let local = free_port();
+    let local = support::held_port();
     let local_arg = local.to_string();
     let mut lan = PortSession::start(
         root.path(),
@@ -2866,7 +2856,7 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
     );
     drop(lan);
 
-    let local = free_port();
+    let local = support::held_port();
     let local_arg = local.to_string();
     let mut bound = PortSession::start(
         root.path(),
@@ -2890,7 +2880,7 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
     });
     drop(bound);
 
-    let local = free_port();
+    let local = support::held_port();
     let local_arg = local.to_string();
     // Its own remote port, to tell its kubectl from the earlier sessions'.
     let mut default = PortSession::start(
@@ -2922,7 +2912,7 @@ fn port_docker_forwards_from_the_docker_engine_not_the_workspace() {
         root.path(),
         &["create", "--json", "preview", "--no-repositories"],
     ));
-    let local = free_port().to_string();
+    let local = support::held_port().to_string();
     let mut docker = PortSession::start(
         root.path(),
         &[
@@ -2960,13 +2950,13 @@ fn port_survives_a_refused_connection_and_a_dropped_stream_and_stops_when_the_wo
         &["create", "--json", "preview", "--no-repositories"],
     ));
     // Nothing listens on the "Pod" port yet: the dev server is restarting.
-    let pod_port = free_port();
+    let pod_port = support::held_port();
     fs::write(
         root.path().join("port-forward-target"),
         pod_port.to_string(),
     )
     .unwrap();
-    let local = free_port();
+    let local = support::held_port();
     let local_arg = local.to_string();
     let mut session = PortSession::start(
         root.path(),
@@ -8981,9 +8971,7 @@ else:
     assert!(text.contains(&format!("  Why: {down}")), "{text}");
 
     // An explicit URL that refuses connections gets the same explanation.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    let url = format!("http://127.0.0.1:{}", support::held_port());
     let list = invoke(&["--lifecycle-url", &url, "list"]);
     assert!(!list.status.success());
     let error = String::from_utf8_lossy(&list.stderr);

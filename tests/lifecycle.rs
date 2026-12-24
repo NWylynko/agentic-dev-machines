@@ -382,22 +382,9 @@ fn fake_servers_survive_connections_that_close_without_a_request() {
     }
 }
 
-/// Where a test's lifecycle will be, also after a restart. The port is held
-/// until the test's process ends: a server that got it in between, such as a
-/// Lease stub, would answer in the lifecycle's place (ADM-319).
-#[cfg(target_os = "linux")]
+/// Where a test's lifecycle will be, also after a restart.
 fn lifecycle_url() -> (String, u16) {
-    let (port, held) = support::reserve_port(libc::SO_REUSEADDR);
-    std::mem::forget(held);
-    (format!("http://127.0.0.1:{port}"), port)
-}
-
-/// macOS lets no server on a port that is held, so there another one can still
-/// get it.
-#[cfg(not(target_os = "linux"))]
-fn lifecycle_url() -> (String, u16) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let port = support::held_port();
     (format!("http://127.0.0.1:{port}"), port)
 }
 
