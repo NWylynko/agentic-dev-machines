@@ -30,7 +30,11 @@ import {
   messageWithFileError,
 } from "./chat-clear.ts";
 import { type ClaudeRestart, claudeTurnEnded } from "./claude-resume.ts";
-import { isEmptyInputBox } from "./claude-input-box.ts";
+import {
+  type InputBox,
+  isEmptyInputBox,
+  readInputBox,
+} from "./claude-input-box.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
 import type { WorkspaceConnectors } from "./connectors.ts";
 import { clockNote } from "./clock.ts";
@@ -70,7 +74,7 @@ export function claudeAgentUnsupported(action: string): ApiError {
   );
 }
 
-/** What waits while /clear can't be typed safely (claude-input-box.ts). */
+/** What waits while nothing can be typed safely (claude-input-box.ts). */
 export const CLAUDE_INPUT_BOX_IN_USE =
   "the unsent text in Claude Code's input box, or the screen open over it";
 
@@ -514,6 +518,8 @@ export class ClaudeCodeSession {
    * steer and followUp both just type. Confirmed by the transcript: a user
    * entry, or a queue-operation enqueue, with this text. The one place that
    * types text into Claude, so everything typed is cleaned here (ADM-270).
+   * A draft in the input box is put aside with Claude's own ctrl+s first, and
+   * Claude puts it back once it has the prompt (ADM-275).
    */
   async input(
     text: string,
@@ -586,6 +592,9 @@ export class ClaudeCodeSession {
       queued: inTurn,
       ...(clearedSession ? { clearedSession } : {}),
     };
+    const box = await this.inputBoxForPrompt();
+    // Only for a draft: on an empty box ctrl+s brings back a stashed one.
+    const putAside = typeof box === "object" && box.draft;
     if (requestId)
       await this.noteInput({
         requestId,
@@ -606,6 +615,7 @@ export class ClaudeCodeSession {
     if (code !== 0)
       throw new Error(`tmux load-buffer failed (${code}): ${loadError}`);
     await this.tmux(
+      ...(putAside ? ["send-keys", "-t", "=claude:", "C-s", ";"] : []),
       "paste-buffer",
       "-p",
       "-d",
@@ -671,7 +681,60 @@ export class ClaudeCodeSession {
       if (this.deliveredInputs.size > 256)
         this.deliveredInputs.delete(this.deliveredInputs.keys().next().value!);
     }
+    // Claude leaves a shell command stashed until someone presses ctrl+s.
+    if (putAside && !box.shell) await this.whenDraftIsBack(requestId);
     return result;
+  }
+
+  /**
+   * The input box a prompt is about to be typed into, or a refusal when it
+   * can't be typed there alone. The screen may lag behind Claude's record, so
+   * it is looked at again for a moment before it is refused.
+   */
+  private async inputBoxForPrompt() {
+    const deadline = Date.now() + CLAUDE_SCREEN_SETTLE_MS;
+    for (;;) {
+      const box = await this.inputBox();
+      const inTheWay =
+        box === "none"
+          ? "another screen is open over its input box, such as a menu, a search or tmux's scrollback"
+          : box !== "hidden" && box.draft && box.stashed
+            ? "someone left unsent text in its input box and has another draft stashed, and Claude can put only one aside"
+            : box !== "hidden" && box.shell && !box.draft
+              ? "someone left its input box in shell mode, which would run this message as a command"
+              : undefined;
+      if (!inTheWay) return box;
+      if (Date.now() >= deadline)
+        throw new ApiError(
+          409,
+          "CLAUDE_CODE_UNSENT_TEXT",
+          `${this.config.name} did not get this message and nothing was typed: ${inTheWay}. Send it again later. A person can clear the way with adm ${this.config.name}, by sending or deleting the text or closing the screen`,
+        );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  /**
+   * The next prompt finds the draft in the box again instead of coming back
+   * while it is typed. Claude has this prompt already, so nothing here may
+   * fail it: its sender would send it twice.
+   */
+  private async whenDraftIsBack(requestId: string | undefined) {
+    const deadline = Date.now() + CLAUDE_SCREEN_SETTLE_MS;
+    let problem = "it is still stashed: ctrl+s brings it back";
+    try {
+      for (;;) {
+        const box = await this.inputBox();
+        if (typeof box === "string" || !box.stashed) return;
+        if (Date.now() >= deadline) break;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    } catch (error) {
+      problem = String(error);
+    }
+    process.stderr.write(
+      `${JSON.stringify({ level: "warn", event: "claude_draft_not_back", workspace: this.config.id, requestId, problem })}\n`,
+    );
   }
 
   /**
@@ -1077,13 +1140,24 @@ export class ClaudeCodeSession {
   }
 
   private async hasEmptyInputBox() {
+    const { capture, cursor, inMode } = await this.screenWithCursor();
+    // In tmux's copy mode keys don't reach Claude.
+    return !inMode && isEmptyInputBox(capture, cursor);
+  }
+
+  private async inputBox(): Promise<InputBox> {
+    const { capture, cursor, inMode, rows } = await this.screenWithCursor();
+    return inMode ? "none" : readInputBox(capture, cursor, rows);
+  }
+
+  private async screenWithCursor() {
     // One tmux call, so the cursor and the screen belong together.
     const output = await this.tmux(
       "display-message",
       "-p",
       "-t",
       "=claude:",
-      "#{cursor_x} #{cursor_y} #{pane_in_mode}",
+      "#{cursor_x} #{cursor_y} #{pane_in_mode} #{pane_height}",
       ";",
       "capture-pane",
       "-e",
@@ -1092,11 +1166,13 @@ export class ClaudeCodeSession {
       "=claude:",
     );
     const end = output.indexOf("\n");
-    const [x, y, inMode] = output.slice(0, end).split(" ").map(Number);
-    // In tmux's copy mode keys don't reach Claude.
-    return (
-      inMode === 0 && isEmptyInputBox(output.slice(end + 1), { x: x!, y: y! })
-    );
+    const [x, y, inMode, rows] = output.slice(0, end).split(" ").map(Number);
+    return {
+      capture: output.slice(end + 1),
+      cursor: { x: x!, y: y! },
+      inMode: inMode !== 0,
+      rows: rows!,
+    };
   }
 
   /**
