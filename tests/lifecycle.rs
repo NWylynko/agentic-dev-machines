@@ -772,6 +772,8 @@ elif args[:3] == ['delete','workloads.kueue.x-k8s.io','agent']:
 elif args[:2] == ['get','storageclass'] and '--ignore-not-found' in args:
     pass  # ADM's own classes (TASK-87) do not exist yet; setup creates them
 elif args[:3] == ['get','storageclass','adm-scratch']:
+    # ADM-323: how many seconds the read of ADM's scratch class takes.
+    if (root/'slow-scratch-class').exists(): time.sleep(float((root/'slow-scratch-class').read_text()))
     print(json.dumps({'provisioner':'driver.longhorn.io','metadata':{'name':args[2]}}))
 elif args[:2] == ['get','storageclass']:
     entered=root/'storage-entered'; entered.write_text('yes')
@@ -15290,7 +15292,8 @@ fn a_runtime_has_three_seconds_and_a_slow_list_logs_where_the_time_went() {
 }
 
 /// ADM-315: a Pod list that doesn't come back is given up on, and `adm list`
-/// blames the list, not the agents, which nobody asked.
+/// blames the list, not the agents, which nobody asked. ADM-323: neither does a
+/// hanging read of the scratch class hold a list up.
 #[test]
 fn a_pod_list_that_hangs_ends_and_is_named_as_the_cause() {
     let fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
@@ -15306,6 +15309,27 @@ fn a_pod_list_that_hangs_ends_and_is_named_as_the_cause() {
     );
     assert!(shown.contains("gave no answer within 5 s"), "{shown}");
     assert!(!shown.contains("Agent unavailable"), "{shown}");
+
+    // The read that asks whether ADM runs without Longhorn is given up on too, and
+    // no answer still means with Longhorn (ADM-295). 20 s is over the 13 s a list may take.
+    fs::remove_file(fixture.root.path().join("slow-pod-list")).unwrap();
+    fs::write(fixture.root.path().join("slow-scratch-class"), "20").unwrap();
+    let asked = Instant::now();
+    let listed = run_released_adm(&fixture, "v9.9.9", fixture.port, &["list", "--json"]);
+    let took = asked.elapsed();
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(took < Duration::from_secs(13), "the list took {took:?}");
+    let list: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let status = &list[0]["runtime_status"];
+    assert_eq!(status["activity"]["status"], "running", "{status}");
+    assert_eq!(status["diskBytes"], 0, "{status}");
+    assert_eq!(status["diskUnavailable"], Value::Null, "{status}");
+    let log = service_log(fixture.root.path());
+    let line = log
+        .lines()
+        .rfind(|line| line.contains("slow list"))
+        .unwrap();
+    assert!(line.contains(", storage class 5."), "{line}");
 }
 
 // --- ADM-250: agent slots follow the live nodes ----------------------------------

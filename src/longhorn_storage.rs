@@ -92,9 +92,9 @@ pub fn runs_without_longhorn(cli: &Cli) -> bool {
     })
 }
 
-/// For `adm list`, inside the lifecycle's 1 s runtime-status bound.
+/// For `adm list`: ended after 5 s, like its other kubectl reads.
 pub fn runs_without_longhorn_bounded(cli: &Cli) -> bool {
-    runs_without_longhorn_with(cli, workspaces::kubectl_bounded)
+    runs_without_longhorn_with(cli, workspaces::kubectl_for_list)
 }
 
 fn runs_without_longhorn_with(cli: &Cli, kubectl: Kubectl) -> bool {

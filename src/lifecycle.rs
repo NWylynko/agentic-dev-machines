@@ -1167,7 +1167,7 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
     // alongside the Pods and runtimes (TASK-87, TASK-114, ADM-265).
     let (reads, disk, without_longhorn, usage) = thread::scope(|scope| {
         let without_longhorn =
-            scope.spawn(|| crate::longhorn_storage::runs_without_longhorn_bounded(cli));
+            scope.spawn(|| timed(|| crate::longhorn_storage::runs_without_longhorn_bounded(cli)));
         let disk =
             scope.spawn(|| timed(|| crate::longhorn_storage::namespace_disk_use_bounded(cli)));
         let usage = scope.spawn(|| timed(|| namespace_usage(cli)));
@@ -1178,7 +1178,7 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
         let error = anyhow::anyhow!("Longhorn disk read panicked");
         (Err(error), Duration::ZERO)
     });
-    let without_longhorn = without_longhorn.unwrap_or(false);
+    let (without_longhorn, class_took) = without_longhorn.unwrap_or((false, Duration::ZERO));
     let (usage, usage_took) = usage.unwrap_or_else(|_| {
         let error = anyhow::anyhow!("metrics read panicked");
         (Err(error), Duration::ZERO)
@@ -1237,13 +1237,14 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
             ),
         };
         eprintln!(
-            "adm lifecycle: slow list: {:.1} s for {count} workspaces: Pods {:.1} s, then runtimes {:.1} s, then queue {:.1} s; meanwhile disks {:.1} s, metrics {:.1} s; {runtimes}",
+            "adm lifecycle: slow list: {:.1} s for {count} workspaces: Pods {:.1} s, then runtimes {:.1} s, then queue {:.1} s; meanwhile disks {:.1} s, metrics {:.1} s, storage class {:.1} s; {runtimes}",
             took.as_secs_f64(),
             reads.pods_took.as_secs_f64(),
             reads.runtimes_took.as_secs_f64(),
             queue_took.as_secs_f64(),
             disk_took.as_secs_f64(),
             usage_took.as_secs_f64(),
+            class_took.as_secs_f64(),
         );
     }
     Ok(())
