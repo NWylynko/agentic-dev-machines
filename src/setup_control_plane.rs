@@ -1,9 +1,10 @@
-use crate::{Cli, lifecycle, workspaces};
+use crate::storage_classes::{self, Storage};
+use crate::{Cli, lifecycle, longhorn_storage, workspaces};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::fs;
 
-pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
+pub fn install(cli: &Cli, image: &str, storage_class: &str, storage: &Storage) -> Result<()> {
     ensure!(
         cli.lifecycle_namespace == "adm-system",
         "automatic setup requires lifecycle namespace adm-system; select --lifecycle-namespace adm-system or install a custom control plane manually"
@@ -21,19 +22,27 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
 
     // First, so ADM's own adm-replicated exists before the lifecycle's class
     // is checked on a fresh cluster (TASK-87).
-    crate::longhorn_storage::configure_longhorn_for_adm(cli)?;
+    match storage {
+        Storage::Copies(copies) => storage_classes::apply_copies(cli, copies)?,
+        Storage::AsInstalled if longhorn_storage::runs_without_longhorn(cli) => {
+            eprintln!("adm: setup: ADM runs without Longhorn; its StorageClasses stay as they are");
+        }
+        Storage::Longhorn | Storage::AsInstalled => {
+            longhorn_storage::configure_longhorn_for_adm(cli)?;
+        }
+    }
     eprintln!("adm: setup: checking StorageClass {storage_class}");
-    let storage: Value = serde_json::from_slice(&workspaces::kubectl(
+    let class: Value = serde_json::from_slice(&workspaces::kubectl(
         cli,
         &["get", "storageclass", storage_class, "-o", "json"],
         None,
     )?)
     .context("decode lifecycle StorageClass")?;
-    let provisioner = storage["provisioner"]
+    let provisioner = class["provisioner"]
         .as_str()
         .context("lifecycle StorageClass has no provisioner")?;
     ensure!(
-        provisioner != "rancher.io/local-path",
+        provisioner != "rancher.io/local-path" || storage_classes::node_local_accepted(&class),
         "automatic setup requires portable lifecycle storage; StorageClass {storage_class} uses node-local rancher.io/local-path"
     );
 
@@ -65,7 +74,7 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str) -> Result<()> {
     bases["storageClassName"] = json!(storage_class);
     if let Some(modes) = bases_access_modes(
         &installed_bases_claim(cli)?,
-        crate::longhorn_storage::runs_without_longhorn(cli),
+        longhorn_storage::runs_without_longhorn(cli),
     ) {
         bases["accessModes"] = modes;
     }
@@ -412,8 +421,16 @@ fn unbound_repository_bases(cli: &Cli, storage_class: &str) -> Option<String> {
         .and_then(|items| items.last())
         .and_then(|event| event["message"].as_str())
         .unwrap_or("no events");
+    let shared = claim["spec"]["accessModes"]
+        .as_array()
+        .is_none_or(|modes| modes.contains(&json!("ReadWriteMany")));
+    let needs = if shared {
+        format!("StorageClass {storage_class} must support ReadWriteMany, see deploy/storage.md")
+    } else {
+        format!("it needs a volume from StorageClass {storage_class}")
+    };
     Some(format!(
-        "the shared repository bases volume adm-system/adm-repository-bases is {} ({last}); StorageClass {storage_class} must support ReadWriteMany, see deploy/storage.md",
+        "the shared repository bases volume adm-system/adm-repository-bases is {} ({last}); {needs}",
         claim["status"]["phase"].as_str().unwrap_or("not bound")
     ))
 }

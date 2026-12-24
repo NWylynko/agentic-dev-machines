@@ -5,6 +5,8 @@
 //!
 //! Some needs can't be read from the Kubernetes API. Once workspaces run,
 //! they are the proof; until then the entry says "not checked", never "met".
+use crate::longhorn_storage::{LONGHORN_PROVISIONER, SCRATCH_STORAGE_CLASS};
+use crate::storage_classes::{self, LonghornPresence, longhorn_presence};
 use crate::{Cli, workspaces};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -26,6 +28,8 @@ const NETWORK_POLICY: &str = "Network policy that is enforced";
 const LONGHORN: &str = "Longhorn";
 const PORTABLE_STORAGE: &str = "Storage that isn't tied to one node";
 const SHARED_VOLUME: &str = "A volume that several nodes can mount";
+const LONGHORN_ABSENT: &str =
+    "the cluster has neither longhorn-system/longhorn-default-setting nor Longhorn's CSI driver";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -33,6 +37,8 @@ enum Status {
     Met,
     Missing,
     NotChecked,
+    /// ADM runs without it, as chosen in `adm setup` (ADM-295).
+    LeftOut,
     /// The check itself failed, which says nothing about the cluster.
     Unavailable,
 }
@@ -77,13 +83,21 @@ fn not_checked(detail: impl Into<String>) -> Finding {
     }
 }
 
-fn get(cli: &Cli, args: &[&str]) -> Result<Value> {
+fn left_out(detail: impl Into<String>) -> Finding {
+    Finding {
+        status: Status::LeftOut,
+        detail: detail.into(),
+        action: None,
+    }
+}
+
+pub fn get(cli: &Cli, args: &[&str]) -> Result<Value> {
     let output = workspaces::kubectl(cli, &[args, &["-o", "json"]].concat(), None)?;
     serde_json::from_slice(&output).with_context(|| format!("decode kubectl {}", args.join(" ")))
 }
 
 /// Null when the cluster answered that it has no such object.
-fn get_if_there(cli: &Cli, args: &[&str]) -> Result<Value> {
+pub fn get_if_there(cli: &Cli, args: &[&str]) -> Result<Value> {
     match get(cli, args) {
         Err(error) if format!("{error:#}").contains("(NotFound)") => Ok(Value::Null),
         answer => answer,
@@ -425,24 +439,53 @@ fn network_policy(cli: &Cli, pods: &Value) -> Result<Finding> {
     })
 }
 
+/// Setup may do without it only when it is certainly absent and ADM's own
+/// scratch class isn't Longhorn's: [`before_setup`] reads `LONGHORN_ABSENT`.
 fn longhorn(cli: &Cli) -> Result<Finding> {
-    let settings = get_if_there(
-        cli,
-        &[
-            "get",
-            "configmap",
-            "longhorn-default-setting",
-            "-n",
-            "longhorn-system",
-        ],
-    )?;
-    Ok(if settings.is_null() {
-        missing(
-            "the cluster has no longhorn-system/longhorn-default-setting",
-            "ADM requires Longhorn. Install it first, with its node packages (open-iscsi and an NFSv4 client), see deploy/storage.md",
-        )
-    } else {
-        met("installed")
+    let (presence, scratch) = thread::scope(|scope| {
+        let presence = scope.spawn(|| longhorn_presence(cli));
+        let scratch = get_if_there(cli, &["get", "storageclass", SCRATCH_STORAGE_CLASS]);
+        (joined(presence), scratch)
+    });
+    let copied = |scratch: &Value| {
+        scratch["provisioner"]
+            .as_str()
+            .is_some_and(|provisioner| provisioner != LONGHORN_PROVISIONER)
+    };
+    const INSTALL: &str = "Install it first, with its node packages (open-iscsi and an NFSv4 client), see deploy/storage.md";
+    Ok(match presence? {
+        LonghornPresence::Installed if scratch.as_ref().is_ok_and(copied) => Finding {
+            action: Some(
+                "run adm setup to use it for new workspaces; existing ones stay on their storage"
+                    .into(),
+            ),
+            ..left_out("installed, but ADM was set up without it")
+        },
+        LonghornPresence::Installed => met("installed"),
+        LonghornPresence::Incomplete => missing(
+            "the cluster has no longhorn-system/longhorn-default-setting, but has Longhorn's CSI driver",
+            format!("ADM requires Longhorn's settings. {INSTALL}"),
+        ),
+        LonghornPresence::Absent => {
+            let scratch = scratch?;
+            if scratch.is_null() {
+                missing(
+                    LONGHORN_ABSENT,
+                    format!(
+                        "{INSTALL}. Or do without it: adm setup --without-longhorn --work-storage-class NAME --scratch-storage-class NAME"
+                    ),
+                )
+            } else if copied(&scratch) {
+                left_out(
+                    "ADM runs without it: no disk reports, no check for room and no shared repository copies, see deploy/storage.md",
+                )
+            } else {
+                missing(
+                    "this installation uses it, and it is no longer in the cluster",
+                    INSTALL,
+                )
+            }
+        }
     })
 }
 
@@ -463,6 +506,10 @@ fn portable_storage(cli: &Cli, storage_class: &str) -> Result<Finding> {
     }
     let provisioner = class["provisioner"].as_str().unwrap_or("unknown");
     Ok(match provisioner {
+        _ if storage_classes::node_local_accepted(&class) => left_out(format!(
+            "{storage_class} is a copy of {}: workspaces and ADM's own state stay on one node, as accepted in adm setup",
+            storage_classes::copied_from(&class).unwrap_or("node-local storage")
+        )),
         "rancher.io/local-path" => missing(
             format!("StorageClass {storage_class} uses node-local {provisioner}"),
             ACTION,
@@ -496,30 +543,40 @@ fn shared_volume(cli: &Cli) -> Result<Finding> {
             "shows while ADM is installed, when the volume for repository bases is made. With Longhorn, every node needs an NFSv4 client (nfs-common on Debian)",
         ));
     }
-    let shared = claim["status"]["accessModes"]
-        .as_array()
-        .is_some_and(|modes| modes.contains(&json!("ReadWriteMany")));
-    Ok(if claim["status"]["phase"] == "Bound" && shared {
-        met("the repository bases are on one")
-    } else {
-        missing(
-            format!(
-                "PersistentVolumeClaim adm-repository-bases is {}",
-                claim["status"]["phase"].as_str().unwrap_or("not bound")
-            ),
-            format!(
-                "its StorageClass must support ReadWriteMany, see deploy/storage.md and kubectl -n {} describe pvc adm-repository-bases",
-                cli.lifecycle_namespace
-            ),
-        )
-    })
+    let has = |modes: &Value| {
+        modes
+            .as_array()
+            .map(|modes| modes.contains(&json!("ReadWriteMany")))
+    };
+    let bound = claim["status"]["phase"] == "Bound";
+    Ok(
+        if bound && has(&claim["status"]["accessModes"]) == Some(true) {
+            met("the repository bases are on one")
+        } else if bound && has(&claim["spec"]["accessModes"]) == Some(false) {
+            left_out("each workspace keeps its own copy of a repository")
+        } else {
+            missing(
+                format!(
+                    "PersistentVolumeClaim adm-repository-bases is {}",
+                    claim["status"]["phase"].as_str().unwrap_or("not bound")
+                ),
+                format!(
+                    "its StorageClass must support ReadWriteMany, see deploy/storage.md and kubectl -n {} describe pvc adm-repository-bases",
+                    cli.lifecycle_namespace
+                ),
+            )
+        },
+    )
 }
 
 /// Before `adm setup` changes anything. Stops with everything that is missing
 /// at once, and also when the API refused a read: that is no proof that all is
 /// well. The network policy check runs a command in ADM's own Pods instead, and
 /// setup has to be able to repair those.
-pub fn before_setup(cli: &Cli, storage_class: &str) -> Result<()> {
+///
+/// Returns whether ADM is to run without Longhorn. A first setup may choose
+/// that only when it `can_choose`: with the option for it, or by asking.
+pub fn before_setup(cli: &Cli, storage_class: &str, can_choose: bool) -> Result<bool> {
     eprintln!("adm: setup: checking what ADM needs from the cluster");
     let requirements = check(cli, storage_class);
     let with = |status: Status| {
@@ -541,15 +598,26 @@ pub fn before_setup(cli: &Cli, storage_class: &str) -> Result<()> {
             requirement.name, requirement.detail
         );
     }
+    let longhorn = requirements
+        .iter()
+        .find(|requirement| requirement.name == LONGHORN);
+    let without_longhorn = longhorn.is_some_and(|longhorn| {
+        (longhorn.status == Status::LeftOut && longhorn.action.is_none())
+            || (can_choose && longhorn.detail == LONGHORN_ABSENT)
+    });
     // An earlier setup left this claim waiting. What it waits for may be what
     // this one installs, and setup says why when it still can't be bound.
     let problems = with(Status::Missing)
         .filter(|requirement| requirement.name != SHARED_VOLUME)
+        // Setup is about to ask for the storage to use instead.
+        .filter(|requirement| {
+            !without_longhorn || ![LONGHORN, PORTABLE_STORAGE].contains(&requirement.name)
+        })
         .chain(unread)
         .flat_map(lines)
         .collect::<Vec<_>>();
     if problems.is_empty() {
-        return Ok(());
+        return Ok(without_longhorn);
     }
     bail!(
         "this cluster doesn't have everything ADM needs. Nothing was changed.\n{}\nThe whole list is in docs/installation.md",
@@ -562,6 +630,7 @@ fn lines(requirement: &Requirement) -> Vec<String> {
         Status::Met => "met",
         Status::Missing => "Missing",
         Status::NotChecked => "not checked",
+        Status::LeftOut => "left out",
         Status::Unavailable => "couldn't check",
     };
     let mut lines = vec![format!(

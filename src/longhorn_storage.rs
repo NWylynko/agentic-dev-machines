@@ -114,13 +114,14 @@ fn runs_without_longhorn_with(cli: &Cli, kubectl: Kubectl) -> bool {
 
 /// Whether an existing class already is what ADM applies. Parameters,
 /// mount options and binding cannot change in place.
-fn storage_class_matches(existing: &Value, wanted: &Value) -> bool {
+pub fn storage_class_matches(existing: &Value, wanted: &Value) -> bool {
     [
         "provisioner",
         "parameters",
         "mountOptions",
         "reclaimPolicy",
         "volumeBindingMode",
+        "allowedTopologies",
     ]
     .iter()
     .all(|key| existing[key] == wanted[key])
@@ -128,7 +129,7 @@ fn storage_class_matches(existing: &Value, wanted: &Value) -> bool {
 
 /// Creates the class, or replaces it when it differs. Volumes already bound
 /// to the old class keep working; only new volumes get the new options.
-fn ensure_storage_class(cli: &Cli, wanted: &Value) -> Result<()> {
+pub fn ensure_storage_class(cli: &Cli, wanted: &Value) -> Result<()> {
     let name = wanted["metadata"]["name"]
         .as_str()
         .context("StorageClass without a name")?;
@@ -500,7 +501,7 @@ pub fn disk_report(cli: &Cli, workspace_name: impl Fn(&str) -> Option<String>) -
         (node_disks(cli), without_longhorn.join().unwrap_or(false))
     });
     if without_longhorn {
-        return json!({"status":"unavailable","diskUnavailable":NEEDS_LONGHORN});
+        return json!({"status":"unavailable","diskUnavailable":NEEDS_LONGHORN,"drift":crate::storage_classes::changed_copies(cli)});
     }
     let disks = match disks {
         Ok(disks) => disks,
@@ -604,6 +605,15 @@ pub fn print_disk_report(disk: &Value) {
     println!("Disk:");
     if disk["diskUnavailable"].is_string() {
         println!("  not available: disk reports need Longhorn (deploy/storage.md)");
+        let changed = disk["drift"].as_array().cloned().unwrap_or_default();
+        for message in changed.iter().filter_map(Value::as_str) {
+            println!("  Warning: {message}");
+        }
+        if !changed.is_empty() {
+            println!(
+                "  Next: run `adm setup` to copy it again; volumes already created stay as they are."
+            );
+        }
         return;
     }
     if let Some(error) = disk["error"].as_str() {
