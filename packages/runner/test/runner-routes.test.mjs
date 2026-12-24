@@ -430,11 +430,18 @@ for (const [stream, first] of [
   ["GET {pi}/events", /event: view\ndata: .*\n\n/],
   // What the lifecycle keeps open while a stop waits.
   ["POST {pi}/drain", /\{"drained":true\}\n/],
+  ["GET {pi}/bash/ID/events", /event: output\ndata: .*started/],
 ])
   test(`a runner that stops ends an open ${stream}, and refuses the client that comes back on its connection`, async (t) => {
     const runner = await started(t);
     const coder = config("coder", { role: "coding" });
     assert.equal((await ask(runner.url, `PUT {pi} ${coder}`)).status, 200);
+    let request = stream;
+    if (stream.includes("/bash/")) {
+      const bash = '{"command":"echo started; sleep 60","requestId":"open"}';
+      const { body } = await ask(runner.url, `POST {pi}/bash ${bash}`);
+      request = stream.replace("ID", JSON.parse(body).operationId);
+    }
     const socket = connect(Number(new URL(runner.url).port), "127.0.0.1");
     const closed = once(socket, "close");
     let text = "";
@@ -443,14 +450,14 @@ for (const [stream, first] of [
       while (!end.test(text)) await once(socket, "data");
     };
     socket.write(
-      `${written(stream)} HTTP/1.1\r\nHost: adm\r\nAuthorization: Bearer ${TOKEN}\r\nContent-Length: 0\r\n\r\n`,
+      `${written(request)} HTTP/1.1\r\nHost: adm\r\nAuthorization: Bearer ${TOKEN}\r\nContent-Length: 0\r\n\r\n`,
     );
     await until(first);
 
     const exited = once(runner.child, "exit");
     runner.child.kill("SIGTERM");
     await until(/\r\n0\r\n\r\n$/);
-    if (stream.endsWith("events"))
+    if (stream.endsWith("{pi}/events"))
       assert.match(runner.errors, /"event":"workspace_events_closed"/);
     text = "";
     socket.write("GET /health HTTP/1.1\r\nHost: adm\r\n\r\n");
