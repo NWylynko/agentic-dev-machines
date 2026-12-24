@@ -15115,9 +15115,12 @@ impl MaintenanceFixture {
         .unwrap();
     }
 
-    /// The agent's Workloads that hold a slot.
+    /// The agent's Workloads that hold a slot. Under the fake cluster's lock: it
+    /// changes a Workload and only then who holds a slot (ADM-277).
     fn holds(&self, workspace: &Value) -> usize {
         let namespace = workspace["namespace"].as_str().unwrap();
+        let lock = fs::File::open(self.file("fixture.lock")).unwrap();
+        lock.lock().unwrap();
         serde_json::from_slice::<Vec<String>>(
             &fs::read(self.file("kueue-admitted.json")).unwrap_or_else(|_| b"[]".to_vec()),
         )
