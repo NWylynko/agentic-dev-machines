@@ -66,6 +66,33 @@ w=0; while [ $w -lt 12 ]; do worker $w & w=$((w + 1)); done; wait
 	}
 }
 
+// ADM-282: "cannot create f0.go: Input/output error" when a file was replaced
+// while a program opened it. As root, go-fuse offered each open file for FUSE
+// passthrough, so the kernel opened the ArtifactFS file a second time after the
+// sidecar's answer; ArtifactFS refuses a replaced file (ESTALE), and the kernel
+// reports any passthrough open failure as EIO. Only root can offer passthrough,
+// so this proves nothing when it runs as another user.
+func TestFileReplacedWhileOpenOpensAgain(t *testing.T) {
+	host, repo := mountGeneratedRepository(t, 1, 1, 1)
+	path := filepath.Join(repo, "d00", "s0", "f0.go")
+	held, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	// Replaced in the ArtifactFS view, so /repos keeps the file's node and the
+	// second open meets what the first one registered.
+	folder := filepath.Join(host.config.Views, "example", "project", "d00", "s0")
+	write(t, filepath.Join(folder, "saved"), "package x // saved\n")
+	if err := os.Rename(filepath.Join(folder, "saved"), filepath.Join(folder, "f0.go")); err != nil {
+		t.Fatal(err)
+	}
+	contents, err := os.ReadFile(path)
+	if err != nil || string(contents) != "package x // saved\n" {
+		t.Fatalf("a file replaced while open reads %q, %v", contents, err)
+	}
+}
+
 // A caller interrupted by a signal (a Go program being preempted, a Ctrl-C)
 // made the kernel cancel its lookup, which cancelled the registry fetch behind
 // it and turned the lookup into EIO (live: "context canceled" at 14:41 UTC).
