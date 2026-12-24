@@ -12,6 +12,7 @@ import {
   type TaskRuntime,
   type Tx,
 } from "@earendil-works/pi-durable";
+import { wallClock } from "./clock.ts";
 import { admDocCheckpointWhen, ApiError } from "./types.ts";
 
 /** Shortest recurrence the runner will admit. Terminal commands already speak in whole seconds. */
@@ -604,6 +605,21 @@ export function publicSchedule(state: ScheduleState | undefined) {
 }
 
 export const scheduleDocument = Schedule;
+
+/**
+ * For the first input of a bot's new conversation, which knows nothing of a
+ * wakeup set before it (ADM-185): the next scheduleWakeup replaces that one,
+ * and its prompt often holds everything the bot was doing. Not for the wakeup
+ * that is itself this input.
+ */
+export function pendingWakeupNote(
+  wakeup: WakeupRecord | null | undefined,
+  requestId: string | undefined,
+) {
+  if (wakeup?.status !== "pending" || wakeup.pendingRequestId === requestId)
+    return undefined;
+  return `[ADM] You set a wakeup before this conversation started, and it is still pending, for ${wallClock(wakeup.at)}. A new wakeup replaces it, so take over what you still need from its prompt:\n\n${wakeup.prompt}`;
+}
 
 /**
  * Moves a bot's active goals, active loops and pending wakeup from one

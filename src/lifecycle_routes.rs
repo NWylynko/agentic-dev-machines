@@ -48,11 +48,15 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
             operator(&post, cancel_maintenance),
         )
         .route("/v1/runtime/workspaces", pod(&get, directory))
+        .route(
+            "/v1/runtime/bots",
+            pod(&get, crate::bot_messages::list_bots),
+        )
         .route("/v1/runtime/operations", pod(&post, admit_bot_operation))
         .route("/v1/runtime/operations/{id}", pod(&get, bot_operation))
         .route(
             "/v1/workspaces/{id}/runtime/message",
-            pod(&post, crate::manager_messages::deliver_agent_message),
+            pod(&post, crate::manager_messages::deliver_message),
         )
         .route(
             "/v1/workspaces/{id}/runtime/adopt",
@@ -537,12 +541,14 @@ pub(crate) struct Authorized {
     #[serde(skip_serializing_if = "Option::is_none")]
     stopping: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    agent: Option<SpeakingAgent>,
+    agent: Option<Speaker>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bot: Option<Speaker>,
 }
 
-/// Who a message to a bot comes from (TASK-140).
+/// Who a message to a bot comes from: an agent (TASK-140) or a bot (ADM-185).
 #[derive(Serialize)]
-pub(crate) struct SpeakingAgent {
+pub(crate) struct Speaker {
     pub(crate) id: String,
     pub(crate) name: String,
 }
@@ -554,12 +560,20 @@ impl Authorized {
             allowed: true,
             stopping: None,
             agent: None,
+            bot: None,
         }
     }
 
-    pub(crate) fn message_from(agent: SpeakingAgent) -> Self {
+    pub(crate) fn message_from_agent(agent: Speaker) -> Self {
         Self {
             agent: Some(agent),
+            ..Self::call()
+        }
+    }
+
+    pub(crate) fn message_from_bot(bot: Speaker) -> Self {
+        Self {
+            bot: Some(bot),
             ..Self::call()
         }
     }

@@ -61,8 +61,10 @@ export const FreshConversationDocument = defineDoc<{ noticePending: boolean }>({
   initial: () => ({ noticePending: false }),
 });
 
+/** `note`: what else the new conversation should know, after the input. */
 export function withFreshConversationNotice(
   draft: SubmissionDraft,
+  note?: string,
 ): SubmissionDraft {
   if (draft.type !== "input") return draft;
   const content = draft.content;
@@ -70,7 +72,13 @@ export function withFreshConversationNotice(
     ...draft,
     content:
       typeof content === "string"
-        ? `${freshConversationNotice}\n\n${content}`
-        : [{ type: "text", text: freshConversationNotice }, ...content],
+        ? [freshConversationNotice, content, ...(note ? [note] : [])].join(
+            "\n\n",
+          )
+        : [
+            { type: "text", text: freshConversationNotice },
+            ...content,
+            ...(note ? [{ type: "text" as const, text: note }] : []),
+          ],
   };
 }

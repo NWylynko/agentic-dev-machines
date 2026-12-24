@@ -942,7 +942,6 @@ pub(crate) fn runtime_http_error_status(
     } else if message.contains("deleting")
         || message.contains("lease expired")
         || message.contains("lease is not held")
-        || (message.contains("manager bot") && message.contains("is not running"))
     {
         (410, "WORKSPACE_UNAVAILABLE")
     } else {
