@@ -177,5 +177,16 @@ test("the tested check passes only when every planned job passed, and always rep
   // Only a run that passed the cluster tests records its tree, after that check.
   const record = steps.findIndex((step) => step.with?.name === "tested-tree-${{ env.TREE }}");
   assert.ok(record > steps.findIndex((step) => step.name === "Require every planned job"));
-  assert.equal(steps[record].if, "needs.cluster.result == 'success'");
+  // And only for the very tree that verify ran in full: it tests the branch's own
+  // commit, and may leave out what passed in a workspace, which releases nothing.
+  const records = (needs) => new Function("needs", `return Boolean(${steps[record].if.replaceAll(".fully-tested-tree", '["fully-tested-tree"]')});`)(needs);
+  const needs = ({ cluster = "success", verify = "success", ran = "abc" } = {}) => ({
+    plan: { result: "success", outputs: { tree: "abc" } },
+    cluster: { result: cluster, outputs: {} },
+    verify: { result: verify, outputs: ran === undefined ? {} : { "fully-tested-tree": ran } },
+  });
+  assert.equal(steps[record - 1].if, steps[record].if);
+  assert.equal(records(needs()), true);
+  for (const left of [{ ran: "" }, { ran: null }, { ran: "abd" }, { cluster: "skipped" }, { cluster: "failure" }, { verify: "skipped", ran: "" }])
+    assert.equal(records(needs(left)), false, JSON.stringify(left));
 });

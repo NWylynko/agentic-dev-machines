@@ -1,0 +1,58 @@
+{
+  "suites": {
+    "rust": {
+      "command": [
+        "cargo",
+        "nextest",
+        "run",
+        "--no-fail-fast"
+      ],
+      "language": "rust@1.100.1"
+    },
+    "node": {
+      "command": [
+        "node",
+        "--test",
+        "packages/runner/test/*.test.mjs",
+        "packages/external-mcp/test/*.test.mjs",
+        "image/*.test.mjs",
+        "tests/lifecycle-rbac.test.mjs",
+        "tests/cluster/status-row.test.mjs",
+        "tests/cluster/wait.test.mjs",
+        "tests/cluster/run-on-throwaway-machine.test.mjs"
+      ],
+      "language": "node@24.18.0"
+    },
+    "terminal": {
+      "command": [
+        "node",
+        "--import",
+        "tsx",
+        "--test",
+        "packages/terminal/test/*.test.ts"
+      ],
+      "language": "node@24.18.0"
+    },
+    "install": {
+      "command": [
+        "node",
+        "--test",
+        "tests/install.test.mjs"
+      ],
+      "language": "node@24.18.0"
+    },
+    "publish": {
+      "command": [
+        "node",
+        "--test",
+        "tests/ci.test.mjs",
+        "tests/ci-plan.test.mjs",
+        "tests/publish.test.mjs",
+        "tests/assemble-release.test.mjs",
+        "tests/release-notes.test.mjs",
+        "tests/dejavu.test.mjs"
+      ],
+      "language": "node@24.18.0"
+    }
+  }
+}

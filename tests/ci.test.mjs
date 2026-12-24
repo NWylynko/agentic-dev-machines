@@ -2,7 +2,7 @@
 // use the same tool versions (ADM-213, ADM-214).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -12,27 +12,85 @@ import { cleanEnvironment } from "../scripts/ci.mjs";
 const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 const workflow = YAML.parse(await read(".github/workflows/build.yml"));
 const dockerfile = await read("image/Dockerfile");
+const dejavu = await read("dejavu.json");
+const { verify } = workflow.jobs;
+const [checkout, ask, , , give, ci, say] = verify.steps;
 const argument = (name) => dockerfile.match(new RegExp(`^ARG ${name}=(\\S+)$`, "m"))?.[1];
 
-test("verify runs only npm run ci, as a workspace's user in a pinned adm-dev image, and installs no tools", () => {
-  const { verify } = workflow.jobs;
+test("verify asks Déjà vu, then runs only npm run ci, as a workspace's user in a pinned adm-dev image, and installs no tools", () => {
   assert.match(verify.container.image, /^ghcr\.io\/nwylynko\/agentic-dev-machines\/adm-dev:sha-[0-9a-f]{12}@sha256:[0-9a-f]{64}$/);
   // Any other step belongs in scripts/ci.mjs or, for a tool, in image/Dockerfile.
   assert.deepEqual(
     verify.steps.map((step) => step.run ?? step.uses.split("@")[0]),
     [
       "actions/checkout",
+      "NWylynko/deja-vu",
       "actions/cache",
       "Swatinem/rust-cache",
-      "install -d /workspace && chown -R node:node . /workspace /var/lib/adm-node-cache /var/lib/adm-scratch",
-      "npm run ci",
+      give.run,
+      ci.run,
+      say.run,
     ],
   );
-  assert.equal(verify.steps.at(-1).shell, "setpriv --reuid=node --regid=node --init-groups env HOME=/home/node bash -e {0}");
-  for (const step of verify.steps) assert.equal(step.env, undefined, "npm run ci drops a step's env");
-  // Pull requests run it on a public repository: read access, no secrets.
-  assert.deepEqual(verify.permissions, { contents: "read" });
+  assert.match(give.run, /^install -d \/workspace\nchown -R node:node \. \/workspace \/var\/lib\/adm-node-cache \/var\/lib\/adm-scratch\n/m);
+  assert.equal(ci.shell, "setpriv --reuid=node --regid=node --init-groups env HOME=/home/node bash -e {0}");
+  // Git trusts the runner's checkout for the action's root, and nothing else is set.
+  const git = { GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "safe.directory", GIT_CONFIG_VALUE_0: "*" };
+  for (const step of verify.steps) assert.deepEqual(step.env, step === ask ? git : undefined, "npm run ci drops a step's env");
+  // No answer of Déjà vu leaves out a step: npm run ci also has checks that it doesn't know.
+  for (const step of verify.steps) assert.equal(step.if ?? step["continue-on-error"], undefined);
+  assert.deepEqual(ask.with.suites.split(","), Object.keys(JSON.parse(dejavu).suites));
+  // Pull requests run it on a public repository: read access and Déjà vu's login, no secrets.
+  assert.deepEqual(verify.permissions, { contents: "read", "id-token": "write" });
   assert.doesNotMatch(JSON.stringify(verify), /secrets\.|github\.token/);
+});
+
+// GitHub's `A && B || C` means the same in JavaScript.
+const evaluate = (text, github) => text.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => new Function("github", `return ${expression}`)(github) ?? "");
+
+test("a pull request tests the branch's own commit and may skip; every other run tests its own commit in full", async () => {
+  const pull = { event_name: "pull_request", event: { pull_request: { head: { sha: "abc" } } } };
+  const others = ["push", "workflow_dispatch"].map((event_name) => ({ event_name, event: { pull_request: {} } }));
+  assert.equal(evaluate(checkout.with.ref, pull), "abc");
+  assert.equal(evaluate(ci.run, pull).trim(), "npm run ci");
+  for (const github of others) {
+    assert.equal(evaluate(checkout.with.ref.replace(".head.sha", ".head?.sha"), github), "", "checkout's default");
+    assert.equal(evaluate(ci.run, github).trim(), "npm run ci -- --no-skip", github.event_name);
+  }
+  // What is judged, built and released is what lands on main.
+  for (const [name, job] of Object.entries(workflow.jobs))
+    for (const step of job.steps)
+      if (name !== "verify" && step.uses?.startsWith("actions/checkout@")) assert.equal(step.with.ref, undefined, name);
+});
+
+test("verify names the branch for Déjà vu, and hands on the tree only if npm run ci ran every test", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "adm-verify-"));
+  t.after(() => rm(folder, { recursive: true }));
+  const project = join(folder, "project"), bin = join(folder, "bin"), output = join(folder, "output");
+  await mkdir(join(project, "target"), { recursive: true });
+  await mkdir(bin);
+  for (const name of ["install", "chown"]) await writeFile(join(bin, name), `#!/bin/sh\necho "${name} $*" >> "${folder}/log"\n`, { mode: 0o755 });
+  await writeFile(join(bin, "dejavu"), "", { mode: 0o755 });
+  const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: project, encoding: "utf8" }).trim();
+  git("init", "-q");
+  git("commit", "-q", "--allow-empty", "-m", "x");
+  git("checkout", "-q", "--detach");
+  const run = (step, more) => execFileSync("bash", ["-e", "-c", step.run], { cwd: project, env: { PATH: `${bin}:/usr/bin:/bin`, GITHUB_OUTPUT: output, ...more } });
+
+  run(give, { GITHUB_HEAD_REF: "agent/x-$(id)" });
+  assert.equal(git("symbolic-ref", "--short", "HEAD"), "agent/x-$(id)");
+  assert.ok((await readFile(join(folder, "log"), "utf8")).includes(`chown -R node:node ${bin}\n`), "node can start the command that the action installed");
+  git("checkout", "-q", "--detach");
+  run(give, { GITHUB_HEAD_REF: "" });
+  assert.throws(() => git("symbolic-ref", "-q", "HEAD"), "a push has its own branch or tag");
+
+  assert.equal(verify.outputs["fully-tested-tree"], `\${{ steps.${say.id}.outputs.tree }}`);
+  await writeFile(output, "");
+  run(say);
+  assert.equal(await readFile(output, "utf8"), "", "a branch from before ADM-242, or tests left out");
+  await writeFile(join(project, "target/ci-ran-every-test"), "abc");
+  run(say);
+  assert.equal(await readFile(output, "utf8"), "tree=abc\n");
 });
 
 test("the images and CI name the same Rust, Go and Node", async () => {

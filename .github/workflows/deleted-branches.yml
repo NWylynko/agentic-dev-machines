@@ -1,0 +1,19 @@
+# Tells Déjà vu that a branch is gone, also when GitHub deletes it after a merge,
+# so that its test results are removed a day later (ADM-242). It checks out nothing
+# and runs no code of this repository.
+name: Deleted branches
+
+on: delete
+
+permissions: {}
+
+jobs:
+  report:
+    if: github.event.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      # The login to Déjà vu. It can change nothing in this repository.
+      id-token: write
+    steps:
+      - uses: NWylynko/deja-vu/deleted-branch@65fa8b596cd35fecc52b73cecf64d943762616ce # dejavu v0.2.0

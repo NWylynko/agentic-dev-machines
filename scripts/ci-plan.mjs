@@ -6,9 +6,12 @@
 //             change what the cluster tests see (needsCluster)
 //
 // A run that passed everything, cluster tests included, leaves an artifact
-// named after the Git tree it tested. A pull request's run checks out the merge
-// of the pull request and main, so its tree is the one main gets if main hasn't
-// moved. Any other tree has no artifact, and main tests it before releasing it.
+// named after the Git tree it tested. A pull request's run has the merge of the
+// pull request and main, so its tree is the one main gets if main hasn't moved.
+// Any other tree has no artifact, and main tests it before releasing it. So has
+// one whose tests didn't all run in verify, because Déjà vu knew that some had
+// passed, or whose branch isn't up to date with main: verify tests the branch's
+// own commit (ADM-242).
 import { execFileSync } from "node:child_process";
 import { appendFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";

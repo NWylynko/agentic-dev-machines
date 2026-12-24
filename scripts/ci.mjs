@@ -5,27 +5,35 @@
 //
 // It installs no system tools: the adm-dev image has them all. It downloads
 // what the lockfiles and the scripts themselves pin.
-import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+//
+// Tests that Déjà vu knows have passed on this commit are left out (ADM-242,
+// "Déjà vu" in AGENTS.md). `npm run ci -- --rerun` runs recorded failures again,
+// and `npm run ci -- --no-skip`, which main uses, leaves nothing out.
+import { execFileSync, spawnSync } from "node:child_process";
+import { accessSync, constants, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+// A step with `dejavu` is an npm script that runs suites through Déjà vu.
 export const steps = [
-  "npm ci",
-  "npm run test:pi-patch",
-  "CGO_ENABLED=0 go build -C packages/repositories -trimpath -ldflags='-s -w' -o /tmp/adm-repositories .",
+  { run: "npm ci" },
+  { run: "npm run test:pi-patch" },
+  { run: "CGO_ENABLED=0 go build -C packages/repositories -trimpath -ldflags='-s -w' -o /tmp/adm-repositories ." },
   // Both fail on a known vulnerability, so a new advisory can fail a commit
   // that passed before. govulncheck counts only code that is reachable.
-  "npm run audit:go",
-  "npm run audit:rust",
-  "cargo fmt --check",
-  "cargo clippy --all-targets -- -D warnings",
-  "cargo test",
-  "npm run check",
-  "npm test",
-  "npm run test:install",
-  "npm run test:publish",
+  { run: "npm run audit:go" },
+  { run: "npm run audit:rust" },
+  { run: "cargo fmt --check" },
+  { run: "cargo clippy --all-targets -- -D warnings" },
+  // The Node tests start target/debug/adm. The Rust tests build it too, but not
+  // when all of them are left out.
+  { run: "cargo build" },
+  { run: "npm run test:rust", dejavu: true },
+  { run: "npm run check" },
+  { run: "npm test", dejavu: true },
+  { run: "npm run test:install", dejavu: true },
+  { run: "npm run test:publish", dejavu: true },
 ];
 
 // Kept from the caller: how to find tools, reach the network and draw. All
@@ -55,33 +63,88 @@ export function cleanEnvironment(environment, realHome, home) {
   };
 }
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+// Only the steps with `dejavu` get these. `dejavu` and scripts/dejavu take them
+// away again before a test starts (tests/dejavu.test.mjs).
+const login = ["DEJAVU_TOKEN", "DEJAVU_URL", "ACTIONS_ID_TOKEN_REQUEST_URL", "ACTIONS_ID_TOKEN_REQUEST_TOKEN"];
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+
+function programOnPath(name) {
+  for (const folder of (process.env.PATH ?? "").split(delimiter)) {
+    try {
+      accessSync(join(folder, name), constants.X_OK);
+      return join(folder, name);
+    } catch {
+      // Not in this folder.
+    }
+  }
+}
+
+// Whether `dejavu` said of every suite that it passed with nothing left out.
+// Anything else, also a missing answer, counts as no.
+const leftNothingOut = (verdicts, suites) =>
+  verdicts.length === suites && verdicts.every((line) => /^dejavu-verdict-1 passed exit=0 ran=[1-9]\d* skipped=0$/.test(line));
+
+/** Returns the exit status. */
+export function runCi(steps, options) {
+  const wrong = options.find((option) => !["--rerun", "--no-skip"].includes(option));
+  if (wrong) throw new Error(`npm run ci takes --rerun or --no-skip, not ${wrong}`);
+  // GitHub's "Re-run jobs" is the deliberate step that --rerun is elsewhere.
+  if (Number(process.env.GITHUB_RUN_ATTEMPT) > 1) options = [...options, "--rerun"];
+
+  // The tree that ran in full, for CI's `tested` job. An earlier run's goes first.
+  const record = join(root, "target/ci-ran-every-test");
+  rmSync(record, { force: true });
+  const tree = execFileSync("git", ["rev-parse", "HEAD^{tree}"], { cwd: root, encoding: "utf8" }).trim();
+
   const home = mkdtempSync(join(tmpdir(), "adm-ci-home-"));
+  const verdicts = mkdtempSync(join(tmpdir(), "adm-ci-verdicts-"));
   const env = cleanEnvironment(process.env, homedir(), home);
+  const dejavu = programOnPath("dejavu");
+  const dejavuEnv = { ...env };
+  for (const name of login) if (process.env[name]) dejavuEnv[name] = process.env[name];
+  if (dejavu) {
+    dejavuEnv.PATH = `${join(root, "scripts/dejavu-verdict")}${delimiter}${env.PATH}`;
+    dejavuEnv.DEJAVU_PROGRAM = dejavu;
+    dejavuEnv.DEJAVU_VERDICTS = join(verdicts, "verdicts");
+  }
   let failed;
   try {
     for (const step of steps) {
-      console.log(`\n==> ${step}`);
+      const command = step.dejavu && options.length ? `${step.run} -- ${options.join(" ")}` : step.run;
+      console.log(`\n==> ${command}`);
       const start = Date.now();
-      const { status, signal } = spawnSync("bash", ["-e", "-o", "pipefail", "-c", step], {
-        cwd: fileURLToPath(new URL("..", import.meta.url)),
-        env,
+      const { status, signal } = spawnSync("bash", ["-e", "-o", "pipefail", "-c", command], {
+        cwd: root,
+        env: step.dejavu ? dejavuEnv : env,
         stdio: "inherit",
       });
       const seconds = Math.round((Date.now() - start) / 1000);
       if (status !== 0) {
-        failed = `${step} (${signal ?? `exit ${status}`}, ${seconds} s)`;
+        failed = `${command} (${signal ?? `exit ${status}`}, ${seconds} s)`;
         break;
       }
-      console.log(`==> passed in ${seconds} s: ${step}`);
+      console.log(`==> passed in ${seconds} s: ${command}`);
+    }
+    if (!failed) {
+      const said = existsSync(join(verdicts, "verdicts")) ? readFileSync(join(verdicts, "verdicts"), "utf8").trimEnd().split("\n") : [];
+      const suites = Object.keys(JSON.parse(readFileSync(join(root, "dejavu.json"), "utf8")).suites).length;
+      // Without the command, scripts/dejavu runs the plain test commands.
+      if (!dejavu || leftNothingOut(said, suites)) {
+        mkdirSync(join(root, "target"), { recursive: true });
+        writeFileSync(record, tree);
+      }
     }
   } finally {
     // Go's module cache is read-only, but it is never in here.
-    rmSync(home, { recursive: true, force: true });
+    for (const folder of [home, verdicts]) rmSync(folder, { recursive: true, force: true });
   }
   if (failed) {
     console.error(`\nci failed: ${failed}`);
-    process.exit(1);
+    return 1;
   }
-  console.log("\nci passed");
+  console.log(existsSync(record) ? "\nci passed, with every test run" : "\nci passed, without the tests that had passed on this code before");
+  return 0;
 }
+
+if (process.argv[1] === fileURLToPath(import.meta.url)) process.exitCode = runCi(steps, process.argv.slice(2));
