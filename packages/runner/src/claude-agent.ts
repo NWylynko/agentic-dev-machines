@@ -158,6 +158,8 @@ export class ClaudeCodeSession {
   readonly loginResumeEvents = new EventEmitter().setMaxListeners(0);
   /** The turn this Claude's restart cut off (ADM-180), once a runner looks. */
   restart?: ClaudeRestart;
+  /** What a conversation that /clear starts should know, besides its prompt. */
+  newConversationNote?: (requestId?: string) => Promise<string | undefined>;
   // The workspace notes Pi gets as prompt sections, from the same renderers
   // and under the same conditions (packages/runner/src/workspace.ts).
   private readonly noteSources: [string, () => Promise<string | undefined>][];
@@ -520,6 +522,13 @@ export class ClaudeCodeSession {
       whenBusy = "followUp";
       conversation = "continue"; // reloaded already, if it was cold
     }
+    const note =
+      conversation === "clear"
+        ? await this.newConversationNote?.(requestId)
+        : undefined;
+    const prompt = note
+      ? `${message}\n\n${textForClaudesTerminal(note)}`
+      : message;
     // After /clear Claude names its new conversation before it creates the
     // transcript: the prompt is confirmed in that file, from its start.
     const clearedSession =
@@ -571,7 +580,7 @@ export class ClaudeCodeSession {
     });
     let loadError = "";
     load.stderr.on("data", (chunk) => (loadError += chunk));
-    load.stdin.end(message);
+    load.stdin.end(prompt);
     const [code] = await once(load, "close");
     if (code !== 0)
       throw new Error(`tmux load-buffer failed (${code}): ${loadError}`);
@@ -589,7 +598,7 @@ export class ClaudeCodeSession {
       "=claude:",
       "Enter",
     );
-    const expected = message.trim();
+    const expected = prompt.trim();
     const directory = transcript
       ? dirname(transcript)
       : this.transcriptDirectory();
@@ -645,6 +654,23 @@ export class ClaudeCodeSession {
   }
 
   /**
+   * A message to a bot, from an agent it manages or another bot. Nobody is
+   * there to choose the conversation, so it is as for the bot's own wakeup:
+   * a cold one is never reloaded (Nick, 2026-12-16).
+   */
+  async message(content: string, requestId: string) {
+    await this.whenStarted();
+    // The turn a restart cut off goes first, and in its conversation.
+    const resumed = await this.restart?.resume();
+    return this.input(
+      content,
+      requestId,
+      "followUp",
+      resumed ? "continue" : await this.wakeupConversation(),
+    );
+  }
+
+  /**
    * The answer to a request that an earlier runner typed into Claude and
    * Claude took: request IDs outlive a restart (ADM-180), since the lifecycle
    * sends a prompt again when its answer was lost with the Pod.
@@ -669,7 +695,8 @@ export class ClaudeCodeSession {
     if (!content) return undefined;
     const taken = parseTranscript(
       content.subarray(noted.offset).toString("utf8"),
-    ).some((entry) => takenText(entry) === message.trim());
+      // A note for a new conversation may follow it.
+    ).some((entry) => takenText(entry)?.startsWith(message.trim()));
     return taken ? noted.result : undefined;
   }
 
@@ -898,13 +925,16 @@ export class ClaudeCodeSession {
   }
 
   /**
-   * How a Claude bot's own wakeup (ADM-192) meets its conversation: a warm
-   * or empty one continues; a cold one, or one whose cache can't be read,
-   * starts fresh with the wakeup prompt as its first message. Never reloads
-   * uncached history (Nick, 2026-12-16): the longest wakeup (3600 s) is the
-   * cache's 1 h, so it always lands just past expiry.
+   * How a Claude bot's own wakeup (ADM-192), or a message to it (ADM-185),
+   * meets its conversation. A warm or empty one continues, and so does one
+   * with a turn in progress, behind which it queues. A cold one, or one whose
+   * cache can't be read, starts fresh with this as its first prompt. Never
+   * reloads uncached history (Nick, 2026-12-16): the longest wakeup (3600 s)
+   * is the cache's 1 h, so it always lands just past expiry.
    */
   async wakeupConversation(): Promise<ClaudeConversationChoice> {
+    const { status, backgroundShell } = await this.status();
+    if (status === "running" && !backgroundShell) return "continue";
     const cache = await this.promptCache();
     return cache.state === "warm" || cache.state === "empty"
       ? "continue"

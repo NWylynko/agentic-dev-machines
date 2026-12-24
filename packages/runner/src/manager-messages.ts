@@ -12,6 +12,7 @@
 import { obj, str } from "@earendil-works/pi-schema";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { readFile } from "node:fs/promises";
+import { OTHER_BOTS_NOTE } from "./bot-messages.ts";
 import type { ConnectorLifecycle } from "./connectors.ts";
 import { ApiError, type WorkspaceConfig } from "./types.ts";
 
@@ -20,6 +21,8 @@ export type AgentMessageAuthorization = {
   stopping?: boolean;
   allowed?: boolean;
   agent?: { id?: unknown; name?: unknown };
+  /** Another bot speaks (ADM-185). */
+  bot?: { id?: unknown };
 };
 
 /**
@@ -40,7 +43,7 @@ export const GUIDE_AGENTS_BOT_NOTE =
 /** How the bot's system section describes agent messages. */
 export const agentMessagesBotNote =
   "Messages that start with [agent NAME ID] come from a coding agent you manage, sent with its messageManager tool; they are not from the user. Act on them, and tell the user with sendMessage when they need to know.\n" +
-  GUIDE_AGENTS_BOT_NOTE;
+  `${GUIDE_AGENTS_BOT_NOTE}\n${OTHER_BOTS_NOTE}`;
 
 export function managerMessageExtension(
   config: WorkspaceConfig,
@@ -116,13 +119,17 @@ export function managerMessageExtension(
   });
 }
 
-/** The bot conversation input for one authorized agent message. */
+/** The bot conversation input for one authorized message from an agent or a bot. */
 export function agentMessageInput(
   authorization: AgentMessageAuthorization | undefined,
   data: Record<string, unknown>,
 ) {
-  const agent = authorization?.agent;
-  if (typeof agent?.id !== "string" || typeof agent.name !== "string")
+  const { agent, bot } = authorization ?? {};
+  const fromBot = typeof bot?.id === "string";
+  if (
+    !fromBot &&
+    (typeof agent?.id !== "string" || typeof agent.name !== "string")
+  )
     throw new ApiError(
       403,
       "AGENT_MESSAGE_FORBIDDEN",
@@ -131,7 +138,8 @@ export function agentMessageInput(
   if (
     typeof data.text !== "string" ||
     !data.text.trim() ||
-    data.text.length > 20000
+    // A bot's text was measured before the lifecycle quoted it.
+    (!fromBot && data.text.length > 20000)
   )
     throw new ApiError(
       400,
@@ -148,9 +156,14 @@ export function agentMessageInput(
       "INVALID_REQUEST_ID",
       "Agent message requestId must be 1-128 characters",
     );
+  if (fromBot)
+    return {
+      // Marked and quoted by the lifecycle.
+      content: data.text,
+      requestId: `bot-message:${bot.id}:${data.requestId}`,
+    };
   return {
-    agentId: agent.id,
-    content: `[agent ${agent.name} ${agent.id}] ${data.text}`,
-    requestId: `agent-message:${agent.id}:${data.requestId}`,
+    content: `[agent ${agent!.name} ${agent!.id}] ${data.text}`,
+    requestId: `agent-message:${agent!.id}:${data.requestId}`,
   };
 }

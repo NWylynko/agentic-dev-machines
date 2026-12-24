@@ -342,6 +342,12 @@ GET /v1/runtime/workspaces
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
     coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace directory"}}
     bot: 200 [{"harness":"pi","id":"{alpha}","idle_stop":false,"manager":"{boss}","name":"alpha","namespace":"{alpha-namespace}","phase":"ready","role":"coding","runtime_status":{"activity":{"status":"idle"},"connectors":[],"containerReason":null,"diskBytes":0,"error":null,"nodeName":"test-node","podIP":"127.0.0.1","podName":"workspace-pod","podPhase":"Running","ready":true,"selectedModel":null,"wakeup":null},"stopped_at":null,"waiting_prompts":0},{"harness":"pi","id":"{beta}","idle_stop":false,"manager":null,"name":"beta","namespace":"{beta-namespace}","phase":"ready","role":"coding","runtime_status":{"activity":{"status":"idle"},"connectors":[],"containerReason":null,"diskBytes":0,"error":null,"nodeName":"test-node","podIP":"127.0.0.1","podName":"workspace-pod","podPhase":"Running","ready":true,"selectedModel":null,"wakeup":null},"stopped_at":null,"waiting_prompts":0}]
+GET /v1/runtime/bots
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace {alpha}: only bots see other bots"}}
+    bot: 200 []
 POST /v1/runtime/operations {}
     nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
@@ -828,7 +834,7 @@ POST /v1/workspaces/{boss}/runtime/message not JSON
 POST /v1/workspaces/{nowhere}/runtime/message {"text":"done","requestId":"r1"}
     coding: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace {nowhere}: it is not this agent's manager"}}
 POST /v1/workspaces/{boss}/runtime/message {"text":"done","requestId":"r1"}
-    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace {boss}: it is not this agent's manager"}}
+    bot: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace {boss}: a bot can't message itself"}}
 POST /v1/workspaces/{beta}/runtime/adopt {}
     bot: 409 {"error":{"code":"AGENT_HAS_NO_MANAGER","message":"agent beta ({beta}) was created without a manager bot, so it has no messageManager tool to report with: only an agent whose manager bot was deleted can be adopted"}}
 POST /v1/workspaces/{nowhere}/runtime/adopt {}

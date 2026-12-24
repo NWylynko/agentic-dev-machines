@@ -1569,8 +1569,8 @@ const server = createServer(async (request, response) => {
     if (!workspaceIdPattern.test(id))
       throw new ApiError(400, "INVALID_ID", "Invalid immutable workspace ID");
     if (hasNoAgent(id)) throw noAgentError();
-    // A managed coding agent's message to this bot (TASK-140): a follow-up
-    // turn after the current one, never a steer.
+    // A message to this bot from an agent it manages (TASK-140) or another
+    // bot (ADM-185): a follow-up turn after the current one, never a steer.
     if (action === "agent-messages" && request.method === "POST") {
       const data = await body(request);
       const workspace = workspaces.get(id);
@@ -1580,10 +1580,7 @@ const server = createServer(async (request, response) => {
           "WORKSPACE_NOT_FOUND",
           "Agent messages go to a bot workspace on this runner",
         );
-      const { agentId, content, requestId } = agentMessageInput(
-        authorization,
-        data,
-      );
+      const { content, requestId } = agentMessageInput(authorization, data);
       // One harness per workspace (TASK-255): a Claude bot gets every
       // report typed into its Claude session, a Pi bot as a follow-up turn.
       return await serialized(async () => {
@@ -1592,7 +1589,7 @@ const server = createServer(async (request, response) => {
           return json(
             response,
             202,
-            await workspace.claudeCode.input(content, requestId, "followUp"),
+            await workspace.claudeCode.message(content, requestId),
           );
         }
         return json(

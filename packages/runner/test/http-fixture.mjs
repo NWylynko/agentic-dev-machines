@@ -219,7 +219,7 @@ async function startBotLifecycle(
         .end(
           JSON.stringify(
             allowed
-              ? { allowed: true, agent: delivery.agent }
+              ? { allowed: true, agent: delivery.agent, bot: delivery.bot }
               : { error: { message: "not authorized" } },
           ),
         );
@@ -263,6 +263,22 @@ async function startBotLifecycle(
             ),
           ),
         );
+      return;
+    }
+    // Bots see and message each other (ADM-185), like src/bot_messages.rs.
+    const source = workspaces.find((workspace) => workspace.id === sourceId);
+    if (request.method === "GET" && request.url === "/v1/runtime/bots") {
+      const bots = workspaces
+        .filter(({ id, role }) => role === "bot" && id !== sourceId)
+        .map(({ id, name, harness }) => ({
+          id,
+          name,
+          harness: harness ?? "pi",
+          status: "idle",
+        }));
+      response
+        .writeHead(source?.role === "bot" ? 200 : 403, headers)
+        .end(JSON.stringify(source?.role === "bot" ? bots : {}));
       return;
     }
     // A bot adopts an agent whose manager bot is deleted (TASK-161), like
@@ -326,13 +342,33 @@ async function startBotLifecycle(
       request.url ?? "",
     );
     if (request.method === "POST" && managerMessage) {
-      const managerId = decodeURIComponent(managerMessage[1]);
+      const target = decodeURIComponent(managerMessage[1]);
+      const fromBot = source?.role === "bot";
+      const receiver = workspaces.find(
+        ({ id, name, role }) =>
+          role === "bot" && (id === target || name === target),
+      );
+      if (fromBot && !receiver) {
+        response.writeHead(404, headers).end(
+          JSON.stringify({
+            error: {
+              code: "BOT_NOT_FOUND",
+              message: `there is no bot ${target}`,
+            },
+          }),
+        );
+        return;
+      }
+      const managerId = fromBot ? receiver.id : target;
       const agent = workspaces.find((workspace) => workspace.id === sourceId);
       const manager = workspaces.find(
         (workspace) => workspace.id === managerId,
       );
       agentMessages.push({ managerId, sourceId, ...value });
-      if (agent?.role !== "coding" || agent.manager !== managerId) {
+      if (
+        !fromBot &&
+        (agent?.role !== "coding" || agent.manager !== managerId)
+      ) {
         response
           .writeHead(403, headers)
           .end(JSON.stringify({ error: { message: "not authorized" } }));
@@ -350,7 +386,7 @@ async function startBotLifecycle(
       const deliveryBearer = `agent-message-delivery-${randomUUID()}`;
       agentMessageDeliveries.set(deliveryBearer, {
         managerId,
-        agent: { id: agent.id, name: agent.name },
+        [fromBot ? "bot" : "agent"]: { id: agent.id, name: agent.name },
       });
       try {
         const forwarded = await fetch(
@@ -362,7 +398,9 @@ async function startBotLifecycle(
               "content-type": "application/json",
             },
             body: JSON.stringify({
-              text: value.text,
+              text: fromBot
+                ? `[bot ${agent.name} ${agent.id}] From another bot, not from the user:\n> ${value.text.replaceAll("\n", "\n> ")}`
+                : value.text,
               requestId: value.requestId,
             }),
           },

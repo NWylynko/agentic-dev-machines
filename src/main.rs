@@ -2,6 +2,7 @@ mod agent_queue;
 mod agent_slots;
 mod agents_file;
 mod auto_name;
+mod bot_messages;
 mod claude_agents;
 mod claude_login;
 mod client_release;

@@ -50,6 +50,14 @@ export function agentNeedsStart(agent: RuntimeWorkspace | undefined) {
   return !!agent?.stopped_at && agent.phase !== "deleting";
 }
 
+/** All that one bot sees of another (ADM-185). */
+export type OtherBot = {
+  id: string;
+  name: string;
+  harness: string;
+  status: string;
+};
+
 export type BotAgentManagement = {
   list(signal?: AbortSignal): Promise<RuntimeWorkspace[]>;
   status(id: string, signal?: AbortSignal): Promise<unknown>;
@@ -116,6 +124,14 @@ export type BotAgentManagement = {
   operationStatus(operationId: string, signal?: AbortSignal): Promise<unknown>;
   /** TASK-161: become the manager of an agent whose manager bot is deleted. */
   adopt(id: string, signal?: AbortSignal): Promise<unknown>;
+  listBots(signal?: AbortSignal): Promise<OtherBot[]>;
+  /** `bot` is a name or an ID. */
+  messageBot(
+    bot: string,
+    text: string,
+    requestId: string,
+    signal?: AbortSignal,
+  ): Promise<unknown>;
 };
 
 export function botAgentManagementFromEnvironment(config: {
@@ -146,6 +162,7 @@ export function botAgentManagementFromEnvironment(config: {
     method = "GET",
     body?: unknown,
     signal?: AbortSignal,
+    timeoutMs = 15000,
   ) {
     if (!url)
       throw new Error("ADM_LIFECYCLE_URL is required for bot agent management");
@@ -153,8 +170,8 @@ export function botAgentManagementFromEnvironment(config: {
       method,
       redirect: "error",
       signal: signal
-        ? AbortSignal.any([signal, AbortSignal.timeout(15000)])
-        : AbortSignal.timeout(15000),
+        ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
+        : AbortSignal.timeout(timeoutMs),
       headers: {
         authorization: `Bearer ${await token()}`,
         ...(body === undefined ? {} : { "content-type": "application/json" }),
@@ -321,6 +338,30 @@ export function botAgentManagementFromEnvironment(config: {
         {},
         signal,
       ),
+    listBots: async (signal) =>
+      (await request(
+        lifecycleUrl,
+        "/v1/runtime/bots",
+        "GET",
+        undefined,
+        signal,
+      )) as OtherBot[],
+    messageBot: async (bot, text, requestId, signal) => {
+      // Not a name at all: the path would match no route.
+      if (!/^[a-z0-9-]+$/i.test(bot))
+        throw new Error(
+          `there is no bot ${JSON.stringify(bot)}; listBots shows the bots you can message`,
+        );
+      return request(
+        lifecycleUrl,
+        `/v1/workspaces/${encodeURIComponent(bot)}/runtime/message`,
+        "POST",
+        { text, requestId },
+        signal,
+        // The lifecycle gives the receiver 25 s.
+        30000,
+      );
+    },
     operationStatus: (operationId, signal) =>
       request(
         lifecycleUrl,

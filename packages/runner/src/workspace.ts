@@ -87,6 +87,7 @@ import {
   applyLoop,
   createScheduleExtension,
   publicSchedule,
+  pendingWakeupNote,
   scheduleDocument,
   applyWakeup,
   carrySchedule,
@@ -266,8 +267,20 @@ export class Workspace {
     connectors?: WorkspaceConnectors,
   ) {
     this.config = config;
-    if (config.harness === "claude")
+    if (config.harness === "claude") {
       this.claudeCode = new ClaudeCodeSession(config, connectors);
+      this.claudeCode.newConversationNote = async (requestId) =>
+        pendingWakeupNote(
+          (
+            await this.harness.snapshot(
+              scheduleDocument,
+              this.conversation.id,
+              context,
+            )
+          )?.wakeup,
+          requestId,
+        );
+    }
     this.harness = harness;
     this.conversation = conversation;
     this.models = models;
@@ -993,9 +1006,15 @@ export class Workspace {
       const doc = await tx.doc(FreshConversationDocument, owner.id);
       const notice = doc.noticePending;
       doc.noticePending = false;
+      if (!notice) return owner.submit(tx, draft);
+      const { wakeup } = await tx.doc(scheduleDocument, owner.id);
+      const requestId = "requestId" in draft ? draft.requestId : undefined;
       return owner.submit(
         tx,
-        notice ? withFreshConversationNotice(draft) : draft,
+        withFreshConversationNotice(
+          draft,
+          pendingWakeupNote(wakeup, requestId),
+        ),
       );
     }, call);
   }

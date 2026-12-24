@@ -1,4 +1,12 @@
-import { arr, bool, int, obj, oneOf, opt, str } from "@earendil-works/pi-schema";
+import {
+  arr,
+  bool,
+  int,
+  obj,
+  oneOf,
+  opt,
+  str,
+} from "@earendil-works/pi-schema";
 import type { Context } from "@earendil-works/chord";
 import {
   defineDoc,
@@ -7,6 +15,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { randomUUID } from "node:crypto";
 import { agentNeedsStart, type BotAgentManagement } from "./bot-management.ts";
+import { botMessageTools } from "./bot-messages.ts";
 import { agentMessagesBotNote } from "./manager-messages.ts";
 import { admDocCheckpointWhen, type WorkspaceConfig } from "./types.ts";
 
@@ -194,6 +203,7 @@ export function botExtension(
       },
     ],
     tools: [
+      ...botMessageTools(config, assertActive, agents),
       defineTool({
         name: "saveProfile",
         description:

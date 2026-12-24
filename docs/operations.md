@@ -283,6 +283,10 @@ Bots execute their model and tools in their own workspace Pod. They can discover
 
 New bot conversations start one durable setup turn. The bot asks for an identity and purpose and publishes the setup question through `sendMessage`; its saved profile appears in future model instructions and survives Pod replacement. Ordinary model output remains private in diagnostics.
 
+A bot can message another bot, for example to ask the bot that runs deploys to ship a merged pull request: `listBots` shows the others (name, ID, harness and status, nothing else) and `messageBot` sends one a message by name or ID. The receiver reads it as its next turn, marked `[bot NAME ID] From another bot, not from the user:` with every line quoted, and is told to weigh it as a request, not to take it as your order. Coding agents can't use either tool. A stopped bot is started by the message; one that is waiting on its own question refuses it, and the sender is told. Two bots can send each other 20 messages in 24 hours, both ways together, so that they can't keep each other awake; the sender of the next one is told that it was not delivered (also in `adm system-log`). A bot has the tools once it runs this release: `adm update`, then `adm update-workspace BOT`.
+
+A message, an agent's report or a wakeup that finds a bot's prompt cache expired starts a new conversation with it, for Claude bots too. If a wakeup is still pending then, the first prompt also shows its time and prompt, because the bot's next `scheduleWakeup` replaces it. `adm prompt BOT TEXT --clear` does the same.
+
 A Pi bot that wakes after its provider's prompt cache has expired (anthropic and openai 5 min, xai 20 min since its last model call) starts that turn in a new conversation instead of resending its whole history uncached. Its active goals, loops and pending wakeup move with it, its profile and the files in `~` carry over, and its first message starts with `New conversation: the previous one went idle past its prompt cache.` The old conversation stays in `/resume`. Other providers keep the conversation. The runner logs each switch (`adm runner: bot NAME started a new conversation after N min idle …`).
 
 Bots and coding agents get external tools from the installation's MCP connectors (see [MCP connectors](#mcp-connectors)).
@@ -438,6 +442,7 @@ spec:
 ```
 
 - `adm setup` and `adm update` create the Cohort when the cluster has Kueue. Install Kueue, run `adm update`, and only then point the ClusterQueue at it: without the Cohort the queue has 0 slots and starts nobody. The same goes for a rebuilt cluster. To go back, give `claude-slots` a number and remove `cohortName`.
+- Nothing else may join the Cohort `adm-coding-agents`, no second ClusterQueue and no child Cohort: its preemption policy could evict running agents.
 - `adm-failover` keeps the number right within about 10 s. A lower number stops nobody; it only keeps new agents waiting.
 - When a node has been down for 180 s, its agents that hold a slot go back in line with priority 2,000,000, ahead of urgent tickets (1,000,000). Each takes the next free slot and carries on with its turn by itself. `adm list` shows them `queued`, `adm status NAME` says `Node lost: …`. Bots and agents outside the queue restart on another node at once, as without Kueue.
 - `adm doctor` (Agent slots) shows the number, the nodes it was counted from, and a missing Cohort or a ClusterQueue that isn't in it.
