@@ -98,6 +98,23 @@ ADM      1       12m (12m)  24s (24s)  1h 10m (1h 10m)  35m (35m)  — (—)    
 - **Idle** is any time without a turn, waiting for an answer included. ADM can't tell what an agent waits for (its CI, a review). A command Claude Code left running in the background counts as idle too.
 - Work is reported by the workspace's own runner, so an agent on an image from before this release shows its time up as **other** until `adm update-workspace`.
 - An agent whose node or Pod dies in the middle of a turn counts as working until its new Pod reports.
+
+#### How much of the Claude limits is used
+
+`adm usage` shows the 5-hour and the 7-day limit of the installation's Claude login (`adm login claude`), and `adm usage --json` the same for a script or a bot. It costs no tokens:
+
+```
+5-hour limit: 40 % used, resets in 2h 5m (2030-01-01 12:00Z)
+7-day limit:  15 % used, resets in 3d 4h (2030-01-04 14:00Z)
+Read 2m ago, by Claude in worker.
+```
+
+- Claude Code gets the numbers with each answer. `adm usage` shows the newest ones of all Claude Code agents and bots that run now, with their age. Anything used since then, also outside ADM, isn't in them.
+- A limit that has reset since the numbers were read is `unknown`, and so is one that Claude Code didn't give. In `--json` its `usedPercentage` is `null` and `unknown` says why.
+- `No numbers yet` means that no running agent has any: none runs, none has had an answer yet, or they are on an image from before this command (`adm update-workspace NAME`).
+- After `adm login claude` with another account, the old account's numbers stay until an agent gets its next answer.
+- They are for your information: ADM stops and starts nothing by them.
+- Your own status line (`/statusline`) keeps working in a workspace.
 - Only times, states, names and ticket numbers are kept: nothing an agent was told or wrote. ADM records from the update to this release on, and removes nothing.
 
 ## Published builds

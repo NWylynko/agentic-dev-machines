@@ -6,6 +6,7 @@ mod auto_name;
 mod bot_messages;
 mod claude_agents;
 mod claude_login;
+mod claude_usage;
 mod client_release;
 mod cluster;
 mod cluster_requirements;
@@ -20,6 +21,7 @@ mod image_builds;
 mod images;
 mod infisical;
 mod installation_defaults;
+mod last_restart;
 mod lease;
 mod lifecycle;
 mod lifecycle_http;
@@ -406,6 +408,14 @@ pub enum Action {
         #[arg(long, value_parser = loops::parse_interval)]
         since: Option<u64>,
         /// Print every agent's states, and the averages, as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show how much of the Claude 5-hour and 7-day limits is used, and when they reset.
+    ///
+    /// The newest numbers any running Claude Code agent or bot got, with their age.
+    Usage {
+        /// Print the numbers as JSON; one that isn't known is null.
         #[arg(long)]
         json: bool,
     },
@@ -1240,6 +1250,7 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 12] {
         match workspace["runtime_status"]["diskBytes"].as_u64() {
             _ if phase == "deleted" => "—".to_owned(),
             Some(bytes) => longhorn_storage::gib(bytes),
+            None if workspace["runtime_status"]["diskUnavailable"].is_string() => "—".to_owned(),
             None => "unknown".to_owned(),
         },
         workspace["workspace_image"]
@@ -1476,6 +1487,9 @@ fn print_status(status: &Value) {
         && kind != "stop"
     {
         println!("In progress: {kind}, {stage}");
+    }
+    if let Some(line) = last_restart::status_line(&status["workspace"]) {
+        println!("{line}");
     }
     for line in agent_queue::status_lines(&status["workspace"], &status["activity"]) {
         println!("{line}");
@@ -2663,6 +2677,7 @@ fn run(cli: &Cli) -> Result<()> {
         Action::Storage { json } => storage_report::run_storage(cli, *json),
         Action::Nodes { json } => node_report::run(cli, *json),
         Action::Timeline { names, since, json } => agent_states::run(cli, names, *since, *json),
+        Action::Usage { json } => claude_usage::run(cli, *json),
         Action::Images { command } => images::run_images(cli, command),
         Action::SystemLog {
             service,

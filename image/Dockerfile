@@ -239,7 +239,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-ins
  && rm -rf /var/lib/apt/lists/*
 
 FROM workspace-files AS agent-files
-COPY --chmod=755 image/adm-claude image/adm-claude-mcp image/adm-claude-credentials image/adm-claude-agents-file image/adm-claude-notes /usr/local/bin/
+COPY --chmod=755 image/adm-claude image/adm-claude-mcp image/adm-claude-credentials image/adm-claude-agents-file image/adm-claude-notes image/adm-claude-status-line /usr/local/bin/
 
 FROM agent-tools AS adm-bot
 COPY --link --from=runtime-modules /src/node_modules /opt/adm/node_modules
