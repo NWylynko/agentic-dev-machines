@@ -75,7 +75,7 @@ test("lifecycle may request tokens only for workspace runtime service accounts",
         !(
           rule.apiGroups.includes("") &&
           rule.resources.includes("nodes") &&
-          rule.verbs.some((verb) => !["get", "list"].includes(verb))
+          rule.verbs.some((verb) => !["get", "list", "watch"].includes(verb))
         ) &&
         !rule.resources.includes("volumeattachments") &&
         !(rule.resources.includes("pods") && rule.verbs.includes("delete")),
@@ -91,8 +91,16 @@ test("lifecycle may request tokens only for workspace runtime service accounts",
     );
   assert.deepEqual(
     rulesFor("nodes").map(({ resources, verbs }) => ({ resources, verbs })),
-    [{ resources: ["nodes"], verbs: ["get", "list"] }],
+    [{ resources: ["nodes"], verbs: ["get", "list", "watch"] }],
     "the lifecycle only reads nodes",
+  );
+  // ADM-161: the Service ranges and the Kubernetes API's address, read-only.
+  assert.deepEqual(
+    role.rules.filter((rule) => rule.resources.some((resource) => ["servicecidrs", "endpointslices"].includes(resource))),
+    [
+      { apiGroups: ["networking.k8s.io"], resources: ["servicecidrs"], verbs: ["get", "list"] },
+      { apiGroups: ["discovery.k8s.io"], resources: ["endpointslices"], verbs: ["get", "list", "watch"] },
+    ],
   );
   assert.deepEqual(
     rulesFor("pods/resize").map(({ resources, verbs }) => ({ resources, verbs })),

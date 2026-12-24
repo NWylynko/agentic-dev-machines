@@ -118,20 +118,24 @@ parameters:
 YAML
 
 step "fake GitHub and Anthropic, outside the cluster like the real ones"
-# On this host, reached by the node's IP: workspace NetworkPolicy lets Pods
-# reach the internet but no Pod or Service address, so an in-cluster fake is
-# unreachable from workspaces. Log: /tmp/outside-services.log.
-node_ip=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+# On this host, at a private address of its own that is not the node's, like a
+# server on the owner's network: workspaces reach no private address until
+# egress-allowed-cidrs opens it (ADM-161), set below as an owner would. The
+# second address stays closed, for the test that it is.
+# Log: /tmp/outside-services.log.
+outside_address=10.99.0.1
+sudo ip address add "$outside_address/32" dev lo
+sudo ip address add 10.99.0.2/32 dev lo
 nohup node "$here/outside-services.mjs" >/tmp/outside-services.log 2>&1 &
 i=0
-until curl -fs "http://$node_ip:8080/requests" >/dev/null; do
+until curl -fs "http://$outside_address:8080/requests" >/dev/null; do
   i=$((i + 1)); [ "$i" -lt 50 ] || { cat /tmp/outside-services.log >&2; exit 1; }
   sleep 0.2
 done
 
 step "point ADM at the fakes"
 # Before setup, so the lifecycle's first start already has them.
-fake="http://$node_ip:8080"
+fake="http://$outside_address:8080"
 kubectl apply -f - <<YAML
 apiVersion: v1
 kind: Namespace
@@ -147,6 +151,12 @@ step "adm setup: release images, adm-replicated, install"
 # Enter takes each default. The fifth is for a --version from before ADM-153,
 # which also asks for a timezone; setup now asks four questions.
 printf '\n\n\n\n\n' | "$adm" setup
+
+step "let workspaces reach the fakes' private address"
+# A --version from before ADM-161 has no such setting and blocks no private address.
+if "$adm" settings </dev/null | grep -q egress-allowed-cidrs; then
+  "$adm" settings set egress-allowed-cidrs "$outside_address/32"
+fi
 
 step "write the GitHub and Claude logins"
 # provider-auth makes its folder only when it arms, on its first request if it

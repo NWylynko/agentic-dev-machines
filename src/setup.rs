@@ -228,6 +228,7 @@ pub fn run(cli: &Cli) -> Result<()> {
                 *path = std::env::current_dir()?.join(&*path);
             }
             crate::setup_connection::preflight(&connection)?;
+            crate::workspace_egress::before_setup(&connection)?;
             crate::setup_control_plane::install(
                 &connection,
                 &default_role_image(cli, "CONTROL_IMAGE")?,

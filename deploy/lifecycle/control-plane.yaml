@@ -43,10 +43,20 @@ rules:
     resources: ["limitranges"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]
   # The size check at create and resize reads each node's allocatable
-  # (TASK-310). Read-only: moving Pods off a dead node is adm-failover's job.
+  # (TASK-310), and workspaces are kept from every node's address, also of one
+  # that joins later (ADM-161). Read-only: moving Pods off a dead node is
+  # adm-failover's job.
   - apiGroups: [""]
     resources: ["nodes"]
+    verbs: ["get", "list", "watch"]
+  # The Service ranges workspaces are kept from, and the Kubernetes API's own
+  # address for those that may use it (ADM-161). Read-only.
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["servicecidrs"]
     verbs: ["get", "list"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["get", "list", "watch"]
   - apiGroups: [""]
     resources: ["serviceaccounts"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

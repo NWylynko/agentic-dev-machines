@@ -44,6 +44,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("PUT", "/v1/workspaces/{alpha}/herdr", "{}"),
     ("GET", "/v1/settings", ""),
     ("PUT", "/v1/settings/default-harness", "{}"),
+    ("POST", "/v1/workspace-egress/apply", ""),
     ("POST", "/v1/update-check", "{}"),
     ("POST", "/v1/image-builds/latest", "{}"),
     ("POST", "/v1/runtime/maintenance/extend", "{}"),

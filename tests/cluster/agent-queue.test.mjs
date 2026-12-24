@@ -95,14 +95,13 @@ for (let run = 1; run <= queueRuns; run++)
 test(`a full queue holds new agents in priority order, a freed slot admits the highest, and nothing running is preempted${queueRuns > 1 ? ` (run ${run} of ${queueRuns})` : ""}`, async () => {
   // The installation's tracker connector, signed in, pointing at the fake
   // Tracker on the runner host (what `adm mcp add` + login would store).
-  const nodeIp = (await kubectl("get", "nodes", "-o", "jsonpath={.items[0].status.addresses[?(@.type==\"InternalIP\")].address}")).trim();
   await kubectl(
     "-n", "adm-system", "exec", "deploy/adm-lifecycle", "-c", "provider-auth", "--", "node", "--input-type=module", "-e",
     `import { readFileSync, writeFileSync } from 'node:fs';
      const file = '/var/lib/adm/provider-auth/connectors.json';
      let state = { connectors: {} };
      try { state = JSON.parse(readFileSync(file, 'utf8')); } catch {}
-     state.connectors.tracker = { url: 'http://${nodeIp}:8080/tracker/mcp', addedAt: Date.now(), revision: 1, signedInAt: Date.now(),
+     state.connectors.tracker = { url: 'http://10.99.0.1:8080/tracker/mcp', addedAt: Date.now(), revision: 1, signedInAt: Date.now(),
        oauth: { tokens: { access_token: 'tracker-ci-token', token_type: 'Bearer' } } };
      writeFileSync(file, JSON.stringify(state), { mode: 0o600 });`,
   );

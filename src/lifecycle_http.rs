@@ -77,6 +77,7 @@ pub(crate) fn serve(listener: std::net::TcpListener, api: Api) -> Result<()> {
             .merge(crate::settings::routes())
             .merge(crate::repo_registry::routes())
             .merge(crate::update_check::routes())
+            .merge(crate::workspace_egress::routes())
             .merge(crate::image_builds::routes())
             .merge(crate::external_mcp::routes())
             .merge(crate::claude_login::routes())
