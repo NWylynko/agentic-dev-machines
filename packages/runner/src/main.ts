@@ -40,6 +40,7 @@ import { pullClaudeLogin, watchClaudeLogin } from "./claude-login.ts";
 import { watchClaudeRestart } from "./claude-resume.ts";
 import { claudeUsageReport } from "./claude-usage.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
+import { KeptMessages } from "./kept-messages.ts";
 import {
   agentMessageInput,
   type AgentMessageAuthorization,
@@ -587,6 +588,19 @@ async function openWorkspace(
         await resume();
       }),
     );
+  // Messages kept while Claude started (ADM-260), also by an earlier runner;
+  // a prompt that waited for this start comes first (ADM-68).
+  if (workspace.claudeCode && config.role === "bot" && !passive) {
+    const kept = await KeptMessages.open(workspace.claudeCode, async (type) => {
+      if (runtimeLease?.starting) await once(startOver, "over");
+      await serialized(async () => {
+        await assertActive(config.id);
+        await type();
+      });
+    });
+    workspace.claudeCode.kept = kept;
+    workspace.events.on("look-again", () => void kept.deliver());
+  }
   // A turn the shared login's renewal stopped goes on by itself (ADM-217),
   // unless a prompt that waited for this start comes first (ADM-68).
   if (workspace.claudeCode && !passive)
@@ -1701,6 +1715,12 @@ async function workspaceRoute(
     const { content, requestId } = agentMessageInput(authorization, data);
     // One harness per workspace (TASK-255): a Claude bot gets every
     // report typed into its Claude session, a Pi bot as a follow-up turn.
+    // Before `serialized`, which a prompt may hold until Claude is up.
+    if (workspace.claudeCode?.kept) {
+      await assertActive(id, requestSignal);
+      if (await workspace.claudeCode.kept.keep(content, requestId))
+        return json(response, 202, { status: "waiting" });
+    }
     return await serialized(async () => {
       await assertActive(id, requestSignal);
       if (workspace.claudeCode) {
