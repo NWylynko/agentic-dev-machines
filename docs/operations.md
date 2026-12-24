@@ -619,6 +619,25 @@ adm mcp add github https://api.githubcopilot.com/mcp/ --client-id CLIENT_ID
 
 adm asks for the client secret with a hidden prompt (or reads stdin's first line when it is not a terminal; empty means a public client). The authority keeps the client with the connector, so `adm mcp login` reuses it and refreshes authenticate with it; `adm mcp list --json` shows `clientId`, never the secret. Adding again with another client replaces it and signs in afresh. The CLI also listens on a loopback port, so a browser on the same device finishes sign-in by itself and only the one-time code is passed to the authority. Over SSH the browser is on another device and cannot reach that port: when adm prints `Or paste the URL your browser ended up on:`, paste the full URL from the browser's address bar. Whichever arrives first finishes the sign-in. With stdin closed, adm waits on the loopback port only. The authority stores the grant on its persistent volume beside provider credentials, refreshes it centrally, and gives workspace Pods only access tokens after validating their projected identity. Refresh tokens never reach a Pod, and no token is written to ADM config, workspace files, logs or chat.
 
+A sign-in asks for every scope the server lists. To give agents less, name the scopes with `--scope` (repeat it, or separate them with spaces):
+
+```sh
+adm mcp add NAME URL --scope SCOPE
+```
+
+The connector keeps them, so `adm mcp login` asks for the same ones, and `adm mcp list --json` shows them as `scope`. Adding it again with other scopes signs it out and in again; without `--scope` it keeps the ones it has. To go back to everything the server lists, run `adm mcp remove NAME` and add it again. That doesn't revoke the old login at the server: run `adm mcp logout NAME` first for that.
+
+### Google Search Console
+
+Google's server has two read-only tools: `sites_list`, and `query` for clicks, impressions, click-through rate and position. It lists full access among its scopes, so name the read-only one. In a Google Cloud project, enable the Search Console API, set up the Google Auth Platform (for a Gmail account: External, then Publish app, because a sign-in to an app in Testing ends after 7 days) and create an OAuth client of type Desktop app. Then:
+
+```sh
+adm mcp add search-console https://searchconsole.googleapis.com/mcp --opt-in \
+  --client-id CLIENT_ID --scope https://www.googleapis.com/auth/webmasters.readonly
+```
+
+Google answers `tools/list` without a login, so the tools that `adm` prints don't prove the sign-in works. Ask an agent that has the connector to list the sites.
+
 ### GitHub Actions
 
 The `github` connector shows whether checks passed, but not their logs. GitHub serves its Actions tools at an address of their own, so they are a second connector, with the same OAuth app as `github`, which stays as it is:
