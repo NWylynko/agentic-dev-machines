@@ -2,15 +2,11 @@
 //! `etcd`, both from the `adm-dev` image, ready in about 3 s. Nothing else of a
 //! cluster runs, so Pods are never scheduled and a test writes their status.
 
-use super::without_host_adm_environment;
+use super::{reserve_port, without_host_adm_environment};
 use std::{
     fs::{self, File},
     io::ErrorKind,
-    net::{Ipv4Addr, SocketAddr, TcpListener},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::process::CommandExt,
-    },
+    os::{fd::OwnedFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
@@ -68,7 +64,7 @@ impl ApiServer {
                 .args(["--advertise-client-urls", "http://127.0.0.1:1"]),
             &path.join("etcd.log"),
         );
-        let (port, reserved) = reserve_port();
+        let (port, reserved) = reserve_port(libc::SO_REUSEPORT);
         let server = Self {
             server: Some(spawn_server(path, port)),
             _etcd: etcd,
@@ -227,35 +223,4 @@ fn spawn_server(folder: &Path, port: u16) -> Program {
             .arg(&key),
         &folder.join("apiserver.log"),
     )
-}
-
-/// A port that stays this test's: bound but never listened on, so no other
-/// process gets it (ADM-187) and every connection goes to the API server.
-fn reserve_port() -> (u16, OwnedFd) {
-    unsafe {
-        let descriptor = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
-        assert!(descriptor >= 0, "{}", std::io::Error::last_os_error());
-        let socket = OwnedFd::from_raw_fd(descriptor);
-        let on: libc::c_int = 1;
-        let shared = libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_REUSEPORT,
-            (&raw const on).cast(),
-            size_of_val(&on) as libc::socklen_t,
-        );
-        assert_eq!(shared, 0, "{}", std::io::Error::last_os_error());
-        let mut address: libc::sockaddr_in = std::mem::zeroed();
-        address.sin_family = libc::AF_INET as libc::sa_family_t;
-        address.sin_addr.s_addr = u32::from(Ipv4Addr::LOCALHOST).to_be();
-        let size = size_of_val(&address) as libc::socklen_t;
-        let bound = libc::bind(socket.as_raw_fd(), (&raw const address).cast(), size);
-        assert_eq!(bound, 0, "{}", std::io::Error::last_os_error());
-        // Only asks for the address: the socket doesn't listen.
-        let listener = TcpListener::from(socket);
-        let SocketAddr::V4(address) = listener.local_addr().unwrap() else {
-            unreachable!("an IPv4 socket")
-        };
-        (address.port(), listener.into())
-    }
 }
