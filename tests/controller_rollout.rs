@@ -489,6 +489,47 @@ fn a_new_controller_image_is_pulled_before_the_running_controller_stops() {
         assert_eq!(container["securityContext"]["runAsNonRoot"], true);
     }
 
+    // Without Longhorn setup has storage of its own to install (ADM-295), and that
+    // waits for the pull too.
+    let kubeconfig = cluster.api.kubeconfig();
+    let settings = [
+        "configmap",
+        "longhorn-default-setting",
+        "-n",
+        "longhorn-system",
+    ];
+    done(kubectl(
+        &kubeconfig,
+        &[&["delete"], &settings[..]].concat(),
+        None,
+    ));
+    let class = json!({"apiVersion":"storage.k8s.io/v1","kind":"StorageClass","metadata":{"name":"cloud"},"provisioner":"ebs.csi.aws.com"});
+    done(kubectl(&kubeconfig, &["create", "-f", "-"], Some(&class)));
+    let kubelet = Kubelet::start(&cluster, Pulls::Refused);
+    let told = cluster.adm(&[
+        "setup",
+        "--without-longhorn",
+        "--work-storage-class",
+        "cloud",
+        "--scratch-storage-class",
+        "cloud",
+    ]);
+    assert_eq!(kubelet.stop().len(), 1, "{told}");
+    assert!(told.contains("Nothing was stopped or changed"), "{told}");
+    assert_eq!(cluster.controller(), before);
+    let classes = cluster.get(&["storageclass"]);
+    assert_eq!(classes["items"].as_array().unwrap().len(), 1, "{classes}");
+    done(kubectl(
+        &kubeconfig,
+        &["delete", "storageclass", "cloud"],
+        None,
+    ));
+    done(kubectl(
+        &kubeconfig,
+        &[&["create"], &settings[..]].concat(),
+        None,
+    ));
+
     // What a command that was cut off left behind.
     let mut left_over = json!({"apiVersion":"apps/v1","kind":"DaemonSet","metadata":{"name":PULLER,"namespace":"adm-system","labels":{"left-over":"yes"}},
         "spec":{"selector":{"matchLabels":{"old":"run"}},"template":{"metadata":{"labels":{"old":"run"}},"spec":{"containers":[{"name":"image","image":"registry.example/adm-control:abandoned"}]}}}});
