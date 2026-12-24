@@ -16,9 +16,16 @@
 use crate::{
     Cli,
     agent_queue::{QUEUE_CLUSTER_QUEUE, QUEUE_SLOT_RESOURCE, QUEUE_SLOTS_PER_NODE, absent},
+    cluster::answered,
+    failover::REQUEST_TIMEOUT,
     workspaces::kubectl,
 };
 use anyhow::{Context, Result, bail};
+use k8s_openapi::api::core::v1::Node;
+use kube::{
+    Api, Client, ResourceExt,
+    api::{DynamicObject, Patch, PatchParams},
+};
 use serde_json::{Value, json};
 
 /// ADM's own Cohort. The RBAC rules in control-plane.yaml name it too.
@@ -157,21 +164,29 @@ fn annotation<'a>(cohort: &'a Value, name: &str) -> Option<&'a str> {
 }
 
 /// `live`, `cordoned` or `down`, and since when its Ready condition says so.
-fn node_state(node: &Value) -> (&'static str, &str) {
-    let ready = node["status"]["conditions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|condition| condition["type"] == "Ready")
-        .unwrap_or(&Value::Null);
-    let state = if ready["status"] != "True" {
+fn node_state(node: &Node) -> (&'static str, String) {
+    let ready = crate::failover::ready_condition(node);
+    let state = if ready.is_none_or(|ready| ready.status != "True") {
         "down"
-    } else if node["spec"]["unschedulable"] == true {
+    } else if node.spec.as_ref().and_then(|spec| spec.unschedulable) == Some(true) {
         "cordoned"
     } else {
         "live"
     };
-    (state, ready["lastTransitionTime"].as_str().unwrap_or("?"))
+    let since = ready.and_then(|ready| ready.last_transition_time.as_ref());
+    (state, since.map_or("?".into(), |since| since.0.to_string()))
+}
+
+fn cohorts(client: &Client) -> Api<DynamicObject> {
+    Api::all_with(client.clone(), &crate::cluster::kueue("Cohort"))
+}
+
+/// `adm-failover`'s read. `None` without Kueue too: it has nothing to do then.
+pub async fn current(client: &Client) -> Result<Option<Value>> {
+    let cohort = answered(REQUEST_TIMEOUT, cohorts(client).get_opt(COHORT))
+        .await
+        .context("read the agent slots' Cohort")?;
+    Ok(cohort.map(serde_json::to_value).transpose()?)
 }
 
 /// `adm-failover`: sets the slots to the number per node for each node that is
@@ -182,7 +197,7 @@ fn node_state(node: &Value) -> (&'static str, &str) {
 /// last change. So any change of a node is a write, even one that leaves the
 /// number alone, and a replica that was cut off can't put back a number it
 /// worked out before that change: Kubernetes refuses it as a conflict.
-pub fn follow_nodes(cli: &Cli, cohort: &Value, nodes: &Value) -> Result<()> {
+pub async fn follow_nodes(client: &Client, cohort: &Value, nodes: &[Node]) -> Result<()> {
     let setting = |name: &str| {
         annotation(cohort, name).with_context(|| {
             format!("Cohort {COHORT} has no annotation {name}; run adm update to put it back")
@@ -192,17 +207,11 @@ pub fn follow_nodes(cli: &Cli, cohort: &Value, nodes: &Value) -> Result<()> {
         .parse()
         .with_context(|| format!("annotation {SLOTS_PER_NODE} of Cohort {COHORT}"))?;
     let resource = setting(SLOT_RESOURCE)?;
-    let mut counted: Vec<(&str, &str, &str)> = nodes["items"]
-        .as_array()
-        .context("the node list has no items")?
+    let mut counted: Vec<(String, &str, String)> = nodes
         .iter()
         .map(|node| {
             let (state, since) = node_state(node);
-            (
-                node["metadata"]["name"].as_str().unwrap_or("?"),
-                state,
-                since,
-            )
+            (node.name_any(), state, since)
         })
         .collect();
     counted.sort_unstable();
@@ -220,16 +229,18 @@ pub fn follow_nodes(cli: &Cli, cohort: &Value, nodes: &Value) -> Result<()> {
     if before == Some(wanted) && annotation(cohort, COUNTED_NODES) == Some(&counted) {
         return Ok(());
     }
-    patch(
-        cli,
-        &json!({
-            "metadata":{
-                "resourceVersion":cohort["metadata"]["resourceVersion"],
-                "annotations":{COUNTED_NODES:counted},
-            },
-            "spec":{"resourceGroups":quota(resource, wanted)},
-        }),
-    )?;
+    let patch = Patch::Merge(json!({
+        "metadata":{
+            "resourceVersion":cohort["metadata"]["resourceVersion"],
+            "annotations":{COUNTED_NODES:counted},
+        },
+        "spec":{"resourceGroups":quota(resource, wanted)},
+    }));
+    answered(
+        REQUEST_TIMEOUT,
+        cohorts(client).patch(COHORT, &PatchParams::default(), &patch),
+    )
+    .await?;
     if before != Some(wanted) {
         eprintln!(
             "adm failover: {wanted} agent slots, {per_node} for each of {live} live nodes ({counted})"

@@ -11,6 +11,7 @@ mod client_release;
 mod cluster;
 mod cluster_requirements;
 mod connectors;
+mod controller_rollout;
 mod create_dialogue;
 mod diagnostics;
 mod external_mcp;

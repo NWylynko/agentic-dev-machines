@@ -286,6 +286,7 @@ case "$*" in
   *"get secret adm-lifecycle-token"*) exit 0 ;;
   *"apply -f -"*) manifest=$(cat); case "$manifest" in *'"StorageClass"'*) exit 0 ;; esac; printf '%s' "$manifest" > ${JSON.stringify(applied)}.manifest; printf 'image=${targetControlImage}\\n' > ${JSON.stringify(applied)} ;;
   *"rollout status deployment/adm-lifecycle"*) exit 0 ;;
+  *"delete daemonset adm-control-image"*) ;;
   *"create secret generic adm-lifecycle-token"*) cat >/dev/null ;;
   *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
 esac
