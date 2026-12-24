@@ -1,6 +1,6 @@
 keep this file up to date
 
-Current facts only. When a ticket lands, update the relevant section here and add the dated detail (what changed, gotchas, what is still to verify live) to [`docs/implementation-notes.md`](docs/implementation-notes.md). Grep that file by `TASK-<n>` for the history behind any area.
+Current facts only. When a ticket lands, update the relevant section here and add the dated detail (what changed, gotchas, what is still to verify live) as a new file, `docs/notes/ADM-<n>.md` (format in [`docs/notes/README.md`](docs/notes/README.md)), so that pull requests don't conflict. Never add to `docs/implementation-notes.md`, the archive of older notes. For the history behind any area, search both: `grep -rn "ADM-<n>" docs/notes docs/implementation-notes.md` (older tickets are `TASK-<n>`).
 
 Tickets live in Linear (team `TASK`, project `P-TASK-2`). Read [LINEAR.md](LINEAR.md) before touching Linear through the MCP, and the `triage-backlog` skill ([`.agents/skills/triage-backlog/SKILL.md`](.agents/skills/triage-backlog/SKILL.md)) before triaging or grooming the backlog.
 
