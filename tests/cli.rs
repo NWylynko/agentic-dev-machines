@@ -622,8 +622,10 @@ fn fixture_with_runner(runner_override: Option<&str>) -> TestFixture {
     fs::write(root.path().join("runner-url"), runner_url).unwrap();
     let kubectl = root.path().join("kubectl");
     fs::write(root.path().join("offline-token"), "fixture-token\n").unwrap();
-    fs::write(&kubectl, r##"#!/usr/bin/env python3
-import fcntl, json, os, pathlib, subprocess, sys
+    support::write_python_kubectl(
+        &kubectl,
+        r##"#!/usr/bin/env python3
+import fcntl, json, os, pathlib, sys
 path = pathlib.Path(__file__).parent / 'cluster.json'
 # The lifecycle renews its Lease while other calls run, and every call reads
 # cluster.json, so files are replaced whole: a half-written one would fail the
@@ -765,6 +767,7 @@ elif args[:2] == ['delete','namespace']:
 elif args[0] == 'wait':
     if '--for=jsonpath=' in ' '.join(args) and pathlib.Path(__file__).parent.joinpath('real-kubectl-parser').exists():
         parser = pathlib.Path(__file__).parent.joinpath('real-kubectl-parser').read_text().strip()
+        import subprocess
         result = subprocess.run([parser, '--server=http://127.0.0.1:9', '--request-timeout=1s', *args], text=True, capture_output=True)
         pathlib.Path(__file__).parent.joinpath('real-kubectl-result').write_text(repr(args) + '\n' + result.stderr)
         if 'unexpected path string' in result.stderr.lower() or 'connection refused' not in result.stderr.lower():
@@ -866,6 +869,7 @@ elif args and args[0] == 'exec':
         # in a real Pod.
         workdir = pathlib.Path(exec_root) / namespace / 'workspace'
         workdir.mkdir(parents=True, exist_ok=True)
+        import subprocess
         result = subprocess.run(command, cwd=workdir, env=env)
         sys.exit(result.returncode)
 elif args and args[0] == 'port-forward':
@@ -913,8 +917,8 @@ elif args and args[0] == 'port-forward':
             os._exit(1)
         time.sleep(0.05)
 else: print('unexpected kubectl arguments: '+repr(args),file=sys.stderr);sys.exit(2)
-"##).unwrap();
-    fs::set_permissions(kubectl, fs::Permissions::from_mode(0o755)).unwrap();
+"##,
+    );
     fs::write(
         root.path().join("lifecycle-token"),
         "fixture-lifecycle-token\n",

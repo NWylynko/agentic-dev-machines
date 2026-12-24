@@ -444,9 +444,11 @@ fn set_setting(url: &str, key: &str, value: &str) {
     assert_eq!(set.status(), 200, "{}", set.text().unwrap());
 }
 
+/// The limit only ends a wait that would never end, so it is far above what a
+/// create takes on a busy machine (ADM-291).
 #[track_caller]
 fn wait_for<T>(mut read: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(value) = read() {
             return value;
@@ -472,7 +474,7 @@ fn applied_workspace_deployment(root: &Path) -> Value {
 }
 
 const FAKE_KUBECTL: &str = r##"#!/usr/bin/env python3
-import base64, contextlib, datetime, fcntl, json, os, pathlib, re, sys, time, urllib.request, uuid
+import contextlib, fcntl, json, os, pathlib, re, sys, time
 root=pathlib.Path(__file__).parent
 args=sys.argv[1:]
 args=[arg for arg in args if not arg.startswith('--request-timeout=')]
@@ -518,6 +520,7 @@ def pod_resources(namespace):
 with locked():
     with (root/'kubectl-invocations').open('a') as invocations: invocations.write(json.dumps(sys.argv[1:])+'\n')
 def validate_lease_microtime(doc):
+    import datetime
     for field in ['acquireTime','renewTime']:
         value=doc['spec'].get(field,'')
         if not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z',value):
@@ -693,6 +696,7 @@ elif args[:3] == ['create','--raw','/apis/authentication.k8s.io/v1/tokenreviews'
         print(json.dumps({'status':{'authenticated':True,'audiences':['adm-lifecycle'],'user':user}}))
     elif request['spec']['token'].count('.')==2:
         # A JWT-shaped token: its payload names the Pod it is bound to, like a real projected ServiceAccount token.
+        import base64
         payload=request['spec']['token'].split('.')[1]
         claims=json.loads(base64.urlsafe_b64decode(payload+'='*(-len(payload)%4)))
         pod=claims['adm-test-pod']
@@ -967,6 +971,7 @@ elif args[:3] == ['rollout','status','deployment/workspace']:
     workspace_id=deployment['metadata']['labels']['adm.dev/workspace-id']
     # A coding workspace's container is dev, a bot's is bot (src/workspaces.rs).
     put(root/'pod-image', next(container['image'] for container in deployment['spec']['template']['spec']['containers'] if container['name'] in ('dev','bot')))
+    import urllib.request, uuid
     pod_uid=str(uuid.uuid4())
     put(root/'expected-pod-uid', pod_uid)
     if (root/'expected-bot-namespace').exists() and namespace == (root/'expected-bot-namespace').read_text():
@@ -1067,14 +1072,12 @@ fn run_fake_kubectl(root: &Path, args: &[&str], stdin: Option<&str>) -> std::pro
 
 #[test]
 fn fake_kubectl_concurrent_processes_never_tear_or_lose_shared_state() {
-    use std::os::unix::fs::PermissionsExt;
     const WRITERS: usize = 6;
     const READERS: usize = 4;
     const ROUNDS: usize = 60;
     let root = tempfile::tempdir().unwrap();
     let kubectl = root.path().join("kubectl");
-    fs::write(&kubectl, FAKE_KUBECTL).unwrap();
-    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
+    support::write_python_kubectl(&kubectl, FAKE_KUBECTL);
     let lease = |version: &str| {
         json!({
             "metadata": {"resourceVersion": version},
@@ -1164,16 +1167,10 @@ fn fake_kubectl_concurrent_processes_never_tear_or_lose_shared_state() {
 
 #[test]
 fn create_retries_recover_only_the_latest_failed_attempt_after_restart() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner_server) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("fail-wait"), "fail").unwrap();
     fs::write(root.path().join("storage-release"), "continue").unwrap();
@@ -1370,16 +1367,10 @@ fn the_failover_sweep_and_the_node_cache_end_on_sigterm() {
 /// naming the full node, instead of a 180 s readiness timeout.
 #[test]
 fn create_names_a_full_node_at_once_and_quotes_longhorn_when_a_volume_cannot_be_placed() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner_server) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "continue").unwrap();
     let gib = 1u64 << 30;
@@ -1570,18 +1561,12 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
     give_up_on_requests(authority_address.port());
     let (runner_url, runner_port, runner_server) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     let (status_port, status_server) = start_runtime_status_server(root.path());
     fs::write(
         root.path().join("runtime-status-port"),
         status_port.to_string(),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
     )
     .unwrap();
     let (url, port) = lifecycle_url();
@@ -4292,14 +4277,8 @@ with (root/'fixture.lock').open('a') as lock:
 /// Two replicas sweep without a lock, so two concurrent sweeps must converge.
 #[test]
 fn failover_moves_adm_pods_and_the_lifecycle_off_a_dead_node_and_releases_only_their_volumes() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("kubectl"), FAILOVER_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAILOVER_KUBECTL);
     let now = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
@@ -4471,16 +4450,10 @@ fn failover_moves_adm_pods_and_the_lifecycle_off_a_dead_node_and_releases_only_t
 /// depend on the thing being recovered.
 #[test]
 fn the_lifecycle_runs_no_node_failover_sweep() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     let (url, port) = lifecycle_url();
     fs::write(root.path().join("lifecycle-url"), &url).unwrap();
@@ -4527,16 +4500,10 @@ fn is_background_kubectl(args: &[String]) -> bool {
 #[test]
 fn authenticated_runtime_requests_and_health_start_a_constant_number_of_kubectl_processes() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     // The shared authority: a logged-out GitHub login, and an empty connector catalog.
@@ -4722,16 +4689,10 @@ fn authenticated_runtime_requests_and_health_start_a_constant_number_of_kubectl_
 
 #[test]
 fn lifecycle_fences_itself_within_the_lease_duration_when_renewal_hangs() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     let (url, port) = lifecycle_url();
     fs::write(root.path().join("lifecycle-url"), &url).unwrap();
@@ -4822,7 +4783,6 @@ fn start_maintenance_fixture_with_env(
     release: Option<&str>,
     env: &[(&str, &str)],
 ) -> MaintenanceFixture {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let env = release
         .map(|release| ("ADM_RELEASE", release))
@@ -4832,12 +4792,7 @@ fn start_maintenance_fixture_with_env(
     fs::write(root.path().join("service-env.json"), json!(env).to_string()).unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (status_port, status_server) = start_runtime_status_server(root.path());
@@ -7248,17 +7203,11 @@ fn git_in(directory: &Path, args: &[&str]) -> String {
 #[test]
 fn registered_repositories_get_one_shared_base_that_workspaces_mount_read_only() {
     use base64::Engine;
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner_server) = start_runner_stub();
     let (authority_url, authority_port, authority_server) = start_public_github_authority();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "continue").unwrap();
 
@@ -7525,16 +7474,10 @@ fn registered_repositories_get_one_shared_base_that_workspaces_mount_read_only()
 /// and the old holder's renewal is rejected, instead of waiting out 300 s.
 #[test]
 fn a_moved_workspace_claims_its_lease_at_once_and_the_old_holder_is_revoked() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -7654,7 +7597,6 @@ fn a_moved_workspace_claims_its_lease_at_once_and_the_old_holder_is_revoked() {
 /// installation's timezone and default model unless it names its own (TASK-241).
 #[test]
 fn bot_created_coding_agents_run_the_cluster_release_images() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     fs::write(
         root.path().join("service-env.json"),
@@ -7674,12 +7616,7 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -7824,7 +7761,6 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
 #[test]
 fn repository_login_survives_a_user_slower_than_thirty_seconds() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, _runner_port, _runner_server) = start_runner_stub();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7864,12 +7800,7 @@ fn repository_login_survives_a_user_slower_than_thirty_seconds() {
     });
     give_up_on_requests(authority_port);
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(
         root.path().join("service-env.json"),
@@ -7954,7 +7885,6 @@ fn start_github_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
 #[test]
 fn workspaces_pull_private_ghcr_images_with_the_cluster_github_login() {
     use base64::Engine;
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_github_login_authority(root.path());
     fs::write(
@@ -7964,12 +7894,7 @@ fn workspaces_pull_private_ghcr_images_with_the_cluster_github_login() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -8200,16 +8125,10 @@ fn start_agent_message_bot_stub(root: &Path, lifecycle: String) -> (u16, thread:
 
 #[test]
 fn a_coding_agent_messages_only_the_bot_that_manages_it() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -8718,7 +8637,6 @@ fn start_claude_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
 // The faux test provider needs no login.
 #[test]
 fn a_create_is_refused_while_its_model_provider_is_not_logged_in() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "unauthenticated").unwrap();
@@ -8729,12 +8647,7 @@ fn a_create_is_refused_while_its_model_provider_is_not_logged_in() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -8896,7 +8809,6 @@ fn a_create_is_refused_while_its_model_provider_is_not_logged_in() {
 // (TASK-142, packages/runner/test/claude-agent.test.mjs).
 #[test]
 fn adm_create_harness_claude_starts_a_claude_code_agent_with_its_task() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "unauthenticated").unwrap();
@@ -8907,12 +8819,7 @@ fn adm_create_harness_claude_starts_a_claude_code_agent_with_its_task() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -9015,7 +8922,6 @@ fn adm_create_harness_claude_starts_a_claude_code_agent_with_its_task() {
 // in it with the task (prefixed with how to report back) on stdin, once.
 #[test]
 fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "unauthenticated").unwrap();
@@ -9026,12 +8932,7 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -9277,7 +9178,6 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
 // to it; a bot's always does.
 #[test]
 fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "authenticated").unwrap();
@@ -9288,12 +9188,7 @@ fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -9601,7 +9496,6 @@ fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
 // way, {provider: claude, id}, whatever form it was given in.
 #[test]
 fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "authenticated").unwrap();
@@ -9612,12 +9506,7 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     // The client config from adm setup still names a Pi model; it must never
@@ -9963,16 +9852,10 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
 // lease, gets 401 on every one of them and changes nothing.
 #[test]
 fn workspace_pods_cannot_reach_the_external_mcp_routes() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, _runner_port, _runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -10301,7 +10184,6 @@ await pi.close();
 // built-in browser. Without --mcp a workspace gets the default ones (ADM-218).
 #[test]
 fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("connectors.json"), r#"["a","b"]"#).unwrap();
     let (authority_url, authority_port, authority) = start_connector_authority(root.path());
@@ -10312,12 +10194,7 @@ fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -10599,7 +10476,6 @@ fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
 /// list and keeps every connector. The same for bots' createAgent.
 #[test]
 fn new_workspaces_get_the_default_connectors_and_existing_ones_lose_nothing() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let connectors = |names: Value| {
         // Whole-file replacement: the authority reads it on every request.
@@ -10616,12 +10492,7 @@ fn new_workspaces_get_the_default_connectors_and_existing_ones_lose_nothing() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -11455,16 +11326,10 @@ fn a_slow_image_pull_is_waited_for_and_one_that_cannot_work_fails_with_its_reaso
 /// the namespace.
 #[test]
 fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     fs::write(root.path().join("kueue-installed"), "yes").unwrap();
@@ -11643,7 +11508,6 @@ fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
 /// neither still queues the agent, and `adm status` says what came back.
 #[test]
 fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("connectors.json"), r#"["tracker"]"#).unwrap();
     let markdown = "# ADM-1: Agent queue ignores ticket priority\n\nHigh bug.";
@@ -11668,12 +11532,7 @@ fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     fs::write(root.path().join("kueue-installed"), "yes").unwrap();
@@ -11764,7 +11623,6 @@ fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
 /// and never from Kueue's visibility API, which this cluster does not serve.
 #[test]
 fn queued_agents_show_their_estimated_place_in_line_from_workloads() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("connectors.json"), r#"["tracker"]"#).unwrap();
     let answer = |priority: &str| json!({"content":[{"type":"text","text":priority}],"structuredContent":{"priority":priority}});
@@ -11806,12 +11664,7 @@ fn queued_agents_show_their_estimated_place_in_line_from_workloads() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     fs::write(root.path().join("kueue-installed"), "yes").unwrap();
@@ -12002,7 +11855,6 @@ fn only_ticketed_and_managed_agents_wait_in_the_queue_and_a_bot_cannot_skip_it()
 
 #[test]
 fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "authenticated").unwrap();
@@ -12013,12 +11865,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -12257,7 +12104,6 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
 // Only the pinned Claude Code's levels are taken; Pi and none take no effort.
 #[test]
 fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "authenticated").unwrap();
@@ -12268,12 +12114,7 @@ fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -12525,16 +12366,10 @@ fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
 // warns when it overcommits limits.
 #[test]
 fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     // Two ready nodes and a NotReady one, which can't take anything.
@@ -15124,7 +14959,6 @@ impl MaintenanceFixture {
 #[test]
 fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     use std::io::{Read, Write};
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "authenticated").unwrap();
@@ -15143,12 +14977,7 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
