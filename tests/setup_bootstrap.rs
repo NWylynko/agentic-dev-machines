@@ -104,6 +104,8 @@ elif args[:3]==['patch','cohorts.kueue.x-k8s.io','adm-coding-agents']:
 # The cluster's own addresses, which workspaces are kept from (ADM-161).
 elif args[:2]==['get','nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services']:
  print((root/'cluster-network.json').read_text() if (root/'cluster-network.json').exists() else '{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}')
+elif args==['get','nodes','-o','json']:
+ print(json.dumps({'items':[{'metadata':{'name':'test-node'},'status':{'nodeInfo':{'kubeletVersion':'v1.36.5+k3s1','operatingSystem':'linux','architecture':'amd64','kernelVersion':'6.12.57+deb13-amd64','containerRuntimeVersion':'containerd://2.1.5-k3s1'},'runtimeHandlers':[{'name':'','features':{'userNamespaces':True}}]}}]}))
 elif args==['get','pods','-A','-o','json']:
  print((root/'pods.json').read_text() if (root/'pods.json').exists() else '{"items":[]}')
 elif args[:2]==['get','networkpolicies']:
@@ -121,7 +123,7 @@ elif args[:3]==['apply','-f','-']:
   classes_path.write_text(json.dumps(classes))
  elif value['kind']=='List': (root/'applied.json').write_text(json.dumps(value))
  print('configured')
-elif args[:5]==['-n','longhorn-system','get','configmap','longhorn-default-setting']:
+elif 'get' in args and 'configmap' in args and 'longhorn-default-setting' in args:
  cm=root/'longhorn-default-setting.json'
  if not cm.exists(): print('Error from server (NotFound): namespaces \"longhorn-system\" not found',file=sys.stderr);sys.exit(1)
  print(cm.read_text())
@@ -630,7 +632,8 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     assert!(!output.status.success());
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
-        error.contains("ADM requires Longhorn")
+        error.contains("Missing: Longhorn: ")
+            && error.contains("ADM requires Longhorn")
             && error.contains("longhorn-default-setting")
             && error.contains("deploy/storage.md"),
         "{error}"
