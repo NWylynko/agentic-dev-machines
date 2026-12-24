@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 // The one switch for Déjà vu (ADM-242). false: nothing asks it or tells it anything,
 // in CI or in a workspace, whatever tokens there are, so every test runs. verify then
 // tests a pull request's merge with main. adm-dev, the bot that merges, decides on it.
-export const useDejavu = false;
+export const useDejavu = true;
 
 export const recordName = (tree) => `tested-tree-${tree}`;
 

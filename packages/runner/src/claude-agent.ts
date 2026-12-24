@@ -31,6 +31,12 @@ import {
 } from "./chat-clear.ts";
 import { type ClaudeRestart, claudeTurnEnded } from "./claude-resume.ts";
 import {
+  ClaudeTranscript,
+  historyEvent,
+  transcriptEntries,
+  type TranscriptView,
+} from "./claude-transcript.ts";
+import {
   type InputBox,
   isDraftBack,
   isEmptyInputBox,
@@ -479,7 +485,7 @@ export class ClaudeCodeSession {
     // Only Claude's transcript has the question: read it while waiting.
     const question =
       activity === "waiting"
-        ? claudePendingQuestions(await this.transcriptEntries())
+        ? claudePendingQuestions(await this.unansweredQuestion())
         : undefined;
     // Idle, but because its login was refused mid-turn (ADM-217).
     const loginFailure =
@@ -642,23 +648,12 @@ export class ClaudeCodeSession {
       async () => {
         const file = transcript ?? (await this.transcriptFile());
         if (!file) return undefined;
-        // offset counts bytes, and the transcript is not ASCII.
-        const content = await readFile(file).catch((error) => {
-          // The cleared conversation's transcript is not written yet.
-          if (error.code === "ENOENT") return undefined;
-          throw error;
-        });
-        if (!content) return undefined;
-        const lines = content
-          .subarray(transcript ? offset : 0)
-          .toString("utf8")
-          .split("\n");
-        lines.pop(); // an unfinished line
-        return lines.some((line) =>
-          parseTranscript(line).some((entry) => takenText(entry) === expected),
-        )
-          ? true
-          : undefined;
+        const taken = await tookPrompt(
+          file,
+          transcript ? offset : 0,
+          (prompt) => prompt === expected,
+        );
+        return taken || undefined;
       },
       async () => {
         const screen = await this.screen().catch((error) => String(error));
@@ -791,17 +786,12 @@ export class ClaudeCodeSession {
       : undefined;
     if (!noted || noted.text !== textDigest(message)) return undefined;
     const file = noted.file ?? (await this.transcriptFile());
-    const content =
+    const taken =
       file &&
-      (await readFile(file).catch((error) => {
-        if (error.code === "ENOENT") return undefined;
-        throw error;
-      }));
-    if (!content) return undefined;
-    const taken = parseTranscript(
-      content.subarray(noted.offset).toString("utf8"),
       // A note for a new conversation may follow it.
-    ).some((entry) => takenText(entry)?.startsWith(message.trim()));
+      (await tookPrompt(file, noted.offset, (prompt) =>
+        prompt.startsWith(message.trim()),
+      ));
     return taken ? noted.result : undefined;
   }
 
@@ -1229,9 +1219,11 @@ export class ClaudeCodeSession {
         `${this.config.name} still has ${work.join(" and ")}: clear its chat once that is over, or stop it first with adm abort ${this.config.name}`,
       );
     if (await this.isEmptyChat()) return undefined;
-    const lastMessage = claudeTranscriptHistory(
-      await this.transcriptEntries(),
-    ).findLast((event) => event.kind === "assistant")?.text;
+    const lastMessage = await this.transcript(async ({ index, event }) => {
+      const reply = index.events.findLast(({ kind }) => kind === "assistant");
+      const said = reply && (await event(reply));
+      return said?.kind === "assistant" ? said.text : undefined;
+    });
     const chat = await this.clear(by);
     // A turn that a restart cut off belongs to the old chat.
     await this.restart?.drop();
@@ -1244,18 +1236,17 @@ export class ClaudeCodeSession {
    * there, so is every message before it.
    */
   async newestMessage() {
-    const entries = await whenDirectoryShows(
+    const { newest, answeredBefore } = await whenDirectoryShows(
       this.transcriptDirectory(),
-      async () => {
-        const all = (await this.transcriptEntries()).filter(
-          (entry) => !entry.isSidechain,
-        );
-        const at = all.findLastIndex(callsClearChat);
-        const answered = JSON.stringify(all.slice(at + 1)).includes(
-          '"tool_result"',
-        );
-        return at >= 0 && !answered ? all.slice(0, at) : undefined;
-      },
+      () =>
+        this.transcript(async ({ index: { clearChat }, entry }) =>
+          clearChat
+            ? {
+                newest: clearChat.message && (await entry(clearChat.message)),
+                answeredBefore: clearChat.answeredBefore,
+              }
+            : undefined,
+        ),
       async () =>
         new ApiError(
           504,
@@ -1264,25 +1255,14 @@ export class ClaudeCodeSession {
         ),
       CLAUDE_INPUT_DEADLINE_MS,
     );
-    const history = claudeTranscriptHistory(entries);
-    const at = history.findLastIndex((event) => event.kind === "user");
-    const newest = history[at];
-    if (
-      newest?.kind !== "user" ||
-      cameFirst(
-        newest.text,
-        history.slice(0, at).some((event) => event.kind === "assistant"),
-      )
-    )
+    const shown = newest && historyEvent(newest);
+    if (shown?.kind !== "user" || cameFirst(shown.text, answeredBefore))
       throw firstMessageError();
-    const source = entries.findLast(
-      (entry) => entry.type === "user" && userText(entry) === newest.text,
-    );
     if (
-      JSON.stringify(source?.message?.content ?? "").includes('"type":"image"')
+      JSON.stringify(newest?.message?.content ?? "").includes('"type":"image"')
     )
       throw messageWithFileError();
-    return newest.text;
+    return shown.text;
   }
 
   /** Whether Claude has answered nothing yet, in `sessionId` if given. */
@@ -1293,7 +1273,10 @@ export class ClaudeCodeSession {
   }
 
   async promptCache(): Promise<ClaudePromptCache> {
-    const entries = await this.transcriptEntries();
+    const entries =
+      (await this.transcript(({ index, entries }) =>
+        entries(index.request, index.response),
+      )) ?? [];
     let response: TranscriptEntry | undefined;
     let request: TranscriptEntry | undefined;
     for (let index = entries.length - 1; index >= 0; index--) {
@@ -1347,12 +1330,35 @@ export class ClaudeCodeSession {
     };
   }
 
-  /** The current conversation's entries, or `sessionId`'s. */
-  private async transcriptEntries(sessionId?: string) {
+  /**
+   * What `use` finds in the current conversation, or in `sessionId`'s;
+   * undefined when there is none yet. Never read a transcript whole (ADM-309):
+   * what a call needs is in the index, at a known place, or in the tail.
+   */
+  private async transcript<T>(
+    use: (view: TranscriptView) => Promise<T>,
+    sessionId?: string,
+  ): Promise<T | undefined> {
     const file = sessionId
       ? this.transcriptOf(sessionId)
       : await this.transcriptFile();
-    return file ? parseTranscript(await readFile(file, "utf8")) : [];
+    if (!file) return undefined;
+    const transcript = this.transcripts.get(file) ?? new ClaudeTranscript(file);
+    // The newest two: a wait may still read the one that was just cleared.
+    this.transcripts.delete(file);
+    this.transcripts.set(file, transcript);
+    if (this.transcripts.size > 2)
+      this.transcripts.delete(this.transcripts.keys().next().value!);
+    return transcript.read(use);
+  }
+
+  /** The entry with Claude's newest question, if nobody answered it yet. */
+  private async unansweredQuestion() {
+    return (
+      (await this.transcript(({ index, entries }) =>
+        entries(index.question),
+      )) ?? []
+    );
   }
 
   /**
@@ -1411,7 +1417,9 @@ export class ClaudeCodeSession {
 
   /** How many history events the current conversation has. */
   async historyLength() {
-    return claudeTranscriptHistory(await this.transcriptEntries()).length;
+    return (
+      (await this.transcript(async ({ index }) => index.events.length)) ?? 0
+    );
   }
 
   /**
@@ -1437,37 +1445,39 @@ export class ClaudeCodeSession {
     if (status.status === "error")
       return { status: "failed", seq: before, error: status.error ?? "" };
     if (status.status !== "idle") return undefined;
-    const entries = await this.transcriptEntries(sessionId);
-    const events = claudeTranscriptHistory(entries);
-    const last = events.at(-1);
-    if (events.length <= before || !last || last.kind === "user")
-      return undefined;
+    const turn = await this.transcript(async ({ index, event, entries }) => {
+      const last = index.events.at(-1);
+      if (index.events.length <= before || !last || last.kind === "user")
+        return undefined;
+      return {
+        seq: index.events.length,
+        last: await event(last),
+        ended: await entries(index.last)
+          .then(claudeTurnEnded)
+          .catch((error: Error) => error.message),
+      };
+    }, sessionId);
+    if (!turn) return undefined;
+    const { seq, last, ended } = turn;
     const loginFailure = await claudeLoginFailure(this);
     if (loginFailure) {
       // About to be resumed: the turn goes on.
       if (claudeLoginResumes(this, loginFailure)) return undefined;
       return {
         status: "failed",
-        seq: events.length,
+        seq,
         error: claudeLoginFailureText(this, loginFailure),
       };
     }
-    if (last.kind === "interrupted")
+    if (last.kind !== "assistant")
+      return { status: "failed", seq, error: "The turn was interrupted" };
+    if (typeof ended === "string")
       return {
         status: "failed",
-        seq: events.length,
-        error: "The turn was interrupted",
+        seq,
+        error: `Cannot tell whether Claude finished: ${ended}`,
       };
-    try {
-      if (!claudeTurnEnded(entries)) return undefined;
-    } catch (error) {
-      return {
-        status: "failed",
-        seq: events.length,
-        error: `Cannot tell whether Claude finished: ${(error as Error).message}`,
-      };
-    }
-    return { status: "completed", seq: events.length, reply: last.text };
+    return ended ? { status: "completed", seq, reply: last.text } : undefined;
   }
 
   /**
@@ -1518,30 +1528,31 @@ export class ClaudeCodeSession {
    * small. `seq` is the position in that list.
    */
   async history(page: { after: number; limit: number } | { last: number }) {
-    const events = claudeTranscriptHistory(await this.transcriptEntries()).map(
-      (event, index) => ({
-        seq: index + 1,
-        ...event,
-      }),
-    );
-    if ("last" in page) {
-      const newest = events.slice(-page.last);
+    // A page with too much text comes back shorter: whether there is more is
+    // told from the events it has.
+    const { events, total } = (await this.transcript(
+      async ({ index, page: read }) => {
+        const total = index.events.length;
+        const from =
+          "last" in page
+            ? Math.max(0, total - page.last)
+            : Math.min(page.after, total);
+        const to =
+          "last" in page ? total : Math.min(page.after + page.limit, total);
+        const keep = "last" in page ? "newest" : "oldest";
+        return { events: await read(from, to, keep), total };
+      },
+    )) ?? { events: [], total: 0 };
+    if ("last" in page)
       return {
         harness: "claude",
-        events: newest,
-        nextAfter: newest.at(-1)?.seq ?? 0,
+        events,
+        nextAfter: events.at(-1)?.seq ?? 0,
         hasMore: false,
-        hasEarlier: newest.length < events.length,
+        hasEarlier: events.length < total,
       };
-    }
-    const { after, limit } = page;
-    const slice = events.slice(after, after + limit);
-    return {
-      harness: "claude",
-      events: slice,
-      nextAfter: slice.at(-1)?.seq ?? after,
-      hasMore: after + limit < events.length,
-    };
+    const nextAfter = events.at(-1)?.seq ?? page.after;
+    return { harness: "claude", events, nextAfter, hasMore: nextAfter < total };
   }
 
   /** Claude keeps a conversation per physical cwd (/repos is a symlink). */
@@ -1596,6 +1607,7 @@ export class ClaudeCodeSession {
   /** The conversation the last /clear from here started. */
   private clearedTo?: string;
   private deliveredInputs = new Map<string, InputResult>();
+  private transcripts = new Map<string, ClaudeTranscript>();
 }
 
 type InputResult = { status: string; queued: boolean; clearedSession?: string };
@@ -1634,6 +1646,24 @@ function takenText(entry: TranscriptEntry) {
     : undefined;
 }
 
+/** Whether Claude took such a prompt since byte `offset` of its transcript. */
+async function tookPrompt(
+  file: string,
+  offset: number,
+  isPrompt: (text: string) => boolean,
+) {
+  try {
+    for await (const entry of transcriptEntries(file, offset)) {
+      const text = entry === "too long" ? undefined : takenText(entry);
+      if (text !== undefined && isPrompt(text)) return true;
+    }
+  } catch (error) {
+    // The cleared conversation's transcript is not written yet.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return false;
+}
+
 /** How long Claude may take to show a prompt or an Escape in its files. */
 const CLAUDE_INPUT_DEADLINE_MS = 15_000;
 /** How long Claude's screen may lag behind its session record. */
@@ -1641,7 +1671,7 @@ const CLAUDE_SCREEN_SETTLE_MS = 2_000;
 /** Claude's 250 ms answer grace on a new question, plus timer slack. */
 const CLAUDE_QUESTION_ANSWER_GRACE_MS = 300;
 
-const callsClearChat = (entry: TranscriptEntry) =>
+export const callsClearChat = (entry: TranscriptEntry) =>
   entry.type === "assistant" &&
   Array.isArray(entry.message?.content) &&
   entry.message.content.some(
@@ -1649,7 +1679,7 @@ const callsClearChat = (entry: TranscriptEntry) =>
       block.type === "tool_use" && block.name === "mcp__bot__clearChat",
   );
 
-export function parseTranscript(text: string) {
+function parseTranscript(text: string) {
   return text
     .split("\n")
     .filter((line) => line.trim())
@@ -1830,52 +1860,6 @@ export function claudePendingQuestions(
       }),
     ),
   };
-}
-
-/**
- * Prompts and final replies from Claude's transcript jsonl
- * (research/claude-code/tui-driving.md, section 5). Skips subagents, meta
- * entries, tool calls and results, and the line types Claude adds over time.
- */
-export function claudeTranscriptHistory(entries: TranscriptEntry[]) {
-  const history: (
-    | { kind: "user"; text: string; midTurn?: true }
-    | { kind: "assistant"; text: string }
-    | { kind: "interrupted" }
-  )[] = [];
-  for (const entry of entries) {
-    if (entry.isSidechain) continue;
-    // Typed mid-turn and delivered with a tool result, in the same turn.
-    if (
-      entry.type === "attachment" &&
-      entry.attachment?.type === "queued_command" &&
-      typeof entry.attachment.prompt === "string"
-    )
-      history.push({
-        kind: "user",
-        text: entry.attachment.prompt,
-        midTurn: true,
-      });
-    if (entry.type === "user" && !entry.isMeta) {
-      const text = userText(entry);
-      if (text === undefined) continue;
-      if (text.startsWith("[Request interrupted by user"))
-        history.push({ kind: "interrupted" });
-      else history.push({ kind: "user", text });
-    }
-    if (entry.type === "assistant" && Array.isArray(entry.message?.content)) {
-      const text = entry.message.content
-        .filter((block) => block.type === "text")
-        .map((block) => block.text)
-        .join("");
-      if (!text) continue;
-      const previous = history.at(-1);
-      // Only the latest text of a turn is kept: its final reply.
-      if (previous?.kind === "assistant") previous.text = text;
-      else history.push({ kind: "assistant", text });
-    }
-  }
-  return history;
 }
 
 /**

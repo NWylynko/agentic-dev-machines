@@ -231,3 +231,69 @@ fn a_body_may_be_chunked_and_at_most_one_mebibyte() {
     let answer = chunked(r#"{"kind":"nothing"}"#);
     assert!(answer.contains("unknown variant `nothing`"), "{answer}");
 }
+
+/// Binds as a server that takes any free port does, but with only `port` on
+/// offer, so that chance has no part in it.
+#[cfg(target_os = "linux")]
+fn any_free_port_out_of(port: u16) -> std::io::Result<()> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    // Linux 6.3; not in the libc crate for every target.
+    const IP_LOCAL_PORT_RANGE: libc::c_int = 51;
+    let done = |result: libc::c_int| match result {
+        -1 => Err(std::io::Error::last_os_error()),
+        _ => Ok(()),
+    };
+    unsafe {
+        let descriptor = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        done(descriptor)?;
+        let socket = OwnedFd::from_raw_fd(descriptor);
+        let on: libc::c_int = 1;
+        let only = u32::from(port) << 16 | u32::from(port);
+        for (level, option, value) in [
+            // As every `TcpListener` has it.
+            (libc::SOL_SOCKET, libc::SO_REUSEADDR, (&raw const on).cast()),
+            (
+                libc::IPPROTO_IP,
+                IP_LOCAL_PORT_RANGE,
+                (&raw const only).cast(),
+            ),
+        ] {
+            done(libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                value,
+                4,
+            ))
+            .expect("limit the ports on offer");
+        }
+        let mut address: libc::sockaddr_in = std::mem::zeroed();
+        address.sin_family = libc::AF_INET as libc::sa_family_t;
+        address.sin_addr.s_addr = u32::from(std::net::Ipv4Addr::LOCALHOST).to_be();
+        let size = size_of_val(&address) as libc::socklen_t;
+        done(libc::bind(
+            socket.as_raw_fd(),
+            (&raw const address).cast(),
+            size,
+        ))
+    }
+}
+
+/// ADM-319: a Lease stub once got the port of the lifecycle that was being
+/// restarted, and answered the test in its place: 200 to `/health` and 409 to
+/// a changed setting.
+#[cfg(target_os = "linux")]
+#[test]
+fn no_other_server_gets_the_port_of_a_test_lifecycle() {
+    let is_held = |port, when: &str| {
+        let taken = any_free_port_out_of(port).expect_err(when);
+        assert_eq!(taken.kind(), std::io::ErrorKind::AddrInUse, "{when}");
+    };
+    is_held(lifecycle_url().1, "before the lifecycle's first start");
+
+    let mut fixture = start_maintenance_fixture();
+    fixture.service.crash();
+    is_held(fixture.port, "while the lifecycle is down");
+    fixture.restart();
+    set_setting(&fixture.url, "default-timezone", "America/Toronto");
+}
