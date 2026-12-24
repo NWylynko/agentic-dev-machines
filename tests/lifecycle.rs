@@ -266,6 +266,7 @@ fn stop_http_stub(port: u16, server: thread::JoinHandle<()>) {
 
 /// While `root/runtime-status-hold` exists, the stub never answers: it reads until the
 /// lifecycle gives up on the request, like a runtime whose status read is too slow.
+/// `root/runtime-status-hold-ID` does that to one workspace's runner, while the others answer.
 /// `root/runtime-status-ID.json` is workspace
 /// ID's own report, and while `root/runtime-status-down-ID` exists that
 /// workspace's runner answers like one that can't be reached.
@@ -302,6 +303,17 @@ fn start_runtime_status_server(root: &Path) -> (u16, thread::JoinHandle<()>) {
                 .strip_prefix("GET /v1/workspaces/")
                 .and_then(|rest| rest.split_once('/'))
                 .map_or("", |(id, _)| id);
+            if root
+                .join(format!("runtime-status-hold-{workspace_id}"))
+                .exists()
+            {
+                thread::spawn(
+                    move || {
+                        while stream.read(&mut [0; 1024]).is_ok_and(|count| count > 0) {}
+                    },
+                );
+                continue;
+            }
             if root
                 .join(format!("runtime-status-down-{workspace_id}"))
                 .exists()
@@ -358,10 +370,22 @@ fn fake_servers_survive_connections_that_close_without_a_request() {
     }
 }
 
+/// Where a test's lifecycle will be, also after a restart. The port is held
+/// until the test's process ends: a server that got it in between, such as a
+/// Lease stub, would answer in the lifecycle's place (ADM-319).
+#[cfg(target_os = "linux")]
+fn lifecycle_url() -> (String, u16) {
+    let (port, held) = support::reserve_port(libc::SO_REUSEADDR);
+    std::mem::forget(held);
+    (format!("http://127.0.0.1:{port}"), port)
+}
+
+/// macOS lets no server on a port that is held, so there another one can still
+/// get it.
+#[cfg(not(target_os = "linux"))]
 fn lifecycle_url() -> (String, u16) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
     (format!("http://127.0.0.1:{port}"), port)
 }
 
@@ -735,6 +759,8 @@ elif args[:3] == ['delete','workloads.kueue.x-k8s.io','agent']:
         print('error: timed out waiting for the condition on workloads/agent',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['get','storageclass'] and '--ignore-not-found' in args:
     pass  # ADM's own classes (TASK-87) do not exist yet; setup creates them
+elif args[:3] == ['get','storageclass','adm-scratch']:
+    print(json.dumps({'provisioner':'driver.longhorn.io','metadata':{'name':args[2]}}))
 elif args[:2] == ['get','storageclass']:
     entered=root/'storage-entered'; entered.write_text('yes')
     while not (root/'storage-release').exists(): time.sleep(.01)
@@ -757,6 +783,8 @@ elif args[:2] == ['get','volumes.longhorn.io']:
     volumes=root/'longhorn-volumes.json'
     print(volumes.read_text() if volumes.exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','pods']:
+    # ADM-315: how many seconds a list of every workspace's Pods takes.
+    if '--all-namespaces' in args and (root/'slow-pod-list').exists(): time.sleep(float((root/'slow-pod-list').read_text()))
     count_path=root/'pod-list-requests'
     with locked():
         count=int(count_path.read_text()) if count_path.exists() else 0
@@ -841,7 +869,7 @@ elif args[:3] == ['get','deployment','workspace']:
 elif args[:3] == ['get','pvc','adm-repository-bases']:
     if (root/'bases-unbound').exists():
         print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{},'status':{'phase':'Pending'}})); sys.exit(0)
-    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
+    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'accessModes':['ReadWriteMany'],'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
 elif args[:3] == ['get','pv','pvc-bases']:
     print(json.dumps({'metadata':{'name':'pvc-bases'},'spec':{'csi':{'driver':'driver.longhorn.io','volumeHandle':'pvc-bases','fsType':'ext4','volumeAttributes':{'share':'true'}}}}))
 elif args[:2] == ['delete','pv']:
@@ -2128,9 +2156,8 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             .any(|item| item["id"] == replacement_id && item["phase"] == "ready")
     );
     assert!(directory.iter().any(|item| item["name"] == "cli-created"));
-    // Listing the Pods and reading their runtimes share one second, and on a busy
-    // machine the fake kubectl alone can use it up, so a listing may say
-    // "unavailable" (ADM-150). A later one has the report.
+    // On a busy machine a listing may still give up on a runtime (ADM-150). A later
+    // one has the report.
     let replacement_entry = &wait_for(|| {
         list_workspaces().into_iter().find(|item| {
             item["id"] == replacement_id
@@ -15124,6 +15151,61 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     );
     stop_http_stub(authority_port, authority);
     stop_http_stub(runner_port, runner);
+}
+
+/// ADM-315: the runtimes' second starts once the Pods are listed. One that hangs
+/// is given up on after it and costs the others nothing.
+#[test]
+fn a_slow_pod_list_leaves_the_runtimes_their_own_second() {
+    let fixture = start_maintenance_fixture();
+    let (answers, hangs) = (
+        fixture.ready_workspace(workspace_spec("answers")),
+        fixture.ready_workspace(workspace_spec("hangs")),
+    );
+    let activities = || {
+        let (status, list) = fixture.admin("GET", "/v1/workspaces", None);
+        assert_eq!(status, 200, "{list}");
+        [&answers, &hangs].map(|workspace| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == workspace["id"])
+                .unwrap()["runtime_status"]["activity"]
+                .clone()
+        })
+    };
+    fs::write(fixture.root.path().join("slow-pod-list"), "1.5").unwrap();
+    for activity in activities() {
+        assert_eq!(activity["status"], "running", "{activity}");
+    }
+    let hold = format!("runtime-status-hold-{}", hangs["id"].as_str().unwrap());
+    fs::write(fixture.root.path().join(hold), "").unwrap();
+    let [answered, hung] = activities();
+    assert_eq!(answered["status"], "running", "{answered}");
+    assert_eq!(hung["status"], "unavailable", "{hung}");
+    assert!(
+        hung["error"].as_str().unwrap().contains("timed out"),
+        "it was asked: {hung}"
+    );
+}
+
+/// ADM-315: a Pod list that doesn't come back is given up on, and `adm list`
+/// blames the list, not the agents, which nobody asked.
+#[test]
+fn a_pod_list_that_hangs_ends_and_is_named_as_the_cause() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
+    fixture.ready_workspace(workspace_spec("unread"));
+    // Far longer than the list may take: it only comes back if kubectl is ended.
+    fs::write(fixture.root.path().join("slow-pod-list"), "600").unwrap();
+    let listed = run_released_adm(&fixture, "v9.9.9", fixture.port, &["list"]);
+    let shown = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(
+        shown.contains("Kubernetes did not list the workspace Pods"),
+        "{shown}"
+    );
+    assert!(shown.contains("gave no answer within 5 s"), "{shown}");
+    assert!(!shown.contains("Agent unavailable"), "{shown}");
 }
 
 // --- ADM-250: agent slots follow the live nodes ----------------------------------

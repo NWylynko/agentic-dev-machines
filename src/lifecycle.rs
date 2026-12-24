@@ -1161,13 +1161,16 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
     // Real bytes on disk per workspace (work + scratch, per copy) from
     // Longhorn, and the CPU and memory in use from metrics-server, read
     // alongside the Pods and runtimes (TASK-87, TASK-114, ADM-265).
-    let (result, disk, usage) = thread::scope(|scope| {
+    let (result, disk, without_longhorn, usage) = thread::scope(|scope| {
+        let without_longhorn =
+            scope.spawn(|| crate::longhorn_storage::runs_without_longhorn_bounded(cli));
         let disk = scope.spawn(|| crate::longhorn_storage::namespace_disk_use_bounded(cli));
         let usage = scope.spawn(|| namespace_usage(cli));
         let result = enrich_pods_and_runtimes(cli, workspaces);
-        (result, disk.join(), usage.join())
+        (result, disk.join(), without_longhorn.join(), usage.join())
     });
     let disk = disk.unwrap_or_else(|_| Err(anyhow::anyhow!("Longhorn disk read panicked")));
+    let without_longhorn = without_longhorn.unwrap_or(false);
     let usage = usage.unwrap_or_else(|_| Err(anyhow::anyhow!("metrics read panicked")));
     // A queued agent has no Pod yet: its activity is its place in line.
     crate::agent_queue::show_places_in_line(cli, workspaces);
@@ -1185,6 +1188,10 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
             status["operation"] = serde_json::json!({"kind":kind,"stage":stage});
         }
         match &disk {
+            _ if without_longhorn => {
+                status["diskUnavailable"] =
+                    serde_json::json!(crate::longhorn_storage::NEEDS_LONGHORN);
+            }
             Ok(totals) => {
                 status["diskBytes"] = serde_json::json!(
                     totals
@@ -1213,7 +1220,7 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
 /// CPU cores and memory bytes each workspace uses now, from metrics-server:
 /// all its Pods and containers, so its Docker engine and `/repos` count too.
 fn namespace_usage(cli: &crate::Cli) -> Result<HashMap<String, (f64, f64)>> {
-    let metrics: Value = serde_json::from_slice(&crate::workspaces::kubectl_bounded(
+    let metrics: Value = serde_json::from_slice(&crate::workspaces::kubectl_for_list(
         cli,
         &["get", "--raw", POD_METRICS],
         None,
@@ -1234,8 +1241,7 @@ fn namespace_usage(cli: &crate::Cli) -> Result<HashMap<String, (f64, f64)>> {
 }
 
 fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Result<()> {
-    let deadline = Instant::now() + RUNTIME_STATUS_TIMEOUT;
-    let pods = crate::workspaces::kubectl_bounded(
+    let pods = crate::workspaces::kubectl_for_list(
         cli,
         &[
             "get",
@@ -1295,15 +1301,18 @@ fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> R
                     );
                 }
             }
+            // The runtimes' own second: a slow Pod list uses none of it (ADM-315).
+            let deadline = Instant::now() + RUNTIME_STATUS_TIMEOUT;
             collect_runtime_status(cli, workspaces, requests, deadline);
         }
         Err(error) => {
+            let cause = format!("Kubernetes did not list the workspace Pods, so no agent was asked for its status: {error:#}").chars().take(2000).collect::<String>();
             for workspace in workspaces
                 .iter_mut()
                 .filter(|workspace| workspace.phase != "deleted")
             {
                 workspace.runtime_status = Some(
-                    serde_json::json!({"error":format!("runtime status unavailable: {error:#}"),"activity":{"status":"unavailable","error":format!("workspace Pod list unavailable: {error:#}").chars().take(2000).collect::<String>()},"selectedModel":null}),
+                    serde_json::json!({"error":cause,"activity":{"status":"unavailable","error":cause},"selectedModel":null}),
                 );
             }
         }
@@ -1427,6 +1436,14 @@ fn collect_runtime_status(
                             .get("connectors")
                             .cloned()
                             .unwrap_or_else(|| Value::Array(Vec::new()));
+                        // The Claude limits (ADM-320). Wrong numbers are only
+                        // left out: they say nothing about the agent.
+                        if let Some(usage) = report
+                            .get("claudeUsage")
+                            .and_then(crate::claude_usage::checked)
+                        {
+                            status["claudeUsage"] = usage;
+                        }
                         if let Some(browser) = report.get("browser") {
                             status["browser"] = browser.clone();
                         }
