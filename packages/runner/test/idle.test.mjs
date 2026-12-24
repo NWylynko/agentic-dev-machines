@@ -220,7 +220,6 @@ test(
     for (let tries = 0; (await ask()).notIdle && tries < 50; tries++)
       await new Promise((resolve) => setTimeout(resolve, 50));
     await idle("after the turn");
-    const answered = Date.now();
     assert.match((await ask(3600)).notIdle, /^it worked \d+ s ago$/);
     const goal = await post("/goals", { description: "Ship it" });
     await busy(/^the goal "Ship it"$/);
@@ -244,6 +243,7 @@ test(
     // A prompt the lifecycle authorized before the stop, but that isn't
     // handed over yet: a stop would cut it off after it was accepted.
     const handover = (holdCheck = holding());
+    const asking = Date.now();
     const late = post("/input", {
       requestId: "late",
       message: `/faux ${JSON.stringify({ calls: [], answer: "late answer" })}`,
@@ -265,6 +265,7 @@ test(
     for (let tries = 0; (await ask()).notIdle && tries < 50; tries++)
       await new Promise((resolve) => setTimeout(resolve, 50));
     await idle("after the late prompt");
+    const answered = Date.now();
     // One that comes and is taken while the look goes on, after its part.
     holdDocker = holding();
     const look = ask();
@@ -324,10 +325,10 @@ test(
     );
     const report = (await runner.request(`${path}/runtime-status`)).body;
     assert.equal(report.activity.status, "idle");
-    const sinceLate = Math.ceil((Date.now() - answered) / 1000);
     assert.ok(
-      report.idleSeconds > 0 && report.idleSeconds <= sinceLate,
-      `${report.idleSeconds} of ${sinceLate}`,
+      report.idleSeconds > 0 &&
+        report.idleSeconds <= (Date.now() - asking) / 1000,
+      String(report.idleSeconds),
     );
 
     // The renewals themselves, every 10 s.
