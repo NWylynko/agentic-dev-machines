@@ -484,7 +484,7 @@ test("a pull request that changes how CI decides needs the workflows-reviewed la
   assert.equal(check("down").status, 0, "other changes need no label");
   for (const path of [
     ".github/workflows/build.yml", ".github/workflows/new.yaml", ".github/actions/setup/action.yml",
-    ".gitleaks.toml", ".gitleaksignore", "scripts/ci-plan.mjs",
+    ".gitleaks.toml", ".gitleaksignore", "scripts/ci-plan.mjs", ".dev-image",
   ]) {
     await commit(() => change(path));
     const refused = check("bug workflows-reviewed-not");

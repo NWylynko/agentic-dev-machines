@@ -128,8 +128,9 @@ export function runCi(steps, options) {
   const home = mkdtempSync(join(tmpdir(), "adm-ci-home-"));
   const env = cleanEnvironment(process.env, homedir(), home);
   const dejavuEnv = { ...env };
+  // scripts/dejavu compares DEV_IMAGE with .dev-image (ADM-303).
   if (useDejavu)
-    for (const name of login) if (process.env[name]) dejavuEnv[name] = process.env[name];
+    for (const name of [...login, "DEV_IMAGE"]) if (process.env[name]) dejavuEnv[name] = process.env[name];
   const dejavu = watchDejavu(dejavuEnv);
   let failed;
   try {

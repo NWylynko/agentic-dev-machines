@@ -65,6 +65,7 @@ jobs:
       verify: ${{ steps.plan.outputs.verify }}
       cluster: ${{ steps.plan.outputs.cluster }}
       dejavu: ${{ steps.plan.outputs.dejavu }}
+      dev-image: ${{ steps.plan.outputs.dev-image }}
     steps:
       # A pull request's commit is its merge with main; the parent is main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -105,7 +106,7 @@ jobs:
         run: |
           set -eu
           changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
-            .github/workflows .github/actions '.gitleaks*' scripts/ci-plan.mjs)
+            .github/workflows .github/actions '.gitleaks*' scripts/ci-plan.mjs .dev-image)
           if [ -z "$changed" ]; then echo "Nothing here needs the label."; exit 0; fi
           echo "$changed"
           labels=$(gh api "repos/$REPO/issues/$PR/labels?per_page=100" --jq '.[].name')
@@ -152,11 +153,15 @@ jobs:
     needs: plan
     if: needs.plan.outputs.verify == 'true'
     runs-on: ubuntu-24.04
-    # A published adm-dev, by digest, so nothing pushed to GHCR changes what runs
-    # here. A pull request that changes image/ runs in this image too; its own is
-    # smoke tested by the image job. To move it, see "CI's image" in AGENTS.md.
+    # The published adm-dev that .dev-image names in the commit checked out below, by
+    # digest, so nothing pushed to GHCR changes what runs here. A pull request that
+    # changes image/ runs in this image too; its own is smoke tested by the image
+    # job. To move it, see "CI's image" in AGENTS.md.
     container:
-      image: ghcr.io/nwylynko/agentic-dev-machines/adm-dev:sha-9550c28269b4@sha256:76f36807166818ae1fd4bbf26383cfc35870622e402674b1b7f0d151b443bd81
+      image: ${{ needs.plan.outputs.dev-image }}
+      # What a workspace on ADM knows about itself too; scripts/dejavu compares it.
+      env:
+        DEV_IMAGE: ${{ needs.plan.outputs.dev-image }}
       # An init that reaps orphans, as in a workspace.
       options: --init
     # It takes 10 to 13 minutes; a test that hangs ends here (ADM-228).
