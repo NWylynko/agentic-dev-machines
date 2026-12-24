@@ -8,7 +8,9 @@ import { join } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
 
-const { jobs, on } = YAML.parse(await readFile(".github/workflows/build.yml", "utf8"));
+const { jobs, on } = YAML.parse(
+  await readFile(".github/workflows/build.yml", "utf8"),
+);
 const bake = await readFile("image/docker-bake.hcl", "utf8");
 const dockerfile = await readFile("image/Dockerfile", "utf8");
 
@@ -17,12 +19,22 @@ async function suite(t, tests, { runs = "1", device = "/dev/null" } = {}) {
   const folder = await mkdtemp(join(tmpdir(), "adm-repositories-suite-"));
   t.after(() => rm(folder, { recursive: true }));
   await copyFile("packages/repositories/test.sh", join(folder, "test.sh"));
-  await writeFile(join(folder, "go.mod"), "module example.invalid/suite\n\ngo 1.26\n");
-  await writeFile(join(folder, "suite_test.go"), `package suite\n\nimport "testing"\n\n${tests}\n`);
-  const { status, stdout, stderr } = spawnSync("bash", [join(folder, "test.sh"), "--every-test", runs], {
-    encoding: "utf8",
-    env: { ...process.env, FUSE_DEVICE: device },
-  });
+  await writeFile(
+    join(folder, "go.mod"),
+    "module example.invalid/suite\n\ngo 1.26\n",
+  );
+  await writeFile(
+    join(folder, "suite_test.go"),
+    `package suite\n\nimport "testing"\n\n${tests}\n`,
+  );
+  const { status, stdout, stderr } = spawnSync(
+    "bash",
+    [join(folder, "test.sh"), "--every-test", runs],
+    {
+      encoding: "utf8",
+      env: { ...process.env, FUSE_DEVICE: device },
+    },
+  );
   return { status, output: stdout + stderr };
 }
 const passes = "func TestPasses(t *testing.T) {}\n";
@@ -30,15 +42,29 @@ const passes = "func TestPasses(t *testing.T) {}\n";
 test("in CI the /repos suite fails for a failed test, a skipped one, none at all, and a missing FUSE device", async (t) => {
   const passed = await suite(t, passes, { runs: "2" });
   assert.equal(passed.status, 0, passed.output);
-  assert.match(passed.output, /run 1 of 2 passed in \d+ s: 1 tests\n[^]*run 2 of 2 passed/);
+  assert.match(
+    passed.output,
+    /run 1 of 2 passed in \d+ s: 1 tests\n[^]*run 2 of 2 passed/,
+  );
 
-  const failed = await suite(t, `${passes}func TestFails(t *testing.T) { t.Error("broken") }`, { runs: "2" });
+  const failed = await suite(
+    t,
+    `${passes}func TestFails(t *testing.T) { t.Error("broken") }`,
+    { runs: "2" },
+  );
   assert.notEqual(failed.status, 0);
   assert.match(failed.output, /broken/);
-  assert.doesNotMatch(failed.output, /run 2 of 2/, "a failure is not run again");
+  assert.doesNotMatch(
+    failed.output,
+    /run 2 of 2/,
+    "a failure is not run again",
+  );
 
   // Go itself calls both of these a pass.
-  const skipped = await suite(t, `${passes}func TestSkips(t *testing.T) { t.Run("inner", func(t *testing.T) { t.Skip("no device") }) }`);
+  const skipped = await suite(
+    t,
+    `${passes}func TestSkips(t *testing.T) { t.Run("inner", func(t *testing.T) { t.Skip("no device") }) }`,
+  );
   assert.notEqual(skipped.status, 0);
   assert.match(skipped.output, /skipped a test:\n.*--- SKIP: TestSkips\/inner/);
   const none = await suite(t, "func helper(*testing.T) {}");
@@ -52,8 +78,25 @@ test("in CI the /repos suite fails for a failed test, a skipped one, none at all
 });
 
 test("the number of runs is a whole number from 1 to 30", () => {
-  for (const runs of ["", "0", "31", "100", "-1", "1.5", "2 ", "01", "x", "1; id", "$(id)", "1\n2"]) {
-    const { status, stderr } = spawnSync("bash", ["packages/repositories/test.sh", "--every-test", runs], { encoding: "utf8" });
+  for (const runs of [
+    "",
+    "0",
+    "31",
+    "100",
+    "-1",
+    "1.5",
+    "2 ",
+    "01",
+    "x",
+    "1; id",
+    "$(id)",
+    "1\n2",
+  ]) {
+    const { status, stderr } = spawnSync(
+      "bash",
+      ["packages/repositories/test.sh", "--every-test", runs],
+      { encoding: "utf8" },
+    );
     assert.equal(status, 2, JSON.stringify(runs));
     assert.match(stderr, /whole number from 1 to 30/);
   }
@@ -66,9 +109,15 @@ test("the repositories job runs the /repos suite as UID 1000 on every run that v
   assert.deepEqual(job.permissions, { contents: "read" });
   assert.equal(job.container, undefined, "only the tests are privileged");
   assert.doesNotMatch(JSON.stringify(job), /secrets\.|github\.token|dejavu/);
-  assert.deepEqual(job.steps.map((step) => step.uses?.split("@")[0] ?? step.name), [
-    "actions/checkout", "docker/setup-buildx-action", "docker/bake-action", "Run the /repos tests",
-  ]);
+  assert.deepEqual(
+    job.steps.map((step) => step.uses?.split("@")[0] ?? step.name),
+    [
+      "actions/checkout",
+      "docker/setup-buildx-action",
+      "docker/bake-action",
+      "Run the /repos tests",
+    ],
+  );
   // The merge with main, as every job but Déjà vu's.
   assert.deepEqual(job.steps[0].with, { "persist-credentials": false });
   assert.equal(job.steps[2].with.targets, "repositories-test");
@@ -79,24 +128,51 @@ test("the repositories job runs the /repos suite as UID 1000 on every run that v
   // The input reaches the shell only as a variable.
   const run = job.steps[3];
   assert.deepEqual(run.env, { RUNS: "${{ inputs.repositories-runs || '1' }}" });
-  assert.equal(run.run, 'docker run --rm --init --privileged --device /dev/fuse --user 1000:1000 repositories-test:ci "$RUNS"');
+  assert.equal(
+    run.run,
+    'docker run --rm --init --privileged --device /dev/fuse --user 1000:1000 repositories-test:ci "$RUNS"',
+  );
   assert.equal(on.workflow_dispatch.inputs["repositories-runs"].default, "1");
   // A manual run has room for 20.
-  assert.equal(job["timeout-minutes"], "${{ github.event_name == 'workflow_dispatch' && 75 || 15 }}");
+  assert.equal(
+    job["timeout-minutes"],
+    "${{ github.event_name == 'workflow_dispatch' && 75 || 15 }}",
+  );
 });
 
 test("the image with the /repos tests is no role: nothing builds on it, publishes it or keeps a cache for it", () => {
-  const stages = [...dockerfile.matchAll(/^FROM (\S+) AS (\S+)$/gm)].map(([, base, name]) => ({ base, name }));
-  assert.equal(stages.find(({ name }) => name === "repositories-test").base, "adm-repositories", "the tests use what the sidecar ships");
-  assert.notEqual(stages.at(-1).name, "repositories-test", "a build without a target must not make it");
-  assert.doesNotMatch(dockerfile, /--from=repositories-test|^FROM repositories-test/m);
+  const stages = [...dockerfile.matchAll(/^FROM (\S+) AS (\S+)$/gm)].map(
+    ([, base, name]) => ({ base, name }),
+  );
+  assert.equal(
+    stages.find(({ name }) => name === "repositories-test").base,
+    "adm-repositories",
+    "the tests use what the sidecar ships",
+  );
+  assert.notEqual(
+    stages.at(-1).name,
+    "repositories-test",
+    "a build without a target must not make it",
+  );
+  assert.doesNotMatch(
+    dockerfile,
+    /--from=repositories-test|^FROM repositories-test/m,
+  );
   assert.match(bake, /^group "default" \{\n {2}targets = \["roles"\]\n\}$/m);
-  assert.doesNotMatch(bake.match(/^target "roles" \{.*?^\}/ms)[0], /repositories-test/);
+  assert.doesNotMatch(
+    bake.match(/^target "roles" \{.*?^\}/ms)[0],
+    /repositories-test/,
+  );
   const target = bake.match(/^target "repositories-test" \{.*?^\}/ms)[0];
   assert.match(target, /cache-from/);
   assert.doesNotMatch(target, /cache-to|PUSH_REPO|push/);
 });
 
 test("npm run test:repositories runs the same script", async () => {
-  assert.equal(JSON.parse(await readFile("package.json", "utf8")).scripts["test:repositories"], "packages/repositories/test.sh");
+  assert.equal(
+    JSON.parse(await readFile("package.json", "utf8")).scripts[
+      "test:repositories"
+    ],
+    "packages/repositories/test.sh",
+  );
 });
