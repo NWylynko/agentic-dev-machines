@@ -4,6 +4,25 @@ use serde_json::{Value, json};
 use std::process::Command;
 
 pub fn doctor(cli: &Cli, storage_class: &str, json_output: bool) -> Result<()> {
+    // Beside the rest, which takes longer: it asks every workspace.
+    let (requirements, mut report) = std::thread::scope(|scope| {
+        let requirements = scope.spawn(|| crate::cluster_requirements::check(cli, storage_class));
+        let report = inspect(cli, storage_class);
+        (requirements.join(), report)
+    });
+    let requirements =
+        requirements.map_err(|_| anyhow::anyhow!("the check of ADM's requirements panicked"))?;
+    report["requirements"] = json!(requirements);
+    if json_output {
+        print_json(&report)
+    } else {
+        crate::cluster_requirements::print(&requirements);
+        print_doctor_report(&report);
+        Ok(())
+    }
+}
+
+fn inspect(cli: &Cli, storage_class: &str) -> Value {
     let tools = ["node", "git", "gh"].map(|name| {
         (
             name,
@@ -131,13 +150,7 @@ pub fn doctor(cli: &Cli, storage_class: &str, json_output: bool) -> Result<()> {
     let external_mcp = external_mcp_report(cli, &lifecycle);
     let failover = failover_report(cli, nodes.as_array().map(Vec::len));
     let agent_slots = crate::agent_slots::report(cli);
-    let report = json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"workspaces":health,"lifecycle":lifecycle,"externalMcp":external_mcp,"failover":failover,"agentSlots":agent_slots,"providers":providers,"github":github,"infisical":infisical,"state":cli.state_path()});
-    if json_output {
-        print_json(&report)
-    } else {
-        print_doctor_report(&report);
-        Ok(())
-    }
+    json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"workspaces":health,"lifecycle":lifecycle,"externalMcp":external_mcp,"failover":failover,"agentSlots":agent_slots,"providers":providers,"github":github,"infisical":infisical,"state":cli.state_path()})
 }
 
 /// Workspaces that should run and don't (ADM-82), from the lifecycle's own
