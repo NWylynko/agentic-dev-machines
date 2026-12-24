@@ -130,6 +130,12 @@ test("the images and CI name the same Rust, Go and Node", async () => {
     }
 });
 
+test("the Rust tests' Kubernetes API is the version of the cluster tests' k3s", async () => {
+  const k3s = (await read("tests/cluster/up.sh")).match(/^K3S_VERSION=v(\d+\.\d+\.\d+)\+k3s\d+$/m)?.[1];
+  assert.ok(k3s, "tests/cluster/up.sh pins an exact version");
+  assert.equal(argument("KUBERNETES_VERSION"), k3s);
+});
+
 test("npm run ci hides the workspace's own variables, hook and logins from the tests", () => {
   const environment = cleanEnvironment(
     {
