@@ -34,16 +34,20 @@ const LOGIN = "the-login-no-test-may-see";
 // Déjà vu's service and GitHub's login, as far as `dejavu` uses them.
 async function startService(t) {
   const runs = [];
-  const service = { runs, down: false, requests: 0 };
+  const service = { runs, down: false, requests: 0, audiences: [] };
   const server = createServer(async (request, response) => {
     service.requests++;
     let body = "";
     for await (const part of request) body += part;
-    const { pathname } = new URL(request.url, "http://service");
+    const { pathname, searchParams } = new URL(request.url, "http://service");
     const answer = (status, value) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
     if (service.down) return answer(503, {});
     if (request.headers.authorization !== `Bearer ${LOGIN}`) return answer(401, {});
-    if (pathname === "/github") return answer(200, { value: LOGIN });
+    if (pathname === "/github") {
+      // A login that `dejavu` asks for must be of no use to any other service.
+      service.audiences.push(...searchParams.getAll("audience"));
+      return answer(200, { value: LOGIN });
+    }
     if (request.method === "POST") {
       runs.push({ ...JSON.parse(body), at: new Date().toISOString() });
       return answer(201, {});
@@ -262,6 +266,8 @@ for (const [part, oneResult] of [["queue", true], ["storage", false]])
     // "Re-run jobs". Tests that need each other all run again; the others only if they failed.
     const again = await run([], { GITHUB_RUN_ATTEMPT: "2" });
     assert.deepEqual([again.status, again.ran, again.handedOn], [0, oneResult ? tests : ["two"], oneResult ? full : ""], again.output);
+
+    assert.deepEqual([...new Set(service.audiences)], ["https://dejavu.wylynko.dev"], "GitHub is asked for Déjà vu's own login only");
 
     service.down = true;
     const down = await run();
