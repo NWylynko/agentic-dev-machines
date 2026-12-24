@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
-import { cleanEnvironment } from "../scripts/ci.mjs";
+import { cleanEnvironment, clusterSuites } from "../scripts/ci.mjs";
 
 const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 const workflow = YAML.parse(await read(".github/workflows/build.yml"));
@@ -43,7 +43,7 @@ test("verify asks Déjà vu, then runs only npm run ci, as a workspace's user in
     assert.equal(step["continue-on-error"], undefined);
     assert.equal(step.if, step === ask ? "needs.plan.outputs.dejavu == 'true'" : undefined);
   }
-  assert.deepEqual(ask.with.suites.split(","), Object.keys(JSON.parse(dejavu).suites));
+  assert.deepEqual(ask.with.suites.split(","), Object.keys(JSON.parse(dejavu).suites).filter((name) => !clusterSuites.includes(name)));
   // Pull requests run it on a public repository: read access and Déjà vu's login, no secrets.
   assert.deepEqual(verify.permissions, { contents: "read", "id-token": "write" });
   assert.doesNotMatch(JSON.stringify(verify), /secrets\.|github\.token/);
@@ -65,10 +65,12 @@ test("with the switch on, a pull request tests the branch's own commit and may s
       assert.equal(evaluate(checkout.with.ref.replace(".head.sha", ".head?.sha"), github, dejavu), "", "checkout's default");
     assert.equal(evaluate(ci.run, github).trim(), "npm run ci -- --no-skip", github.event_name);
   }
-  // What is judged, built and released is what lands on main.
+  // The images and binaries are the cluster's, so all test one commit. The other
+  // jobs judge what lands on main.
+  const tested = ["verify", "image", "binaries", "cluster"];
   for (const [name, job] of Object.entries(workflow.jobs))
     for (const step of job.steps)
-      if (name !== "verify" && step.uses?.startsWith("actions/checkout@")) assert.equal(step.with.ref, undefined, name);
+      if (step.uses?.startsWith("actions/checkout@")) assert.equal(step.with.ref, tested.includes(name) ? checkout.with.ref : undefined, name);
 });
 
 test("verify names the branch for Déjà vu, and hands on the tree only if npm run ci ran every test", async (t) => {

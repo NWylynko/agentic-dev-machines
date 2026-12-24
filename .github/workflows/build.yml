@@ -5,8 +5,8 @@
 # anything (ADM-191). main publishes: it skips the tests when a green run already
 # ran every one of them on exactly its tree, and otherwise runs them all first
 # (scripts/ci-plan.mjs). With the switch useDejavu there, a pull request's verify
-# leaves out the tests that Déjà vu knows have passed on its commit (ADM-242); such
-# a run releases nothing.
+# and cluster leave out the tests that Déjà vu knows have passed on its commit
+# (ADM-242); such a run releases nothing.
 # Only a tested build tags the images latest and becomes the GitHub release.
 # Markdown-only pushes do not run this workflow; Markdown-only pull requests run
 # only plan, workflows-reviewed, secrets and tested, so that tested can be a
@@ -42,7 +42,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Each job names what it needs, and only promote and release may write. verify
-# also gets the login to Déjà vu (ADM-208, "CI's rules" in AGENTS.md).
+# and cluster also get the login to Déjà vu (ADM-208, "CI's rules" in AGENTS.md).
 permissions: {}
 
 env:
@@ -160,14 +160,15 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: read
-      # The login to Déjà vu. No other job here has it.
+      # The login to Déjà vu. Only cluster has it too.
       id-token: write
     outputs:
       # Empty if a test was left out, or if that isn't certain.
       fully-tested-tree: ${{ steps.every-test-ran.outputs.tree }}
     steps:
       # With Déjà vu, a pull request's own commit, which its agent may have tested,
-      # and not its merge with main as in every other job. Otherwise checkout's default.
+      # and not its merge with main. So do image, binaries and cluster, which belong
+      # together. Otherwise checkout's default.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || '' }}
@@ -231,6 +232,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || '' }}
           persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -450,6 +452,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || '' }}
           persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -536,6 +539,8 @@ jobs:
   # throwaway single-node clusters (tests/cluster/up.sh), one per part so they
   # run side by side (ADM-243). The images come from the image job, not from
   # promote, so this doesn't wait for verify. The job's result covers all parts.
+  # With the switch useDejavu, a pull request leaves out a part whose tests have
+  # all passed on this code, before a cluster comes up (ADM-242).
   cluster:
     if: >-
       !cancelled() && needs.plan.outputs.cluster == 'true' &&
@@ -560,33 +565,67 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+      # The login to Déjà vu.
+      id-token: write
+    # GitHub gives that login to every step, so it is taken away here. Only the
+    # step Test gets it, and scripts/dejavu takes it away before a test starts.
+    defaults:
+      run:
+        shell: env -u ACTIONS_ID_TOKEN_REQUEST_URL -u ACTIONS_ID_TOKEN_REQUEST_TOKEN bash -e {0}
+    outputs:
+      # The tree each part ran in full. Empty if something was left out, or if that isn't certain.
+      workspaces: ${{ steps.test.outputs.workspaces }}
+      queue: ${{ steps.test.outputs.queue }}
+      storage: ${{ steps.test.outputs.storage }}
     env:
       ADM_RELEASE_BASE_URL: http://127.0.0.1:8765
       TESTS: ${{ matrix.tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.plan.outputs.dejavu == 'true' && github.event.pull_request.head.sha || '' }}
           persist-credentials: false
 
+      # Installs `dejavu`, and fails at once if a test of this part already failed
+      # on this code. Any other answer, or none, runs it.
+      - name: Ask Déjà vu
+        id: ask
+        if: needs.plan.outputs.dejavu == 'true'
+        uses: NWylynko/deja-vu@57ee9193b2e4f3e8a36d361ea7560b70bd98ceef # dejavu v0.3.0
+        with:
+          suites: ${{ matrix.part }}
+
+      # main, tags and manual runs run every test.
+      - name: Leave this part out
+        if: steps.ask.outputs.answer == 'passed' && github.event_name == 'pull_request'
+        run: |
+          echo "LEFT_OUT=true" >> "$GITHUB_ENV"
+          echo "::notice::Every test of this part has passed on this code, so none runs."
+
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: env.LEFT_OUT != 'true'
         with:
           node-version: ${{ env.NODE_VERSION }}
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.LEFT_OUT != 'true'
         with:
           name: adm-linux-amd64
           path: dist
 
       - name: Serve this build's release assets
+        if: env.LEFT_OUT != 'true'
         run: python3 -m http.server 8765 --bind 127.0.0.1 --directory dist >/dev/null 2>&1 &
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.LEFT_OUT != 'true'
         with:
           name: role-images
           path: ${{ runner.temp }}
 
       # Under the tag this build's binaries name.
       - name: Serve this build's images on this runner
+        if: env.LEFT_OUT != 'true'
         run: |
           set -eu
           mkdir "$RUNNER_TEMP/registry"
@@ -598,17 +637,25 @@ jobs:
           printf 'mirrors:\n  ghcr.io:\n    endpoint: ["http://127.0.0.1:5000"]\n' | sudo tee /etc/rancher/k3s/registries.yaml
 
       - name: Bring up a cluster and ADM
+        if: env.LEFT_OUT != 'true'
         env:
           CLUSTER_GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CLUSTER_STORAGE: ${{ matrix.storage }}
         run: tests/cluster/up.sh --base-url http://127.0.0.1:8765
 
       - name: Test
+        id: test
+        if: env.LEFT_OUT != 'true'
         env:
           KUEUE_QUEUE_RUNS: ${{ inputs.kueue-runs || '1' }}
-        run: node --test --test-concurrency=1 "$TESTS"
+          SUITE: ${{ matrix.part }}
+          NO_SKIP: ${{ github.event_name != 'pull_request' && '--no-skip' || '' }}
+        # With the login.
+        shell: bash -e {0}
+        run: node scripts/run-cluster-suite.mjs "$SUITE" $NO_SKIP
 
       # A manual run can repeat one test on the same cluster: every run must pass.
+      # Déjà vu isn't told: the login is taken away, and this isn't a suite's command.
       - name: Repeat ${{ inputs.cluster-test }}
         if: github.event_name == 'workflow_dispatch' && inputs.cluster-test != '' && matrix.part != 'queue'
         env:
@@ -628,12 +675,12 @@ jobs:
           done
 
       - name: Diagnose
-        if: failure()
+        if: failure() && steps.ask.outcome != 'failure'
         run: tests/cluster/diagnose.sh
 
   # The one check to require before a merge: a job that plan left out counts as
-  # passed, any other job that didn't succeed fails it. When the cluster tests ran
-  # and verify left no test out, on this very tree, it records the tree, and main
+  # passed, any other job that didn't succeed fails it. When neither verify nor a
+  # cluster part left a test out, on this very tree, it records the tree, and main
   # doesn't test it again.
   tested:
     # The name main requires belongs to a pull request's run.
@@ -644,6 +691,14 @@ jobs:
     permissions: {}
     env:
       TREE: ${{ needs.plan.outputs.tree }}
+      # verify and each cluster part name the tree they ran in full. One that left
+      # a test out, or says nothing, names none.
+      EVERY_TEST_RAN: >-
+        ${{ needs.cluster.result == 'success' &&
+        needs.verify.outputs.fully-tested-tree == needs.plan.outputs.tree &&
+        needs.cluster.outputs.workspaces == needs.plan.outputs.tree &&
+        needs.cluster.outputs.queue == needs.plan.outputs.tree &&
+        needs.cluster.outputs.storage == needs.plan.outputs.tree }}
     steps:
       - name: Require every planned job
         env:
@@ -661,11 +716,11 @@ jobs:
           ' <<<"$NEEDS"
 
       - name: Name the tested tree
-        if: needs.cluster.result == 'success' && needs.verify.outputs.fully-tested-tree == needs.plan.outputs.tree
+        if: env.EVERY_TEST_RAN == 'true'
         run: echo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > tested-tree
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: needs.cluster.result == 'success' && needs.verify.outputs.fully-tested-tree == needs.plan.outputs.tree
+        if: env.EVERY_TEST_RAN == 'true'
         with:
           name: tested-tree-${{ env.TREE }}
           path: tested-tree

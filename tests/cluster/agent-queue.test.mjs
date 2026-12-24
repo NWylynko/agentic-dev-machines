@@ -1,7 +1,6 @@
-// ADM-184: coding agents wait in line for a slot through Kueue. Runs after
-// cluster.test.mjs on the same throwaway cluster (tests/cluster/up.sh), which
-// has no Kueue: every agent there starts straight away. This file checks that
-// once more, then installs Kueue with a 2-slot ClusterQueue and two project
+// ADM-184: coding agents wait in line for a slot through Kueue. Runs on
+// a throwaway cluster of its own (tests/cluster/up.sh), which has no Kueue:
+// every agent there starts straight away. This file checks that, then installs Kueue with a 2-slot ClusterQueue and two project
 // weights, and drives real agents through `adm` and kubectl only. Priority
 // comes from the fake Tracker in outside-services.mjs, reached through an
 // installation MCP connector named tracker. Then the queue takes its slots

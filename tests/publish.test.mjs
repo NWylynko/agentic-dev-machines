@@ -221,9 +221,9 @@ test("every workflow action is pinned to a full commit SHA", async () => {
 
 // ADM-208. A job's permissions can't depend on the event, so a job that may
 // write must not run at all for anything but a push to main or a version tag.
-// verify and the job for deleted branches also log in to Déjà vu, which changes
+// The jobs with tests and the one for deleted branches also log in to Déjà vu, which changes
 // nothing in this repository (ADM-242).
-test("only promote and release may write, only on a push, only two jobs may log in to Déjà vu, and every job names its permissions", async () => {
+test("only promote and release may write, only on a push, only the jobs named here may log in to Déjà vu, and every job names its permissions", async () => {
   const directory = new URL("../.github/workflows/", import.meta.url);
   const writers = {};
   for (const file of (await readdir(directory)).filter((name) => /\.ya?ml$/.test(name))) {
@@ -241,6 +241,8 @@ test("only promote and release may write, only on a push, only two jobs may log 
   }
   assert.deepEqual(writers, {
     "build.yml verify": { "id-token": "write" },
+    "build.yml cluster": { "id-token": "write" },
+    "cluster-tests.yml cluster-tests": { "id-token": "write" },
     "deleted-branches.yml report": { "id-token": "write" },
     "build.yml promote": { packages: "write" },
     "build.yml release": { contents: "write", packages: "write" },

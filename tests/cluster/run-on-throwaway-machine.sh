@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the checked-out commit and runs the full cluster tests on this
+# Builds the checked-out commit and runs one part of the cluster tests on this
 # machine, start to finish (ADM-245). The steps are those of the image,
 # binaries and cluster jobs in .github/workflows/build.yml.
 set -uo pipefail
@@ -7,23 +7,21 @@ cd "$(dirname "$0")/../.." || exit 2
 # Out of the environment, so that the build never sees it.
 github_token=${CLUSTER_GITHUB_TOKEN:-}
 unset CLUSTER_GITHUB_TOKEN
-# The test files of a run, in order, on one cluster. The queue tests go last:
-# they install Kueue and leave it there, and the others are written for a
-# cluster without it. A failure ends the run: failed tests keep their
-# workspaces, which take the next file's CPU.
-test_files=(
-  tests/cluster/cluster.test.mjs
-  tests/cluster/storage.test.mjs
-  tests/cluster/agent-queue.test.mjs
-)
+# So is the login to Déjà vu, which only run_tests gets (ADM-242).
+declare -A login
+for name in DEJAVU_TOKEN ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN; do
+  login[$name]=${!name:-}
+  unset "$name"
+done
 work=$HOME/adm-cluster-tests
 logs=$work/logs
 usage() {
   cat <<USAGE
-usage: CLUSTER_GITHUB_TOKEN=... tests/cluster/run-on-throwaway-machine.sh --throwaway-machine [--built DIR | --release TAG]
+usage: CLUSTER_GITHUB_TOKEN=... tests/cluster/run-on-throwaway-machine.sh --throwaway-machine (--part NAME [--built DIR] | --release TAG)
 
-Builds the checked-out commit's images and binaries, installs k3s, Longhorn and
-that ADM, and runs every cluster test. Takes about 45 minutes.
+Builds the checked-out commit's images and binaries, brings up k3s with that ADM,
+and runs one part of the cluster tests, on the same kind of cluster as the job
+cluster in build.yml. Takes about 15 minutes.
 
 It takes over the machine: as root it installs packages and a cluster, changes
 kernel settings and deletes preinstalled software to free disk. Run it only on
@@ -37,6 +35,7 @@ github.com with it. In a GitHub workflow the job's own read-only token will do.
 It is never printed or written to the logs.
 
   --throwaway-machine  this machine may be wrecked; nothing runs without it
+  --part NAME          workspaces, queue or storage. Each needs a machine of its own
   --built DIR          don't build: use DIR/dist (release assets) and
                        DIR/registry (an image registry's files) of this commit
   --release TAG        don't build or test: install the published release TAG
@@ -48,10 +47,14 @@ Exit code: 0 all tests passed (with --release: the cluster is up), 1 a test fail
 USAGE
 }
 
-throwaway='' built='' published=''
+throwaway='' part='' built='' published=''
 while [ $# -gt 0 ]; do
   case "$1" in
     --throwaway-machine) throwaway=1 ;;
+    --part)
+      part=${2:-}
+      case "$part" in workspaces | queue | storage) ;; *) usage >&2; exit 2 ;; esac
+      shift ;;
     --built)
       built=$(realpath -e "${2:-}") || { usage >&2; exit 2; }
       shift ;;
@@ -64,7 +67,8 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-if [ -z "$throwaway" ] || { [ -n "$built" ] && [ -n "$published" ]; }; then
+# One of --part and --release, and --built only with a part.
+if [ -z "$throwaway" ] || [ -z "$part$published" ] || { [ -n "$part$built" ] && [ -n "$published" ]; }; then
   usage >&2
   exit 2
 fi
@@ -107,7 +111,7 @@ node_version=v$(version_of NODE_VERSION)
 export PATH=$work/node-$node_version-linux-x64/bin:$PATH
 mkdir -p "$logs"
 summary=$logs/summary.txt
-echo "cluster tests of $release" > "$summary"
+echo "cluster tests${part:+ ($part)} of $release" > "$summary"
 
 finish() {
   echo "$2" >> "$summary"
@@ -192,14 +196,16 @@ bring_up_built_cluster() {
   # k3s asks this registry before ghcr.io, where these images are not.
   sudo mkdir -p /etc/rancher/k3s
   printf 'mirrors:\n  ghcr.io:\n    endpoint: ["http://127.0.0.1:5000"]\n' | sudo tee /etc/rancher/k3s/registries.yaml
-  up_cluster --base-url "$ADM_RELEASE_BASE_URL"
+  # The storage tests are about Longhorn itself (ADM-243).
+  local storage=light
+  [ "$part" != storage ] || storage=longhorn
+  CLUSTER_STORAGE=$storage up_cluster --base-url "$ADM_RELEASE_BASE_URL"
 }
 
-# One test file, one command, one result (Déjà vu is to record each, ADM-245).
-run_test_file() {
-  node --test --test-concurrency=1 "$1"
-  # storage.test.mjs ends with the lifecycle starting, which the next file needs.
-  kubectl -n adm-system rollout status deploy/adm-lifecycle --timeout=300s
+run_tests() {
+  local name
+  for name in "${!login[@]}"; do [ -z "${login[$name]}" ] || export "$name=${login[$name]}"; done
+  node scripts/run-cluster-suite.mjs "$part"
 }
 
 phase tools install_tools
@@ -217,7 +223,5 @@ export ADM_RELEASE_BASE_URL=http://127.0.0.1:8765
 python3 -m http.server 8765 --bind 127.0.0.1 --directory "$built/dist" > "$logs/release-assets.log" 2>&1 &
 trap 'kill %1' EXIT
 phase cluster bring_up_built_cluster
-for file in "${test_files[@]}"; do
-  phase "$(basename "$file" .test.mjs)-tests" run_test_file "$file"
-done
-finish 0 "PASSED: every cluster test"
+phase "$part-tests" run_tests
+finish 0 "PASSED: $part"

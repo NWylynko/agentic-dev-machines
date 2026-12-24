@@ -775,16 +775,16 @@ ADM_LIVE_CLUSTER=1 ADM_LIFECYCLE_URL=http://127.0.0.1:7433 ADM_LIFECYCLE_TOKEN_F
 
 The suite checks that this image is present on every schedulable node before creating anything. Ordinary `npm test` does not mutate the cluster. Passing the local-path experiment does not prove cross-node storage durability, a sudden-node-failure loss window, live account refresh, or connectivity from client laptops.
 
-CI's cluster tests (`tests/cluster`) run on a machine of their own. After `npm run ci` passes and before opening a pull request, run them on your pushed branch on a GitHub machine:
+CI's cluster tests (`tests/cluster`) run on a machine of their own. After `npm run ci` passes and before opening a pull request, run them on your pushed branch on GitHub machines, in about 17 minutes:
 
 ```sh
 gh workflow run cluster-tests.yml --ref BRANCH
 ```
 
-It publishes nothing. The same command runs anywhere else: on a fresh Ubuntu 24.04 machine with Docker, this builds the checked-out commit and runs all of them in about 45 minutes. `CLUSTER_GITHUB_TOKEN` must hold a real GitHub token that can only read public repositories, because tests clone from github.com with it:
+It publishes nothing. The same command runs anywhere else: on a fresh Ubuntu 24.04 machine with Docker, this builds the checked-out commit and runs one of the three parts (`workspaces`, `queue` or `storage`). `CLUSTER_GITHUB_TOKEN` must hold a real GitHub token that can only read public repositories, because tests clone from github.com with it:
 
 ```sh
-tests/cluster/run-on-throwaway-machine.sh --throwaway-machine
+tests/cluster/run-on-throwaway-machine.sh --throwaway-machine --part storage
 ```
 
 It installs a cluster as root and doesn't clean up, so delete the machine afterwards. It refuses to run in an ADM workspace or where it finds a cluster. `--help` lists what the machine needs and the exit codes.
