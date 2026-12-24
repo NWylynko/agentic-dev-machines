@@ -164,6 +164,10 @@ pub struct CreateIntent {
     /// The template admission fills this create from (`src/templates.rs`, ADM-84).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// Where admission took the image from, when the create named none and its
+    /// repository did (`src/dev_images.rs`, ADM-303); refused from a caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_from: Option<String>,
     /// The template's hidden MCP tools, as CONNECTOR:TOOL; refused from a caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_tools: Vec<String>,
@@ -216,6 +220,7 @@ impl CreateIntent {
             admitted_connectors: None,
             created_by_bot: None,
             template: workspace.template.clone(),
+            image_from: None,
             hidden_tools: workspace.hidden_tools.clone(),
             ticket: workspace.ticket.clone(),
             skip_queue: workspace.skip_queue,

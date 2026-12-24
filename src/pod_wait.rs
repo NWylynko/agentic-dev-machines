@@ -248,8 +248,8 @@ fn go_seconds(mut text: &str) -> Option<f64> {
     Some(seconds)
 }
 
-/// The Kubernetes API's times: UTC, in whole seconds.
-fn unix_seconds(time: &str) -> Option<u64> {
+/// The Kubernetes API's times, and GitHub's: UTC, in whole seconds.
+pub(crate) fn unix_seconds(time: &str) -> Option<u64> {
     let numbers: Vec<i32> = time
         .strip_suffix('Z')?
         .split(['-', 'T', ':'])

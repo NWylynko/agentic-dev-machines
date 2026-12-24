@@ -8149,6 +8149,43 @@ fn interactive_create_asks_only_for_what_flags_left_out_and_offers_recent_images
         "then it attaches, as before"
     );
 
+    // ADM-303: a repository that may name its own image is offered that first,
+    // so taking the release image is a choice.
+    assert_ok_text(adm(
+        root.path(),
+        &["repos", "dev-image", "owner/project", "ghcr.io/me/dev"],
+    ));
+    let (status, screen) = dialogue_cli(
+        root.path(),
+        &project,
+        json!([["Model?", "faux/faux-1\r"], ["Image?", "2\r"]]),
+        &[
+            "create",
+            "released",
+            "--harness",
+            "pi",
+            "--repo",
+            "owner/project",
+        ],
+    );
+    assert!(status.success(), "{screen}");
+    assert!(
+        screen.contains("1. ghcr.io/me/dev, the build the repository's .dev-image names (default)"),
+        "{screen}"
+    );
+    let released = listed_workspace(root.path(), "released");
+    assert!(
+        screen.contains(&format!(
+            "2. {} (release image)",
+            released["image"].as_str().unwrap()
+        )),
+        "{released}: {screen}"
+    );
+    assert_ok_text(adm(
+        root.path(),
+        &["repos", "dev-image", "owner/project", "--clear"],
+    ));
+
     // Flags answer their questions. A Claude agent is asked for a Claude
     // model, offered default-model-claude (TASK-255).
     assert_ok_text(adm(

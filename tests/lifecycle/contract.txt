@@ -147,6 +147,14 @@ DELETE /v1/repos/registry/example/app
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"example/app is not registered"}}
+PUT /v1/repos/dev-image/example/app {}
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `imageRepository` at line 1 column 2"}}
+DELETE /v1/repos/dev-image/example/app
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"example/app is not registered; run adm repos clone example/app first"}}
 POST /v1/external-mcp/clients {}
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
@@ -996,6 +1004,12 @@ POST /v1/repos/registry {"repo":"example"}
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"repository must be OWNER/REPO"}}
 POST /v1/repos/registry {"repo":"example/app"}
     operator: 400 {"error":{"code":"INVALID_REQUEST","message":"no such repository"}}
+PUT /v1/repos/dev-image/example/app not JSON
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"expected ident at line 1 column 2"}}
+PUT /v1/repos/dev-image/example/app {"imageRepository":"ghcr.io/example/app-dev:latest"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"name an image repository without a tag or digest, such as ghcr.io/OWNER/my-project-dev"}}
+PUT /v1/repos/dev-image/example/app {"imageRepository":"ghcr.io/example/app-dev"}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"example/app is not registered; run adm repos clone example/app first"}}
 
 # External MCP
 POST /v1/external-mcp/clients not JSON

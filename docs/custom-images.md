@@ -159,6 +159,34 @@ adm create my-project --repo OWNER/REPO --role coding --image registry.example.c
 
 `--image` replaces only the agent container. The init and repositories containers still come from the release. The Pod also gets `DOCKER_HOST`, `TESTCONTAINERS_HOST_OVERRIDE=docker`, `DEV_IMAGE` (the image it was started from) and `TZ` from the lifecycle, so don't set them in the image.
 
+### Let the repository name the image
+
+With `--image`, everyone who starts an agent has to know the image. Instead the repository can name it, in the same file its CI can run from, so an agent starts in the build that CI uses.
+
+1. Put one line in `.dev-image` at the top of the repository: the image with its whole digest. The tag is optional and only for people.
+
+   ```text
+   registry.example.com/my-project-dev:sha-<commit>@sha256:<digest>
+   ```
+
+2. Allow it, once per repository. An image runs with the workspace's logins, so the file can only pick a build in the image repository you name here:
+
+   ```sh
+   adm repos dev-image OWNER/REPO registry.example.com/my-project-dev
+   ```
+
+Then `adm create NAME --repo OWNER/REPO`, and a bot's `createAgent` for that repository, start from that build and print it.
+
+- **What wins:** `--image` (or a bot's `image`), then the template's image, then `.dev-image`, then the default image. A named image that isn't the repository's works, with a warning.
+- **Which file:** the one on GitHub's default branch when the agent is created. An agent that waits in the queue keeps that image.
+- **If the image can't be had,** because GitHub doesn't answer, the file is missing or not one such line, or the build is gone, nothing is created and the reason is shown. ADM never takes another image instead.
+- **Its age:** from 10 days after the ADM release it is built on, or if that can't be told, create warns. It never refuses an image for its age.
+- **To move it,** change the line with a pull request.
+- `adm repos list` shows what is allowed. `adm repos dev-image OWNER/REPO --clear` takes it back, and so does `adm repos remove`.
+- Without `--repo`, or for a repository that isn't allowed one, create works as before. If such a repository has the file, create says that it isn't used.
+
+### Move it to a newer build
+
 Moving a workspace to the newest build of your image:
 
 ```sh

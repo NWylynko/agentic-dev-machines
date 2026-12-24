@@ -266,6 +266,7 @@ Register repositories once for the whole installation; every coding workspace th
 ```sh
 adm repos clone OWNER/REPO [--ref BRANCH]   # register; checks the cluster GitHub login can reach it
 adm repos list                              # registered repos, each base's size, the workspaces using each, GitHub login status
+adm repos dev-image OWNER/REPO IMAGE        # let its .dev-image pick the build of IMAGE its agents start from (docs/custom-images.md)
 adm repos remove OWNER/REPO                 # unregister
 ```
 
