@@ -1,3 +1,5 @@
+#[path = "lifecycle/agent_states.rs"]
+mod agent_states;
 #[path = "lifecycle/contract.rs"]
 mod contract;
 #[path = "lifecycle/server.rs"]

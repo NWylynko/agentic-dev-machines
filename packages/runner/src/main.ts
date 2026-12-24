@@ -24,6 +24,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { Workspace } from "./workspace.ts";
 import { WorkspaceResources } from "./resources.ts";
+import { reportActivity } from "./activity.ts";
 import {
   failLifecycleAvailability,
   lifecycleAvailabilityError,
@@ -752,8 +753,22 @@ async function acquireStartupRuntimeLease() {
     return;
   }
 }
-function startRuntimeLeaseRenewal() {
+async function startRuntimeLeaseRenewal() {
   const { workspaceId, holder } = runtimeLease!;
+  const agent = workspaces.get(workspaceId);
+  const lookAtActivity =
+    agent?.config.role === "coding" && !agent.passive
+      ? await reportActivity(
+          agent,
+          (report) =>
+            lifecycleRuntimeCall(workspaceId, "activity", {
+              holder,
+              fencingToken: runtimeLease!.fencingToken,
+              ...report,
+            }),
+          isLifecycleUnavailable,
+        )
+      : undefined;
   let renewing = false;
   const renewal = setInterval(async () => {
     if (renewing || !runtimeLease || runtimeLeaseError) return;
@@ -799,6 +814,7 @@ function startRuntimeLeaseRenewal() {
       const agent = workspaces.get(workspaceId);
       if (renewed.name) agent?.renamed(renewed.name);
       agent?.lookAgain();
+      lookAtActivity?.();
       if (agent?.config.role === "bot") {
         const limit = renewed.idleClearAfterSeconds;
         void agent.idle.renewed(limit, () => clearIdleChat(agent, limit!));
@@ -2932,7 +2948,7 @@ if (!stopping) {
   for (const config of configs.values())
     if (!hasNoAgent(config.id))
       await openWorkspace(config, await isDeleted(config.id));
-  if (lifecycleUrl) startRuntimeLeaseRenewal();
+  if (lifecycleUrl) await startRuntimeLeaseRenewal();
   runtimeServing = true;
   runAfterLeaseCommand();
   const address = server.address();

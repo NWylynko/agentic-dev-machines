@@ -171,7 +171,7 @@ pub fn run(cli: &Cli, action: &LoopsAction) -> Result<()> {
 }
 
 /// `30m`, `6h`, `1d` in milliseconds; the runner knows the bounds.
-fn parse_interval(value: &str) -> std::result::Result<u64, String> {
+pub(crate) fn parse_interval(value: &str) -> std::result::Result<u64, String> {
     value
         .char_indices()
         .last()

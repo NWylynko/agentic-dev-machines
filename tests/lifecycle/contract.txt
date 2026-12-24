@@ -83,6 +83,10 @@ PUT /v1/workspaces/{alpha}/herdr {}
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
     operator: 200 {"agent_enabled":true,"allow_node_local_storage":false,"base":null,"branch":null,"connectors":["linear"],"cpu":"1","created_at":"<time>","creation_operation_id":"<id>","credential_env":[],"cwd":"/repos","herdr_space":null,"id":"{alpha}","image":"test-image","last_error":null,"manager":"{boss}","memory":"1Gi","model":null,"name":"alpha","namespace":"{alpha-namespace}","phase":"ready","repositories":false,"repositories_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest","repository":null,"role":"coding","storage_class":"test-storage","storage_size":"1Gi","workspace_image":"ghcr.io/nwylynko/agentic-dev-machines/adm-workspace:latest"}
+GET /v1/agent-states
+    nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 {"agents":[{"fromCreate":true,"harness":"pi","id":"{alpha}","name":"alpha","project":null,"reportsActivity":false,"states":[{"atMs":"<time>","state":"starting"},{"atMs":"<time>","state":"ready"}],"ticket":null},{"fromCreate":true,"harness":"pi","id":"{beta}","name":"beta","project":null,"reportsActivity":false,"states":[{"atMs":"<time>","state":"starting"},{"atMs":"<time>","state":"ready"}],"ticket":null}]}
 GET /v1/settings
     nobody, wrong-token, unknown-pod, coding, bot: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
@@ -407,6 +411,10 @@ POST /v1/workspaces/{alpha}/runtime/idle-stop {}
     nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     wrong-token, unknown-pod, operator, coding, bot: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+POST /v1/workspaces/{alpha}/runtime/activity {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator, coding, bot: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
 
 # Near misses
 GET /
@@ -529,6 +537,9 @@ POST /v1/workspaces/a/b/runtime/message {}
 GET /v1/workspaces/{alpha}/runtime/adopt
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/agent-states?since=soon
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"since must be a time in milliseconds: invalid digit found in string"}}
 POST /v1/settings {}
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     operator: 404 {"error":{"code":"NOT_FOUND"}}

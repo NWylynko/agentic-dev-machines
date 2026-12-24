@@ -31,6 +31,7 @@ import { defaultRemoteEnv, KubernetesExecutionEnv } from "./kubernetes-env.ts";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { createCodemodeExtension } from "@earendil-works/pi-durable/codemode";
 import { CodemodeSandbox } from "@earendil-works/pi-codemode";
+import type { AgentActivity } from "./activity.ts";
 import { WorkspaceAgentsFile } from "./agents-file.ts";
 import {
   messagesWithSharedAgentsFile,
@@ -2809,6 +2810,20 @@ export class Workspace {
         ...goals.map((goal) => `the goal "${shortReason(goal.description)}"`),
       ];
     });
+  }
+
+  /** For adm timeline (ADM-248); undefined while it can't be told. */
+  async activity(): Promise<AgentActivity | undefined> {
+    if (this.closed) return undefined;
+    if (this.claudeCode) {
+      const { status, backgroundShell } = await this.claudeCode.status();
+      if (status === "unavailable") return undefined;
+      if (status === "waiting") return "waiting";
+      // As everywhere else, a background shell is no turn.
+      return status === "running" && !backgroundShell ? "working" : "idle";
+    }
+    const { tasks } = await this.harness.inspect(context);
+    return tasks.some(agentIsBusy) ? "working" : "idle";
   }
 
   /**
