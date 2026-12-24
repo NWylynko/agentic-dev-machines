@@ -664,6 +664,35 @@ The workspace's list is fixed at create, and `adm inspect NAME` shows it as `MCP
 
 The lifecycle enforces the list from the Pod's identity: the workspace's Pi and Claude Code see only those connectors, and a token request for any other one is refused (403). A listed connector removed later with `adm mcp remove` simply drops out. The built-in `browser`, `bot` and `manager` servers are not connectors and are unaffected.
 
+### A read-only sign-in by default, and one for changes
+
+An agent can do whatever a connector's sign-in allows, also when something it reads misleads it. If a server lets you choose permissions when you sign in, you can add it twice: a read-only sign-in that every new workspace gets, and one that can make changes, only for workspaces that need it. Each connector has its own login, so signing in, refreshing or `adm mcp logout` on one leaves the other alone, unless the server itself ends both.
+
+For Cloudflare, with names that you can choose yourself:
+
+| Connector | Access | What to choose at sign-in | Who gets it |
+| --- | --- | --- | --- |
+| `cloudflare-read` | `default` | Edit Permissions > **Read only** | Every new workspace |
+| `cloudflare` | `opt-in` | The permissions your agents need for changes | Workspaces that ask for it |
+
+```sh
+adm mcp add cloudflare-read https://mcp.cloudflare.com/mcp --opt-in
+adm mcp add cloudflare https://mcp.cloudflare.com/mcp --opt-in
+# Check what each sign-in may do, then:
+adm mcp set cloudflare-read --access default
+```
+
+- **Choose "Read only" at every sign-in of `cloudflare-read`**, also after `adm mcp login cloudflare-read`. Cloudflare selects every permission it is asked for, and ADM neither asks for fewer nor shows what was granted. Before you authorize, check that the permissions you can't turn off only read.
+- **Don't choose "Minimal".** It expects the client to ask for more permissions later, which ADM can't do, so agents would stay without them.
+- "Read only" can still read nearly everything in the account.
+- Cloudflare lists what it granted under Profile > Access Management > Connected Applications. Revoking access there may end both sign-ins.
+
+If you already have a `cloudflare` connector, keep it, add only `cloudflare-read`, and make `cloudflare` opt-in with `adm mcp set cloudflare --access opt-in`. Workspaces that have it keep it.
+
+A workspace that must change something gets the other sign-in when it is created: `adm create my-agent --with-mcp cloudflare`, or `withMcp: ["cloudflare"]` in a bot's `createAgent`.
+
+With the names `cloudflare` and `cloudflare-read`, Claude bots leave out the skills that Cloudflare's server offers, to save tokens. Under another name they are listed. Tools and access are the same either way.
+
 ## GitHub login
 
 ```sh
