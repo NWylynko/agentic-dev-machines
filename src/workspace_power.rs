@@ -40,6 +40,8 @@ pub const STOPPED: &str = "stopped";
 pub const STARTING: &str = "starting";
 /// The setting that says how long an agent may be idle before it is stopped.
 pub const IDLE_STOP: &str = "coding-agent-idle-stop";
+/// How long a bot may be idle before its chat is emptied (ADM-201).
+pub const IDLE_CLEAR: &str = "bot-idle-clear";
 
 /// No waiting prompts: left out of a workspace's JSON.
 pub fn is_zero(count: &u64) -> bool {
@@ -338,16 +340,17 @@ pub(crate) fn admit_delete(
 // lifecycle hears nothing from is never stopped, and nothing here polls. The
 // stop asks the runner once more before it scales anything down.
 
-/// Checks `coding-agent-idle-stop` and returns the form it is stored in.
-pub fn idle_stop_setting(value: &str) -> Result<String> {
+/// Checks `coding-agent-idle-stop` or `bot-idle-clear` and returns the form
+/// it is stored in.
+pub fn idle_setting(key: &str, value: &str) -> Result<String> {
     let value = value.trim();
-    Ok(match idle_seconds(value)? {
+    Ok(match idle_seconds(key, value)? {
         None => "off".into(),
         Some(_) => value.to_owned(),
     })
 }
 
-fn idle_seconds(value: &str) -> Result<Option<u64>> {
+fn idle_seconds(key: &str, value: &str) -> Result<Option<u64>> {
     if value == "off" || value == "0" {
         return Ok(None);
     }
@@ -371,7 +374,7 @@ fn idle_seconds(value: &str) -> Result<Option<u64>> {
         Some(0) => Ok(None),
         Some(seconds) => Ok(Some(seconds)),
         None => bail!(
-            "{IDLE_STOP} must be a whole number with s, m, h or d, such as 90m or 2h, or off, not {value:?}"
+            "{key} must be a whole number with s, m, h or d, such as 90m or 2h, or off, not {value:?}"
         ),
     }
 }
@@ -382,11 +385,24 @@ pub fn idle_stop_limit(store: &WorkspaceStore, w: &Workspace) -> Result<Option<u
     if w.role != "coding" || !w.agent_enabled {
         return Ok(None);
     }
+    stored_idle_seconds(store, IDLE_STOP)
+}
+
+/// After how many idle seconds this bot's chat is emptied (ADM-201); `None`
+/// for never: not a bot, or the setting is off.
+pub fn idle_clear_limit(store: &WorkspaceStore, w: &Workspace) -> Result<Option<u64>> {
+    if w.role != "bot" {
+        return Ok(None);
+    }
+    stored_idle_seconds(store, IDLE_CLEAR)
+}
+
+fn stored_idle_seconds(store: &WorkspaceStore, key: &str) -> Result<Option<u64>> {
     let value = store
         .installation_settings()?
-        .value(IDLE_STOP)?
-        .context("coding-agent-idle-stop has a default")?;
-    idle_seconds(&value)
+        .value(key)?
+        .with_context(|| format!("{key} has a default"))?;
+    idle_seconds(key, &value)
 }
 
 /// Admits the stop of an agent its runner has seen idle for `idle_for`

@@ -1726,6 +1726,15 @@ impl WorkspaceStore {
         );
         Ok(())
     }
+    /// Where an operation's wait for its Pod went (ADM-100, `pod_wait`).
+    pub fn record_pod_wait(&self, operation_id: &str, split: &Value) -> Result<()> {
+        ensure_store_fence(&self.connection, self.fencing_token)?;
+        self.connection.execute(
+            "UPDATE lifecycle_operations SET timings=json_set(timings,'$.podWait',json(?2)),updated_at=?3 WHERE operation_id=?1",
+            params![operation_id, split.to_string(), now() as i64],
+        )?;
+        Ok(())
+    }
     /// Shows what a running operation's stage is doing right now. Also marks
     /// the operation as alive: `updated_at` moves even when the text doesn't.
     pub fn show_lifecycle_stage(&self, operation_id: &str, stage: &str) -> Result<()> {
@@ -2469,7 +2478,7 @@ pub(crate) fn manifest(
         json!({"name":"runtime-token","projected":{"sources":[{"serviceAccountToken":{"audience":"adm-lifecycle","expirationSeconds":3600,"path":"token"}}]}}),
     ];
     // workingDir is never /repos: runc (root) cannot stat the sidecar's UID 1000 FUSE catalog there.
-    let mut dev = json!({"name":workspace_container_name(&w.role),"image":w.image,"imagePullPolicy":"IfNotPresent","workingDir":"/workspace","ports":[{"name":"http","containerPort":7432}],"securityContext":workspace_security_context(),"resizePolicy":IN_PLACE_RESIZE.clone(),"volumeMounts":mounts,"readinessProbe":{"httpGet":{"path":"/ready","port":7432},"initialDelaySeconds":1,"periodSeconds":2},"livenessProbe":{"httpGet":{"path":"/health","port":7432},"initialDelaySeconds":10,"periodSeconds":10,"failureThreshold":3}});
+    let mut dev = json!({"name":workspace_container_name(&w.role),"image":w.image,"imagePullPolicy":"IfNotPresent","workingDir":"/workspace","ports":[{"name":"http","containerPort":7432}],"securityContext":workspace_security_context(),"resizePolicy":IN_PLACE_RESIZE.clone(),"volumeMounts":mounts,"readinessProbe":{"httpGet":{"path":"/ready","port":7432},"periodSeconds":1,"failureThreshold":6},"livenessProbe":{"httpGet":{"path":"/health","port":7432},"initialDelaySeconds":10,"periodSeconds":10,"failureThreshold":3}});
     let lifecycle_url =
         format!("http://adm-lifecycle.{lifecycle_namespace}.svc.cluster.local:7433");
     dev["env"] = json!([

@@ -51,7 +51,7 @@ A stopped workspace uses no CPU or memory and holds no agent slot. **Kept:** its
 
 `adm stop` first waits until the agent's work is over: its turn, a shell command run in the chat, its active goals, and for Claude Code its own open question. A loop's running iteration counts; a loop or wakeup waiting for its time does not, and none starts while the stop waits (a loop still runs for an active goal the stop waits for). A Claude Code background shell does not count. Meanwhile the workspace shows `stopping`, takes no new prompts, goals or loops, and both `adm stop` and `adm status` say what it waits for. Ctrl-C leaves the stop pending; running `adm stop` again follows the same one, `--force` ends the wait, and `adm start` cancels the stop until it begins to shut the workspace down (after that, it starts again once it has stopped). A pending stop survives a lifecycle restart.
 
-Whatever needs the workspace starts it and prints `starting NAME…`: `adm NAME`, `attach`, `shell`, `shells`, `exec`, `port`, `prompt`, `abort`, `history`, `browser` and `reconnect`. `adm list`, `adm status` and `adm inspect` don't. A coding agent that takes a queue slot queues again when it starts: `adm start` shows its place in line, and the agent starts by itself when a slot is free, also after Ctrl-C.
+Whatever needs the workspace starts it and prints `starting NAME…`: `adm NAME`, `attach`, `shell`, `shells`, `exec`, `port`, `prompt`, `abort`, `clear`, `history`, `browser` and `reconnect`. `adm list`, `adm status` and `adm inspect` don't. A coding agent that takes a queue slot queues again when it starts: `adm start` shows its place in line, and the agent starts by itself when a slot is free, also after Ctrl-C.
 
 `adm prompt` on a stopped workspace waits until it is ready (showing `queued` and its place while it waits for a slot) and then sends the prompt once. Ctrl-C before that leaves the workspace starting but doesn't send the prompt. `adm destroy` works at any point.
 
@@ -155,6 +155,29 @@ adm inspect my-project
 `adm prompt NAME TEXT --wait` waits for the turn the prompt starts to end and prints the agent's final reply (Pi or a Claude Code agent alike). A failed turn (provider error, aborted or interrupted) exits 1 with the error. `--timeout DURATION` (`90s`, `5m`, up to `1h`; default `10m`) bounds the wait: past it the command exits 1 with `still running`, and the turn carries on. A prompt sent while the agent is already busy joins that turn, so the reply is that turn's last one. A Claude Code agent stuck on its own question exits 1 with the question. Through the external MCP, `--wait` without `--timeout` gets one that fits the `execute` call's `timeoutSeconds` (15 s short of it).
 
 `adm prompt --conversation clear|continue` chooses which conversation takes the prompt; `--clear` is short for `--conversation clear`. `clear` starts the agent on a new, empty conversation with the prompt as its first (only while it is idle; code, commits and files stay, so brief it), and with `--wait` prints the reply from that new conversation. `continue` keeps the current one. Without either, a Claude Code agent whose prompt cache went cold (idle past its cache lifetime, with 30k tokens or more of context) refuses the prompt with what reloading would cost and both ways to choose, as it does when it cannot tell whether its cache is warm; a bot's `promptAgent` takes the same choice as `conversation: "clear"|"continue"`. Any other value fails in argument parsing (exit 2).
+
+`adm clear BOT` empties a bot's chat, so its next turn starts without the old one. Its files, loops, goals and pending wakeup stay, and the old chat stays in `/resume`. It refuses, and says why, while the bot works or waits for an answer, and when a Claude bot has unsent text in its input box (or another screen open there), so that text is never sent or lost. A wakeup that needs a new chat waits for the same reason: `adm status BOT` says so, and it is delivered once the text is sent or deleted. A coding agent has no such command: `adm prompt NAME TEXT --clear` starts its next task in a new chat. `adm status BOT` shows the last times the chat was emptied, and why.
+
+ADM also empties the chat of a bot that has been idle for `bot-idle-clear` (default `1h`, which is how long Claude keeps a chat cached on a plan; `adm settings set bot-idle-clear 10m`, `off` never). It leaves the chat alone while the bot works, waits for an answer or has an active goal, while a background process runs, someone has its terminal or an `adm shell` open, or there is unsent text, and also whenever it can't tell; then it looks again later. The first message in the new chat shows the bot its pending wakeup and its own last message, in case you are answering that. ADM can't see someone who only reads along in Claude's Remote Control. Bots from before this release need `adm update-workspace BOT` first.
+
+**A bot on a schedule** has a loop: a prompt it gets again and again.
+
+```sh
+adm loops set toronto-events --daily 07:00 --new-chat 'Find new events and post them.'
+adm loops set release-bot --every 6h 'Check for a new release.'
+adm loops list                      # every bot, with its last and next run
+adm loops run toronto-events ID     # now as well; the plan stays
+adm loops stop toronto-events ID    # pause it; adm loops resume starts it again
+adm loops set toronto-events --id ID --daily 08:15   # change only what you name
+```
+
+- **When:** `--daily` is a time on the bot's own clock (its timezone). On a day the clock changes it still runs once: a time that is skipped runs right after the gap, and one that comes twice runs the first time.
+- **`--new-chat`** empties the chat before each run, so a run costs no more than the job itself. The prompt must then stand on its own; files, other loops and the wakeup stay.
+- **A run is put off, not dropped,** while the bot works, waits for an answer or has unsent text in its input box (a run without `--new-chat` queues behind a turn). `adm status BOT` and `adm loops list` say what it waits for.
+- **Missed runs** count as one. A bot that is stopped runs nothing until it is started; runs missed while a loop was stopped are not made up for.
+- **The bot itself** has the same with its tool `saveLoop`, for its own loops only. `scheduleWakeup` is for the one next check that it times itself. With `clearChat` it empties its own chat between unrelated jobs; `adm status BOT` shows when and why.
+
+The loops belong to the bot, so they follow it into every chat. Pi coding agents have loops too, without `--new-chat`. Bots from before this release need `adm update-workspace BOT` first.
 
 `adm loops list NAME` shows what an agent has scheduled for itself: its active goals, its loops and its pending wakeup, with each one's ID, when it next fires (in your timezone) and its prompt. `--all` adds completed and cancelled ones, and `--json` has the whole prompts. `adm loops stop NAME ID` stops one (`wakeup` is the wakeup's ID), and `adm loops stop NAME --all` stops them all. Use it after a `/clear` in a bot's Claude Code: the wakeup survives that and would still type its prompt into the new conversation. It works for bots and coding agents, and through the external MCP. A Claude Code coding agent has none of these; loops made inside Claude Code itself are not shown. The schedule is on the workspace's volume, so the workspace must be running.
 
@@ -379,6 +402,7 @@ adm settings set default-timezone America/Toronto   # clocks of workspaces creat
 | `default-claude-effort` | `low`, `medium`, `high`, `xhigh`, `max` (the pinned Claude Code's levels) | `medium` | Claude Code's effort level for every Claude agent created without `--effort`. |
 | `default-timezone` | an IANA zone name | not set (UTC) | The clock of every workspace created without `--timezone`. Existing ones keep theirs until `adm update-workspace`. |
 | `coding-agent-idle-stop` | a whole number with `s`, `m`, `h` or `d`; `off` or `0` | `2h` | How long a coding agent may be idle before it is stopped (see [Idle agents stop by themselves](#idle-agents-stop-by-themselves)). |
+| `bot-idle-clear` | a whole number with `s`, `m`, `h` or `d`; `off` or `0` | `1h` | How long a bot may be idle before ADM empties its chat. |
 | `egress-allowed-cidrs` | IPv4 ranges, separated by commas | not set | Private addresses every workspace may reach (see [What a workspace can reach](#what-a-workspace-can-reach)). |
 | `kubernetes-api-workspaces` | workspace names or IDs, separated by commas | not set | The workspaces that may reach the cluster's Kubernetes API (see the same section). |
 | `queue-cluster-queue` | a Kueue ClusterQueue name | `coding-agents` | The ClusterQueue coding agents wait in for a slot (see Agent queue). No such ClusterQueue, or no Kueue: agents start straight away. |

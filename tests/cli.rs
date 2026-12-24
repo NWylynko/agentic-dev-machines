@@ -408,6 +408,7 @@ fn all_top_level_help_entry_points_are_grouped_offline_and_preserve_command_help
         "port",
         "prompt",
         "abort",
+        "clear",
         "history",
         "loops",
         "browser",
@@ -2832,9 +2833,8 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
         ],
     );
     lan.wait_for("the forward", |_| port_forward_starts(root.path()) == 1);
-    lan.wait_for("the LAN listener", |_| {
-        std::net::TcpStream::connect(("127.0.0.1", local)).is_ok()
-    });
+    // Read before anything connects: nothing listens on the "Pod" port, so a
+    // connection ends this kubectl and the next one writes the file again.
     let lan_args = port_forward_args(root.path());
     assert!(
         lan_args
@@ -2843,11 +2843,15 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
         "{lan_args:?}"
     );
     assert_eq!(lan_args.last().unwrap(), ":3000", "{lan_args:?}");
+    lan.wait_for("the LAN listener", |_| {
+        std::net::TcpStream::connect(("127.0.0.1", local)).is_ok()
+    });
+    // The port is open before adm prints anything. The warning comes last.
+    lan.wait_for("the warning", |lan| {
+        lan.stderr()
+            .contains("anyone on this network can open this port with no authentication")
+    });
     let lan_err = lan.stderr();
-    assert!(
-        lan_err.contains("anyone on this network can open this port with no authentication"),
-        "{lan_err}"
-    );
     assert!(
         preview_hosts(&lan_err)
             .iter()
@@ -2873,29 +2877,35 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
     bound.wait_for("the bound listener", |_| {
         std::net::TcpStream::connect(("127.0.0.2", local)).is_ok()
     });
-    assert!(
+    bound.wait_for("the bound URL", |bound| {
         bound
             .stderr()
-            .contains(&format!("http://127.0.0.2:{local}")),
-        "{}",
-        bound.stderr()
-    );
+            .contains(&format!("http://127.0.0.2:{local}"))
+    });
     drop(bound);
 
     let local = free_port();
     let local_arg = local.to_string();
+    // Its own remote port, to tell its kubectl from the earlier sessions'.
     let mut default = PortSession::start(
         root.path(),
-        &["port", "preview", "3000", "--local-port", &local_arg],
+        &["port", "preview", "3001", "--local-port", &local_arg],
     );
     default.wait_for("the loopback listener", |_| {
         std::net::TcpStream::connect(("127.0.0.1", local)).is_ok()
     });
+    default.wait_for("the loopback URL", |default| {
+        default
+            .stderr()
+            .contains(&format!("http://127.0.0.1:{local}"))
+    });
+    // adm starts kubectl once it has printed everything, a warning included.
+    default.wait_for("the forward", |_| {
+        fs::read_to_string(root.path().join("port-forward-starts"))
+            .unwrap_or_default()
+            .contains("\":3001\"")
+    });
     let default_err = default.stderr();
-    assert!(
-        default_err.contains(&format!("http://127.0.0.1:{local}")),
-        "{default_err}"
-    );
     assert!(!default_err.contains("no authentication"), "{default_err}");
 }
 
@@ -3147,6 +3157,17 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
         "{text}"
     );
 
+    // ADM-201: put off, not lost.
+    let (json, text) = status_with(serde_json::json!({
+        "status":"pending","at":now_ms - 3_600_000,"target":"claude","reason":"waiting on CI",
+        "waitingFor":"the unsent text"
+    }));
+    assert_eq!(json["agent"]["wakeup"]["waitingFor"], "the unsent text");
+    assert!(
+        text.contains("(claude) waits for the unsent text; ADM delivers it once that is gone"),
+        "{text}"
+    );
+
     let (json, text) = status_with(serde_json::json!({
         "status":"failed","at":now_ms - 60_000,"target":"claude","reason":"waiting on CI",
         "error":"Claude Code is not running"
@@ -3157,6 +3178,38 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
     );
     assert!(
         text.contains("failed: Claude Code is not running (it was for: waiting on CI)"),
+        "{text}"
+    );
+
+    // ADM-201: when ADM emptied its chat.
+    fs::write(
+        &report,
+        r#"{"activity":{"status":"idle"},"clears":[{"at":1798078718569,"by":"person"},{"at":1798164000000,"by":"idle"},{"at":1798164100000,"by":"bot","reason":"a new job"}]}"#,
+    )
+    .unwrap();
+    let json = assert_ok(adm(root.path(), &["status", "boss", "--json"]));
+    assert_eq!(json["agent"]["clears"][1]["by"], "idle", "{json}");
+    let text = adm(root.path(), &["status", "boss"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(text.contains(", with adm clear"), "{text}");
+    assert!(text.contains(", because it was idle"), "{text}");
+    // ADM-211: and when the bot did it itself, with its reason.
+    assert!(text.contains(", by the bot itself: a new job"), "{text}");
+
+    // ADM-202: a loop's run that waits, and one that failed.
+    fs::write(
+        &report,
+        r#"{"activity":{"status":"waiting"},"loops":[{"id":"l1","prompt":"morning report","waitingFor":"an answer to the bot's question"},{"id":"l2","prompt":"tidy up","error":"no luck"}]}"#,
+    )
+    .unwrap();
+    let text = adm(root.path(), &["status", "boss"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("Loop due, waits for an answer to the bot's question: morning report"),
+        "{text}"
+    );
+    assert!(
+        text.contains("the last run of a loop failed: no luck (it is for: tidy up)"),
         "{text}"
     );
 
@@ -5367,6 +5420,11 @@ fn repository_sidecar_runs_as_the_development_user_and_catalog_is_the_repos_view
     assert_eq!(dev["readinessProbe"]["httpGet"]["path"], "/ready");
     assert_eq!(dev["readinessProbe"]["httpGet"]["port"], 7432);
     assert_eq!(dev["livenessProbe"]["httpGet"]["path"], "/health");
+    // Asked every second from the start, so a ready runner is noticed at once
+    // (ADM-100); unready after 6 s without an answer.
+    assert_eq!(dev["readinessProbe"]["periodSeconds"], 1);
+    assert_eq!(dev["readinessProbe"]["failureThreshold"], 6);
+    assert!(dev["readinessProbe"].get("initialDelaySeconds").is_none());
     let sidecar = pod["containers"]
         .as_array()
         .unwrap()

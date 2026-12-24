@@ -22,6 +22,7 @@ import {
   type TaskInspection,
   type UserInput,
   type Cursor,
+  type Tx,
 } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
@@ -80,26 +81,46 @@ import { dockerResetExtension } from "./docker-reset.ts";
 import { clockExtension } from "./clock.ts";
 import { diskFullExtension } from "./disk-full.ts";
 import { managerMessageExtension } from "./manager-messages.ts";
-import { ClaudeCodeSession } from "./claude-agent.ts";
+import {
+  CLAUDE_INPUT_BOX_IN_USE,
+  ClaudeCodeSession,
+  isUnsentTextError,
+} from "./claude-agent.ts";
 import { WorkspaceConnectors, type ConnectorLifecycle } from "./connectors.ts";
 import {
   applyGoal,
   applyLoop,
+  type LoopRecord,
   createScheduleExtension,
   publicSchedule,
   pendingWakeupNote,
   scheduleDocument,
   applyWakeup,
+  askNewChat,
   carrySchedule,
+  checkClearChat,
+  CLEAR_CHAT_LOOP,
+  clearChatAnswer,
+  loopRunOver,
   type WakeupRecord,
 } from "./schedule.ts";
 import {
   FreshConversationDocument,
   promptCacheDecision,
   withFreshConversationNotice,
+  withNotes,
 } from "./fresh-conversation.ts";
 import { coalesced } from "./coalesce.ts";
 import { shortReason } from "./drain.ts";
+import {
+  type ChatClear,
+  cameFirst,
+  chatClears,
+  clearedChatNote,
+  firstMessageError,
+  messageWithFileError,
+  rememberChatClear,
+} from "./chat-clear.ts";
 import { IdleWatch } from "./idle.ts";
 import {
   ApiError,
@@ -183,11 +204,37 @@ export function entryEvent(
   return undefined;
 }
 
-// A sleeping task (a loop waiting for its next occurrence) holds no work.
+/** What a loop's run waits for, by the code its delivery was refused with. */
+const LOOP_WAITS_FOR: Record<string, string> = {
+  WORKSPACE_BUSY: "the bot's current work",
+  AGENT_BUSY: "the bot's current work",
+  CLAUDE_CODE_WAITING: "an answer to the bot's question",
+};
+
+// A sleeping background task (a loop waiting for its next occurrence) holds no
+// work. A sleeping turn does: it waits to try its model call again.
 function agentIsBusy(task: TaskInspection) {
   const status = task.record.state.status;
-  return status !== "terminal" && status !== "sleeping";
+  return (
+    status !== "terminal" && !(status === "sleeping" && task.record.background)
+  );
 }
+
+const isScheduleTask = (task: TaskInspection) =>
+  task.record.kind === "adm.loop" || task.record.kind === "adm.wakeup";
+
+/** Whose clear a run in a new chat is. */
+const clearedBy = ({
+  once,
+  prompt,
+}: LoopRecord): Omit<ChatClear, "at" | "chat"> =>
+  once
+    ? {
+        by: "bot",
+        reason: once.reason,
+        ...(prompt ? { continued: true } : {}),
+      }
+    : { by: "schedule" };
 
 export class Workspace {
   config: WorkspaceConfig;
@@ -270,17 +317,43 @@ export class Workspace {
     this.config = config;
     if (config.harness === "claude") {
       this.claudeCode = new ClaudeCodeSession(config, connectors);
-      this.claudeCode.newConversationNote = async (requestId) =>
-        pendingWakeupNote(
-          (
-            await this.harness.snapshot(
-              scheduleDocument,
-              this.conversation.id,
-              context,
-            )
-          )?.wakeup,
-          requestId,
+      this.claudeCode.newConversationNote = async (requestId) => {
+        const schedule = await this.harness.snapshot(
+          scheduleDocument,
+          this.conversation.id,
+          context,
         );
+        const wakeup = pendingWakeupNote(schedule?.wakeup, requestId);
+        const once = schedule?.loops.find(
+          (loop) => loop.once && loop.pendingRequestId === requestId,
+        )?.once;
+        return once
+          ? clearedChatNote({ at: Date.now(), by: "bot", ...once }, wakeup)
+          : wakeup;
+      };
+      this.claudeCode.clearedChatNote = async () => {
+        const clear = (await chatClears(config)).at(-1);
+        // The prompt that came along says all of it (newConversationNote).
+        if (
+          !clear ||
+          clear.by === "schedule" ||
+          clear.continued ||
+          !(await this.claudeCode!.isEmptyChat(clear.chat))
+        )
+          return undefined;
+        const wakeup = (
+          await this.harness.snapshot(
+            scheduleDocument,
+            this.conversation.id,
+            context,
+          )
+        )?.wakeup;
+        return clearedChatNote(
+          clear,
+          // Not the wakeup being delivered: it is this prompt.
+          pendingWakeupNote(wakeup, wakeup?.pendingRequestId || undefined),
+        );
+      };
     }
     this.harness = harness;
     this.conversation = conversation;
@@ -467,13 +540,13 @@ export class Workspace {
       }),
     );
     const schedule = createScheduleExtension(
-      (message, requestId, loopId, generation, conversationId, call) => {
+      config.role === "bot",
+      (loopId, requestId, generation, conversationId, call) => {
         if (!openedWorkspace)
           throw new Error("Workspace is not ready to admit scheduled input");
         return openedWorkspace.admitLoopInput(
-          message,
-          requestId,
           loopId,
+          requestId,
           generation,
           conversationId,
           call,
@@ -484,6 +557,7 @@ export class Workspace {
           throw new Error("Workspace is not ready to admit a wakeup");
         return openedWorkspace.admitWakeupInput(wakeup, conversationId, call);
       },
+      () => openedWorkspace!.newestMessage(),
     );
     registry.install(schedule.extension);
     let localEnv: NodeExecutionEnv | undefined;
@@ -766,31 +840,39 @@ export class Workspace {
     }
   }
 
-  /** The bot's armed wakeup (TASK-225), for a Claude bot's status. */
-  async wakeup() {
-    return publicSchedule(
-      await this.harness.snapshot(
-        scheduleDocument,
-        this.conversation.id,
-        context,
-      ),
-    ).wakeup;
+  /** Goals, loops and wakeup, and what those that are due wait for. */
+  async schedule(conversation: Conversation = this.conversation) {
+    const { goals, loops, wakeup } = publicSchedule(
+      await this.harness.snapshot(scheduleDocument, conversation.id, context),
+    );
+    const waiting = (id: string) => {
+      const waitingFor = this.putOff.get(id);
+      return waitingFor ? { waitingFor } : {};
+    };
+    return {
+      goals,
+      loops: loops.map((loop) => ({ ...loop, ...waiting(loop.id) })),
+      wakeup: wakeup && { ...wakeup, ...waiting(wakeup.id) },
+    };
   }
 
   async status() {
+    for (;;) {
+      const { conversation } = this;
+      const status = await this.statusOf(conversation);
+      // The chat may have changed meanwhile, and its loops moved with it.
+      if (this.conversation === conversation) return status;
+    }
+  }
+
+  private async statusOf(conversation: Conversation) {
     const inspection = await this.harness.inspect(context);
-    const schedule = publicSchedule(
-      await this.harness.snapshot(
-        scheduleDocument,
-        this.conversation.id,
-        context,
-      ),
-    );
+    const schedule = await this.schedule(conversation);
     const busy = inspection.tasks.some((task) => agentIsBusy(task));
     const activeBash = inspection.tasks.flatMap((task) => {
       if (
         task.record.kind !== "adm.user-bash" ||
-        Number(task.record.conversationId) !== Number(this.conversation.id)
+        Number(task.record.conversationId) !== Number(conversation.id)
       )
         return [];
       const input = task.record.input as BashInput;
@@ -803,7 +885,7 @@ export class Workspace {
         },
       ];
     });
-    const recent = await this.conversation.entries(
+    const recent = await conversation.entries(
       { order: "descending" },
       1000,
       undefined,
@@ -821,7 +903,7 @@ export class Workspace {
       this.config.role === "bot"
         ? await this.harness.snapshot(
             BotProfileDocument,
-            this.conversation.id,
+            conversation.id,
             context,
           )
         : undefined;
@@ -835,9 +917,10 @@ export class Workspace {
             : error
               ? "error"
               : "idle";
+    const { tools } = await conversation.agent(context);
     return {
       ...this.config,
-      conversationId: Number(this.conversation.id),
+      conversationId: Number(conversation.id),
       ...(profile ? { profile } : {}),
       activeBash,
       cacheWarming: this.cacheWarming.status,
@@ -852,9 +935,7 @@ export class Workspace {
       ...(this.agentsFile?.status()
         ? { agentsFile: this.agentsFile.status() }
         : {}),
-      tools: (await this.conversation.agent(context)).tools.map(
-        (tool) => tool.name,
-      ),
+      tools: tools.map((tool) => tool.name),
     };
   }
 
@@ -918,10 +999,7 @@ export class Workspace {
     const inspection = await this.harness.inspect(context);
     if (
       inspection.tasks.some(
-        (task) =>
-          agentIsBusy(task) &&
-          task.record.kind !== "adm.loop" &&
-          task.record.kind !== "adm.wakeup",
+        (task) => agentIsBusy(task) && !isScheduleTask(task),
       )
     )
       return false;
@@ -945,13 +1023,6 @@ export class Workspace {
     }
     if (!decision.fresh) return false;
     await this.startConversation(async (tx, conversationId) => {
-      await carrySchedule(
-        tx,
-        from,
-        conversationId,
-        this.loopTask,
-        this.wakeupTask,
-      );
       const fresh = await tx.doc(FreshConversationDocument, conversationId);
       fresh.noticePending = true;
     });
@@ -965,12 +1036,28 @@ export class Workspace {
 
   /**
    * When the agent last worked (ADM-263): its newest answer, which a Pod
-   * restart keeps. Before any, when this runner started.
+   * restart keeps. A cleared chat has none, so then the newest of the chats
+   * before it. Before any, when this runner started.
    */
   async lastWorkedAt() {
     if (this.claudeCode)
       return (await this.claudeCode.lastWorkedAt()) ?? this.openedAt;
-    const page = await this.conversation.entries(
+    const at = await this.lastAnswerAt(this.conversation);
+    if (at !== undefined) return at;
+    const { branches } = await workspaceBranches(this.harness);
+    for (const { conversationId } of branches.toReversed()) {
+      const conversation = await this.harness.conversation(
+        conversationId as unknown as ConversationId,
+        context,
+      );
+      const before = conversation && (await this.lastAnswerAt(conversation));
+      if (before !== undefined) return before;
+    }
+    return this.openedAt;
+  }
+
+  private async lastAnswerAt(conversation: Conversation) {
+    const page = await conversation.entries(
       { order: "descending" },
       1000,
       undefined,
@@ -980,7 +1067,7 @@ export class Workspace {
       const message = entry.model?.find((item) => item.role === "assistant");
       if (message?.role === "assistant") return message.timestamp;
     }
-    return this.openedAt;
+    return undefined;
   }
 
   /** The active conversation's newest model call: an answer or a cache warm. */
@@ -1015,6 +1102,7 @@ export class Workspace {
     owner: Conversation,
     draft: SubmissionDraft,
     call: Context,
+    also?: (tx: Tx) => Promise<void>,
   ) {
     this.lastWorkAt = Date.now();
     const fresh = await this.harness.snapshot(
@@ -1022,22 +1110,148 @@ export class Workspace {
       owner.id,
       call,
     );
-    if (!fresh?.noticePending) return (await owner.submit(draft, call)).id;
+    if (!fresh?.noticePending && !also)
+      return (await owner.submit(draft, call)).id;
     return owner.commit(async (tx) => {
+      await also?.(tx);
       const doc = await tx.doc(FreshConversationDocument, owner.id);
       const notice = doc.noticePending;
+      const cleared = doc.cleared;
       doc.noticePending = false;
       if (!notice) return owner.submit(tx, draft);
       const { wakeup } = await tx.doc(scheduleDocument, owner.id);
       const requestId = "requestId" in draft ? draft.requestId : undefined;
+      const wakeupNote = pendingWakeupNote(wakeup, requestId);
       return owner.submit(
         tx,
-        withFreshConversationNotice(
-          draft,
-          pendingWakeupNote(wakeup, requestId),
-        ),
+        cleared
+          ? withNotes(draft, undefined, clearedChatNote(cleared, wakeupNote))
+          : withFreshConversationNotice(draft, wakeupNote),
       );
     }, call);
+  }
+
+  /**
+   * Empties the bot's chat (ADM-201), or says that it was empty already.
+   * Refuses while the bot has unfinished work.
+   */
+  async clearChat(by: ChatClear["by"]) {
+    this.requireBotChat();
+    const cleared = this.claudeCode
+      ? // Admitted, so no wakeup is typed into the clear.
+        await this.withAdmission(() => this.claudeCode!.clearChat(by))
+      : await this.clearPiChat(by);
+    if (!cleared) return { cleared: false };
+    const { chat, lastMessage } = cleared;
+    await this.chatCleared({
+      by,
+      chat,
+      ...(by === "idle" && lastMessage ? { lastMessage } : {}),
+    });
+    return { cleared: true };
+  }
+
+  private requireBotChat() {
+    if (this.config.role !== "bot")
+      throw new ApiError(
+        409,
+        "NOT_A_BOT",
+        `${this.config.name ?? this.config.id} is a coding agent: only a bot's chat can be cleared. Start its next task in a new chat with adm prompt ${this.config.name ?? "NAME"} TEXT --clear`,
+      );
+  }
+
+  private async chatCleared(clear: Omit<ChatClear, "at">) {
+    await rememberChatClear(this.config, { at: Date.now(), ...clear });
+    process.stderr.write(
+      `${JSON.stringify({ level: "info", event: "bot_chat_cleared", workspace: this.config.id, by: clear.by, reason: clear.reason, chat: clear.chat })}\n`,
+    );
+  }
+
+  private async clearPiChat(by: ChatClear["by"]) {
+    return this.withAdmission(async () => {
+      await this.assertIdleForNavigation();
+      if (!(await this.lastModelCall())) return undefined;
+      return this.startClearedChat(by);
+    });
+  }
+
+  /**
+   * The bot asks for a new chat (ADM-211), which starts with the message that
+   * it is working on, or empty. Done by `admitLoopInput` once the turn is over.
+   */
+  async askNewChat(input: unknown) {
+    this.requireBotChat();
+    const { reason, withMessage } = checkClearChat(input);
+    const message = withMessage ? await this.newestMessage() : "";
+    await this.withAdmission(() =>
+      this.conversation.commit(
+        (tx) =>
+          askNewChat(tx, this.conversation.id, reason, message, this.loopTask),
+        context,
+      ),
+    );
+    return { answer: clearChatAnswer(withMessage) };
+  }
+
+  /** The newest message the bot has read, unless its chat began with it. */
+  async newestMessage() {
+    if (this.claudeCode) return this.claudeCode.newestMessage();
+    const { items } = await this.conversation.entries(
+      { order: "descending" },
+      1000,
+      undefined,
+      context,
+    );
+    const messages = items.flatMap((entry) => entry.model ?? []);
+    const at = messages.findIndex((message) => message.role === "user");
+    const newest = messages[at];
+    if (newest?.role !== "user") throw firstMessageError();
+    const parts =
+      typeof newest.content === "string"
+        ? [{ type: "text" as const, text: newest.content }]
+        : newest.content;
+    const text = parts
+      .map((part) => (part.type === "text" ? part.text : ""))
+      .join("");
+    const answeredBefore = messages
+      .slice(at)
+      .some((message) => message.role === "assistant");
+    if (cameFirst(text, answeredBefore)) throw firstMessageError();
+    if (parts.some((part) => part.type !== "text"))
+      throw messageWithFileError();
+    return text;
+  }
+
+  /** A Pi bot's new chat for a clear. Runs while admitted. */
+  private async startClearedChat(by: ChatClear["by"], reason?: string) {
+    const lastMessage = await this.lastPublishedMessage();
+    await this.startConversation(async (tx, conversationId) => {
+      const fresh = await tx.doc(FreshConversationDocument, conversationId);
+      fresh.noticePending = true;
+      fresh.cleared = {
+        at: Date.now(),
+        by,
+        ...(reason ? { reason } : {}),
+        ...(by === "idle" && lastMessage ? { lastMessage } : {}),
+      };
+      // A message may come in before the one that goes along: no second clear.
+      const { loops } = await tx.doc(scheduleDocument, conversationId);
+      const asked = loops.find((loop) => loop.once);
+      if (by === "bot" && asked) asked.once = { ...asked.once!, cleared: true };
+    });
+    return { chat: String(this.conversation.id), lastMessage };
+  }
+
+  /** The newest sendMessage: a Pi bot's other output is private. */
+  private async lastPublishedMessage() {
+    const page = await this.conversation.entries(
+      { order: "descending" },
+      1000,
+      undefined,
+      context,
+    );
+    const entry = page.items.find((item) => item.kind === "adm.message");
+    return (entry?.data as { text?: string } | undefined)?.text;
   }
 
   /** The newest entry of the active conversation, 0 when it has none. */
@@ -1386,7 +1600,13 @@ export class Workspace {
 
   saveLoop(input: unknown, requestId?: string) {
     return this.withAdmission(() =>
-      applyLoop(this.conversation, input, this.loopTask, requestId),
+      applyLoop(
+        this.conversation,
+        input,
+        this.loopTask,
+        this.config.role === "bot",
+        requestId,
+      ),
     );
   }
 
@@ -1421,28 +1641,27 @@ export class Workspace {
     try {
       if (wakeup.target === "claude") {
         const claude = this.botClaude();
-        await this.admitScheduled(call, async () =>
-          claude.input(
-            wakeup.prompt,
-            requestId,
-            "followUp",
-            await claude.wakeupConversation(),
-          ),
+        await this.deliverScheduled(
+          "wakeup",
+          wakeup.id,
+          call,
+          async () => {
+            if (await this.isWakeupDue(wakeup, conversationId, call))
+              await claude.input(
+                wakeup.prompt,
+                requestId,
+                "followUp",
+                await claude.wakeupConversation(),
+              );
+          },
+          (error) =>
+            isUnsentTextError(error) ? CLAUDE_INPUT_BOX_IN_USE : undefined,
         );
         return;
       }
       await this.connectors?.refresh();
       await this.admitScheduled(call, async () => {
-        const schedule = await this.harness.snapshot(
-          scheduleDocument,
-          conversationId,
-          call,
-        );
-        if (
-          schedule?.wakeup?.id !== wakeup.id ||
-          schedule.wakeup.pendingRequestId !== requestId
-        )
-          return;
+        if (!(await this.isWakeupDue(wakeup, conversationId, call))) return;
         // The wakeup moves to the new conversation, whose task delivers it.
         if (await this.freshConversationIfCacheExpired(conversationId)) return;
         const owner = await this.harness.conversation(conversationId, call);
@@ -1467,42 +1686,124 @@ export class Workspace {
     }
   }
 
+  /** Not replaced or stopped since it came due. */
+  private async isWakeupDue(
+    wakeup: WakeupRecord,
+    conversationId: ConversationId,
+    call: Context,
+  ) {
+    const now = (
+      await this.harness.snapshot(scheduleDocument, conversationId, call)
+    )?.wakeup;
+    return (
+      now?.id === wakeup.id && now.pendingRequestId === wakeup.pendingRequestId
+    );
+  }
+
+  /**
+   * Delivers a loop's run (ADM-202). It waits while the agent can't take it:
+   * a run is put off, never dropped.
+   */
   async admitLoopInput(
-    message: string,
-    requestId: string,
     loopId: string,
+    requestId: string,
     generation: number,
     conversationId: ConversationId,
     call: Context,
   ) {
     await this.connectors?.refresh();
-    return this.admitScheduled(call, async () => {
-      const schedule = await this.harness.snapshot(
-        scheduleDocument,
-        conversationId,
-        call,
-      );
-      const loop = schedule?.loops.find((entry) => entry.id === loopId);
-      if (
-        !loop ||
-        loop.status !== "active" ||
-        (loop.generation ?? 1) !== generation ||
-        loop.pendingRequestId !== requestId
-      )
-        return false;
-      // The loop moves to the new conversation, whose task delivers this
-      // occurrence (its pendingRequestId moved along).
-      if (await this.freshConversationIfCacheExpired(conversationId))
-        return false;
-      const owner = await this.harness.conversation(conversationId, call);
-      if (!owner) return false;
-      await this.submitTurn(
-        owner,
-        { type: "input", content: message, requestId, whenBusy: "followUp" },
-        call,
-      );
-      return true;
-    });
+    await this.deliverScheduled(
+      "loop",
+      loopId,
+      call,
+      async () => {
+        const schedule = await this.harness.snapshot(
+          scheduleDocument,
+          conversationId,
+          call,
+        );
+        const loop = schedule?.loops.find((entry) => entry.id === loopId);
+        // Stopped, changed or moved to another chat meanwhile.
+        if (
+          loop?.status !== "active" ||
+          (loop.generation ?? 1) !== generation ||
+          loop.pendingRequestId !== requestId
+        )
+          return;
+        if (this.claudeCode) return this.typeLoop(loop);
+        // A loop that moves to a new chat has a task there, which delivers
+        // this run: its pendingRequestId moved along.
+        if (loop.newChat) {
+          if (!loop.once?.cleared) {
+            await this.assertIdleForNavigation({ exceptSchedule: true });
+            if (await this.lastModelCall()) {
+              const cleared = clearedBy(loop);
+              const { chat } = await this.startClearedChat(
+                cleared.by,
+                cleared.reason,
+              );
+              return this.chatCleared({ ...cleared, chat });
+            }
+          }
+          // The bot wanted an empty chat, and this is it.
+          if (!loop.prompt) return;
+        } else if (await this.freshConversationIfCacheExpired(conversationId))
+          return;
+        const owner = await this.harness.conversation(conversationId, call);
+        if (!owner)
+          throw new Error(`conversation ${conversationId} no longer exists`);
+        await this.submitTurn(
+          owner,
+          {
+            type: "input",
+            content: loop.prompt,
+            requestId,
+            whenBusy: "followUp",
+          },
+          call,
+          async (tx) =>
+            loopRunOver(
+              await tx.doc(scheduleDocument, owner.id),
+              loopId,
+              requestId,
+              Date.now(),
+            ),
+        );
+      },
+      (error) =>
+        isUnsentTextError(error)
+          ? CLAUDE_INPUT_BOX_IN_USE
+          : // 503: the lease is lost. The next runner delivers it.
+            error instanceof ApiError && [409, 503].includes(error.status)
+            ? (LOOP_WAITS_FOR[error.code] ?? error.message)
+            : undefined,
+      loopId === CLEAR_CHAT_LOOP,
+    );
+  }
+
+  /** Types a loop's run into the bot's Claude, in a new chat if it wants one. */
+  private async typeLoop(loop: LoopRecord) {
+    const claude = this.botClaude();
+    const cleared = clearedBy(loop);
+    if (!loop.prompt) {
+      const done = await claude.clearChat("bot");
+      if (done) await this.chatCleared({ ...cleared, chat: done.chat });
+      return;
+    }
+    const empty = async () =>
+      (await claude.status()).status === "idle" && (await claude.isEmptyChat());
+    const { clearedSession } = await claude.input(
+      loop.prompt,
+      loop.pendingRequestId,
+      "followUp",
+      !loop.newChat
+        ? await claude.wakeupConversation()
+        : (await empty())
+          ? "continue"
+          : "clear",
+    );
+    if (loop.newChat && clearedSession)
+      await this.chatCleared({ ...cleared, chat: clearedSession });
   }
 
   async resume() {
@@ -1635,6 +1936,7 @@ export class Workspace {
           profile.identity = botProfile.identity;
           profile.purpose = botProfile.purpose;
         }
+        await this.moveSchedule(tx, active.id, conversationId);
         await initialize?.(tx, conversationId);
       },
     );
@@ -1711,9 +2013,16 @@ export class Workspace {
     });
   }
 
+  /** A bot's schedule is the bot's: it follows the active chat (ADM-202). */
+  private async moveSchedule(tx: Tx, from: ConversationId, to: ConversationId) {
+    if (this.config.role === "bot" && Number(from) !== Number(to))
+      await carrySchedule(tx, from, to, this.loopTask, this.wakeupTask);
+  }
+
   async selectBranch(conversationId: number) {
     return this.withAdmission(async () => {
       await this.assertIdleForNavigation();
+      const from = this.conversation;
       const navigation = await workspaceBranches(this.harness);
       if (
         !navigation.branches.some(
@@ -1727,6 +2036,10 @@ export class Workspace {
         );
       await selectWorkspaceBranch(this.harness, conversationId);
       const conversation = await activeWorkspaceConversation(this.harness);
+      await from.commit(
+        (tx) => this.moveSchedule(tx, from.id, conversation.id),
+        context,
+      );
       this.conversation = conversation;
       await this.cacheWarming.attachConversation(conversation);
       const selected = (await conversation.agent(context)).model;
@@ -1764,7 +2077,12 @@ export class Workspace {
         Number(this.conversation.id),
         entryId,
       );
+      const from = this.conversation;
       this.conversation = await activeWorkspaceConversation(this.harness);
+      await from.commit(
+        (tx) => this.moveSchedule(tx, from.id, this.conversation.id),
+        context,
+      );
       await this.cacheWarming.attachConversation(this.conversation);
       const selected = (await this.conversation.agent(context)).model;
       this.config = {
@@ -2312,9 +2630,14 @@ export class Workspace {
     );
   }
 
-  private async assertIdleForNavigation() {
+  private async assertIdleForNavigation({ exceptSchedule = false } = {}) {
     const inspection = await this.harness.inspect(context);
-    if (inspection.tasks.some((task) => agentIsBusy(task)))
+    if (
+      inspection.tasks.some(
+        (task) =>
+          agentIsBusy(task) && !(exceptSchedule && isScheduleTask(task)),
+      )
+    )
       throw new ApiError(
         409,
         "WORKSPACE_BUSY",
@@ -2357,23 +2680,86 @@ export class Workspace {
         return held ? undefined : { value: await admit() };
       });
       if (admitted) return admitted.value;
-      await new Promise<void>((resolve, reject) => {
-        const signal = call.abortSignal;
-        const settle = (done: () => void) => () => {
-          this.events.off("drain-end", ended);
-          this.events.off("close", closed);
-          signal?.removeEventListener("abort", aborted);
-          done();
-        };
-        const ended = settle(resolve);
-        const closed = settle(() => reject(new Error("the workspace closed")));
-        const aborted = settle(() => reject(signal?.reason));
-        this.events.once("drain-end", ended);
-        this.events.once("close", closed);
-        signal?.addEventListener("abort", aborted, { once: true });
-        if (signal?.aborted) aborted();
-        else if (!this.drains.size) ended();
-      });
+      await this.nextEvent("drain-end", call, () => !this.drains.size);
+    }
+  }
+
+  /** Resolves on `event`, or at once if it `happened`; rejects on a close. */
+  private nextEvent(event: string, call: Context, happened = () => false) {
+    return new Promise<void>((resolve, reject) => {
+      const signal = call.abortSignal;
+      const settle = (done: () => void) => () => {
+        this.events.off(event, ended);
+        this.events.off("close", closed);
+        signal?.removeEventListener("abort", aborted);
+        done();
+      };
+      const ended = settle(resolve);
+      const closed = settle(() => reject(new Error("the workspace closed")));
+      const aborted = settle(() => reject(signal?.reason));
+      this.events.once(event, ended);
+      this.events.once("close", closed);
+      signal?.addEventListener("abort", aborted, { once: true });
+      if (signal?.aborted) aborted();
+      else if (happened()) ended();
+    });
+  }
+
+  /** On every lease renewal: scheduled work that was put off is tried again. */
+  lookAgain() {
+    this.events.emit("look-again");
+    this.workChanged();
+  }
+
+  private workChanges = 0;
+  private workChanged = () => {
+    this.workChanges++;
+    this.events.emit("work-changed");
+  };
+
+  /** Due wakeups and loops that wait, by ID, and what for (ADM-201, ADM-202). */
+  private readonly putOff = new Map<string, string>();
+
+  /**
+   * Delivers a due wakeup or loop. While `waitsFor` names what is in the way,
+   * it stays due and is tried again on every lease renewal; `promptly`, as
+   * soon as the bot's work changes too, since the bot itself waits for it.
+   */
+  private async deliverScheduled(
+    what: string,
+    id: string,
+    call: Context,
+    deliver: () => Promise<void>,
+    waitsFor: (error: unknown) => string | undefined,
+    promptly = false,
+  ) {
+    const unwatch = promptly
+      ? await this.whenWorkChanges(this.workChanged)
+      : undefined;
+    try {
+      for (;;) {
+        const seen = this.workChanges;
+        try {
+          // Cheaper than an admission, which asks the lifecycle.
+          if (promptly && !this.claudeCode)
+            await this.assertIdleForNavigation({ exceptSchedule: true });
+          return await this.admitScheduled(call, deliver);
+        } catch (error) {
+          const waitingFor = waitsFor(error);
+          if (!waitingFor) throw error;
+          if (this.putOff.get(id) !== waitingFor)
+            console.error(
+              `workspace ${this.config.id}: ${what} ${id} is put off: it waits for ${waitingFor}`,
+            );
+          this.putOff.set(id, waitingFor);
+        }
+        await (promptly
+          ? this.nextEvent("work-changed", call, () => this.workChanges > seen)
+          : this.nextEvent("look-again", call));
+      }
+    } finally {
+      unwatch?.();
+      this.putOff.delete(id);
     }
   }
 
@@ -2401,10 +2787,7 @@ export class Workspace {
     return this.withAdmission(async () => {
       const { tasks } = await this.harness.inspect(context);
       const working = tasks.filter(
-        (task) =>
-          agentIsBusy(task) &&
-          task.record.kind !== "adm.loop" &&
-          task.record.kind !== "adm.wakeup",
+        (task) => agentIsBusy(task) && !isScheduleTask(task),
       );
       const shells = working.filter(
         (task) => task.record.kind === "adm.user-bash",
@@ -2428,18 +2811,14 @@ export class Workspace {
 
   /**
    * What keeps the agent from counting as idle (ADM-198): what a stop waits
-   * for, and the loops and wakeup it would only hold back.
+   * for, and the loops and wakeup it would only hold back. A bot is never
+   * stopped for it but gets a new chat, and they move along (ADM-201).
    */
   async idleBlockers(): Promise<string[]> {
     if (this.claudeCode) return this.claudeCode.idleBlockers();
     const work = await this.unfinishedWork(false);
-    const { loops, wakeup } = publicSchedule(
-      await this.harness.snapshot(
-        scheduleDocument,
-        this.conversation.id,
-        context,
-      ),
-    );
+    if (this.config.role === "bot") return work;
+    const { loops, wakeup } = await this.schedule();
     return [
       ...work,
       ...loops

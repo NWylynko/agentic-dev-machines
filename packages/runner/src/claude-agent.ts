@@ -23,7 +23,14 @@ import {
   claudeLoginResumes,
   mainThreadMessage,
 } from "./claude-login.ts";
+import {
+  type ChatClear,
+  cameFirst,
+  firstMessageError,
+  messageWithFileError,
+} from "./chat-clear.ts";
 import type { ClaudeRestart } from "./claude-resume.ts";
+import { isEmptyInputBox } from "./claude-input-box.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
 import type { WorkspaceConnectors } from "./connectors.ts";
 import { clockNote } from "./clock.ts";
@@ -62,6 +69,13 @@ export function claudeAgentUnsupported(action: string): ApiError {
     `${action} is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead`,
   );
 }
+
+/** What waits while /clear can't be typed safely (claude-input-box.ts). */
+export const CLAUDE_INPUT_BOX_IN_USE =
+  "the unsent text in Claude Code's input box, or the screen open over it";
+
+export const isUnsentTextError = (error: unknown) =>
+  error instanceof ApiError && error.code === "CLAUDE_CODE_UNSENT_TEXT";
 
 type ClaudeSessionRecord = {
   pid: number;
@@ -161,6 +175,8 @@ export class ClaudeCodeSession {
   restart?: ClaudeRestart;
   /** What a conversation that /clear starts should know, besides its prompt. */
   newConversationNote?: (requestId?: string) => Promise<string | undefined>;
+  /** What an emptied chat's first prompt should know (ADM-201). */
+  clearedChatNote?: () => Promise<string | undefined>;
   // The workspace notes Pi gets as prompt sections, from the same renderers
   // and under the same conditions (packages/runner/src/workspace.ts).
   private readonly noteSources: [string, () => Promise<string | undefined>][];
@@ -183,7 +199,10 @@ export class ClaudeCodeSession {
       ]);
     // Pi's bots get it from clockExtension (ADM-116).
     if (config.role === "bot")
-      this.noteSources.push(["clock", async () => clockNote()]);
+      this.noteSources.push(
+        ["clock", async () => clockNote()],
+        ["cleared-chat", async () => this.clearedChatNote?.()],
+      );
     if (config.environment === "pod") {
       this.noteSources.push(["disk-full", diskFullNote()]);
       if (config.role === "coding" && process.env.DOCKER_HOST)
@@ -518,8 +537,8 @@ export class ClaudeCodeSession {
       return before;
     }
     // The turn a restart cut off goes first, and this prompt queues behind it.
-    if (conversation === "clear") await this.restart?.drop();
-    else if (await this.restart?.resume()) {
+    // A new conversation drops it, but only once there is one.
+    if (conversation !== "clear" && (await this.restart?.resume())) {
       whenBusy = "followUp";
       conversation = "continue"; // reloaded already, if it was cold
     }
@@ -534,6 +553,7 @@ export class ClaudeCodeSession {
     // transcript: the prompt is confirmed in that file, from its start.
     const clearedSession =
       conversation === "clear" ? await this.clear() : undefined;
+    if (clearedSession) await this.restart?.drop();
     if (conversation === undefined) await this.refuseColdPrompt();
     const status = await this.status();
     if (status.status === "waiting")
@@ -973,7 +993,7 @@ export class ClaudeCodeSession {
    * (a new transcript and session ID) and the old one stays on disk. Only
    * while idle: typed mid-turn it would queue behind the turn.
    */
-  private async clear(): Promise<string> {
+  private async clear(settleMs = CLAUDE_SCREEN_SETTLE_MS): Promise<string> {
     const status = await this.status();
     if (status.status === "waiting")
       throw new ApiError(
@@ -991,6 +1011,12 @@ export class ClaudeCodeSession {
       );
     const pane = await this.pane();
     if (!pane) throw new Error("Claude Code's tmux session ended");
+    if (!(await this.showsEmptyInputBox(settleMs)))
+      throw new ApiError(
+        409,
+        "CLAUDE_CODE_UNSENT_TEXT",
+        `Claude Code's input box is not empty, or another screen is open over it. Clearing the conversation could send or lose unsent text: open it with adm ${this.config.name}, send or delete the text or close the screen, then try again`,
+      );
     await this.tmux(
       "send-keys",
       "-t",
@@ -1028,10 +1054,128 @@ export class ClaudeCodeSession {
       },
       CLAUDE_INPUT_DEADLINE_MS,
     );
+    this.clearedTo = sessionId;
     process.stderr.write(
       `${JSON.stringify({ level: "info", event: "claude_conversation_cleared", workspace: this.config.id, previousSessionId: status.sessionId, sessionId })}\n`,
     );
     return sessionId;
+  }
+
+  /**
+   * Whether /clear can be typed without touching anyone's unsent text. Claude's
+   * record says idle a moment before its screen does: until then the box is
+   * still the turn's, or half drawn. Nothing announces the new screen, so it
+   * is looked at again for a moment; a draft is still there after it.
+   */
+  private async showsEmptyInputBox(settleMs: number) {
+    const deadline = Date.now() + settleMs;
+    while (!(await this.hasEmptyInputBox())) {
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return true;
+  }
+
+  private async hasEmptyInputBox() {
+    // One tmux call, so the cursor and the screen belong together.
+    const output = await this.tmux(
+      "display-message",
+      "-p",
+      "-t",
+      "=claude:",
+      "#{cursor_x} #{cursor_y} #{pane_in_mode}",
+      ";",
+      "capture-pane",
+      "-e",
+      "-p",
+      "-t",
+      "=claude:",
+    );
+    const end = output.indexOf("\n");
+    const [x, y, inMode] = output.slice(0, end).split(" ").map(Number);
+    // In tmux's copy mode keys don't reach Claude.
+    return (
+      inMode === 0 && isEmptyInputBox(output.slice(end + 1), { x: x!, y: y! })
+    );
+  }
+
+  /**
+   * Empties the bot's chat with no prompt to follow (ADM-201). Refuses while
+   * anything is unfinished. Undefined when the chat is empty already.
+   */
+  async clearChat(by: ChatClear["by"]) {
+    await this.whenStarted();
+    const work = await this.unfinishedWork();
+    if (work.length)
+      throw new ApiError(
+        409,
+        "AGENT_BUSY",
+        `${this.config.name} still has ${work.join(" and ")}: clear its chat once that is over, or stop it first with adm abort ${this.config.name}`,
+      );
+    if (await this.isEmptyChat()) return undefined;
+    const lastMessage = claudeTranscriptHistory(
+      await this.transcriptEntries(),
+    ).findLast((event) => event.kind === "assistant")?.text;
+    // The idle clear looks once: someone may attach while it waits for the
+    // screen, and it comes round again by itself.
+    const chat = await this.clear(by === "idle" ? 0 : CLAUDE_SCREEN_SETTLE_MS);
+    // A turn that a restart cut off belongs to the old chat.
+    await this.restart?.drop();
+    return { chat, lastMessage };
+  }
+
+  /**
+   * The newest message Claude has read, for the call of clearChat it is in
+   * (ADM-211). Claude writes its transcript in batches: once the call is
+   * there, so is every message before it.
+   */
+  async newestMessage() {
+    const entries = await whenDirectoryShows(
+      this.transcriptDirectory(),
+      async () => {
+        const all = (await this.transcriptEntries()).filter(
+          (entry) => !entry.isSidechain,
+        );
+        const at = all.findLastIndex(callsClearChat);
+        const answered = JSON.stringify(all.slice(at + 1)).includes(
+          '"tool_result"',
+        );
+        return at >= 0 && !answered ? all.slice(0, at) : undefined;
+      },
+      async () =>
+        new ApiError(
+          504,
+          "CLAUDE_CODE_CALL_UNCONFIRMED",
+          "Claude Code's transcript does not show the call of clearChat",
+        ),
+      CLAUDE_INPUT_DEADLINE_MS,
+    );
+    const history = claudeTranscriptHistory(entries);
+    const at = history.findLastIndex((event) => event.kind === "user");
+    const newest = history[at];
+    if (
+      newest?.kind !== "user" ||
+      cameFirst(
+        newest.text,
+        history.slice(0, at).some((event) => event.kind === "assistant"),
+      )
+    )
+      throw firstMessageError();
+    const source = entries.findLast(
+      (entry) => entry.type === "user" && userText(entry) === newest.text,
+    );
+    if (
+      JSON.stringify(source?.message?.content ?? "").includes('"type":"image"')
+    )
+      throw messageWithFileError();
+    return newest.text;
+  }
+
+  /** Whether Claude has answered nothing yet, in `sessionId` if given. */
+  async isEmptyChat(sessionId?: string) {
+    if (sessionId && (await this.status()).sessionId !== sessionId)
+      return false;
+    return (await this.promptCache()).state === "empty";
   }
 
   async promptCache(): Promise<ClaudePromptCache> {
@@ -1101,8 +1245,8 @@ export class ClaudeCodeSession {
    * The conversation's newest entries: its last 256 KiB, because status reads
    * them on every `adm list` and a long transcript is many megabytes.
    */
-  async transcriptTail() {
-    const file = await this.transcriptFile();
+  async transcriptTail(transcript?: string) {
+    const file = transcript ?? (await this.transcriptFile());
     if (!file) return [];
     const handle = await open(file);
     try {
@@ -1118,29 +1262,37 @@ export class ClaudeCodeSession {
   }
 
   /**
-   * When Claude last worked (ADM-263): its conversation's newest message. A
-   * conversation just cleared has none, so then the newest file before it; both
-   * are on the volume, so a Pod restart changes nothing.
+   * When Claude last worked (ADM-263): its newest answer. A cleared chat has
+   * none, so then the newest of the chats before it. All are on the volume, so
+   * a Pod restart changes nothing.
    */
   async lastWorkedAt(): Promise<number | undefined> {
-    const last = (await this.transcriptTail()).findLast(
-      (entry) => mainThreadMessage(entry) && entry.type === "assistant",
-    );
-    const at = Date.parse(last?.timestamp ?? "");
-    if (!Number.isNaN(at)) return at;
+    const answeredAt = async (file: string) => {
+      const answer = (await this.transcriptTail(file)).findLast(
+        (entry) => mainThreadMessage(entry) && entry.type === "assistant",
+      );
+      const at = Date.parse(answer?.timestamp ?? "");
+      return Number.isNaN(at) ? undefined : at;
+    };
     const current = await this.transcriptFile();
+    const at = current && (await answeredAt(current));
+    if (at) return at;
     const directory = this.transcriptDirectory();
     const names = await readdir(directory).catch((error) => {
       if (error.code === "ENOENT") return [];
       throw error;
     });
-    const written = await Promise.all(
+    const earlier = await Promise.all(
       names
         .map((name) => join(directory, name))
         .filter((file) => file.endsWith(".jsonl") && file !== current)
-        .map(async (file) => (await stat(file)).mtimeMs),
+        .map(async (file) => ({ file, at: (await stat(file)).mtimeMs })),
     );
-    return written.length ? Math.max(...written) : undefined;
+    for (const { file } of earlier.sort((a, b) => b.at - a.at)) {
+      const before = await answeredAt(file);
+      if (before) return before;
+    }
+    return undefined;
   }
 
   /** How many history events the current conversation has. */
@@ -1297,6 +1449,8 @@ export class ClaudeCodeSession {
         () => false,
       );
       if (written) return file;
+      // Just cleared: empty until Claude writes to it, not the old one.
+      if (current === this.clearedTo) return undefined;
     }
     let names: string[];
     try {
@@ -1316,6 +1470,8 @@ export class ClaudeCodeSession {
     return files.sort((a, b) => b.modified - a.modified)[0]?.file;
   }
 
+  /** The conversation the last /clear from here started. */
+  private clearedTo?: string;
   private deliveredInputs = new Map<string, InputResult>();
 }
 
@@ -1357,8 +1513,18 @@ function takenText(entry: TranscriptEntry) {
 
 /** How long Claude may take to show a prompt or an Escape in its files. */
 const CLAUDE_INPUT_DEADLINE_MS = 15_000;
+/** How long Claude's screen may lag behind its session record. */
+const CLAUDE_SCREEN_SETTLE_MS = 2_000;
 /** Claude's 250 ms answer grace on a new question, plus timer slack. */
 const CLAUDE_QUESTION_ANSWER_GRACE_MS = 300;
+
+const callsClearChat = (entry: TranscriptEntry) =>
+  entry.type === "assistant" &&
+  Array.isArray(entry.message?.content) &&
+  entry.message.content.some(
+    (block) =>
+      block.type === "tool_use" && block.name === "mcp__bot__clearChat",
+  );
 
 export function parseTranscript(text: string) {
   return text

@@ -33,6 +33,65 @@ export function wallClock(at: number, timeZone = workspaceTimeZone()) {
   return `${parts.weekday} ${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute} ${timeZone} (UTC${offset})`;
 }
 
+const minuteMs = 60_000;
+
+/** `at` on the wall clock of `timeZone`, as if that clock showed UTC. */
+function localTime(at: number, timeZone: string) {
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "numeric",
+      day: "numeric",
+      hour: "numeric",
+      minute: "numeric",
+      hourCycle: "h23",
+    })
+      .formatToParts(at)
+      .map(({ type, value }) => [type, Number(value)]),
+  );
+  return Date.UTC(
+    parts.year!,
+    parts.month! - 1,
+    parts.day!,
+    parts.hour!,
+    parts.minute!,
+  );
+}
+
+/**
+ * The first moment after `after` at which the clock shows `time` (`HH:MM`).
+ * Once a day, also when the clock changes: a time that it skips runs at the
+ * first minute after the gap, one that it shows twice runs the first time.
+ */
+export function nextDaily(
+  time: string,
+  after: number,
+  timeZone = workspaceTimeZone(),
+) {
+  const [hour, minute] = time.split(":").map(Number);
+  const today = new Date(localTime(after, timeZone));
+  for (let day = 0; ; day++) {
+    const wanted = Date.UTC(
+      today.getUTCFullYear(),
+      today.getUTCMonth(),
+      today.getUTCDate() + day,
+      hour,
+      minute,
+    );
+    // The zone's offset a day earlier and a day later: the earlier of the two
+    // moments they give is never too late, and right but on a change.
+    const aDay = 24 * 60 * minuteMs;
+    let at = Math.min(
+      ...[wanted - aDay, wanted + aDay].map(
+        (near) => wanted - (localTime(near, timeZone) - near),
+      ),
+    );
+    while (localTime(at, timeZone) < wanted) at += minuteMs;
+    if (at > after) return at;
+  }
+}
+
 const guidance =
   'Clock times the user gives are in this timezone. A time they name ("at 9:30pm") wins over a vague one ("in a couple of minutes"). In a long turn, run `date` for the time now.';
 
