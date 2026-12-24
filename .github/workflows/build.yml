@@ -862,67 +862,17 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Tag cluster-tested role images latest
-        run: |
-          set -eu
-          repo="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-          tags="latest"
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
-            tags="$tags ${GITHUB_REF_NAME#v} $GITHUB_REF_NAME"
-          fi
-          for role in adm-control adm-repositories adm-workspace adm-code adm-bot adm-dev; do
-            image="$repo/$role"
-            args=""
-            for tag in $tags; do args="$args --tag $image:$tag"; done
-            docker buildx imagetools create $args "$image:sha-${GITHUB_SHA::12}"
-            echo "tagged $image:sha-${GITHUB_SHA::12} as $tags"
-          done
-
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: adm-*
-          path: dist
-          merge-multiple: false
-
-      - name: Assemble all platform assets and checksums
-        run: node scripts/assemble-release.mjs --dist dist
-
-      - name: Publish GitHub release
+      # One answer for the images and the GitHub release. It comes first, so an old
+      # run that is started again moves neither back (ADM-305).
+      - name: Decide whether this build becomes latest
+        id: latest
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           repo="${GITHUB_REPOSITORY:?}"
-          image="ghcr.io/$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')"
-          sha_tag="sha-${GITHUB_SHA::12}"
-          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
-            tag="${GITHUB_REF_NAME}"
-          else
-            tag="${sha_tag}"
-          fi
           api_error=$(mktemp)
           trap 'rm -f "$api_error"' EXIT
-
-          set +e
-          draft=$(gh api "repos/${repo}/releases/tags/${tag}" --jq .draft 2>"$api_error")
-          status=$?
-          set -e
-          if [ "$status" -eq 0 ]; then
-            if [ "$draft" = "true" ]; then
-              echo "Release ${tag} is a draft, so it is not the published download." >&2
-              exit 1
-            fi
-            echo "Release ${tag} already exists; leaving its assets unchanged."
-            exit 0
-          fi
-          if ! grep -q "HTTP 404" "$api_error"; then
-            cat "$api_error" >&2
-            exit "$status"
-          fi
 
           # A main build becomes the installer's default only when this commit is
           # ahead of the current latest release tag, or is that same commit.
@@ -963,6 +913,73 @@ jobs:
               exit "$status"
             fi
           fi
+          echo "latest=${latest}" >> "$GITHUB_OUTPUT"
+
+      # A version tag names its own images and never moves latest.
+      - name: Tag the released role images
+        env:
+          LATEST: ${{ steps.latest.outputs.latest }}
+        run: |
+          set -eu
+          repo="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          tags=""
+          if [ "$LATEST" = true ]; then tags="latest"; fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then tags="${GITHUB_REF_NAME#v} $GITHUB_REF_NAME"; fi
+          if [ -z "$tags" ]; then echo "A newer release is latest, so the images keep only their sha- tag."; exit 0; fi
+          for role in adm-control adm-repositories adm-workspace adm-code adm-bot adm-dev; do
+            image="$repo/$role"
+            args=""
+            for tag in $tags; do args="$args --tag $image:$tag"; done
+            docker buildx imagetools create $args "$image:sha-${GITHUB_SHA::12}"
+            echo "tagged $image:sha-${GITHUB_SHA::12} as $tags"
+          done
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: adm-*
+          path: dist
+          merge-multiple: false
+
+      - name: Assemble all platform assets and checksums
+        run: node scripts/assemble-release.mjs --dist dist
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST: ${{ steps.latest.outputs.latest }}
+        run: |
+          set -eu
+          repo="${GITHUB_REPOSITORY:?}"
+          image="ghcr.io/$(printf '%s' "$repo" | tr '[:upper:]' '[:lower:]')"
+          sha_tag="sha-${GITHUB_SHA::12}"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+          else
+            tag="${sha_tag}"
+          fi
+          api_error=$(mktemp)
+          trap 'rm -f "$api_error"' EXIT
+
+          set +e
+          draft=$(gh api "repos/${repo}/releases/tags/${tag}" --jq .draft 2>"$api_error")
+          status=$?
+          set -e
+          if [ "$status" -eq 0 ]; then
+            if [ "$draft" = "true" ]; then
+              echo "Release ${tag} is a draft, so it is not the published download." >&2
+              exit 1
+            fi
+            echo "Release ${tag} already exists; leaving its assets unchanged."
+            exit 0
+          fi
+          if ! grep -q "HTTP 404" "$api_error"; then
+            cat "$api_error" >&2
+            exit "$status"
+          fi
 
           # What's new (from the change notes) comes first; the full changelog is
           # attached as CHANGELOG.md and never committed by CI (TASK-267).
@@ -998,13 +1015,13 @@ jobs:
           If the GHCR package is private, the cluster needs a pull credential before Kubernetes can fetch it.
           EOF
 
-          echo "Publishing ${tag} at ${GITHUB_SHA} (latest=${latest})."
+          echo "Publishing ${tag} at ${GITHUB_SHA} (latest=${LATEST})."
           gh release create "$tag" \
             --repo "$repo" \
             --target "$GITHUB_SHA" \
             --title "$tag" \
             --notes-file release-notes.md \
-            --latest="$latest" \
+            --latest="$LATEST" \
             dist/release/adm-linux-amd64.tar.gz \
             dist/release/adm-linux-arm64.tar.gz \
             dist/release/adm-darwin-amd64.tar.gz \

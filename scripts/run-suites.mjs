@@ -18,6 +18,11 @@ for (const name of names) if (!suites[name]) throw new Error(`dejavu.json has no
 
 const withoutLogin = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(DEJAVU_|ACTIONS_ID_TOKEN_)/.test(name)));
 
+// Without the command scripts/dejavu says nothing; the other reasons it names (ADM-318).
+// Only looks for it: scripts/dejavu copes with a `dejavu` that hangs, and this wouldn't.
+if (useDejavu && spawnSync("sh", ["-c", "command -v dejavu"]).status !== 0)
+  console.error("The dejavu command isn't installed, so every test runs, and nothing is recorded.");
+
 for (const name of names) {
   console.log(`\n==> suite ${name}`);
   // Outside a workflow nothing says that the image here is this commit's (ADM-304).

@@ -152,7 +152,17 @@ test("without the dejavu command, npm run ci runs every test, and none sees the 
     assert.equal(status, 0, output);
     assert.deepEqual(ran, all);
     assert.equal(everyTestRan, project.tree);
+    assert.match(output, /nothing is recorded/);
   }
+});
+
+test("with dejavu but no login, npm run ci runs every test and says that nothing is recorded", { skip: dejavuFolder ? false : "dejavu is not on PATH" }, async (t) => {
+  const project = await startProject(t);
+  const { status, output, ran, everyTestRan } = await project.ci({ path: `${dejavuFolder}${delimiter}${pathWithoutDejavu}` });
+  assert.equal(status, 0, output);
+  assert.deepEqual(ran, all);
+  assert.equal(everyTestRan, project.tree);
+  assert.match(output, /no DEJAVU_TOKEN[^]*nothing is recorded/);
 });
 
 for (const [kind, login] of Object.entries(logins))
@@ -471,4 +481,14 @@ test("one commit of deja-vu is used everywhere", async () => {
     uses.push(...(await read(`.github/workflows/${file}`)).matchAll(/NWylynko\/deja-vu(\/[a-z-]+)?@(\S+)/gi));
   assert.deepEqual(uses.map(([, action]) => action).sort(), ["/deleted-branch", ...Array(5).fill(undefined)].sort());
   for (const [use, , commit] of uses) assert.equal(commit, copied, use);
+});
+
+// ADM-318: the command that agents have is the one that CI's action installs.
+test("adm-dev has the dejavu release that scripts/dejavu and the workflows name", async () => {
+  const [, version] = /^# Copied from .* \(dejavu ([\d.]+)\)\.$/m.exec(await read("scripts/dejavu")) ?? [];
+  assert.ok(version, "scripts/dejavu names its release");
+  assert.equal(/^ARG DEJAVU_VERSION=(\S+)$/m.exec(await read("image/Dockerfile"))?.[1], version);
+  for (const file of await readdir(new URL("../.github/workflows/", import.meta.url)))
+    for (const [use, named] of (await read(`.github/workflows/${file}`)).matchAll(/NWylynko\/deja-vu\S*@\S+ # dejavu v(\S+)/gi))
+      assert.equal(named, version, `${file}: ${use}`);
 });

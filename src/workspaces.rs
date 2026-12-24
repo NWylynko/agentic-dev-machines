@@ -2565,6 +2565,8 @@ pub(crate) fn manifest(
         env.push(json!({"name":"DOCKER_HOST","value":DOCKER_SOCKET}));
         // Testcontainers otherwise looks for published ports on localhost.
         env.push(json!({"name":"TESTCONTAINERS_HOST_OVERRIDE","value":"docker"}));
+        // The project's scripts/dejavu compares this with the repo's .dev-image.
+        env.push(json!({"name":"DEV_IMAGE","value":w.image}));
     }
     for reference in &w.credential_env {
         dev["env"].as_array_mut().unwrap().push(json!({"name":reference.name,"valueFrom":{"secretKeyRef":{"name":reference.secret_name,"key":reference.key}}}));
