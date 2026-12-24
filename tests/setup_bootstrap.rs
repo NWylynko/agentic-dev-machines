@@ -123,6 +123,8 @@ elif args[:3]==['apply','-f','-']:
   classes_path.write_text(json.dumps(classes))
  elif value['kind']=='List': (root/'applied.json').write_text(json.dumps(value))
  print('configured')
+elif args[:2]==['get','csidriver']:
+ print('Error from server (NotFound): csidrivers.storage.k8s.io \"driver.longhorn.io\" not found',file=sys.stderr);sys.exit(1)
 elif 'get' in args and 'configmap' in args and 'longhorn-default-setting' in args:
  cm=root/'longhorn-default-setting.json'
  if not cm.exists(): print('Error from server (NotFound): namespaces \"longhorn-system\" not found',file=sys.stderr);sys.exit(1)
@@ -654,8 +656,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
         error.contains("Missing: Longhorn: ")
-            && error.contains("ADM requires Longhorn")
-            && error.contains("longhorn-default-setting")
+            && error.contains("Nothing was changed.")
             && error.contains("deploy/storage.md"),
         "{error}"
     );
