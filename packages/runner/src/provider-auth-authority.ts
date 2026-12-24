@@ -2,10 +2,18 @@ import { createServer, type Server, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { RESPONSE_ALREADY_SENT } from "@hono/node-server/utils/response";
 import type { AuthCheck, AuthEvent, AuthPrompt } from "@earendil-works/pi-ai";
 import { createAgentsFileAuthority } from "./agents-file-authority.ts";
 import { createConnectorAuthority } from "./connector-authority.ts";
 import { createGithubAuthority } from "./github-authority.ts";
+import {
+  answer,
+  type AppContext,
+  createApp,
+  lastSegment,
+  serveApp,
+} from "./http-app.ts";
 import { jsonBodyReader } from "./http-body.ts";
 import { createInfisicalAuthority } from "./infisical-authority.ts";
 
@@ -422,7 +430,7 @@ export async function createRearmingProviderAuth({
   if (initialEpoch !== undefined) await arm(initialEpoch);
 
   const server = createServer(async (request, response) => {
-    const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+    const path = URL.parse(request.url ?? "/", "http://127.0.0.1")?.pathname;
     const epoch = await readEpoch();
     let authority: ProviderAuthGeneration | undefined;
     try {
@@ -1052,258 +1060,237 @@ export async function createProviderAuthAuthority({
     return catalog;
   }
 
-  const server = createServer(async (request, response) => {
-    try {
-      const url = new URL(request.url ?? "/", "http://127.0.0.1");
-      if (ownerGuard && !(await ownerGuard())) {
-        log("warn", "fence_rejected", {
-          method: request.method,
-          path: url.pathname,
+  async function answerResolved(c: AppContext, provider: string) {
+    const resolved = await resolveSharedProviderAuth(provider);
+    return resolved
+      ? answer(c, 200, resolved)
+      : answer(c, 401, {
+          error: {
+            code: "PROVIDER_AUTH_REQUIRED",
+            message: `Provider ${provider} is not authenticated`,
+          },
         });
-        return send(response, 503, { status: "unavailable" });
-      }
-      if (request.method === "GET" && url.pathname === "/health")
-        return send(response, 200, { status: "ok" });
-      if (await agentsFile.handle(request, response, url)) return;
-      if (await github.handle(request, response, url)) return;
-      if (await infisical.handle(request, response, url)) return;
-      if (await connectors.handle(request, response, url)) return;
-      if (
-        request.method === "POST" &&
-        url.pathname === "/v1/runtime/claude/credentials"
-      )
-        return send(response, 200, await claudePodCredentials());
-      if (
-        request.method === "POST" &&
-        url.pathname === "/v1/provider-auth/catalog"
-      ) {
-        // Providers that do not need a refresh finish before any refresh
-        // takes the credential lock, and each call is bounded, so one hung
-        // token refresh cannot drop the others (TASK-97).
-        return send(response, 200, await sharedProviderCatalog());
-      }
-      if (
-        request.method === "GET" &&
-        url.pathname === "/v1/provider-auth/providers"
-      ) {
-        const credentials = new Map(
-          (await runtime.listCredentials()).map(({ providerId, type }: any) => [
-            providerId,
-            type,
-          ]),
-        );
-        return send(
-          response,
-          200,
-          runtime.getProviders().map((provider: any) => {
-            const expired = providerLoginsExpired.get(provider.id);
-            const authenticated = credentials.get(provider.id) ?? null;
-            return {
-              provider: provider.id,
-              name: provider.name,
-              authTypes: [
-                ...(provider.auth.apiKey?.login ? ["api_key"] : []),
-                ...(provider.auth.oauth ? ["oauth"] : []),
-              ],
-              authenticated,
-              // login_expired: the token endpoint rejected the stored
-              // refresh token; `cause` says why (TASK-109).
-              status: expired
-                ? "login_expired"
-                : authenticated
-                  ? "authenticated"
-                  : "unauthenticated",
-              ...(expired ? { cause: expired.cause } : {}),
-            };
-          }),
-        );
-      }
-      const resolveMatch = /^\/v1\/provider-auth\/resolve\/([^/]+)$/.exec(
-        url.pathname,
-      );
-      if (request.method === "GET" && resolveMatch) {
-        const provider = decodeURIComponent(resolveMatch[1]!);
-        const resolved = await resolveSharedProviderAuth(provider);
-        return resolved
-          ? send(response, 200, resolved)
-          : send(response, 401, {
-              error: {
-                code: "PROVIDER_AUTH_REQUIRED",
-                message: `Provider ${provider} is not authenticated`,
-              },
-            });
-      }
-      if (
-        request.method === "POST" &&
-        url.pathname === "/v1/provider-auth/resolve"
-      ) {
-        const value = await body(request);
-        if (typeof value.provider !== "string" || !value.provider)
-          return send(response, 400, {
-            error: { code: "INVALID_REQUEST", message: "provider is required" },
-          });
-        const resolved = await resolveSharedProviderAuth(value.provider);
-        return resolved
-          ? send(response, 200, resolved)
-          : send(response, 401, {
-              error: {
-                code: "PROVIDER_AUTH_REQUIRED",
-                message: `Provider ${value.provider} is not authenticated`,
-              },
-            });
-      }
-      if (
-        request.method === "POST" &&
-        url.pathname === "/v1/provider-auth/logout"
-      ) {
-        const value = await body(request);
-        if (typeof value.provider !== "string" || !value.provider)
-          return send(response, 400, {
-            error: { code: "INVALID_REQUEST", message: "provider is required" },
-          });
-        await runtime.logout(value.provider);
-        cancelProviderCredentialRefresh(value.provider);
-        providerRefreshAttempts.delete(value.provider);
-        providerLoginsExpired.delete(value.provider);
-        log("info", "logout", { provider: value.provider });
-        return send(response, 200, {});
-      }
-      if (
-        request.method === "POST" &&
-        url.pathname === "/v1/provider-auth/login"
-      ) {
-        const value = await body(request);
-        if (
-          typeof value.provider !== "string" ||
-          !value.provider ||
-          (value.type !== "api_key" && value.type !== "oauth")
-        )
-          return send(response, 400, {
-            error: {
-              code: "INVALID_REQUEST",
-              message: "provider and a supported auth type are required",
-            },
-          });
-        const id = randomUUID();
-        const operation: LoginOperation = {
-          controller: new AbortController(),
-          events: [],
-          waiters: [],
-          prompts: new Map(),
+  }
+
+  /** The body's `provider`, or undefined when it names none. */
+  async function namedProvider(c: AppContext) {
+    const { provider } = await body(c.env.incoming);
+    return typeof provider === "string" && provider ? provider : undefined;
+  }
+  const providerRequired = (c: AppContext) =>
+    answer(c, 400, {
+      error: { code: "INVALID_REQUEST", message: "provider is required" },
+    });
+
+  const app = createApp();
+  app.use(async (c, next) => {
+    if (!ownerGuard || (await ownerGuard())) return next();
+    log("warn", "fence_rejected", {
+      method: c.env.incoming.method,
+      path: c.req.path,
+    });
+    return answer(c, 503, { status: "unavailable" });
+  });
+  app.get("/health", (c) => answer(c, 200, { status: "ok" }));
+  for (const area of [agentsFile, github, infisical, connectors])
+    app.route("/", area.routes);
+  app.post("/v1/runtime/claude/credentials", async (c) =>
+    answer(c, 200, await claudePodCredentials()),
+  );
+  // Providers that do not need a refresh finish before any refresh
+  // takes the credential lock, and each call is bounded, so one hung
+  // token refresh cannot drop the others (TASK-97).
+  app.post("/v1/provider-auth/catalog", async (c) =>
+    answer(c, 200, await sharedProviderCatalog()),
+  );
+  app.get("/v1/provider-auth/providers", async (c) => {
+    const credentials = new Map(
+      (await runtime.listCredentials()).map(({ providerId, type }: any) => [
+        providerId,
+        type,
+      ]),
+    );
+    return answer(
+      c,
+      200,
+      runtime.getProviders().map((provider: any) => {
+        const expired = providerLoginsExpired.get(provider.id);
+        const authenticated = credentials.get(provider.id) ?? null;
+        return {
+          provider: provider.id,
+          name: provider.name,
+          authTypes: [
+            ...(provider.auth.apiKey?.login ? ["api_key"] : []),
+            ...(provider.auth.oauth ? ["oauth"] : []),
+          ],
+          authenticated,
+          // login_expired: the token endpoint rejected the stored
+          // refresh token; `cause` says why (TASK-109).
+          status: expired
+            ? "login_expired"
+            : authenticated
+              ? "authenticated"
+              : "unauthenticated",
+          ...(expired ? { cause: expired.cause } : {}),
         };
-        operations.set(id, operation);
-        const provider = value.provider;
-        const loginStartedAt = Date.now();
-        log("info", "login_started", { provider, type: value.type });
-        void runtime
-          .login(value.provider, value.type, {
-            signal: operation.controller.signal,
-            prompt: async (prompt: AuthPrompt) => {
-              const promptId = randomUUID();
-              return new Promise<string>((resolve, reject) => {
-                operation.prompts.set(promptId, resolve);
-                const aborted = () => {
-                  operation.prompts.delete(promptId);
-                  reject(new Error("login cancelled"));
-                };
-                operation.controller.signal.addEventListener("abort", aborted, {
-                  once: true,
-                });
-                publish(operation, {
-                  type: "prompt",
-                  promptId,
-                  prompt: cleanPrompt(prompt),
-                });
-              });
-            },
-            notify: (event: AuthEvent) => publish(operation, event),
-          })
-          .then(
-            async () => {
-              await chmod(authPath, 0o600);
-              log("info", "login_succeeded", {
-                provider,
-                type: value.type,
-                durationMs: Date.now() - loginStartedAt,
-              });
-              providerLoginsExpired.delete(provider);
-              pushLoginToClaudeWorkspaces(provider);
-              await scheduleProviderCredentialRefresh(provider);
-              publish(operation, { type: "complete" });
-            },
-            (error: unknown) => {
-              log("error", "login_failed", {
-                provider,
-                type: value.type,
-                durationMs: Date.now() - loginStartedAt,
-                cause: providerAuthCauseChain(error),
-              });
-              publish(operation, {
-                type: "error",
-                message: `${provider}: login failed (${providerAuthRootCause(error)})`,
-              });
-            },
-          );
-        return send(response, 202, { operationId: id });
-      }
-      const operationMatch =
-        /^\/v1\/provider-auth\/login\/([0-9a-f-]+)(?:\/(events|reply))?$/.exec(
-          url.pathname,
-        );
-      if (operationMatch) {
-        const operation = operations.get(operationMatch[1]!);
-        if (!operation)
-          return send(response, 404, {
-            error: {
-              code: "LOGIN_NOT_FOUND",
-              message: "login operation not found",
-            },
-          });
-        if (request.method === "DELETE" && !operationMatch[2]) {
-          operation.controller.abort();
-          operation.prompts.clear();
-          for (const waiter of operation.waiters.splice(0)) waiter(undefined);
-          operations.delete(operationMatch[1]!);
-          return send(response, 200, {});
-        }
-        if (request.method === "POST" && operationMatch[2] === "reply") {
-          const value = await body(request);
-          if (
-            typeof value.value !== "string" ||
-            typeof value.promptId !== "string"
-          )
-            return send(response, 400, {
-              error: {
-                code: "INVALID_REQUEST",
-                message: "promptId and value are required",
-              },
-            });
-          const resolve = operation.prompts.get(value.promptId);
-          if (!resolve)
-            return send(response, 409, {
-              error: {
-                code: "PROMPT_NOT_PENDING",
-                message: "prompt is no longer pending",
-              },
-            });
-          operation.prompts.delete(value.promptId);
-          resolve(value.value);
-          return send(response, 200, {});
-        }
-        if (request.method === "GET" && operationMatch[2] === "events") {
-          const event = await next(operation, response);
-          if (event === undefined) return;
-          const value = event as { type?: string };
-          const terminal = value.type === "complete" || value.type === "error";
-          if (terminal) operations.delete(operationMatch[1]!);
-          return send(response, 200, { event: value, done: terminal });
-        }
-      }
-      send(response, 404, {
-        error: { code: "NOT_FOUND", message: "provider auth route not found" },
+      }),
+    );
+  });
+  app.get("/v1/provider-auth/resolve/:provider", (c) =>
+    answerResolved(c, lastSegment(c)),
+  );
+  app.post("/v1/provider-auth/resolve", async (c) => {
+    const provider = await namedProvider(c);
+    return provider ? answerResolved(c, provider) : providerRequired(c);
+  });
+  app.post("/v1/provider-auth/logout", async (c) => {
+    const provider = await namedProvider(c);
+    if (!provider) return providerRequired(c);
+    await runtime.logout(provider);
+    cancelProviderCredentialRefresh(provider);
+    providerRefreshAttempts.delete(provider);
+    providerLoginsExpired.delete(provider);
+    log("info", "logout", { provider });
+    return answer(c, 200, {});
+  });
+  app.post("/v1/provider-auth/login", async (c) => {
+    const value = await body(c.env.incoming);
+    if (
+      typeof value.provider !== "string" ||
+      !value.provider ||
+      (value.type !== "api_key" && value.type !== "oauth")
+    )
+      return answer(c, 400, {
+        error: {
+          code: "INVALID_REQUEST",
+          message: "provider and a supported auth type are required",
+        },
       });
-    } catch (error) {
-      const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+    const id = randomUUID();
+    const operation: LoginOperation = {
+      controller: new AbortController(),
+      events: [],
+      waiters: [],
+      prompts: new Map(),
+    };
+    operations.set(id, operation);
+    const provider = value.provider;
+    const loginStartedAt = Date.now();
+    log("info", "login_started", { provider, type: value.type });
+    void runtime
+      .login(value.provider, value.type, {
+        signal: operation.controller.signal,
+        prompt: async (prompt: AuthPrompt) => {
+          const promptId = randomUUID();
+          return new Promise<string>((resolve, reject) => {
+            operation.prompts.set(promptId, resolve);
+            const aborted = () => {
+              operation.prompts.delete(promptId);
+              reject(new Error("login cancelled"));
+            };
+            operation.controller.signal.addEventListener("abort", aborted, {
+              once: true,
+            });
+            publish(operation, {
+              type: "prompt",
+              promptId,
+              prompt: cleanPrompt(prompt),
+            });
+          });
+        },
+        notify: (event: AuthEvent) => publish(operation, event),
+      })
+      .then(
+        async () => {
+          await chmod(authPath, 0o600);
+          log("info", "login_succeeded", {
+            provider,
+            type: value.type,
+            durationMs: Date.now() - loginStartedAt,
+          });
+          providerLoginsExpired.delete(provider);
+          pushLoginToClaudeWorkspaces(provider);
+          await scheduleProviderCredentialRefresh(provider);
+          publish(operation, { type: "complete" });
+        },
+        (error: unknown) => {
+          log("error", "login_failed", {
+            provider,
+            type: value.type,
+            durationMs: Date.now() - loginStartedAt,
+            cause: providerAuthCauseChain(error),
+          });
+          publish(operation, {
+            type: "error",
+            message: `${provider}: login failed (${providerAuthRootCause(error)})`,
+          });
+        },
+      );
+    return answer(c, 202, { operationId: id });
+  });
+  const operationPath = "/v1/provider-auth/login/:id{[0-9a-f-]+}";
+  for (const path of [
+    operationPath,
+    `${operationPath}/events`,
+    `${operationPath}/reply`,
+  ])
+    app.use(path, async (c, next) => {
+      if (operations.has(c.req.param("id")!)) return next();
+      return answer(c, 404, {
+        error: {
+          code: "LOGIN_NOT_FOUND",
+          message: "login operation not found",
+        },
+      });
+    });
+  app.delete(operationPath, (c) => {
+    const id = c.req.param("id");
+    const operation = operations.get(id)!;
+    operation.controller.abort();
+    operation.prompts.clear();
+    for (const waiter of operation.waiters.splice(0)) waiter(undefined);
+    operations.delete(id);
+    return answer(c, 200, {});
+  });
+  app.post(`${operationPath}/reply`, async (c) => {
+    const operation = operations.get(c.req.param("id"))!;
+    const value = await body(c.env.incoming);
+    if (typeof value.value !== "string" || typeof value.promptId !== "string")
+      return answer(c, 400, {
+        error: {
+          code: "INVALID_REQUEST",
+          message: "promptId and value are required",
+        },
+      });
+    const resolve = operation.prompts.get(value.promptId);
+    if (!resolve)
+      return answer(c, 409, {
+        error: {
+          code: "PROMPT_NOT_PENDING",
+          message: "prompt is no longer pending",
+        },
+      });
+    operation.prompts.delete(value.promptId);
+    resolve(value.value);
+    return answer(c, 200, {});
+  });
+  app.get(`${operationPath}/events`, async (c) => {
+    const id = c.req.param("id");
+    const event = await next(operations.get(id)!, c.env.outgoing);
+    if (event === undefined) return RESPONSE_ALREADY_SENT;
+    const value = event as { type?: string };
+    const terminal = value.type === "complete" || value.type === "error";
+    if (terminal) operations.delete(id);
+    return answer(c, 200, { event: value, done: terminal });
+  });
+  app.notFound((c) =>
+    answer(c, 404, {
+      error: { code: "NOT_FOUND", message: "provider auth route not found" },
+    }),
+  );
+  const server = createServer(
+    serveApp(app, (error, request) => {
+      const path = request.url!.split("?")[0]!;
       const cause = providerAuthCauseChain(error);
       const status = error instanceof BodyTooLargeError ? 413 : 400;
       log("error", "request_failed", {
@@ -1312,8 +1299,8 @@ export async function createProviderAuthAuthority({
         status,
         cause,
       });
-      if (!response.headersSent)
-        send(response, status, {
+      return Response.json(
+        {
           error: {
             code: "PROVIDER_AUTH_ERROR",
             message:
@@ -1321,10 +1308,11 @@ export async function createProviderAuthAuthority({
                 ? error.message
                 : `provider-auth: ${request.method} ${path} failed (${cause.join(": ")})`,
           },
-        });
-      else response.end();
-    }
-  });
+        },
+        { status },
+      );
+    }),
+  );
   await scheduleStoredProviderCredentialRefreshes();
   return {
     server,

@@ -6,10 +6,10 @@
 // controller refuses bots). The access token is cached in memory and a new
 // one is minted only when a request finds less than 10 minutes left: no timer.
 // The client secret and access tokens are never logged and never in status.
-import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { dirname } from "node:path";
+import { answer, answerErrors, createApp } from "./http-app.ts";
 import { jsonBodyReader } from "./http-body.ts";
 
 const MIN_TOKEN_VALIDITY_MS = 10 * 60_000;
@@ -271,54 +271,32 @@ export async function createInfisicalAuthority({
     };
   }
 
-  async function handle(
-    request: IncomingMessage,
-    response: ServerResponse,
-    url: URL,
-  ): Promise<boolean> {
-    const path = url.pathname;
-    if (!path.startsWith("/v1/infisical/") && !path.startsWith("/v1/runtime/infisical/"))
-      return false;
-    try {
-      if (request.method === "GET" && path === "/v1/runtime/infisical/token") {
-        if (!stored) log("warn", "infisical_token_unavailable", { reason: "not_configured" });
-        return send(response, 200, await runtimeInfisicalToken());
-      }
-      if (request.method === "GET" && path === "/v1/infisical/status")
-        return send(response, 200, { infisical: infisicalStatus() });
-      if (request.method === "POST" && path === "/v1/infisical/login")
-        return send(response, 200, await loginInfisical(await body(request)));
-      if (request.method === "POST" && path === "/v1/infisical/logout") {
-        const clientId = stored?.clientId ?? null;
-        await persist(undefined);
-        log("info", "infisical_logout", { clientId });
-        return send(response, 200, {});
-      }
+  const routes = createApp();
+  routes.onError(answerErrors(InfisicalError, "INFISICAL_ERROR"));
+  routes.get("/v1/runtime/infisical/token", async (c) => {
+    if (!stored) log("warn", "infisical_token_unavailable", { reason: "not_configured" });
+    return answer(c, 200, await runtimeInfisicalToken());
+  });
+  routes.get("/v1/infisical/status", (c) => answer(c, 200, { infisical: infisicalStatus() }));
+  routes.post("/v1/infisical/login", async (c) => answer(c, 200, await loginInfisical(await body(c.env.incoming))));
+  routes.post("/v1/infisical/logout", async (c) => {
+    const clientId = stored?.clientId ?? null;
+    await persist(undefined);
+    log("info", "infisical_logout", { clientId });
+    return answer(c, 200, {});
+  });
+  for (const path of ["/v1/infisical/:rest{.*}", "/v1/runtime/infisical/:rest{.*}"])
+    routes.all(path, () => {
       throw new InfisicalError(404, "NOT_FOUND", "Infisical route not found");
-    } catch (error) {
-      if (error instanceof InfisicalError)
-        send(response, error.status, { error: { code: error.code, message: error.message } });
-      else
-        send(response, 400, {
-          error: { code: "INFISICAL_ERROR", message: error instanceof Error ? error.message : String(error) },
-        });
-      return true;
-    }
-  }
+    });
 
   return {
-    handle,
+    routes,
     async close() {
       closed = true;
       await writes;
     },
   };
-}
-
-function send(response: ServerResponse, status: number, value: unknown) {
-  response.writeHead(status, { "content-type": "application/json" });
-  response.end(JSON.stringify(value));
-  return true;
 }
 
 const body = jsonBodyReader(
