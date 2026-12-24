@@ -708,6 +708,14 @@ elif args[:2] == ['get','pod']:
 # No Kueue in this cluster (ADM-184): coding agents start straight away.
 elif args[:2] == ['get','clusterqueues.kueue.x-k8s.io']:
     print('error: the server doesn\'t have a resource type "clusterqueues"',file=sys.stderr); sys.exit(1)
+elif args[:3] == ['get','storageclass','adm-scratch']:
+    # Its provisioner says whether ADM runs with Longhorn (ADM-295).
+    # The read must have a time limit: a hanging API can't hold up a create.
+    if not any(arg.startswith('--request-timeout=') for arg in sys.argv): sys.exit('no time limit')
+    answer=pathlib.Path(__file__).parent / 'scratch-class'
+    text=answer.read_text() if answer.exists() else '{"provisioner":"driver.longhorn.io"}'
+    if not text.startswith('{'): print(text,file=sys.stderr);sys.exit(1)
+    print(text)
 elif args[:2] == ['get', 'storageclass']:
     if (pathlib.Path(__file__).parent / 'missing-storage').exists():
         print('Error from server (NotFound): storageclass adm-replicated not found',file=sys.stderr);sys.exit(1)
@@ -732,9 +740,11 @@ elif args[:2] == ['get','volumes.longhorn.io']:
     volumes=pathlib.Path(__file__).parent / 'longhorn-volumes.json'
     print(volumes.read_text() if volumes.exists() else json.dumps({'items':[]}))
 elif args[:3] == ['get','pvc','adm-repository-bases']:
-    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
+    modes=pathlib.Path(__file__).parent / 'bases-access-modes'
+    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'accessModes':[modes.read_text() if modes.exists() else 'ReadWriteMany'],'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
 elif args[:3] == ['get','pv','pvc-bases']:
-    print(json.dumps({'metadata':{'name':'pvc-bases'},'spec':{'csi':{'driver':'driver.longhorn.io','volumeHandle':'pvc-bases'}}}))
+    driver=pathlib.Path(__file__).parent / 'bases-driver'
+    print(json.dumps({'metadata':{'name':'pvc-bases'},'spec':{'csi':{'driver':driver.read_text() if driver.exists() else 'driver.longhorn.io','volumeHandle':'pvc-bases'}}}))
 elif args[:2] == ['delete','pv']:
     print('deleted')
 elif args[0] == 'apply':
@@ -3212,6 +3222,123 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
 }
 
 #[test]
+fn usage_shows_the_newest_claude_limits_and_never_an_old_number_as_current() {
+    // ADM-320: runners report what Claude Code's status line got.
+    let root = fixture();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let usage = || {
+        let json = assert_ok(adm(root.path(), &["usage", "--json"]));
+        (json, assert_ok_text(adm(root.path(), &["usage"])))
+    };
+    // None yet is an answer of its own.
+    let (json, text) = usage();
+    assert!(json["ageSeconds"].is_null(), "{json}");
+    assert!(json["fiveHour"]["usedPercentage"].is_null(), "{json}");
+    assert!(json["sevenDay"]["usedPercentage"].is_null(), "{json}");
+    assert!(text.starts_with("No numbers yet"), "{text}");
+    assert!(!text.contains('%'), "{text}");
+
+    let mut reports = Vec::new();
+    for name in ["one", "two"] {
+        let bot = assert_ok(adm(
+            root.path(),
+            &["create", "--json", name, "--role", "bot"],
+        ));
+        let id = bot["id"].as_str().unwrap().to_owned();
+        reports.push(root.path().join(format!("runtime-status-{id}.json")));
+    }
+    let report = |bot: usize, usage: Value| {
+        let status = serde_json::json!({"activity":{"status":"idle"},"claudeUsage":usage});
+        fs::write(&reports[bot], status.to_string()).unwrap();
+    };
+    let window =
+        |used: f64, resets_at: u64| serde_json::json!({"usedPercentage":used,"resetsAt":resets_at});
+
+    // Fresh: the newest reading of all agents, and nothing else they sent.
+    let (five, seven) = (now + 7_230, now + 259_300);
+    report(
+        0,
+        serde_json::json!({"ageSeconds":3_000,"fiveHour":window(11.0, five),"sevenDay":window(12.0, seven)}),
+    );
+    report(
+        1,
+        serde_json::json!({"ageSeconds":5,"fiveHour":window(21.5, five),"sevenDay":window(22.0, seven),"email":"someone"}),
+    );
+    let (json, text) = usage();
+    assert_eq!(json["workspace"], "two", "{json}");
+    assert!(json["ageSeconds"].as_u64().unwrap() < 60, "{json}");
+    assert_eq!(json["fiveHour"]["usedPercentage"], 21.5);
+    assert_eq!(json["fiveHour"]["resetsAt"], five);
+    assert_eq!(json["sevenDay"]["usedPercentage"], 22.0);
+    assert!(
+        text.contains("5-hour limit: 21.5 % used, resets in 2h"),
+        "{text}"
+    );
+    assert!(
+        text.contains("7-day limit:  22 % used, resets in 3d"),
+        "{text}"
+    );
+    assert!(text.contains("s ago, by Claude in two"), "{text}");
+    assert!(!text.contains("isn't in them"), "{text}");
+    let listed = assert_ok(adm(root.path(), &["list", "--json"]));
+    assert!(!listed.to_string().contains("someone"), "{listed}");
+
+    // Wrong numbers are dropped, and the agent's status stays.
+    for wrong in [
+        serde_json::json!({"ageSeconds":0,"fiveHour":window(101.0, five)}),
+        serde_json::json!({"ageSeconds":0,"fiveHour":window(-1.0, five)}),
+        serde_json::json!({"ageSeconds":0,"fiveHour":window(1.0, now + 9 * 3_600)}),
+        serde_json::json!({"ageSeconds":0,"sevenDay":window(1.0, now + 9 * 86_400)}),
+        serde_json::json!({"ageSeconds":0,"fiveHour":window(1.0, 5)}),
+        serde_json::json!({"ageSeconds":-5,"fiveHour":window(1.0, five)}),
+        serde_json::json!({"ageSeconds":u64::MAX,"fiveHour":window(1.0, five)}),
+        serde_json::json!({"ageSeconds":0,"fiveHour":{"usedPercentage":"1","resetsAt":five}}),
+        serde_json::json!({"ageSeconds":0}),
+        serde_json::json!("nonsense"),
+    ] {
+        report(1, wrong.clone());
+        let (json, _) = usage();
+        assert_eq!(json["workspace"], "one", "{wrong}: {json}");
+        let status = assert_ok(adm(root.path(), &["status", "two", "--json"]));
+        assert_eq!(status["agent"]["status"], "idle", "{wrong}: {status}");
+    }
+
+    // Old: the number stays, with its age and what that means.
+    let (json, text) = usage();
+    assert!(json["ageSeconds"].as_u64().unwrap() >= 3_000, "{json}");
+    assert!(text.contains("Read 50m ago, by Claude in one"), "{text}");
+    assert!(text.contains("isn't in them"), "{text}");
+
+    // Past its reset, and a window Claude Code left out: unknown, not 0 %.
+    report(
+        1,
+        serde_json::json!({"ageSeconds":600,"fiveHour":window(80.0, now - 60)}),
+    );
+    let (json, text) = usage();
+    assert_eq!(json["workspace"], "two", "{json}");
+    for (window, reason) in [
+        ("fiveHour", "it has reset since"),
+        ("sevenDay", "Claude Code didn't give it"),
+    ] {
+        assert!(json[window]["usedPercentage"].is_null(), "{json}");
+        assert!(json[window]["resetsAt"].is_null(), "{json}");
+        assert_eq!(json[window]["unknown"], reason, "{json}");
+    }
+    assert!(
+        text.contains("5-hour limit: unknown, it has reset since"),
+        "{text}"
+    );
+    assert!(
+        text.contains("7-day limit:  unknown, Claude Code didn't give it"),
+        "{text}"
+    );
+    assert!(!text.contains('%'), "{text}");
+}
+
+#[test]
 fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_bot() {
     let root = fixture();
     let bot = assert_ok(adm(
@@ -3485,6 +3612,70 @@ fn list_and_status_show_what_a_workspace_is_and_uses() {
         "the shared summary must use the lifecycle directory observation"
     );
     assert_eq!(details["agent"]["status"], "unavailable");
+}
+
+/// ADM-295: only an `adm-scratch` that was read, and isn't Longhorn's, turns
+/// off what needs Longhorn. Any doubt keeps it on.
+#[test]
+fn without_longhorn_a_create_checks_no_disk_and_the_disk_column_is_empty() {
+    let root = fixture();
+    let scratch_class = root.path().join("scratch-class");
+    let calls = root.path().join("kubectl-all-calls");
+    // No node has room, so a create gets past the check only if there is none.
+    let gib = 1u64 << 30;
+    fs::write(
+        root.path().join("longhorn-nodes.json"),
+        json!({"items":[{"metadata":{"name":"node-a"},"status":{"diskStatus":{"d":{"storageMaximum":100 * gib,"storageAvailable":gib}}}}]})
+            .to_string(),
+    )
+    .unwrap();
+    for doubt in [
+        r#"{"provisioner":"driver.longhorn.io"}"#,
+        "{}",
+        r#"Error from server (NotFound): storageclasses.storage.k8s.io "adm-scratch" not found"#,
+        r#"Error from server (Forbidden): storageclasses.storage.k8s.io "adm-scratch" is forbidden"#,
+        "Unable to connect to the server: net/http: request canceled (Client.Timeout exceeded while awaiting headers)",
+    ] {
+        fs::write(&scratch_class, doubt).unwrap();
+        let refused = adm(root.path(), &["create", "full", "--no-repositories"]);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{doubt}: {stderr}");
+        assert!(
+            stderr.contains("no room for a new workspace"),
+            "{doubt}: {stderr}"
+        );
+    }
+    fs::write(&scratch_class, r#"{"provisioner":"rancher.io/local-path"}"#).unwrap();
+    fs::remove_file(&calls).unwrap();
+    assert_ok(adm(
+        root.path(),
+        &["create", "--json", "demo", "--no-repositories"],
+    ));
+    assert!(
+        !fs::read_to_string(&calls)
+            .unwrap()
+            .contains("nodes.longhorn.io")
+    );
+    let runtime =
+        |root: &Path| assert_ok(adm(root, &["list", "--json"]))[0]["runtime_status"].clone();
+    let status = runtime(root.path());
+    assert_eq!(status["diskUnavailable"], "needs Longhorn", "{status}");
+    assert!(status["diskBytes"].is_null(), "{status}");
+    assert!(status["diskError"].is_null(), "{status}");
+    let table = assert_ok_text(adm(root.path(), &["status", "demo"]));
+    let row = table.lines().nth(1).unwrap();
+    assert!(!row.contains("unknown"), "{table}");
+
+    // With Longhorn, or in doubt, the disk use shows as before.
+    for doubt in [
+        r#"{"provisioner":"driver.longhorn.io"}"#,
+        "Unable to connect to the server: Client.Timeout exceeded",
+    ] {
+        fs::write(&scratch_class, doubt).unwrap();
+        let status = runtime(root.path());
+        assert_eq!(status["diskBytes"], 0, "{doubt}: {status}");
+        assert!(status["diskUnavailable"].is_null(), "{doubt}: {status}");
+    }
 }
 
 /// TASK-171 (TASK-114's remaining part): `adm status NAME` splits a
@@ -5362,6 +5553,15 @@ fn no_pod_has_an_empty_dir_that_would_stop_kubectl_drain() {
             let pod = &item["spec"]["template"]["spec"];
             no_empty_dir(pod, &format!("{role} {}", item["metadata"]["name"]));
             if item["metadata"]["name"] == "workspace" {
+                // ADM-303: only coding workspaces run a repo's tests.
+                assert_eq!(
+                    pod["containers"][0]["env"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|entry| entry["name"] == "DEV_IMAGE"),
+                    role == "coding"
+                );
                 // Browsers an agent starts itself need more than the 64Mi a
                 // container has by default, without using its memory.
                 assert!(
@@ -6299,6 +6499,8 @@ fn manifest_runs_docker_in_a_separate_user_namespaced_engine_pod() {
         "unix:///workspace/.adm/docker/docker.sock"
     );
     assert_eq!(value("TESTCONTAINERS_HOST_OVERRIDE"), "docker");
+    // ADM-303: the workspace knows the image build it runs.
+    assert_eq!(value("DEV_IMAGE"), dev["image"]);
 
     // Published ports answer at docker:PORT from the dev container.
     let service = find("Service", "docker");
@@ -7509,6 +7711,137 @@ fn images_lists_cached_and_unpacked_images_and_prune_frees_them() {
     );
     let listed = assert_ok(adm(root.path(), &["images", "list", "--json"]));
     assert_eq!(listed["cache"]["repositories"], json!([]));
+}
+
+/// ADM-295: workspaces share the lifecycle's repository bases only on
+/// Longhorn, and only when the claim itself is Longhorn's and shared.
+#[test]
+fn without_longhorn_or_a_shared_claim_a_workspace_keeps_its_own_repositories() {
+    let root = fixture();
+    let root = root.path();
+    let mounts_bases = |name: &str| {
+        assert_ok(adm(root, &["create", "--json", name]));
+        let applied: Value =
+            serde_json::from_slice(&fs::read(root.join("last-manifest.json")).unwrap()).unwrap();
+        let items = applied["items"].as_array().unwrap();
+        let pod = &items
+            .iter()
+            .find(|item| item["kind"] == "Deployment" && item["metadata"]["name"] == "workspace")
+            .unwrap()["spec"]["template"]["spec"];
+        assert!(
+            pod["containers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|container| container["name"] == "repositories"),
+            "{name} has /repos either way"
+        );
+        let volume = items.iter().any(|item| item["kind"] == "PersistentVolume");
+        assert_eq!(volume, pod.to_string().contains("repository-bases"));
+        volume
+    };
+    let local = r#"{"provisioner":"rancher.io/local-path"}"#;
+    let longhorn = r#"{"provisioner":"driver.longhorn.io"}"#;
+    let refused = "Error from server (Forbidden): adm-scratch is forbidden";
+    for (name, class, mode, driver, shares) in [
+        (
+            "shared",
+            longhorn,
+            "ReadWriteMany",
+            "driver.longhorn.io",
+            true,
+        ),
+        (
+            "doubt",
+            refused,
+            "ReadWriteMany",
+            "driver.longhorn.io",
+            true,
+        ),
+        ("local", local, "ReadWriteOnce", "driver.longhorn.io", false),
+        // Longhorn was added later: the claim is still on the old storage.
+        (
+            "later",
+            longhorn,
+            "ReadWriteOnce",
+            "driver.longhorn.io",
+            false,
+        ),
+        ("nfs", longhorn, "ReadWriteMany", "nfs.csi.k8s.io", false),
+    ] {
+        fs::write(root.join("scratch-class"), class).unwrap();
+        fs::write(root.join("bases-access-modes"), mode).unwrap();
+        fs::write(root.join("bases-driver"), driver).unwrap();
+        assert_eq!(mounts_bases(name), shares, "{name}");
+    }
+}
+
+/// ADM-295: each disk report says that it needs Longhorn, instead of failing
+/// or showing zero.
+#[test]
+fn without_longhorn_the_disk_reports_say_that_they_need_it() {
+    let root = fixture();
+    let root = root.path();
+    fs::write(
+        root.join("scratch-class"),
+        r#"{"provisioner":"rancher.io/local-path"}"#,
+    )
+    .unwrap();
+    assert_ok(adm(
+        root,
+        &["create", "--json", "demo", "--no-repositories"],
+    ));
+    fs::write(
+        root.join("cache-catalog.json"),
+        r#"{"repositories":["library/busybox"]}"#,
+    )
+    .unwrap();
+    fs::remove_file(root.join("kubectl-all-calls")).unwrap();
+
+    let storage = adm(root, &["storage"]);
+    let stderr = String::from_utf8_lossy(&storage.stderr);
+    assert!(!storage.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("adm storage needs Longhorn, and this installation runs without it"),
+        "{stderr}"
+    );
+
+    let status = assert_ok_text(adm(root, &["status", "demo"]));
+    assert!(
+        status.contains("Disk: not available without Longhorn"),
+        "{status}"
+    );
+    let status = assert_ok(adm(root, &["status", "demo", "--json"]));
+    assert_eq!(status["disk"], json!({"diskUnavailable":"needs Longhorn"}));
+
+    let doctor = assert_ok_text(adm(root, &["doctor"]));
+    assert!(
+        doctor.contains(
+            "Disk:\n  not available: disk reports need Longhorn (deploy/storage.md)\nCaches:"
+        ),
+        "{doctor}"
+    );
+
+    let images = assert_ok_text(adm(root, &["images", "list"]));
+    assert!(
+        images.contains("Image cache: size unknown without Longhorn, 1 repositories"),
+        "{images}"
+    );
+    let images = assert_ok(adm(root, &["images", "list", "--json"]));
+    assert_eq!(images["cache"]["diskUnavailable"], "needs Longhorn");
+    assert!(images["cache"]["bytes"].is_null(), "{images}");
+    let pruned = assert_ok_text(adm(root, &["images", "prune"]));
+    assert_eq!(
+        pruned.trim(),
+        "Emptied the image cache. It refills as workspaces pull."
+    );
+
+    let calls = fs::read_to_string(root.join("kubectl-all-calls")).unwrap();
+    // `adm list` and doctor read volumes and nodes beside the question, to be
+    // no slower with Longhorn. The rest waits for the answer.
+    for kind in ["replicas", "settings", "recurringjobs"] {
+        assert!(!calls.contains(&format!("{kind}.longhorn.io")), "{kind}");
+    }
 }
 
 #[test]

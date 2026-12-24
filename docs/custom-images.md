@@ -157,7 +157,7 @@ A `--version` check proves little. Test the image the way a workspace uses it.
 adm create my-project --repo OWNER/REPO --role coding --image registry.example.com/my-project-dev:sha-<commit>
 ```
 
-`--image` replaces only the agent container. The init and repositories containers still come from the release. The Pod also gets `DOCKER_HOST`, `TESTCONTAINERS_HOST_OVERRIDE=docker` and `TZ` from the lifecycle, so don't set them in the image.
+`--image` replaces only the agent container. The init and repositories containers still come from the release. The Pod also gets `DOCKER_HOST`, `TESTCONTAINERS_HOST_OVERRIDE=docker`, `DEV_IMAGE` (the image it was started from) and `TZ` from the lifecycle, so don't set them in the image.
 
 Moving a workspace to the newest build of your image:
 
@@ -180,6 +180,50 @@ adm update-workspace my-project
 - ADM warns when the `latest` build is built on another ADM release than the installed one, because the workspace then gets that release's agent runtime and Claude Code. Rebuild the image and run the command again. The release comes from the `dev.adm.release` label on ADM's images, which yours inherits; don't set it yourself. Images built on a release from before the label existed get no warning.
 - Run `adm update` first if the cluster is on an older release than your build: the release check refuses a mismatched client.
 - `adm list`'s `VERSION` is about the stock init and repositories containers, not your image's base, so a custom-image workspace looks current after an update on the current release even if your image was built on an older one.
+
+## Run CI in the same image
+
+Name the image in one file at the top of the repository, `.dev-image`: one line, with the digest.
+
+```text
+ghcr.io/OWNER/my-project-dev:sha-<commit>@sha256:<digest>
+```
+
+`docker buildx imagetools inspect IMAGE:TAG` prints the digest. A workflow job then starts from it:
+
+```yaml
+jobs:
+  dev-image:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.read.outputs.image }}
+    steps:
+      - uses: actions/checkout@<commit>
+        with:
+          persist-credentials: false
+      - id: read
+        run: |
+          image=$(cat .dev-image)
+          [[ "$image" =~ ^ghcr\.io/OWNER/my-project-dev:sha-[0-9a-f]+@sha256:[0-9a-f]{64}$ ]] || { echo "::error::.dev-image doesn't name our image by digest"; exit 1; }
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: dev-image
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ needs.dev-image.outputs.image }}
+      env:
+        DEV_IMAGE: ${{ needs.dev-image.outputs.image }}
+```
+
+- **Check the name and the digest,** as above. A pull request can change the file, and the job should run your image or none.
+- **Both jobs must check out the same commit.** If the tests use the pull request's own commit (`ref: ${{ github.event.pull_request.head.sha }}`), so does the first job.
+- **A private image** also needs `packages: read` on the job, and `credentials` under `container` with `username: ${{ github.actor }}` and `password: ${{ github.token }}`.
+- **To move to a new build,** change that line in a pull request. It is tested in the new image.
+
+This repository does the same in `build.yml`, where `scripts/ci-plan.mjs` reads the file.
 
 ## Limits
 

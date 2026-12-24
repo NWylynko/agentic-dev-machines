@@ -98,6 +98,23 @@ ADM      1       12m (12m)  24s (24s)  1h 10m (1h 10m)  35m (35m)  — (—)    
 - **Idle** is any time without a turn, waiting for an answer included. ADM can't tell what an agent waits for (its CI, a review). A command Claude Code left running in the background counts as idle too.
 - Work is reported by the workspace's own runner, so an agent on an image from before this release shows its time up as **other** until `adm update-workspace`.
 - An agent whose node or Pod dies in the middle of a turn counts as working until its new Pod reports.
+
+#### How much of the Claude limits is used
+
+`adm usage` shows the 5-hour and the 7-day limit of the installation's Claude login (`adm login claude`), and `adm usage --json` the same for a script or a bot. It costs no tokens:
+
+```
+5-hour limit: 40 % used, resets in 2h 5m (2030-01-01 12:00Z)
+7-day limit:  15 % used, resets in 3d 4h (2030-01-04 14:00Z)
+Read 2m ago, by Claude in worker.
+```
+
+- Claude Code gets the numbers with each answer. `adm usage` shows the newest ones of all Claude Code agents and bots that run now, with their age. Anything used since then, also outside ADM, isn't in them.
+- A limit that has reset since the numbers were read is `unknown`, and so is one that Claude Code didn't give. In `--json` its `usedPercentage` is `null` and `unknown` says why.
+- `No numbers yet` means that no running agent has any: none runs, none has had an answer yet, or they are on an image from before this command (`adm update-workspace NAME`).
+- After `adm login claude` with another account, the old account's numbers stay until an agent gets its next answer.
+- They are for your information: ADM stops and starts nothing by them.
+- Your own status line (`/statusline`) keeps working in a workspace.
 - Only times, states, names and ticket numbers are kept: nothing an agent was told or wrote. ADM records from the update to this release on, and removes nothing.
 
 ## Published builds
@@ -107,11 +124,11 @@ ADM      1       12m (12m)  24s (24s)  1h 10m (1h 10m)  35m (35m)  — (—)    
 | Git ref  | Image tags                                  |
 | -------- | ------------------------------------------- |
 | `main`   | `latest`, `sha-<commit>`                    |
-| `v0.1.0` | `0.1.0`, `v0.1.0`, `latest`, `sha-<commit>` |
+| `v0.1.0` | `0.1.0`, `v0.1.0`, `sha-<commit>`           |
 
 After verification and image publishing pass on all native client runners, a `main` build automatically creates a GitHub release under `sha-<commit>` and marks it latest. The release includes native archives for Linux amd64/arm64 and macOS x86_64/arm64, plus checksums. Each archive contains the CLI, compiled runner/terminal, native production Node dependencies, and lifecycle deployment manifests; Linux archives also include the repository helper. Both controller images in the bundled manifests match the release image. Installation needs no checkout. The bundle records its matching `sha-<commit>` workspace image reference; setup can select a different image.
 
-The installer consumes the latest successful `main` release automatically. Optional `v*` tags also publish pinned releases; they do not change the installer's latest release. Rerunning the same build preserves published assets. An older or unrelated main build is published under its own tag and is not promoted over a newer published build. A draft left by a failed publish is not reused; delete that draft before rerunning the build. Markdown-only pushes skip publication, and a manual Build run tests but publishes nothing; the next push to `main` that changes the build includes them.
+The installer consumes the latest successful `main` release automatically. Optional `v*` tags also publish pinned releases; they change neither the installer's latest release nor the images' `latest`. Rerunning the same build preserves published assets. An older or unrelated main build is published under its own tag and is not promoted over a newer published build; neither the images' `latest` nor the installer's default moves back when an old run is started again. A draft left by a failed publish is not reused; delete that draft before rerunning the build. Markdown-only pushes skip publication, and a manual Build run tests but publishes nothing; the next push to `main` that changes the build includes them.
 
 Each release's notes start with **What's new**: the change notes (`changes/<id>.md`, format in `changes/README.md`) added since the previous release tag, grouped into New, Fixed, Changed and Removed. Internal notes are left out, and a release with none says "No user-facing changes." Because a release covers everything since the previous tag, docs-only merges and red builds in between are included. The full changelog of every release, newest first, is attached to each release as `CHANGELOG.md` (CI never commits it). Releases from before change notes existed are not in it. Render either locally with `node scripts/release-notes.mjs --tag NAME [--all]`. A pull request that touches `src/`, `packages/`, `image/`, `deploy/` or `install.sh` fails the `change-note` check until it adds a note.
 
@@ -359,7 +376,7 @@ Bots discover all live coding agents with `listAgents` (which names each agent's
 
 The harness, phase, runtime, exact release and ID are in `adm status NAME` and `adm list --json`, whose `runtime_status` also has `cpuCores`, `memoryBytes`, `version` and `idleSeconds`.
 
-`adm list` combines the stored workspace phase with live Pod readiness and agent activity. The lifecycle service makes one bounded Pod-directory request and reads every Pod's runtime status at once under a 1-second collection bound, so one hung runtime delays a list by at most about a second. Runtime status (activity and selected model only) needs no token: the workspace NetworkPolicy admits port 7432 only from the lifecycle Pod and, for coding workspaces, bot Pods. A failed status read stays `unavailable` with its cause. `adm list --json` includes an `activity` object and `release` (the tag of the workspace's ADM image); add `--all` to include deleted workspaces. `adm status NAME` reports namespace, requested and selected model, resources, Pod readiness/node, activity, and available failure causes. `adm inspect NAME` provides the same labeled diagnostics, and JSON modes preserve the full payload. Deleted state takes precedence over any stale Pod/runtime report.
+`adm list` combines the stored workspace phase with live Pod readiness and agent activity. The lifecycle service lists the Pods once, for at most 5 seconds, and then reads every Pod's runtime status at once under a 1-second bound of its own, so one hung runtime delays a list by at most about a second. When Kubernetes doesn't list the Pods, the lines under the tables say `State unknown for NAME` with the reason: no agent was asked, and the agents may be working. A list takes about 6 seconds at most, or 11 while an agent is queued. Runtime status (activity and selected model only) needs no token: the workspace NetworkPolicy admits port 7432 only from the lifecycle Pod and, for coding workspaces, bot Pods. A failed status read stays `unavailable` with its cause. `adm list --json` includes an `activity` object and `release` (the tag of the workspace's ADM image); add `--all` to include deleted workspaces. `adm status NAME` reports namespace, requested and selected model, resources, Pod readiness/node, activity, and available failure causes. `adm inspect NAME` provides the same labeled diagnostics, and JSON modes preserve the full payload. Deleted state takes precedence over any stale Pod/runtime report.
 
 ## Claude Code
 

@@ -66,6 +66,12 @@ export function inputRoutes(runner: Runner) {
     );
     // One harness per workspace (TASK-255): a Claude bot gets every
     // report typed into its Claude session, a Pi bot as a follow-up turn.
+    // Before `serialized`, which a prompt may hold until Claude is up.
+    if (workspace.claudeCode?.kept) {
+      await runner.assertActive(id, c.get("signal"));
+      if (await workspace.claudeCode.kept.keep(content, requestId))
+        return reply(c, 202, { status: "waiting" });
+    }
     return runner.serialized(async () => {
       await runner.assertActive(id, c.get("signal"));
       return reply(

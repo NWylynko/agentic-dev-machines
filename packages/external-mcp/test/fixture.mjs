@@ -204,9 +204,6 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
   const runner = await startRunnerStub();
   closers.push(runner.close);
   await writeFile(join(root, "runner-url"), runner.url);
-  const lifecyclePort = await freePort();
-  const lifecycleUrl = `http://127.0.0.1:${lifecyclePort}`;
-  await writeFile(join(root, "lifecycle-url"), lifecycleUrl);
   const lifecycle = spawn(
     admBinary,
     [
@@ -226,7 +223,7 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
       "--host",
       "127.0.0.1",
       "--port",
-      String(lifecyclePort),
+      "0",
     ],
     {
       stdio: ["ignore", "ignore", "pipe"],
@@ -240,18 +237,22 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
   );
   processes.push(lifecycle);
   const lifecycleLog = capture(lifecycle);
+  // It picks its own port: one picked here could go to another test's server
+  // first, such as a Lease stub, which would answer in its place (ADM-319).
   const deadline = Date.now() + 15_000;
-  for (;;) {
-    const healthy = await fetch(`${lifecycleUrl}/health`)
-      .then((response) => response.ok)
-      .catch(() => false);
-    if (healthy) break;
-    assert.ok(
-      Date.now() < deadline && lifecycle.exitCode === null,
-      `lifecycle did not start: ${lifecycleLog.stderr}`,
-    );
-    await new Promise((resolve) => setTimeout(resolve, 50));
+  let lifecycleUrl;
+  while (!lifecycleUrl) {
+    const ready = /^adm lifecycle ready on (\S+)$/m.exec(lifecycleLog.stderr);
+    if (ready) lifecycleUrl = `http://${ready[1]}`;
+    else {
+      assert.ok(
+        Date.now() < deadline && lifecycle.exitCode === null,
+        `lifecycle did not start: ${lifecycleLog.stderr}`,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
   }
+  await writeFile(join(root, "lifecycle-url"), lifecycleUrl);
 
   /** The operator's own `adm`, on a client machine with its own state. */
   const client = async (
