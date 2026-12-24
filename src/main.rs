@@ -18,6 +18,7 @@ mod image_builds;
 mod images;
 mod infisical;
 mod installation_defaults;
+mod last_restart;
 mod lease;
 mod lifecycle;
 mod lifecycle_http;
@@ -1474,6 +1475,9 @@ fn print_status(status: &Value) {
         && kind != "stop"
     {
         println!("In progress: {kind}, {stage}");
+    }
+    if let Some(line) = last_restart::status_line(&status["workspace"]) {
+        println!("{line}");
     }
     for line in agent_queue::status_lines(&status["workspace"], &status["activity"]) {
         println!("{line}");
