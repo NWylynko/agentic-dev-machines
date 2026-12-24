@@ -107,5 +107,5 @@ test("the log names the installed release, and another one is never tested", (t)
 test("the script finds adm, and its exit code is the run's", (t) => {
   const { status, stdout } = runStep(t, script, { env: { SAVED: "adm list\necho $KUBECONFIG\nexit 7\n" }, version: "from adm" });
   assert.equal(status, 7);
-  assert.match(stdout, /^from adm\n.*\/\.kube\/config\n$/);
+  assert.match(stdout, /^==> The script starts\nfrom adm\n.*\/\.kube\/config\n$/);
 });

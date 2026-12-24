@@ -85,4 +85,5 @@ jobs:
       - name: Run the script
         run: |
           export PATH="$HOME/.local/bin:$PATH" KUBECONFIG="$HOME/.kube/config"
+          echo "==> The script starts"
           bash "$RUNNER_TEMP/script.sh"
