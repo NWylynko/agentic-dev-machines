@@ -37,8 +37,10 @@ COPY scripts/patch-pi-interactive.mjs scripts/patch-pi-interactive.mjs
 RUN npm ci --ignore-scripts && node scripts/patch-pi-interactive.mjs
 
 # What the runner loads at run time: new only when a dependency changes.
+# zod is only in the external MCP's bundle. npm keeps it as an optional peer of the model SDKs, and
+# its test files hold a sample JWT, which image/scan-secrets.mjs refuses.
 FROM js-modules AS runtime-modules
-RUN npm prune --omit=dev --ignore-scripts
+RUN npm prune --omit=dev --ignore-scripts && rm -r node_modules/zod
 
 FROM js-modules AS js-build
 COPY packages/runner packages/runner
