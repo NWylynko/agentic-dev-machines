@@ -4481,9 +4481,11 @@ fn the_lifecycle_runs_no_node_failover_sweep() {
     };
     wait_for(|| (renewals(root.path()) >= 1).then_some(()));
     assert!(
-        !kubectl_invocations(root.path())
-            .iter()
-            .any(|args| args.starts_with(&["get".to_owned(), "nodes".to_owned()])),
+        !kubectl_invocations(root.path()).iter().any(
+            |args| args.starts_with(&["get".to_owned(), "nodes".to_owned()])
+                // The network policy follows which nodes exist (ADM-161).
+                && args[2..] != ["--watch", "-o", "name"]
+        ),
         "{:#?}",
         kubectl_invocations(root.path())
     );
