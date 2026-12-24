@@ -1047,7 +1047,11 @@ fn inspect_storage(cli: &Cli, storage_class: &str) -> Result<Value> {
     let provisioner = storage["provisioner"]
         .as_str()
         .context("StorageClass has no provisioner")?;
-    if provisioner == "rancher.io/local-path" {
+    if crate::storage_classes::node_local_accepted(&storage) {
+        Ok(
+            json!({"name":storage_class,"status":"node-local","provisioner":provisioner,"note":"Each workspace stays on one node, as accepted in adm setup."}),
+        )
+    } else if provisioner == "rancher.io/local-path" {
         Ok(
             json!({"name":storage_class,"status":"node-local","provisioner":provisioner,"warning":"This class cannot recover a volume on another node. Creating a workspace requires --allow-node-local-storage."}),
         )

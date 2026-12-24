@@ -1,20 +1,56 @@
 // End-to-end tests on the light throwaway cluster brought up by
 // tests/cluster/up.sh (CLUSTER_STORAGE=light): real Kubernetes, lifecycle,
 // images and Pods, driven only through `adm` and kubectl the way a person
-// would. GitHub and Anthropic are the fakes in outside-services.mjs, and a
-// standard CSI driver stands in for Longhorn; what depends on Longhorn itself
-// is in storage.test.mjs. Run: node --test tests/cluster/cluster.test.mjs
+// would. GitHub and Anthropic are the fakes in outside-services.mjs. There is no
+// Longhorn, only k3s's local-path (ADM-295); what depends on Longhorn is in
+// storage.test.mjs. Run: node --test tests/cluster/cluster.test.mjs
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readFileSync, realpathSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { adm, admBin, destroyPassed, eventually, inWorkspace, kubectl, makeStale, namespaceOf, restartPod, run, small } from "./helpers.mjs";
+import { adm, admBin, destroyPassed, eventually, inWorkspace, kubectl, lifecycleBack, makeStale, namespaceOf, restartPod, run, small } from "./helpers.mjs";
 import { statusRow } from "./status-row.mjs";
 
 const author = (name) =>
   inWorkspace(name, "printf '%s <%s>' \"$(git config --get user.name)\" \"$(git config --get user.email)\"");
 const CI_AUTHOR = "ADM CI <424242+adm-ci@users.noreply.github.com>";
+
+test("without Longhorn doctor says what is left out, and adm storage names what it needs", async () => {
+  const doctor = await adm("doctor");
+  for (const line of [
+    "left out: Longhorn: ADM runs without it",
+    "left out: Storage that isn't tied to one node: adm-replicated is a copy of local-path",
+    "left out: A volume that several nodes can mount",
+    "not available: disk reports need Longhorn",
+  ])
+    assert.ok(doctor.includes(line), `${line} in:\n${doctor}`);
+  assert.doesNotMatch(doctor, /Missing|--allow-node-local-storage/);
+  await assert.rejects(adm("storage"), /adm storage needs Longhorn/);
+  const claim = JSON.parse(await kubectl("-n", "adm-system", "get", "pvc", "adm-repository-bases", "-o", "json"));
+  assert.deepEqual(claim.spec.accessModes, ["ReadWriteOnce"]);
+});
+
+test("without Longhorn a workspace's work survives a stop and start and a second adm setup, and its scratch disk doesn't", async () => {
+  const name = "ci-local-path";
+  await adm("create", name, ...small);
+  await inWorkspace(name, "echo kept > ~/proof && echo gone > /var/lib/adm-scratch/proof");
+  assert.match(await adm("status", name), /not available without Longhorn/);
+  await adm("stop", name);
+  await adm("start", name);
+  const files = "cat ~/proof; cat /var/lib/adm-scratch/proof 2>/dev/null || echo new disk";
+  assert.equal(await inWorkspace(name, files), "kept\nnew disk\n");
+  await eventually("Docker answering after the start", async () =>
+    assert.match(await inWorkspace(name, "docker run --rm busybox:1.37 echo from-docker"), /from-docker/),
+  );
+  // Again without options: the storage chosen first stays.
+  const setup = run(admBin, ["setup"], { maxBuffer: 16 << 20, timeout: 600_000 });
+  setup.child.stdin.end("\n\n\n\n\n");
+  assert.match((await setup).stderr, /adm-replicated is a copy of local-path/);
+  await lifecycleBack();
+  assert.equal(await inWorkspace(name, files), "kept\nnew disk\n");
+  await destroyPassed(name);
+});
 
 test("a new coding workspace commits as the cluster's GitHub account, and again after its Pod restarts", async () => {
   await adm("create", "ci-git-author", ...small);

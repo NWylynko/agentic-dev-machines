@@ -27,7 +27,8 @@ case "$*" in
   "get pods -A -o json") answer pods ;;
   "get nodes,servicecidrs"*) answer network ;;
   "get configmap longhorn-default-setting"*) answer longhorn ;;
-  "get storageclass adm-scratch"*) exit 1 ;;
+  "get csidriver driver.longhorn.io"*) answer csidriver ;;
+  "get storageclass adm-scratch"*) answer scratch ;;
   "get storageclass "*) answer class ;;
   "get pvc adm-repository-bases"*) answer bases ;;
   *" exec adm-lifecycle-1 "*) answer from-lifecycle ;;
@@ -89,6 +90,14 @@ fn healthy(root: &Path) {
         (
             "longhorn",
             json!({"metadata":{"name":"longhorn-default-setting"},"data":{}}),
+        ),
+        (
+            "csidriver",
+            json!({"metadata":{"name":"driver.longhorn.io"}}),
+        ),
+        (
+            "scratch",
+            json!({"metadata":{"name":"adm-scratch"},"provisioner":"driver.longhorn.io"}),
         ),
         (
             "class",
@@ -280,7 +289,7 @@ fn doctor_says_what_is_missing_and_what_to_do() {
         (
             "longhorn",
             "",
-            "  Missing: Longhorn: the cluster has no longhorn-system/longhorn-default-setting\n    Next: ADM requires Longhorn. Install it first",
+            "  Missing: Longhorn: the cluster has no longhorn-system/longhorn-default-setting, but has Longhorn's CSI driver\n    Next: ADM requires Longhorn's settings. Install it first",
         ),
         (
             "pods",
@@ -298,6 +307,61 @@ fn doctor_says_what_is_missing_and_what_to_do() {
         let section = doctor(root);
         assert!(section.contains(expected), "{expected:?} in:\n{section}");
     }
+}
+
+/// ADM-295: what `adm setup` was told to do without is neither met nor missing.
+#[test]
+fn an_installation_without_longhorn_leaves_out_what_only_longhorn_gives() {
+    let root = cluster();
+    let root = root.path();
+    let copy = |name: &str, node_local: Value| {
+        json!({"metadata":{"name":name,"annotations":{"adm.dev/copied-from":"local-path","adm.dev/node-local":node_local}},"provisioner":"rancher.io/local-path"}).to_string()
+    };
+    for file in ["longhorn", "csidriver"] {
+        fs::write(root.join(file), "").unwrap();
+    }
+    // The disks are still Longhorn's, so it is gone, not left out.
+    let section = doctor(root);
+    assert!(
+        section.contains("  Missing: Longhorn: this installation uses it, and it is no longer in the cluster\n    Next: Install it first"),
+        "{section}"
+    );
+    fs::write(root.join("scratch"), copy("adm-scratch", Value::Null)).unwrap();
+    fs::write(
+        root.join("class"),
+        copy("adm-replicated", json!("accepted")),
+    )
+    .unwrap();
+    fs::write(
+        root.join("bases"),
+        json!({"spec":{"accessModes":["ReadWriteOnce"]},"status":{"phase":"Bound","accessModes":["ReadWriteOnce"]}}).to_string(),
+    )
+    .unwrap();
+    let section = doctor(root);
+    for line in [
+        "  left out: Longhorn: ADM runs without it: no disk reports",
+        "  left out: Storage that isn't tied to one node: adm-replicated is a copy of local-path",
+        "  left out: A volume that several nodes can mount: each workspace keeps its own copy",
+    ] {
+        assert!(section.contains(line), "{line:?} in:\n{section}");
+    }
+    assert!(!section.contains("Missing"), "{section}");
+    // And doctor doesn't ask for an option that a create no longer needs.
+    let human = String::from_utf8(adm(root, &["doctor"], "").stdout).unwrap();
+    assert!(
+        human.contains("Note: Each workspace stays on one node, as accepted in adm setup.")
+            && !human.contains("--allow-node-local-storage"),
+        "{human}"
+    );
+    fs::write(root.join("class"), copy("adm-replicated", Value::Null)).unwrap();
+    assert!(doctor(root).contains("  Missing: Storage that isn't tied to one node: "));
+    // Longhorn installed since: nothing changes until setup is run again.
+    fs::write(root.join("longhorn"), "{}").unwrap();
+    let section = doctor(root);
+    assert!(
+        section.contains("  left out: Longhorn: installed, but ADM was set up without it\n    Next: run adm setup"),
+        "{section}"
+    );
 }
 
 #[test]
