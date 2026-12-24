@@ -474,27 +474,19 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
     // that brings it.
     let blocking = workspaces_blocking_update(&connected)?;
     if !blocking.is_empty() {
-        let cluster_release = old.iter().find_map(|image| crate::workspace_release(image));
-        let restored = match cluster_release {
-            Some(release) => restore_installed_release(release)?,
-            None => false,
-        };
-        let way_back = if restored {
-            format!(
-                "Put back ADM {}, the release the cluster runs, as this client, so `adm destroy` works again. Destroy these workspaces, then run `adm update` again.",
-                cluster_release.unwrap_or_default()
-            )
-        } else {
-            format!(
-                "Other adm commands answer `run adm update` until the cluster matches this client; to destroy these workspaces first, put back the client that matches the cluster: curl -fsSL https://raw.githubusercontent.com/NWylynko/agentic-dev-machines/main/install.sh | sh -s -- --version {} --no-setup",
-                cluster_release.unwrap_or("<the cluster's release>")
-            )
-        };
+        let way_back = put_back_the_clusters_client(&old, "destroy these workspaces first")?;
         anyhow::bail!(
-            "{}\nThe cluster was not changed. {way_back}",
+            "{}\nThe cluster was not changed. {way_back} Destroy these workspaces, then run `adm update` again.",
             blocked_update_message(&blocking)
         );
     }
+    let api_workspaces = match crate::workspace_egress::before_update(cli, &connected) {
+        Ok(workspaces) => workspaces,
+        Err(error) => {
+            let way_back = put_back_the_clusters_client(&old, "use ADM until then")?;
+            anyhow::bail!("{error:#}\nThe cluster was not changed. {way_back}");
+        }
+    };
     let maintenance_id = open_update_maintenance_id(cli)?;
     let extension = connected.request_lifecycle(
         "POST",
@@ -539,6 +531,7 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
         }
     };
     crate::installation_defaults::move_defaults(&connected)?;
+    crate::workspace_egress::finish_update(&connected, api_workspaces)?;
     crate::agent_slots::install(&connected)?;
     advance_saved_release_images(cli)?;
     // Only an older released client's `adm update --workspace` selects
@@ -564,6 +557,28 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
     }
     drop(connection);
     Ok(())
+}
+
+/// After a refusal: puts back the client that matches the cluster, or says how.
+fn put_back_the_clusters_client(controller_images: &[String], to: &str) -> Result<String> {
+    let release = controller_images
+        .iter()
+        .find_map(|image| crate::workspace_release(image));
+    let restored = match release {
+        Some(release) => restore_installed_release(release)?,
+        None => false,
+    };
+    Ok(if restored {
+        format!(
+            "Put back ADM {}, the release the cluster runs, as this client, so every adm command works again.",
+            release.unwrap_or_default()
+        )
+    } else {
+        format!(
+            "Other adm commands answer `run adm update` until the cluster matches this client; to {to}, put back the client that matches the cluster: curl -fsSL https://raw.githubusercontent.com/NWylynko/agentic-dev-machines/main/install.sh | sh -s -- --version {} --no-setup.",
+            release.unwrap_or("<the cluster's release>")
+        )
+    })
 }
 
 /// Replaces the controller once every runtime acknowledged window

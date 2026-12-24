@@ -191,6 +191,9 @@ test(
       env: environment,
     });
     assert.match(version.stdout, /^adm /);
+    // The cluster's own addresses, which workspaces are kept from (ADM-161).
+    const clusterNetwork = JSON.stringify({"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]});
+    await writeFile(join(hostTools, "kubectl"), `#!/bin/sh\nprintf '%s\\n' '${clusterNetwork}'\n`, { mode: 0o755 });
     const manifest = await execute(adm, ["manifest", "release"], {
       cwd: unrelated,
       env: environment,
@@ -260,6 +263,8 @@ case "$*" in
     printf '{"metadata":{"name":"adm-lifecycle","namespace":"adm-system"},"spec":{"selector":{"matchLabels":{"app.kubernetes.io/name":"adm-lifecycle"}},"template":{"spec":{"serviceAccountName":"adm-lifecycle","volumes":[{"name":"state","persistentVolumeClaim":{"claimName":"adm-lifecycle-state"}}],"initContainers":[{"image":"%s"}],"containers":[{"image":"%s"}]}}}}\\n' "$image" "$image"
     ;;
   *"get storageclass"*"--ignore-not-found"*) ;;
+  *"get nodes,servicecidrs"*) printf '%s\\n' '${clusterNetwork}' ;;
+  *"get pods -A"*|*"get networkpolicies -A"*) printf '{"items":[]}\\n' ;;
   *"get cohorts.kueue.x-k8s.io"*) echo "error: the server doesn't have a resource type \\"cohorts\\"" >&2; exit 1 ;;
   *"get nodes.longhorn.io"*) printf '{"items":[{"metadata":{"name":"node-a"},"status":{"diskStatus":{}}}]}\\n' ;;
   *"get storageclass"*) printf '{"provisioner":"rook-ceph.rbd.csi.ceph.com"}\\n' ;;

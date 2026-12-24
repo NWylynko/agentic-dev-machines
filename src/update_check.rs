@@ -218,7 +218,7 @@ fn differing_resources(cli: &crate::Cli, workspace: &Workspace) -> Result<String
     let attempt = deployment["spec"]["template"]["metadata"]["annotations"]
         [crate::workspaces::UPDATE_ATTEMPT]
         .as_str();
-    let (mut resources, pull_secret) = update_resources(workspace, attempt)?;
+    let (mut resources, pull_secret) = update_resources(cli, workspace, attempt)?;
     if let Some(secret) = pull_secret {
         resources["items"]
             .as_array_mut()

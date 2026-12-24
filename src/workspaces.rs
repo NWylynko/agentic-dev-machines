@@ -2356,7 +2356,7 @@ fn metadata(w: &Workspace, name: &str) -> Value {
     json!({"name":name,"namespace":w.namespace,"labels":labels(w)})
 }
 
-pub fn manifest(w: &Workspace) -> Result<Value> {
+fn lifecycle_namespace() -> Result<String> {
     let lifecycle_namespace =
         std::env::var("ADM_LIFECYCLE_NAMESPACE").unwrap_or_else(|_| "adm-system".to_owned());
     ensure!(
@@ -2375,6 +2375,41 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
                 .is_some_and(u8::is_ascii_alphanumeric),
         "ADM_LIFECYCLE_NAMESPACE must be a lowercase Kubernetes namespace name"
     );
+    Ok(lifecycle_namespace)
+}
+
+/// Whom the workspace's Pods may talk to: the lifecycle, DNS, the image cache
+/// or the agents, and what `egress` allows outside the cluster.
+pub(crate) fn isolation_policy(
+    w: &Workspace,
+    egress_policy: &crate::workspace_egress::EgressPolicy,
+) -> Result<Value> {
+    let lifecycle_namespace = lifecycle_namespace()?;
+    let mut ingress = vec![
+        json!({"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":lifecycle_namespace}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":"adm-lifecycle"}}}],"ports":[{"protocol":"TCP","port":7432}]}),
+    ];
+    let mut egress = vec![
+        json!({"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}}}],"ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]}),
+        json!({"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":lifecycle_namespace}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":"adm-lifecycle"}}}],"ports":[{"protocol":"TCP","port":7433}]}),
+    ];
+    egress.extend(egress_policy.rules(&w.id));
+    if w.role == "coding" {
+        // The Docker engine pulls Docker Hub images through the image cache.
+        egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":lifecycle_namespace}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":IMAGE_CACHE_NAME}}}],"ports":[{"protocol":"TCP","port":IMAGE_CACHE_PORT}]}));
+        ingress.push(json!({"from":[{"namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"bot"}},"podSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"bot"}}}],"ports":[{"protocol":"TCP","port":7432}]}));
+    } else {
+        egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}},"podSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}}}],"ports":[{"protocol":"TCP","port":7432}]}));
+    }
+    Ok(
+        json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":metadata(w,"workspace-isolation"),"spec":{"podSelector":{},"policyTypes":["Ingress","Egress"],"ingress":ingress,"egress":egress}}),
+    )
+}
+
+pub(crate) fn manifest(
+    w: &Workspace,
+    egress_policy: &crate::workspace_egress::EgressPolicy,
+) -> Result<Value> {
+    let lifecycle_namespace = lifecycle_namespace()?;
     let labels = labels(w);
     let namespace = json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":w.namespace,"labels":labels}});
     // Before the Deployments: every Pod is admitted with its limits.
@@ -2540,22 +2575,7 @@ pub fn manifest(w: &Workspace) -> Result<Value> {
         // a Pod away from its volume.
         deployment["spec"]["template"]["spec"]["affinity"]["podAffinity"] = json!({"preferredDuringSchedulingIgnoredDuringExecution":[{"weight":100,"podAffinityTerm":{"labelSelector":{"matchLabels":docker_engine_labels(w)},"topologyKey":"kubernetes.io/hostname"}}]});
     }
-    let mut ingress = vec![
-        json!({"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":lifecycle_namespace}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":"adm-lifecycle"}}}],"ports":[{"protocol":"TCP","port":7432}]}),
-    ];
-    let mut egress = vec![
-        json!({"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}}}],"ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}]}),
-        json!({"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":lifecycle_namespace}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":"adm-lifecycle"}}}],"ports":[{"protocol":"TCP","port":7433}]}),
-        json!({"to":[{"ipBlock":{"cidr":"0.0.0.0/0","except":["10.42.0.0/16","10.43.0.0/16","169.254.0.0/16"]}}]}),
-    ];
-    if w.role == "coding" {
-        // The Docker engine pulls Docker Hub images through the image cache.
-        egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":lifecycle_namespace}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":IMAGE_CACHE_NAME}}}],"ports":[{"protocol":"TCP","port":IMAGE_CACHE_PORT}]}));
-        ingress.push(json!({"from":[{"namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"bot"}},"podSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"bot"}}}],"ports":[{"protocol":"TCP","port":7432}]}));
-    } else {
-        egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}},"podSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}}}],"ports":[{"protocol":"TCP","port":7432}]}));
-    }
-    let network = json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":metadata(w,"workspace-isolation"),"spec":{"podSelector":{},"policyTypes":["Ingress","Egress"],"ingress":ingress,"egress":egress}});
+    let network = isolation_policy(w, egress_policy)?;
     items.extend([runtime_config, claim]);
     items.extend(bases_items);
     items.extend([service, deployment, network]);
@@ -2874,18 +2894,9 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
             // Applied at 0 replicas with its Workload; started below only if
             // Kueue has a slot for it now.
             w.phase = crate::agent_queue::QUEUED.into();
-            let mut manifest = manifest(&w)?;
-            crate::registry_pull::add_registry_pull_secret(&w, &mut manifest)?;
             let admitted =
                 lifecycle_stage(cli, "create", &w.name, "asking Kueue for a slot", || {
-                    crate::agent_queue::retried(cli, || {
-                        kubectl(
-                            cli,
-                            &["apply", "-f", "-"],
-                            Some(&serde_json::to_vec(&manifest)?),
-                        )
-                        .map(|_| ())
-                    })?;
+                    crate::agent_queue::retried(cli, || apply_new_workspace(cli, &w))?;
                     crate::agent_queue::first_decision(cli, &w)
                 })?;
             w.phase = "provisioning".into();
@@ -2893,21 +2904,12 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
                 return Ok(true);
             }
         }
-        let mut manifest = manifest(&w)?;
-        crate::registry_pull::add_registry_pull_secret(&w, &mut manifest)?;
         lifecycle_stage(
             cli,
             "create",
             &w.name,
             "applying workspace resources",
-            || {
-                kubectl(
-                    cli,
-                    &["apply", "-f", "-"],
-                    Some(&serde_json::to_vec(&manifest)?),
-                )?;
-                Ok(())
-            },
+            || apply_new_workspace(cli, &w),
         )?;
         lifecycle_stage(cli, "create", &w.name, READINESS_STAGE, || {
             crate::pod_wait::until_ready(
@@ -2970,6 +2972,18 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
     Ok(w)
 }
 
+fn apply_new_workspace(cli: &Cli, w: &Workspace) -> Result<()> {
+    let _unchanged = crate::workspace_egress::hold();
+    let mut manifest = manifest(w, &crate::workspace_egress::EgressPolicy::read(cli)?)?;
+    crate::registry_pull::add_registry_pull_secret(w, &mut manifest)?;
+    kubectl(
+        cli,
+        &["apply", "-f", "-"],
+        Some(&serde_json::to_vec(&manifest)?),
+    )?;
+    Ok(())
+}
+
 impl Workspace {
     /// What admitting an update writes to the workspace's record.
     pub(crate) fn apply_update(&mut self, update: &crate::lifecycle::OperationRequest) {
@@ -3006,10 +3020,12 @@ pub(crate) const UPDATE_ATTEMPT: &str = "adm.dev/update-attempt";
 /// settings would never reach existing workspaces), and a fresh pull Secret
 /// from the current GitHub login, or none when logged out.
 pub(crate) fn update_resources(
+    cli: &Cli,
     workspace: &Workspace,
     attempt: Option<&str>,
 ) -> Result<(Value, Option<Value>)> {
-    let mut resources = manifest(workspace)?;
+    let egress = crate::workspace_egress::EgressPolicy::read(cli)?;
+    let mut resources = manifest(workspace, &egress)?;
     let deployment = resources["items"]
         .as_array_mut()
         .context("workspace manifest is not a Kubernetes List")?
@@ -3035,7 +3051,8 @@ pub(crate) fn apply_workspace_resources(
     workspace: &Workspace,
     attempt: Option<&str>,
 ) -> Result<()> {
-    let (resources, pull_secret) = update_resources(workspace, attempt)?;
+    let _unchanged = crate::workspace_egress::hold();
+    let (resources, pull_secret) = update_resources(cli, workspace, attempt)?;
     match pull_secret {
         Some(secret) => {
             kubectl(
@@ -3700,7 +3717,8 @@ mod resource_request_tests {
                 "credential_env":[], "herdr_space":null, "created_at":1, "last_error":null
             }))
             .unwrap();
-            let items = manifest(&workspace).unwrap()["items"]
+            let egress = crate::workspace_egress::EgressPolicy::closed();
+            let items = manifest(&workspace, &egress).unwrap()["items"]
                 .as_array()
                 .unwrap()
                 .clone();

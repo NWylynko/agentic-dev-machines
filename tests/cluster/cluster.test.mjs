@@ -91,6 +91,43 @@ test("a workspace created with --harness none is a shell with no agent", async (
 // the namespace's LimitRange (which sizes every later Pod) and the Pod's resize
 // subresource, so the Pod, its scratch disk and ~ stay. Only the agent's and
 // the Docker engine's containers take their limits from the LimitRange.
+// ADM-161. The fakes answer on two private addresses of the runner host;
+// up.sh opened only the first, with egress-allowed-cidrs.
+test("a workspace reaches the internet and what the owner opened, but no node, no other private address, and the Kubernetes API only when named", async () => {
+  await adm("create", "ci-egress", "--harness", "none", ...small);
+  await adm("create", "ci-egress-api", "--harness", "none", ...small);
+  const nodeIp = (await kubectl("get", "nodes", "-o", 'jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}')).trim();
+  const pods = async () =>
+    (await kubectl("get", "pods", "-A", "-l", "app.kubernetes.io/managed-by=adm", "-o", "jsonpath={range .items[*]}{.metadata.uid}{'\\n'}{end}")).split("\n").sort();
+  // Any HTTP answer is a connection; curl says 000 when there was none.
+  const answers = async (name, url) =>
+    (await inWorkspace(name, `curl -sk -o /dev/null -m 8 -w '%{http_code}' '${url}' || true`)).trim() !== "000";
+  const reaches = (name, url) => eventually(`${name} reaches ${url}`, async () => assert.ok(await answers(name, url)), 60_000);
+  const isKeptFrom = (name, url) => eventually(`${name} is kept from ${url}`, async () => assert.ok(!(await answers(name, url))), 60_000);
+  const api = "https://kubernetes.default.svc/version";
+  // The runner host reaches all of them, so a workspace that doesn't is kept out.
+  for (const url of [`https://${nodeIp}:6443/version`, `https://${nodeIp}:10250/`, "http://10.99.0.2:8080/requests"])
+    await run("curl", ["-sk", "-o", "/dev/null", "-m", "8", url]);
+
+  for (const name of ["ci-egress", "ci-egress-api"]) {
+    await reaches(name, "https://github.com/");
+    await reaches(name, "http://10.99.0.1:8080/requests");
+    await reaches(name, "http://adm-lifecycle.adm-system.svc.cluster.local:7433/health");
+    for (const url of [api, `https://${nodeIp}:6443/version`, `https://${nodeIp}:10250/`, "http://10.99.0.2:8080/requests"])
+      await isKeptFrom(name, url);
+  }
+
+  const before = await pods();
+  await adm("settings", "set", "kubernetes-api-workspaces", "ci-egress-api");
+  await reaches("ci-egress-api", api);
+  await isKeptFrom("ci-egress-api", `https://${nodeIp}:10250/`);
+  await isKeptFrom("ci-egress", api);
+  await adm("settings", "unset", "kubernetes-api-workspaces");
+  await isKeptFrom("ci-egress-api", api);
+  assert.deepEqual(await pods(), before, "no Pod was replaced");
+  await destroyPassed("ci-egress", "ci-egress-api");
+});
+
 test("adm resize changes a workspace's memory in place, keeps it on a new Pod, and refuses a decrease below use", async () => {
   await adm("create", "ci-resize", "--harness", "none", "--no-attach", "--no-repositories", "--storage-size", "2Gi", "--cpu", "1", "--memory", "1Gi");
   const namespace = await namespaceOf("ci-resize");

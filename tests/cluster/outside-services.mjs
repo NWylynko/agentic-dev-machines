@@ -1,5 +1,5 @@
 // The outside services a real ADM install talks to, faked inside the
-// throwaway CI cluster, run on the runner host (port 8080, the node's IP) the
+// throwaway CI cluster, run on the runner host (port 8080, a private address of its own) the
 // way the real ones are outside the cluster. Everything of
 // ADM's own is real; only GitHub and Anthropic are stand-ins:
 //   /github/...            GitHub's REST API (ADM_GITHUB_API_URL)

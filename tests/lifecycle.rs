@@ -904,6 +904,8 @@ elif args[0] == 'apply':
         if doc.get('kind') == 'Deployment' and doc['metadata'].get('name') == 'workspace':
             put(root/'current-deployment.json', json.dumps(doc))
         for item in doc.get('items',[doc]):
+            if item['kind']=='NetworkPolicy':
+                with (root/'network-policy-log').open('a') as log: log.write(json.dumps(item)+'\n')
             if item['kind']=='LimitRange': put(root/('limitrange-'+item['metadata']['namespace']+'.json'), json.dumps(item))
         for item in doc.get('items',[]):
             if item['kind']=='Namespace': state[item['metadata']['name']]=item
@@ -992,6 +994,22 @@ elif args[:2] == ['delete','namespace']:
         while not (root/'delete-release').exists(): time.sleep(.01)
     with locked():
         state=load_state(); state.pop(args[2],None); put(state_path, json.dumps(state))
+# The cluster's own addresses, which workspaces are kept from (ADM-161).
+elif args[:2] == ['get','nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services']:
+    network=root/'cluster-network.json'
+    print(network.read_text() if network.exists() else '{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}')
+# The lifecycle follows the nodes and the API's endpoints: each watch says a line when its own kind changed in `cluster-network.json`.
+elif args[:2] in (['get','nodes'],['get','endpointslices.discovery.k8s.io']) and '--watch' in args:
+    seen=None
+    while os.getppid() != 1:
+        network=root/'cluster-network.json'
+        kind='Node' if args[1]=='nodes' else 'EndpointSlice'
+        now=[item for item in json.loads(network.read_text())['items'] if item['kind']==kind] if network.exists() else []
+        if now != seen: print('changed',flush=True)
+        seen=now; time.sleep(.05)
+elif args[:2] == ['get','networkpolicies']:
+    with locked(): live=load_live(); state=load_state()
+    print(json.dumps({'kind':'List','items':[item for item in live.values() if item['kind']=='NetworkPolicy' and item['metadata']['namespace'] in state]}))
 elif args[:2] == ['get','nodes']:
     nodes=root/'nodes.json'
     if os.environ.get('HOLD_AFTER_NODES_READ'):
@@ -4465,9 +4483,11 @@ fn the_lifecycle_runs_no_node_failover_sweep() {
     };
     wait_for(|| (renewals(root.path()) >= 1).then_some(()));
     assert!(
-        !kubectl_invocations(root.path())
-            .iter()
-            .any(|args| args.starts_with(&["get".to_owned(), "nodes".to_owned()])),
+        !kubectl_invocations(root.path()).iter().any(
+            |args| args.starts_with(&["get".to_owned(), "nodes".to_owned()])
+                // The network policy follows which nodes exist (ADM-161).
+                && args[2..] != ["--watch", "-o", "name"]
+        ),
         "{:#?}",
         kubectl_invocations(root.path())
     );
@@ -15325,4 +15345,349 @@ fn a_create_whose_node_dies_waits_in_line_again_and_finishes() {
     assert_eq!(record["phase"], "ready");
     assert_eq!(record["lost_node"], Value::Null);
     assert_eq!(fixture.replicas(&agent), (Some(1), Some(1)));
+}
+
+/// What the fake cluster says about its own addresses (ADM-161). Nothing in it
+/// is k3s's default, and most of it is public, so a rule about it can only
+/// come from reading it.
+fn cluster_network(nodes: &[(&str, &str, &str)]) -> String {
+    let mut items = vec![
+        json!({"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["11.43.0.0/16","fd00:43::/112"]}}),
+        json!({"kind":"Service","metadata":{"name":"kubernetes"},"spec":{"clusterIPs":["11.43.0.1"],"ports":[{"port":443}]}}),
+        json!({"kind":"EndpointSlice","metadata":{"name":"kubernetes","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"port":6443}]}),
+        json!({"kind":"EndpointSlice","metadata":{"name":"other","labels":{"kubernetes.io/service-name":"other"}},"endpoints":[{"addresses":["192.168.7.99"]}],"ports":[{"port":1}]}),
+    ];
+    for (name, address, pods) in nodes {
+        items.push(json!({"kind":"Node","metadata":{"name":name},"spec":{"podCIDRs":[pods]},"status":{"addresses":[{"type":"InternalIP","address":address},{"type":"Hostname","address":name}]}}));
+    }
+    json!({"kind":"List","items":items}).to_string()
+}
+
+const FIRST_NODE: (&str, &str, &str) = ("node-a", "192.168.7.10", "11.42.0.0/24");
+
+impl MaintenanceFixture {
+    fn put_cluster_network(&self, network: &str) {
+        let next = self.root.path().join("cluster-network.next");
+        fs::write(&next, network).unwrap();
+        fs::rename(next, self.root.path().join("cluster-network.json")).unwrap();
+    }
+
+    /// The workspace's rules for addresses, as the cluster has them now.
+    fn address_rules(&self, workspace: &Value) -> Vec<Value> {
+        let live: Value =
+            serde_json::from_slice(&fs::read(self.root.path().join("live.json")).unwrap()).unwrap();
+        let policy = &live[format!(
+            "networking.k8s.io.v1.NetworkPolicy.{}.workspace-isolation",
+            workspace["namespace"].as_str().unwrap()
+        )];
+        address_rules(policy)
+    }
+
+    /// The released `adm` in a terminal of its own, straight to the lifecycle.
+    fn adm(&self, arguments: &[&str]) -> (bool, String) {
+        let output = run_released_adm(self, "v9.9.8", self.port, arguments);
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr),
+        )
+    }
+}
+
+fn address_rules(policy: &Value) -> Vec<Value> {
+    policy["spec"]["egress"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no policy: {policy}"))
+        .iter()
+        .filter(|rule| rule["to"][0]["ipBlock"].is_object())
+        .cloned()
+        .collect()
+}
+
+fn internet_except(closed: &[&str]) -> Value {
+    json!({"to":[{"ipBlock":{"cidr":"0.0.0.0/0","except":closed}}]})
+}
+
+fn api_rule((cidr, port): (&str, u16)) -> Value {
+    json!({"to":[{"ipBlock":{"cidr":cidr}}],"ports":[{"protocol":"TCP","port":port}]})
+}
+
+fn api_rules() -> [Value; 2] {
+    [("11.43.0.1/32", 443), ("192.168.7.10/32", 6443)].map(api_rule)
+}
+
+/// ADM-161: workspaces reach the internet, but no private range and none of
+/// the cluster's own addresses, as the cluster itself says them. The owner
+/// opens ranges for all, or the Kubernetes API for one workspace, and workspaces
+/// that run get the change without a new Pod. A node that joins is closed too.
+#[test]
+fn workspaces_are_kept_from_private_and_cluster_addresses_the_owner_did_not_open() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.8"));
+    let root = fixture.root.path();
+    fixture.put_cluster_network(&cluster_network(&[FIRST_NODE]));
+    let closed = internet_except(&[
+        "10.0.0.0/8",
+        "11.42.0.0/24",
+        "11.43.0.0/16",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    ]);
+    let lab = fixture.ready_workspace(workspace_spec("lab"));
+    let mut bot = workspace_spec("helper");
+    bot["role"] = json!("bot");
+    let bot = fixture.ready_workspace(bot);
+    for workspace in [&lab, &bot] {
+        assert_eq!(
+            fixture.address_rules(workspace),
+            std::slice::from_ref(&closed)
+        );
+    }
+    let deployments = || {
+        let live: Value =
+            serde_json::from_slice(&fs::read(root.join("live.json")).unwrap()).unwrap();
+        live.as_object()
+            .unwrap()
+            .iter()
+            .filter(|(key, _)| key.contains(".Deployment."))
+            .map(|(_, deployment)| deployment.clone())
+            .collect::<Vec<_>>()
+    };
+    let before = deployments();
+
+    // A range for every workspace. The node inside it stays closed.
+    let (set, output) = fixture.adm(&[
+        "settings",
+        "set",
+        "egress-allowed-cidrs",
+        "192.168.7.0/24, 172.20.0.9/32",
+    ]);
+    assert!(set, "{output}");
+    assert!(output.contains("every workspace now"), "{output}");
+    let opened = [
+        closed.clone(),
+        json!({"to":[{"ipBlock":{"cidr":"172.20.0.9/32"}}]}),
+        json!({"to":[{"ipBlock":{"cidr":"192.168.7.0/24","except":["192.168.7.10/32"]}}]}),
+    ];
+    for workspace in [&lab, &bot] {
+        assert_eq!(fixture.address_rules(workspace), opened);
+    }
+    for (value, reason) in [
+        ("192.168.7.10/32", "an address of this cluster itself"),
+        ("11.42.0.0/25", "an address of this cluster itself"),
+        ("192.168.7.1/24", "write 192.168.7.0/24"),
+        ("192.168.7.1", "is not an IPv4 range"),
+        ("fd00::/8", "is not an IPv4 range"),
+    ] {
+        let (set, output) = fixture.adm(&["settings", "set", "egress-allowed-cidrs", value]);
+        assert!(!set && output.contains(reason), "{value}: {output}");
+    }
+
+    // The Kubernetes API, for the named workspace only. The operator sets it;
+    // no Pod's token does, and a create can't ask for it.
+    let api = "kubernetes-api-workspaces";
+    let (set, output) = fixture.adm(&["settings", "set", api, "nobody"]);
+    assert!(!set && output.contains("no workspace nobody"), "{output}");
+    let change = json!({"value":bot["id"],"baseRevision":1});
+    fs::write(
+        root.join("expected-bot-namespace"),
+        bot["namespace"].as_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(root.join("expected-bot-token-uid"), "bot-pod").unwrap();
+    fs::write(root.join("expected-bot-pod-uid"), "bot-pod").unwrap();
+    let refused = request_with_token(
+        &fixture.url,
+        "PUT",
+        &format!("/v1/settings/{api}"),
+        Some(&change),
+        Some("bot-token"),
+    )
+    .unwrap();
+    assert_eq!(refused.status(), 401);
+    let mut asking = workspace_spec("asking");
+    asking["kubernetesApi"] = json!(true);
+    let (status, refused) = fixture.admin(
+        "POST",
+        "/v1/operations",
+        Some(
+            &json!({"operationId":uuid::Uuid::new_v4().to_string(),"kind":"create","spec":asking}),
+        ),
+    );
+    assert_eq!(status, 400, "{refused}");
+    let (set, output) = fixture.adm(&["settings", "set", api, "lab"]);
+    assert!(set, "{output}");
+    assert!(output.contains(&format!("{api} is now lab ")), "{output}");
+    assert_eq!(
+        fixture.address_rules(&lab),
+        [&opened[..], &api_rules()[..]].concat()
+    );
+    assert_eq!(fixture.address_rules(&bot), opened);
+    assert_eq!(deployments(), before, "no Pod was replaced");
+
+    // A node joins with a public address: nobody asks for anything.
+    let joined = ("node-b", "198.51.100.4", "11.42.1.0/24");
+    fixture.put_cluster_network(&cluster_network(&[FIRST_NODE, joined]));
+    let closed = internet_except(&[
+        "10.0.0.0/8",
+        "11.42.0.0/24",
+        "11.42.1.0/24",
+        "11.43.0.0/16",
+        "100.64.0.0/10",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "198.51.100.4/32",
+    ]);
+    wait_for(|| (fixture.address_rules(&bot)[0] == closed).then_some(()));
+    assert_eq!(fixture.address_rules(&lab)[3..], api_rules());
+
+    // The API gets other endpoints: the named workspace follows, by itself.
+    let mut moved: Value = serde_json::from_str(&cluster_network(&[FIRST_NODE, joined])).unwrap();
+    moved["items"][2]["endpoints"] =
+        json!([{"addresses":["192.168.7.11"]},{"addresses":["192.168.7.12"]}]);
+    fixture.put_cluster_network(&moved.to_string());
+    let moved_api = [
+        ("11.43.0.1/32", 443),
+        ("192.168.7.11/32", 6443),
+        ("192.168.7.12/32", 6443),
+    ]
+    .map(api_rule);
+    wait_for(|| (fixture.address_rules(&lab)[3..] == moved_api).then_some(()));
+    assert_eq!(fixture.address_rules(&bot).len(), 3);
+
+    // Even the widest range opens nothing of the cluster's, and a workspace
+    // that has it still gets the next change.
+    let (set, output) = fixture.adm(&["settings", "set", "egress-allowed-cidrs", "0.0.0.0/0"]);
+    assert!(set, "{output}");
+    let own = [
+        "11.42.0.0/24",
+        "11.42.1.0/24",
+        "11.43.0.0/16",
+        "192.168.7.10/32",
+        "198.51.100.4/32",
+    ];
+    assert_eq!(
+        fixture.address_rules(&bot),
+        [closed.clone(), internet_except(&own)]
+    );
+    let ranges = "192.168.7.0/24,172.20.0.9/32";
+    let (set, output) = fixture.adm(&["settings", "set", "egress-allowed-cidrs", ranges]);
+    assert!(set, "{output}");
+    assert_eq!(
+        fixture.address_rules(&bot),
+        [std::slice::from_ref(&closed), &opened[1..]].concat()
+    );
+
+    // The access belonged to that workspace, not to its name.
+    let (destroyed, output) = fixture.adm(&["destroy", "lab", "--wait"]);
+    assert!(destroyed, "{output}");
+    let (_, output) = fixture.adm(&["settings", "get", api]);
+    assert_eq!(output, "\n");
+    let again = fixture.ready_workspace(workspace_spec("lab"));
+    assert_eq!(fixture.address_rules(&again).len(), 3);
+    let (unset, output) = fixture.adm(&["settings", "unset", "egress-allowed-cidrs"]);
+    assert!(unset, "{output}");
+    assert_eq!(fixture.address_rules(&again), [closed]);
+
+    // A cluster that doesn't say its Service range: nothing is guessed.
+    let mut unknown: Value = serde_json::from_str(&cluster_network(&[FIRST_NODE])).unwrap();
+    unknown["items"].as_array_mut().unwrap().remove(0);
+    fixture.put_cluster_network(&unknown.to_string());
+    let operation = uuid::Uuid::new_v4().to_string();
+    let spec = workspace_spec("unsafe");
+    fixture.admin(
+        "POST",
+        "/v1/operations",
+        Some(&json!({"operationId":operation,"kind":"create","spec":spec})),
+    );
+    let receipt = wait_for(|| {
+        let (_, receipt) = fixture.admin("GET", &format!("/v1/operations/{operation}"), None);
+        (receipt["status"] == "failed").then_some(receipt)
+    });
+    let error = receipt["lastError"].as_str().unwrap();
+    assert!(
+        error.contains("can't read the cluster's Service range"),
+        "{error}"
+    );
+}
+
+/// ADM-161: workspaces from before it keep their policy until `adm update` has
+/// asked which of them use the Kubernetes API, and those never lose it.
+#[test]
+fn adm_update_asks_which_workspaces_use_the_kubernetes_api_before_it_tightens_their_policy() {
+    let mut fixture = start_maintenance_fixture_on_release(Some("v9.9.8"));
+    fixture.put_cluster_network(&cluster_network(&[FIRST_NODE]));
+    let lab = fixture.ready_workspace(workspace_spec("lab"));
+    let other = fixture.ready_workspace(workspace_spec("other"));
+    let root = fixture.root.path().to_owned();
+    // What the previous release gave them.
+    let old = internet_except(&["10.42.0.0/16", "10.43.0.0/16", "169.254.0.0/16"]);
+    let mut live: Value =
+        serde_json::from_slice(&fs::read(root.join("live.json")).unwrap()).unwrap();
+    for workspace in [&lab, &other] {
+        let key = format!(
+            "networking.k8s.io.v1.NetworkPolicy.{}.workspace-isolation",
+            workspace["namespace"].as_str().unwrap()
+        );
+        for rule in live[key]["spec"]["egress"].as_array_mut().unwrap() {
+            if rule["to"][0]["ipBlock"].is_object() {
+                *rule = old.clone();
+            }
+        }
+    }
+    fs::write(root.join("live.json"), live.to_string()).unwrap();
+    fs::remove_file(root.join("network-policy-log")).unwrap();
+    // A lifecycle of this release that starts, and a changed setting, leave
+    // them alone.
+    fixture.restart();
+    let (set, output) = fixture.adm(&["settings", "set", "egress-allowed-cidrs", "172.20.0.9/32"]);
+    assert!(set, "{output}");
+    assert!(!root.join("network-policy-log").exists());
+
+    let proxy = start_lifecycle_proxy(&root, fixture.port);
+    let update = |answer: Option<&str>| {
+        let mut command = released_adm_command(&root, "v9.9.9", proxy, &["__update-services"]);
+        command.envs(answer.map(|answer| ("ADM_KUBERNETES_API_WORKSPACES", answer)));
+        command.output().unwrap()
+    };
+    for (answer, reason) in [
+        (None, "ADM_KUBERNETES_API_WORKSPACES=NAME,NAME adm update"),
+        (Some("lab,typo"), "names typo"),
+    ] {
+        let output = update(answer);
+        let report = update_report(&fixture, &output);
+        assert!(!output.status.success(), "{report}");
+        for text in [reason, "lab", "other", "The cluster was not changed"] {
+            assert!(report.contains(text), "{text}: {report}");
+        }
+        assert!(!root.join("controller-image").exists(), "{report}");
+        assert!(!root.join("network-policy-log").exists(), "{report}");
+    }
+
+    let output = update(Some("lab"));
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    assert!(report.contains("2 workspaces have"), "{report}");
+    let given = fs::read_to_string(root.join("network-policy-log")).unwrap();
+    let mut updated = 0;
+    for policy in given
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+    {
+        let rules = address_rules(&policy);
+        if policy["metadata"]["namespace"] == lab["namespace"] {
+            assert!(rules.ends_with(&api_rules()), "lab lost the API: {policy}");
+        } else {
+            assert_eq!(rules.len(), 2, "{policy}");
+        }
+        updated += 1;
+    }
+    assert_eq!(updated, 2);
+
+    // Asked once: the next update has nothing to ask.
+    let output = update(None);
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
 }

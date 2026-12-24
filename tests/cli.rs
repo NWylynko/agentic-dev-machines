@@ -93,6 +93,10 @@ fn adm_from(root: &Path, current_dir: Option<&Path>, arguments: &[&str]) -> Outp
 
 fn adm_in(root: &Path, current_dir: Option<&Path>, arguments: &[&str]) -> Command {
     let mut command = adm_command();
+    let mut kubectl = root.join("kubectl");
+    if !kubectl.exists() {
+        kubectl = support::cluster_addresses_kubectl(&root.join("no-cluster"));
+    }
     let herdr_bin = root.join("herdr-bin");
     let fixture_path = format!(
         "{}:{}",
@@ -105,7 +109,7 @@ fn adm_in(root: &Path, current_dir: Option<&Path>, arguments: &[&str]) -> Comman
         .arg("--state-dir")
         .arg(root.join("state"))
         .arg("--kubectl")
-        .arg(root.join("kubectl"))
+        .arg(kubectl)
         // Public CLI fixtures must not contact a host or shared runner.
         .args(["--runner-url"])
         .arg(
@@ -641,6 +645,13 @@ if args[:2] == ['get','pods']:
 with open(pathlib.Path(__file__).parent / 'kubectl-all-calls', 'a') as calls: calls.write(json.dumps({'caller':os.getppid(),'args':args})+'\n')
 # Nodes with no allocatable: the lifecycle's size check (TASK-310) has nothing to judge by.
 # A test may give nodes, the Pods on them and their metrics (ADM-173).
+# The cluster's own addresses, which workspaces are kept from (ADM-161).
+if args[:2] == ['get','nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services']:
+    print('{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}'); sys.exit(0)
+# The fixture's lifecycle follows them; nothing changes here.
+if args[0] == 'get' and '--watch' in args and args[1] in ('nodes','endpointslices.discovery.k8s.io'):
+    while os.getppid() != 1: __import__('time').sleep(.05)
+    sys.exit(0)
 for resource, name in [('nodes','nodes.json'),('nodes.metrics.k8s.io','node-metrics.json'),('pods','node-pods.json')]:
     given = pathlib.Path(__file__).parent / name
     if args[:2] == ['get',resource] and given.exists() and (resource != 'pods' or '-A' in args):
@@ -5985,6 +5996,8 @@ fn manifest_sets_the_workspace_timezone_from_the_flag_then_this_machine() {
             .env("HOME", root.path())
             .env("XDG_CONFIG_HOME", root.path().join("config"))
             .env("TZ", "Asia/Tokyo")
+            .arg("--kubectl")
+            .arg(root.path().join("no-cluster/kubectl"))
             .args(["manifest", "example"])
             .output()
             .unwrap(),
