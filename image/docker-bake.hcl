@@ -20,6 +20,12 @@ variable "ADM_IMAGE_RELEASE" {
   default = ""
 }
 
+# The ISO week whose Debian packages and Chromium the workspace images get (ADM-276).
+# CI sets it. Unset for local builds, which keep the packages they have cached.
+variable "ADM_PACKAGES_WEEK" {
+  default = ""
+}
+
 group "default" {
   targets = ["roles"]
 }
@@ -31,6 +37,7 @@ target "roles" {
   dockerfile = "image/Dockerfile"
   target     = role
   platforms  = ["linux/amd64"]
+  args       = ADM_PACKAGES_WEEK == "" ? {} : { ADM_PACKAGES_WEEK = ADM_PACKAGES_WEEK }
   labels     = ADM_IMAGE_RELEASE == "" ? {} : { "dev.adm.release" = ADM_IMAGE_RELEASE }
   cache-from = CACHE == "gha" ? [for r in ["adm-control", "adm-repositories", "adm-workspace", "adm-code", "adm-bot", "adm-dev"] : "type=gha,scope=${r}"] : []
   cache-to   = CACHE == "gha" ? ["type=gha,mode=max,scope=${role}"] : []
