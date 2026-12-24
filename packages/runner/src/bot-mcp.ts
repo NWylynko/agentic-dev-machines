@@ -6,16 +6,20 @@
 // its purpose comes from its creation prompt and its own files. Every report
 // from an agent the bot manages reaches this Claude (main.ts agent-messages).
 // scheduleWakeup arms this Claude's own next check-in on the bot's runner
-// (TASK-225). Tests: test/bot-mcp.test.mjs, test/bot-wakeup.test.mjs.
+// (TASK-225), and saveLoop its loops (ADM-202). Tests: test/bot-mcp.test.mjs, test/bot-wakeup.test.mjs.
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createInterface } from "node:readline";
+import { obj } from "@earendil-works/pi-schema";
 import { botAgentManagementFromEnvironment } from "./bot-management.ts";
 import { botExtension } from "./bot.ts";
 import {
   maximumWakeupDelaySeconds,
+  loopForModel,
   minimumWakeupDelaySeconds,
+  saveLoopDescription,
+  saveLoopParameters,
   scheduleWakeupDescription,
 } from "./schedule.ts";
 import type { WorkspaceConfig } from "./types.ts";
@@ -55,9 +59,30 @@ const tokenFile =
   "/var/run/secrets/kubernetes.io/serviceaccount/token";
 const runtimePort = process.env.ADM_RUNTIME_PORT ?? "7432";
 
-// Arms (or stops) this bot's wakeup for its Claude Code on the runner beside
-// it, in the same Pod: the runner keeps it durable and types it into Claude
-// when due. The lifecycle lets a Pod act on its own workspace.
+// This bot's schedule is kept by the runner beside it, in the same Pod, which
+// types a due wakeup or loop into Claude. The lifecycle lets a Pod act on its
+// own workspace only.
+async function ownWorkspace(tool: string, route = "", value?: unknown) {
+  const response = await fetch(
+    `http://127.0.0.1:${runtimePort}/v1/workspaces/${encodeURIComponent(config.id)}${route}`,
+    {
+      method: value === undefined ? "GET" : "POST",
+      signal: AbortSignal.timeout(15000),
+      headers: {
+        authorization: `Bearer ${(await readFile(tokenFile, "utf8")).trim()}`,
+        "content-type": "application/json",
+      },
+      ...(value === undefined
+        ? {}
+        : { body: JSON.stringify({ value, requestId: randomUUID() }) }),
+    },
+  );
+  const text = await response.text();
+  if (!response.ok)
+    throw new Error(`${tool} failed with HTTP ${response.status}: ${text}`);
+  return JSON.parse(text);
+}
+
 const scheduleClaudeWakeup: BotTool = {
   name: "scheduleWakeup",
   description: scheduleWakeupDescription,
@@ -85,24 +110,7 @@ const scheduleClaudeWakeup: BotTool = {
             prompt: input.prompt,
             target: "claude",
           };
-    const response = await fetch(
-      `http://127.0.0.1:${runtimePort}/v1/workspaces/${encodeURIComponent(config.id)}/wakeup`,
-      {
-        method: "POST",
-        signal: AbortSignal.timeout(15000),
-        headers: {
-          authorization: `Bearer ${(await readFile(tokenFile, "utf8")).trim()}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ value, requestId: randomUUID() }),
-      },
-    );
-    const text = await response.text();
-    if (!response.ok)
-      throw new Error(
-        `scheduleWakeup failed with HTTP ${response.status}: ${text}`,
-      );
-    const wakeup = JSON.parse(text);
+    const wakeup = await ownWorkspace("scheduleWakeup", "/wakeup", value);
     return {
       output: [
         {
@@ -119,10 +127,23 @@ const scheduleClaudeWakeup: BotTool = {
   },
 };
 
+const saveClaudeLoop: BotTool = {
+  name: "saveLoop",
+  description: saveLoopDescription,
+  parameters: obj(saveLoopParameters) as unknown as Record<string, unknown>,
+  execute: async (args) => {
+    const answer = Object.keys((args ?? {}) as object).length
+      ? loopForModel(await ownWorkspace("saveLoop", "/loops", args))
+      : (await ownWorkspace("saveLoop")).loops.map(loopForModel);
+    return { output: [{ type: "text", text: JSON.stringify(answer) }] };
+  },
+};
+
 const tools = new Map(
   [
     ...extension.tools.filter((tool) => !PI_ONLY_BOT_TOOLS.has(tool.name)),
     scheduleClaudeWakeup,
+    saveClaudeLoop,
   ].map((tool) => [tool.name, tool]),
 );
 

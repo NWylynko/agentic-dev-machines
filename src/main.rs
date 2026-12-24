@@ -469,7 +469,7 @@ pub enum Action {
         #[command(subcommand)]
         command: connectors::McpAction,
     },
-    /// List and stop what an agent has scheduled for itself: goals, loops and its pending wakeup.
+    /// List, set, run and stop what agents have scheduled: loops, goals and the pending wakeup.
     Loops {
         #[command(subcommand)]
         command: loops::LoopsAction,
@@ -1317,6 +1317,7 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
             "pendingQuestions": activity.get("pendingQuestions"),
             "selectedModel": workspace.runtime_status.as_ref().and_then(|status| status.get("selectedModel")),
             "wakeup": workspace.runtime_status.as_ref().and_then(|status| status.get("wakeup")).filter(|wakeup| !wakeup.is_null()),
+            "loops": workspace.runtime_status.as_ref().and_then(|status| status.get("loops")).filter(|loops| !loops.is_null()),
             "clears": workspace.runtime_status.as_ref().and_then(|status| status.get("clears")),
         })
     } else {
@@ -1465,6 +1466,14 @@ fn print_status(status: &Value) {
     if let Some(line) = wakeup_line(&status["agent"]["wakeup"], now_millis()) {
         println!("{line}");
     }
+    for entry in status["agent"]["loops"].as_array().into_iter().flatten() {
+        let prompt = entry["prompt"].as_str().unwrap_or_default();
+        if let Some(waiting) = entry["waitingFor"].as_str() {
+            println!("Loop due, waits for {waiting}: {prompt}");
+        } else if let Some(error) = entry["error"].as_str() {
+            println!("Warning: the last run of a loop failed: {error} (it is for: {prompt})");
+        }
+    }
     for clear in status["agent"]["clears"].as_array().into_iter().flatten() {
         if let Some(line) = chat_cleared_line(clear) {
             println!("{line}");
@@ -1546,6 +1555,7 @@ fn chat_cleared_line(clear: &Value) -> Option<String> {
     Some(match clear["by"].as_str()? {
         "idle" => format!("Chat cleared: {at}, because it was idle"),
         "person" => format!("Chat cleared: {at}, with adm clear"),
+        "schedule" => format!("Chat cleared: {at}, for a loop's run"),
         by => format!("Chat cleared: {at} ({by})"),
     })
 }

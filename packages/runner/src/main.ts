@@ -1298,7 +1298,7 @@ async function claudeCodeEnabled(workspace: Workspace) {
 }
 
 async function runtimeStatusReport(workspace: Workspace) {
-  const wakeup = await runtimeWakeupReport(workspace);
+  const { loops, wakeup } = await runtimeScheduleReport(workspace);
   const clears =
     workspace.config.role === "bot"
       ? (await chatClears(workspace.config)).slice(-3)
@@ -1310,6 +1310,7 @@ async function runtimeStatusReport(workspace: Workspace) {
     ...(await runtimeActivityReport(workspace)),
     ...((await claudeCodeEnabled(workspace)) ? { claudeCode: true } : {}),
     ...(wakeup ? { wakeup } : {}),
+    ...(loops.length ? { loops } : {}),
     // The last times ADM emptied a bot's chat, for adm status (ADM-201).
     ...(clears.length
       ? { clears: clears.map(({ at, by }) => ({ at, by })) }
@@ -1322,20 +1323,34 @@ async function runtimeStatusReport(workspace: Workspace) {
  * failed, the error. Not its prompt, which can be 100k characters, and the
  * lifecycle reads at most 64 KiB of this report.
  */
-async function runtimeWakeupReport(workspace: Workspace) {
-  const wakeup = await workspace.wakeup();
-  if (!wakeup) return undefined;
+async function runtimeScheduleReport(workspace: Workspace) {
+  const { loops, wakeup } = await workspace.schedule();
+  // By code point: a cut surrogate pair is JSON the lifecycle refuses.
+  const cut = (text: string, length: number) =>
+    [...text].slice(0, length).join("");
   return {
-    status: wakeup.status,
-    at: wakeup.at,
-    target: wakeup.target,
-    // By code point: a cut surrogate pair is JSON the lifecycle refuses.
-    reason: [...wakeup.reason].slice(0, 1000).join(""),
-    // Due, but put off (ADM-201).
-    ...("waitingFor" in wakeup ? { waitingFor: wakeup.waitingFor } : {}),
-    ...(wakeup.error
-      ? { error: [...wakeup.error].slice(0, 2000).join("") }
-      : {}),
+    wakeup: wakeup && {
+      status: wakeup.status,
+      at: wakeup.at,
+      target: wakeup.target,
+      reason: cut(wakeup.reason, 1000),
+      // Due, but put off (ADM-201).
+      ...(wakeup.waitingFor ? { waitingFor: wakeup.waitingFor } : {}),
+      ...(wakeup.error ? { error: cut(wakeup.error, 2000) } : {}),
+    },
+    // Only loops that need a look (ADM-202): one waits, or its run failed.
+    loops: loops
+      .filter(
+        (loop) => loop.status === "active" && (loop.waitingFor || loop.error),
+      )
+      .slice(0, 5)
+      .map((loop) => ({
+        id: loop.id,
+        prompt: cut(loop.prompt, 200),
+        ...(loop.waitingFor
+          ? { waitingFor: cut(loop.waitingFor, 500) }
+          : { error: cut(loop.error!, 500) }),
+      })),
   };
 }
 
@@ -1699,8 +1714,11 @@ const server = createServer(async (request, response) => {
     if (claudeCode) {
       // A Claude bot keeps its wakeups (TASK-225), armed by its Claude
       // through the bot MCP server (target claude, checked below).
-      const botWakeup = action === "wakeup" && claudeCode.config.role === "bot";
-      if (action && claudeAgentUnsupportedActions.has(action) && !botWakeup)
+      // Its loops too (ADM-202).
+      const botSchedule =
+        (action === "wakeup" || action === "loops") &&
+        claudeCode.config.role === "bot";
+      if (action && claudeAgentUnsupportedActions.has(action) && !botSchedule)
         throw claudeAgentUnsupported(action);
       if (request.method === "GET" && !action)
         return json(response, 200, {
@@ -1709,9 +1727,12 @@ const server = createServer(async (request, response) => {
           harness: "claude",
           ...(await claudeCode.status()),
           promptCache: await claudeCode.promptCache(),
-          // A Claude bot's own next check-in (TASK-225).
+          // A Claude bot's own next check-in (TASK-225) and loops (ADM-202).
           ...(claudeCode.config.role === "bot"
-            ? { wakeup: (await workspaces.get(id)?.wakeup()) ?? null }
+            ? await workspaces
+                .get(id)!
+                .schedule()
+                .then(({ loops, wakeup }) => ({ loops, wakeup }))
             : {}),
         });
       // The workspace notes Pi has as prompt sections, for Claude's

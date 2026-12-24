@@ -8407,9 +8407,26 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
         "a coding Pod cannot authorize agent messages itself; only the lifecycle delivers them"
     );
 
+    let other_bot_token = coding_token(&other_bot);
+    // ADM-202, ADM-201: a bot's schedule and chat are its own.
+    for action in ["loop", "prompt"] {
+        assert_eq!(
+            request_with_token(
+                &url,
+                "POST",
+                &format!("/v1/workspaces/{boss_id}/runtime/authorize"),
+                Some(&json!({"action":action})),
+                Some(&other_bot_token),
+            )
+            .unwrap()
+            .status(),
+            403,
+            "one bot's {action} on another"
+        );
+    }
+
     // TASK-161: a bot adopts an agent only once the agent's manager bot is
     // deleted, and only a bot can adopt.
-    let other_bot_token = coding_token(&other_bot);
     let adopt_path = |id: &str| format!("/v1/workspaces/{id}/runtime/adopt");
     let agent_id = agent["id"].as_str().unwrap().to_owned();
     let live_manager = request_with_token(
@@ -13664,6 +13681,11 @@ fn adm_clear_empties_a_bots_chat_and_refuses_coding_agents() {
     let mut spec = workspace_spec("chatty-bot");
     spec["role"] = "bot".into();
     let (_, id) = fixture.stopped(spec);
+    // ADM-202: a stopped bot runs nothing, which the list of all bots says.
+    let (stdout, _) = fixture.cli_ok(&["loops", "list"]);
+    let row = stdout.lines().nth(1).unwrap_or_default();
+    assert!(row.starts_with("chatty-bot"), "{stdout}");
+    assert!(row.ends_with("stopped"), "{stdout}");
     let (stdout, stderr) = fixture.cli_ok(&["clear", "chatty-bot"]);
     assert!(stderr.contains("starting chatty-bot…"), "{stderr}");
     assert_eq!(

@@ -160,6 +160,25 @@ adm inspect my-project
 
 ADM also empties the chat of a bot that has been idle for `bot-idle-clear` (default `1h`, which is how long Claude keeps a chat cached on a plan; `adm settings set bot-idle-clear 10m`, `off` never). It leaves the chat alone while the bot works, waits for an answer or has an active goal, while a background process runs, someone has its terminal or an `adm shell` open, or there is unsent text, and also whenever it can't tell; then it looks again later. The first message in the new chat shows the bot its pending wakeup and its own last message, in case you are answering that. ADM can't see someone who only reads along in Claude's Remote Control. Bots from before this release need `adm update-workspace BOT` first.
 
+**A bot on a schedule** has a loop: a prompt it gets again and again.
+
+```sh
+adm loops set toronto-events --daily 07:00 --new-chat 'Find new events and post them.'
+adm loops set release-bot --every 6h 'Check for a new release.'
+adm loops list                      # every bot, with its last and next run
+adm loops run toronto-events ID     # now as well; the plan stays
+adm loops stop toronto-events ID    # pause it; adm loops resume starts it again
+adm loops set toronto-events --id ID --daily 08:15   # change only what you name
+```
+
+- **When:** `--daily` is a time on the bot's own clock (its timezone). On a day the clock changes it still runs once: a time that is skipped runs right after the gap, and one that comes twice runs the first time.
+- **`--new-chat`** empties the chat before each run, so a run costs no more than the job itself. The prompt must then stand on its own; files, other loops and the wakeup stay.
+- **A run is put off, not dropped,** while the bot works, waits for an answer or has unsent text in its input box (a run without `--new-chat` queues behind a turn). `adm status BOT` and `adm loops list` say what it waits for.
+- **Missed runs** count as one. A bot that is stopped runs nothing until it is started; runs missed while a loop was stopped are not made up for.
+- **The bot itself** has the same with its tool `saveLoop`, for its own loops only. `scheduleWakeup` is for the one next check that it times itself.
+
+The loops belong to the bot, so they follow it into every chat. Pi coding agents have loops too, without `--new-chat`. Bots from before this release need `adm update-workspace BOT` first.
+
 `adm loops list NAME` shows what an agent has scheduled for itself: its active goals, its loops and its pending wakeup, with each one's ID, when it next fires (in your timezone) and its prompt. `--all` adds completed and cancelled ones, and `--json` has the whole prompts. `adm loops stop NAME ID` stops one (`wakeup` is the wakeup's ID), and `adm loops stop NAME --all` stops them all. Use it after a `/clear` in a bot's Claude Code: the wakeup survives that and would still type its prompt into the new conversation. It works for bots and coding agents, and through the external MCP. A Claude Code coding agent has none of these; loops made inside Claude Code itself are not shown. The schedule is on the workspace's volume, so the workspace must be running.
 
 A workspace has one active chat (conversation) at a time, shared by every attached terminal. In `adm attach`, `/new` starts a new chat and `/resume` lists every chat (with its first message) to switch back; the footer shows both. `adm attach NAME --new` opens straight into a new chat, so the earlier one keeps its history and stays reachable through `/resume`. Switching chats, `--new` included, is refused while the agent is working: `adm attach --new` then exits with `Wait for active workspace work to finish before changing the conversation` instead of attaching to the old chat. For two chats working at once, create another workspace.

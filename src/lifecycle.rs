@@ -1360,6 +1360,8 @@ fn collect_runtime_status(
                         }
                         // The armed or failed wakeup (ADM-192); none clears it.
                         status["wakeup"] = report.get("wakeup").cloned().unwrap_or(Value::Null);
+                        // Loops that wait or failed (ADM-202); none clears them.
+                        status["loops"] = report.get("loops").cloned().unwrap_or(Value::Null);
                         // When ADM last emptied a bot's chat (ADM-201).
                         if let Some(clears) = report.get("clears") {
                             status["clears"] = clears.clone();
@@ -1428,6 +1430,23 @@ fn valid_wakeup_report(wakeup: &Value) -> bool {
                     .is_some_and(|text| text.chars().count() <= 2000)
             })
         })
+}
+
+/// Loops whose run waits or failed (ADM-202, `runtimeScheduleReport` in
+/// packages/runner/src/main.ts).
+fn valid_loops_report(loops: &Value) -> bool {
+    loops.as_array().is_some_and(|loops| {
+        loops.len() <= 16
+            && loops.iter().all(|entry| {
+                ["id", "prompt"].iter().all(|key| entry[key].is_string())
+                    && ["prompt", "waitingFor", "error"].iter().all(|key| {
+                        entry.get(key).is_none_or(|text| {
+                            text.as_str()
+                                .is_some_and(|text| text.chars().count() <= 500)
+                        })
+                    })
+            })
+    })
 }
 
 /// When ADM last emptied a bot's chat, and why (ADM-201, `runtimeStatusReport`
@@ -1509,6 +1528,11 @@ fn valid_runtime_status_report(report: &Value) -> bool {
     }
     if let Some(wakeup) = report.get("wakeup")
         && !valid_wakeup_report(wakeup)
+    {
+        return false;
+    }
+    if let Some(loops) = report.get("loops")
+        && !valid_loops_report(loops)
     {
         return false;
     }

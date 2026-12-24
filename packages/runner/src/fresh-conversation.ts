@@ -3,6 +3,7 @@
 // uncached, and Nick decided (2026-12-11) never to compact after the cache is
 // lost. The bot's goals, loops and wakeup move along (schedule.ts
 // carrySchedule); its notes in ~ and its profile carry over by themselves.
+import type { ChatClear } from "./chat-clear.ts";
 import { defineDoc, type SubmissionDraft } from "@earendil-works/pi-durable";
 import { admDocCheckpointWhen } from "./types.ts";
 
@@ -54,7 +55,7 @@ export function promptCacheDecision(
 export const FreshConversationDocument = defineDoc<{
   noticePending: boolean;
   /** Instead of `freshConversationNotice`: ADM emptied the chat (ADM-201). */
-  cleared?: { at: number; by: "idle" | "person"; lastMessage?: string };
+  cleared?: { at: number; by: ChatClear["by"]; lastMessage?: string };
 }>({
   kind: "adm.fresh-conversation",
   checkpointWhen: admDocCheckpointWhen,

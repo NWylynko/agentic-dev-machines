@@ -95,11 +95,11 @@ export function refuseNewScheduleWhileStopping(
   authorization: { stopping?: boolean } | undefined,
   value: unknown,
 ) {
-  const { id, status, stop } = (value ?? {}) as Record<string, unknown>;
+  const { id, status, stop, run } = (value ?? {}) as Record<string, unknown>;
   if (
     !authorization?.stopping ||
     stop === true ||
-    (id !== undefined && status !== "active")
+    (id !== undefined && status !== "active" && run !== true)
   )
     return;
   throw new ApiError(

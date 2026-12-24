@@ -11,7 +11,7 @@ import type { WorkspaceConfig } from "./types.ts";
 
 export type ChatClear = {
   at: number;
-  by: "idle" | "person";
+  by: "idle" | "person" | "schedule";
   /** The new chat: Claude's session ID, or the Durable conversation. */
   chat: string;
   /** What the bot last said to the person, after an idle clear. */

@@ -3196,6 +3196,23 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
     assert!(text.contains(", with adm clear"), "{text}");
     assert!(text.contains(", because it was idle"), "{text}");
 
+    // ADM-202: a loop's run that waits, and one that failed.
+    fs::write(
+        &report,
+        r#"{"activity":{"status":"waiting"},"loops":[{"id":"l1","prompt":"morning report","waitingFor":"an answer to the bot's question"},{"id":"l2","prompt":"tidy up","error":"no luck"}]}"#,
+    )
+    .unwrap();
+    let text = adm(root.path(), &["status", "boss"]);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.contains("Loop due, waits for an answer to the bot's question: morning report"),
+        "{text}"
+    );
+    assert!(
+        text.contains("the last run of a loop failed: no luck (it is for: tidy up)"),
+        "{text}"
+    );
+
     // Delivered: the runner reports none, and so does adm status.
     fs::write(&report, r#"{"activity":{"status":"idle"}}"#).unwrap();
     let json = assert_ok(adm(root.path(), &["status", "boss", "--json"]));

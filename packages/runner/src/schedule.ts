@@ -12,7 +12,7 @@ import {
   type TaskRuntime,
   type Tx,
 } from "@earendil-works/pi-durable";
-import { wallClock } from "./clock.ts";
+import { nextDaily, wallClock } from "./clock.ts";
 import { admDocCheckpointWhen, ApiError } from "./types.ts";
 
 /** Shortest recurrence the runner will admit. Terminal commands already speak in whole seconds. */
@@ -29,8 +29,17 @@ export type GoalRecord = {
 export type LoopRecord = {
   id: string;
   prompt: string;
-  intervalMs: number;
+  /** Either every so often, or `daily` at a time of day (ADM-202). */
+  intervalMs?: number;
+  /** `HH:MM` on the workspace's clock. */
+  daily?: string;
+  /** A bot's loop: each run starts in an empty chat. */
+  newChat?: boolean;
   nextAt: number;
+  /** When its prompt was last delivered. */
+  lastAt?: number;
+  /** Why its last run was not delivered. */
+  error?: string;
   status: "active" | "cancelled";
   generation?: number;
   taskStatus?: "running" | "stopped";
@@ -135,6 +144,44 @@ async function commitRequest<T>(
   }, context);
 }
 
+/** A Durable document holds JSON: a field that is gone is left out. */
+const stored = (loop: LoopRecord) =>
+  Object.fromEntries(
+    Object.entries(loop).filter(([, value]) => value !== undefined),
+  ) as LoopRecord;
+
+/**
+ * This run was handed over, or failed. A Pi bot's is noted in the commit that
+ * submits its prompt: a runner killed between the two would start another
+ * clean chat for the same run.
+ */
+export function loopRunOver(
+  doc: ScheduleState,
+  loopId: string,
+  requestId: string,
+  now: number,
+  error?: string,
+) {
+  replaceLoop(doc.loops, loopId, (item) =>
+    item.pendingRequestId === requestId
+      ? stored({
+          ...item,
+          pendingRequestId: "",
+          error,
+          ...(error ? {} : { lastAt: now }),
+          // It may have waited past later runs: they were this one.
+          ...(item.nextAt > now ? {} : { nextAt: nextRun(item, now) }),
+        })
+      : item,
+  );
+}
+
+/** One run however many were missed: always the next one from `after`. */
+const nextRun = (
+  { daily, intervalMs }: Pick<LoopRecord, "daily" | "intervalMs">,
+  after: number,
+) => (daily ? nextDaily(daily, after) : after + intervalMs!);
+
 function requestIdFor(loopId: string, scheduledAt: number) {
   return `loop:${loopId}:${scheduledAt}`;
 }
@@ -202,16 +249,15 @@ async function stopCancelledLoop(
   }, call);
 }
 
-function createLoopTask(
-  admit: (
-    prompt: string,
-    requestId: string,
-    loopId: string,
-    generation: number,
-    conversationId: ConversationId,
-    call: Context,
-  ) => Promise<boolean>,
-) {
+export type AdmitLoop = (
+  loopId: string,
+  requestId: string,
+  generation: number,
+  conversationId: ConversationId,
+  call: Context,
+) => Promise<void>;
+
+function createLoopTask(admit: AdmitLoop) {
   return defineTask<LoopInput, LoopState, LoopResult>({
     name: "adm.loop",
     version: 1,
@@ -269,8 +315,8 @@ function createLoopTask(
             )
               return loop;
             const now = runtime.now();
-            let nextAt = scheduledAt + loop.intervalMs;
-            if (!(nextAt > now)) nextAt = now + loop.intervalMs;
+            let nextAt = nextRun(loop, scheduledAt);
+            if (!(nextAt > now)) nextAt = nextRun(loop, now);
             return { ...loop, nextAt, pendingRequestId: requestId };
           });
           return {
@@ -282,36 +328,42 @@ function createLoopTask(
       deliver: async (task, runtime, call) => {
         const { scheduledAt, requestId } = task.state.checkpoint;
         const loop = await readLoop(runtime, call, task.input.loopId);
+        let error: string | undefined;
         if (
           loop?.status === "active" &&
           (loop.generation ?? 1) === (task.input.generation ?? 1) &&
           loop.pendingRequestId === requestId
         ) {
           // Admission is idempotent: a restarted phase repeats this request id instead of sending another prompt.
-          await admit(
-            loop.prompt,
-            requestId,
-            task.input.loopId,
-            task.input.generation ?? 1,
-            runtime.conversationId,
-            call,
-          );
+          // A throwing phase would fault this task and end the loop silently.
+          try {
+            await admit(
+              loop.id,
+              requestId,
+              task.input.generation ?? 1,
+              runtime.conversationId,
+              call,
+            );
+          } catch (cause) {
+            if (call.abortSignal?.aborted) throw cause;
+            error = cause instanceof Error ? cause.message : String(cause);
+          }
         }
         await runtime.commit(async (tx) => {
           const doc = await tx.doc(Schedule, runtime.conversationId);
           const current = doc.loops.find(
             (item) => item.id === task.input.loopId,
           );
-          replaceLoop(doc.loops, task.input.loopId, (item) => ({
-            ...item,
-            ...(item.pendingRequestId === requestId
-              ? { pendingRequestId: "" }
-              : {}),
-            ...(item.status === "cancelled" &&
-            (item.generation ?? 1) === (task.input.generation ?? 1)
-              ? { taskStatus: "stopped" }
-              : {}),
-          }));
+          loopRunOver(doc, task.input.loopId, requestId, runtime.now(), error);
+          replaceLoop(doc.loops, task.input.loopId, (item) =>
+            stored({
+              ...item,
+              ...(item.status === "cancelled" &&
+              (item.generation ?? 1) === (task.input.generation ?? 1)
+                ? { taskStatus: "stopped" }
+                : {}),
+            }),
+          );
           if (
             !current ||
             current.status !== "active" ||
@@ -545,32 +597,6 @@ async function insertGoal(
   return goal;
 }
 
-async function insertLoop(
-  tx: Tx,
-  conversationId: ConversationId,
-  input: { prompt: string; intervalMs: number; nextAt: number },
-  loopTask: ReturnType<typeof createLoopTask>,
-) {
-  const doc = await tx.doc(Schedule, conversationId);
-  const loop: LoopRecord = {
-    id: randomUUID(),
-    prompt: input.prompt,
-    intervalMs: input.intervalMs,
-    nextAt: input.nextAt,
-    status: "active",
-    generation: 1,
-    taskStatus: "running",
-    pendingRequestId: "",
-  };
-  doc.loops.push(loop);
-  await tx.createTask(
-    loopTask,
-    { loopId: loop.id, generation: loop.generation },
-    { ownership: { kind: "conversation" }, conversationId, background: true },
-  );
-  return loop;
-}
-
 function text(value: unknown, field: string, code: string) {
   if (
     typeof value !== "string" ||
@@ -587,6 +613,27 @@ function objectBody(input: unknown, code: string) {
   return input as Record<string, unknown>;
 }
 
+function publicLoop(loop: LoopRecord) {
+  return {
+    id: loop.id,
+    prompt: loop.prompt,
+    intervalMs: loop.intervalMs,
+    daily: loop.daily,
+    newChat: loop.newChat,
+    nextAt: loop.nextAt,
+    lastAt: loop.lastAt,
+    status: loop.status,
+    error: loop.error,
+  };
+}
+
+/** What the model reads: its loops with times on the user's clock. */
+export const loopForModel = (loop: ReturnType<typeof publicLoop>) => ({
+  ...loop,
+  ...(loop.status === "active" ? { nextRun: wallClock(loop.nextAt) } : {}),
+  ...(loop.lastAt ? { lastRun: wallClock(loop.lastAt) } : {}),
+});
+
 export function publicSchedule(state: ScheduleState | undefined) {
   return {
     goals: (state?.goals ?? []).map((goal) => ({
@@ -595,13 +642,7 @@ export function publicSchedule(state: ScheduleState | undefined) {
       status: goal.status,
       createdAt: goal.createdAt,
     })),
-    loops: (state?.loops ?? []).map((loop) => ({
-      id: loop.id,
-      prompt: loop.prompt,
-      intervalMs: loop.intervalMs,
-      nextAt: loop.nextAt,
-      status: loop.status,
-    })),
+    loops: (state?.loops ?? []).map(publicLoop),
     wakeup: state?.wakeup ? publicWakeup(state.wakeup) : null,
   };
 }
@@ -623,10 +664,12 @@ export function pendingWakeupNote(
   return `[ADM] You set a wakeup before this conversation started, and it is still pending, for ${wallClock(wakeup.at)}. A new wakeup replaces it, so take over what you still need from its prompt:\n\n${wakeup.prompt}`;
 }
 
+const KEPT_STOPPED_LOOPS = 20;
+
 /**
- * Moves a bot's active goals, active loops and pending wakeup from one
- * conversation to another (TASK-149, a new conversation after its prompt
- * cache expired), in the commit that creates the new one. Each moved loop
+ * Moves a bot's active goals, loops and pending wakeup from one conversation
+ * to another, whenever its active one changes: they are the bot's, not the
+ * chat's (TASK-149, ADM-202). In the commit that creates a new one. Each moved loop
  * and the wakeup get a task in the new conversation, keeping their
  * pendingRequestId, so an occurrence that was being delivered is delivered
  * there. The old conversation's tasks find their record gone when they wake
@@ -657,7 +700,12 @@ export async function carrySchedule(
       options,
     );
   }
-  source.loops = source.loops.filter((item) => item.status !== "active");
+  // A stopped loop can be resumed, so it moves too, but not every one ever made.
+  for (const loop of source.loops
+    .filter((item) => item.status !== "active")
+    .slice(-KEPT_STOPPED_LOOPS))
+    target.loops.push({ ...loop, taskStatus: "stopped", pendingRequestId: "" });
+  source.loops = [];
   if (source.wakeup?.status === "pending") {
     target.wakeup = { ...source.wakeup };
     source.wakeup = null;
@@ -727,117 +775,170 @@ export async function applyLoop(
   conversation: Conversation,
   input: unknown,
   loopTask: ReturnType<typeof createLoopTask>,
+  isBot: boolean,
   requestId?: string,
 ) {
   const body = objectBody(input, "INVALID_LOOP");
-  if (body.id === undefined) {
-    const prompt = text(body.prompt, "prompt", "INVALID_LOOP");
-    if (
-      typeof body.intervalMs !== "number" ||
-      !Number.isSafeInteger(body.intervalMs) ||
-      body.intervalMs < minimumLoopIntervalMs ||
-      body.intervalMs > maximumLoopIntervalMs
-    ) {
-      throw new ApiError(
-        400,
-        "INVALID_LOOP",
-        `intervalMs must be an integer number of milliseconds from ${minimumLoopIntervalMs} through one year`,
-      );
-    }
-    if (
-      body.nextAt !== undefined &&
-      (typeof body.nextAt !== "number" || !Number.isSafeInteger(body.nextAt))
-    )
-      throw new ApiError(
-        400,
-        "INVALID_LOOP",
-        "nextAt must be a safe integer timestamp",
-      );
-    const nextAt =
-      typeof body.nextAt === "number"
-        ? body.nextAt
-        : Date.now() + body.intervalMs;
-    return commitRequest(conversation, "loop", requestId, input, (tx) =>
-      insertLoop(
-        tx,
-        conversation.id,
-        {
-          prompt,
-          intervalMs: body.intervalMs as number,
-          nextAt,
-        },
-        loopTask,
-      ),
-    );
-  }
-  if (typeof body.id !== "string" || body.id === "")
-    throw new ApiError(400, "INVALID_LOOP", "Loop id must be a string");
-  const status = body.status === undefined ? undefined : body.status;
-  if (status !== undefined && status !== "active" && status !== "cancelled")
-    throw new ApiError(
-      400,
-      "INVALID_LOOP",
-      "Loop status must be active or cancelled",
-    );
-  const id = body.id;
+  const newId = randomUUID();
   return commitRequest(conversation, "loop", requestId, input, (tx) =>
-    updateLoopStatus(tx, conversation.id, id, status, loopTask),
+    saveLoop(tx, conversation.id, body, newId, loopTask, isBot),
   );
 }
 
-/**
- * Cancels or reactivates a loop by id, for the HTTP loop route and the
- * model's own saveLoop tool alike.
- */
-async function updateLoopStatus(
-  tx: Tx,
-  conversationId: ConversationId,
-  id: string,
-  status: "active" | "cancelled" | undefined,
-  loopTask: ReturnType<typeof createLoopTask>,
-) {
-  const doc = await tx.doc(Schedule, conversationId);
-  const index = doc.loops.findIndex((loop) => loop.id === id);
-  const current = doc.loops[index];
-  if (!current) throw new ApiError(404, "LOOP_NOT_FOUND", "Loop not found");
-  const reactivating = current.status === "cancelled" && status === "active";
-  const restartTask = reactivating && current.taskStatus === "stopped";
-  const generation = (current.generation ?? 1) + (restartTask ? 1 : 0);
-  const next: LoopRecord = {
-    ...current,
-    generation,
-    ...(restartTask ? { taskStatus: "running" as const } : {}),
-    ...(status === undefined ? {} : { status }),
-  };
-  doc.loops[index] = next;
-  if (restartTask)
-    await tx.createTask(
-      loopTask,
-      { loopId: next.id, generation },
-      {
-        ownership: { kind: "conversation" },
-        conversationId: conversationId,
-        background: true,
-      },
+const invalidLoop = (message: string) =>
+  new ApiError(400, "INVALID_LOOP", message);
+
+function checkLoopFields(body: Record<string, unknown>, isBot: boolean) {
+  const { id, intervalMs, daily, newChat, nextAt, status, run } = body;
+  if (id !== undefined && (typeof id !== "string" || id === ""))
+    throw invalidLoop("Loop id must be a string");
+  if (
+    intervalMs !== undefined &&
+    (!Number.isSafeInteger(intervalMs) ||
+      (intervalMs as number) < minimumLoopIntervalMs ||
+      (intervalMs as number) > maximumLoopIntervalMs)
+  )
+    throw invalidLoop(
+      `intervalMs must be an integer number of milliseconds from ${minimumLoopIntervalMs} through one year`,
     );
+  if (
+    daily !== undefined &&
+    (typeof daily !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(daily))
+  )
+    throw invalidLoop("daily must be a time of day as HH:MM, such as 07:00");
+  if (intervalMs !== undefined && daily !== undefined)
+    throw invalidLoop("A loop runs either every intervalMs or daily, not both");
+  if (nextAt !== undefined && !Number.isSafeInteger(nextAt))
+    throw invalidLoop("nextAt must be a safe integer timestamp");
+  for (const [name, value] of Object.entries({ newChat, run }))
+    if (value !== undefined && typeof value !== "boolean")
+      throw invalidLoop(`${name} must be true or false`);
+  if (newChat && !isBot)
+    throw invalidLoop("newChat is for bots: a coding agent keeps its chat");
+  if (status !== undefined && status !== "active" && status !== "cancelled")
+    throw invalidLoop("Loop status must be active or cancelled");
   return {
-    id: next.id,
-    prompt: next.prompt,
-    intervalMs: next.intervalMs,
-    nextAt: next.nextAt,
-    status: next.status,
+    ...(body.prompt === undefined
+      ? {}
+      : { prompt: text(body.prompt, "prompt", "INVALID_LOOP") }),
+    // The one replaces the other.
+    ...(intervalMs === undefined
+      ? {}
+      : { intervalMs: intervalMs as number, daily: undefined }),
+    ...(daily === undefined
+      ? {}
+      : { daily: daily as string, intervalMs: undefined }),
+    ...(newChat === undefined ? {} : { newChat: newChat as boolean }),
+    ...(nextAt === undefined ? {} : { nextAt: nextAt as number }),
+    ...(status === undefined ? {} : { status: status as LoopRecord["status"] }),
   };
 }
 
+/**
+ * Makes a loop, or changes, stops, resumes or runs the one with `id`: for the
+ * HTTP route and the model's saveLoop tool alike.
+ */
+async function saveLoop(
+  tx: Tx,
+  conversationId: ConversationId,
+  body: Record<string, unknown>,
+  newId: string,
+  loopTask: ReturnType<typeof createLoopTask>,
+  isBot: boolean,
+) {
+  const doc = await tx.doc(Schedule, conversationId);
+  const fields = checkLoopFields(body, isBot);
+  const now = Date.now();
+  const id = (body.id as string | undefined) ?? newId;
+  const index = doc.loops.findIndex((loop) => loop.id === id);
+  const current = doc.loops[index];
+  // The tool call that made it, replayed.
+  if (current && body.id === undefined) return publicLoop(current);
+  if (!current) {
+    if (body.id !== undefined)
+      throw new ApiError(404, "LOOP_NOT_FOUND", "Loop not found");
+    if (body.run || fields.status === "cancelled")
+      throw invalidLoop("Stopping or running a loop needs its id");
+    if (!fields.prompt || !(fields.intervalMs || fields.daily))
+      throw invalidLoop(
+        "A new loop needs a prompt, and intervalMs or daily for when it runs",
+      );
+  }
+  const status = fields.status ?? current?.status ?? "active";
+  const running = current?.status === "active";
+  if (body.run && status !== "active")
+    throw new ApiError(
+      409,
+      "LOOP_STOPPED",
+      "The loop is stopped: resume it before you run it",
+    );
+  const retimed = ["intervalMs", "daily", "nextAt"].some(
+    (key) => key in fields,
+  );
+  const due = { ...current, ...fields } as LoopRecord;
+  const nextAt =
+    fields.nextAt ??
+    // A run missed while the loop was stopped is not made up for.
+    (!current || retimed || (!running && !(current.nextAt > now))
+      ? nextRun(due, now)
+      : current.nextAt);
+  // A sleeping task sees a change only when it wakes, so a new one takes over
+  // and the old one, of an earlier generation, ends by itself.
+  const replaced = !current || retimed || body.run === true;
+  const starts =
+    status === "active" && (replaced || current.taskStatus === "stopped");
+  const generation =
+    (current?.generation ?? 0) + (starts || replaced || !current ? 1 : 0) || 1;
+  const next: LoopRecord = stored({
+    ...due,
+    id,
+    nextAt,
+    status,
+    generation,
+    taskStatus: starts
+      ? "running"
+      : replaced
+        ? "stopped"
+        : (current.taskStatus ?? "running"),
+    pendingRequestId:
+      current?.pendingRequestId || (body.run ? requestIdFor(id, now) : ""),
+  });
+  if (current) doc.loops[index] = next;
+  else doc.loops.push(next);
+  if (starts)
+    await tx.createTask(
+      loopTask,
+      { loopId: id, generation },
+      { ownership: { kind: "conversation" }, conversationId, background: true },
+    );
+  return publicLoop(next);
+}
+
+/** Shared with the bot MCP server's saveLoop. */
+export const saveLoopDescription = `Repeat a prompt to yourself at fixed times, durably; for one next check that you time yourself, use scheduleWakeup instead. Call it with nothing to list your loops.
+- To make one, pass prompt and either daily, a time of day as HH:MM on the user's clock, or intervalMs. nextAt, in Unix milliseconds, moves the first run.
+- newChat: true gives each run an empty chat, for a job that needs nothing from the last run. The prompt must then stand on its own; your files stay.
+- To change one, pass its id with what changes; status cancelled stops it and active resumes it; run: true runs it now as well. Without an id you always make a new loop.
+A run that comes due while you work or wait for an answer waits until you are done. Runs missed while you were stopped count as one.`;
+
+export const saveLoopParameters = {
+  prompt: opt(str({ minLength: 1, maxLength: 100000 })),
+  daily: opt(str({ minLength: 5, maxLength: 5 })),
+  intervalMs: opt(
+    int({ minimum: minimumLoopIntervalMs, maximum: maximumLoopIntervalMs }),
+  ),
+  newChat: opt(bool()),
+  id: opt(str({ minLength: 1 })),
+  status: opt(oneOf(["active", "cancelled"])),
+  run: opt(bool()),
+  nextAt: opt(
+    int({ minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER }),
+  ),
+};
+
 export function createScheduleExtension(
-  admit: (
-    prompt: string,
-    requestId: string,
-    loopId: string,
-    generation: number,
-    conversationId: ConversationId,
-    call: Context,
-  ) => Promise<boolean>,
+  isBot: boolean,
+  admit: AdmitLoop,
   admitWakeup: AdmitWakeup,
 ) {
   const LoopTask = createLoopTask(admit);
@@ -927,104 +1028,28 @@ export function createScheduleExtension(
       }),
       defineTool({
         name: "saveLoop",
-        description:
-          "Create durable recurring work, or stop it. To create, pass prompt and intervalMs: the prompt is delivered with a stable request id and the next trigger is saved before delivery. nextAt is the first trigger, in Unix milliseconds (UTC); without it that is one intervalMs from now. For a clock time, compute it in your shell, where date uses the user's timezone: date -d '21:30' +%s000. To cancel or resume a loop, pass its id with status cancelled or active, and nothing else; calling without id always creates a new loop.",
-        parameters: obj({
-          prompt: opt(str({ minLength: 1, maxLength: 100000 })),
-          intervalMs: opt(
-            int({
-              minimum: minimumLoopIntervalMs,
-              maximum: maximumLoopIntervalMs,
-            }),
-          ),
-          id: opt(str({ minLength: 1 })),
-          status: opt(oneOf(["active", "cancelled"])),
-          nextAt: opt(
-            int({
-              minimum: Number.MIN_SAFE_INTEGER,
-              maximum: Number.MAX_SAFE_INTEGER,
-            }),
-          ),
-        }),
+        description: saveLoopDescription,
+        parameters: obj(saveLoopParameters),
         replay: "safe",
         execute: async (args, api, call) => {
-          if (args.id !== undefined) {
-            if (args.status === undefined)
-              throw new Error("Pass status cancelled or active with a loop id");
-            if (
-              args.prompt !== undefined ||
-              args.intervalMs !== undefined ||
-              args.nextAt !== undefined
-            )
-              throw new Error(
-                "A loop id only changes its status; create a new loop to change its prompt or interval",
-              );
-            const id = args.id,
-              status = args.status;
-            const updated = await api.commit(
-              (tx) =>
-                updateLoopStatus(tx, api.conversationId, id, status, LoopTask),
-              call,
+          const newId = await api.memo("loop-id", randomUUID(), call);
+          const answer = await api.commit(async (tx) => {
+            if (!Object.keys(args).length)
+              return publicSchedule(
+                await tx.doc(Schedule, api.conversationId),
+              ).loops.map(loopForModel);
+            return loopForModel(
+              await saveLoop(
+                tx,
+                api.conversationId,
+                args,
+                newId,
+                LoopTask,
+                isBot,
+              ),
             );
-            return {
-              output: [{ type: "text", text: JSON.stringify(updated) }],
-            };
-          }
-          if (args.status !== undefined)
-            throw new Error("status needs the id of the loop to change");
-          if (args.prompt === undefined || args.intervalMs === undefined)
-            throw new Error("A new loop needs prompt and intervalMs");
-          const prompt = args.prompt,
-            intervalMs = args.intervalMs;
-          if (
-            !Number.isSafeInteger(args.intervalMs) ||
-            intervalMs < minimumLoopIntervalMs ||
-            intervalMs > maximumLoopIntervalMs
-          )
-            throw new Error("intervalMs is outside the supported range");
-          if (args.nextAt !== undefined && !Number.isSafeInteger(args.nextAt))
-            throw new Error("nextAt must be a safe integer timestamp");
-          const loopId = await api.memo("loop-id", randomUUID(), call);
-          const loop = await api.commit(async (tx) => {
-            const doc = await tx.doc(Schedule, api.conversationId);
-            const existing = doc.loops.find((item) => item.id === loopId);
-            if (existing) return existing;
-            const created: LoopRecord = {
-              id: loopId,
-              prompt: prompt,
-              intervalMs: intervalMs,
-              nextAt: args.nextAt ?? Date.now() + intervalMs,
-              status: "active",
-              generation: 1,
-              taskStatus: "running",
-              pendingRequestId: "",
-            };
-            doc.loops.push(created);
-            await tx.createTask(
-              LoopTask,
-              { loopId, generation: created.generation },
-              {
-                ownership: { kind: "conversation" },
-                conversationId: api.conversationId,
-                background: true,
-              },
-            );
-            return created;
           }, call);
-          return {
-            output: [
-              {
-                type: "text",
-                text: JSON.stringify({
-                  id: loop.id,
-                  prompt: loop.prompt,
-                  intervalMs: loop.intervalMs,
-                  nextAt: loop.nextAt,
-                  status: loop.status,
-                }),
-              },
-            ],
-          };
+          return { output: [{ type: "text", text: JSON.stringify(answer) }] };
         },
       }),
     ],
