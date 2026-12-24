@@ -213,6 +213,12 @@ test("lifecycle Pod probes are kubelet HTTP checks and provider-auth cannot take
   // /health opens the database, which takes longer than the default 1 s on a replicated volume.
   assert.equal(lifecycleContainer.readinessProbe.timeoutSeconds, 5);
   assert.equal(lifecycleContainer.livenessProbe.timeoutSeconds, 5);
+  // A new lifecycle answers nothing until the Lease of a crashed one ran out
+  // (ADM-168): 15 s, or twice that if it finds the Lease gone halfway.
+  const { httpGet, timeoutSeconds, periodSeconds, failureThreshold } = lifecycleContainer.startupProbe;
+  assert.deepEqual(httpGet, lifecycleContainer.readinessProbe.httpGet);
+  assert.equal(timeoutSeconds, 5);
+  assert.ok(periodSeconds * failureThreshold >= 45);
   assert.ok(
     authority.ports.some(
       (port) => port.name === "auth-liveness" && port.containerPort === 7435,
