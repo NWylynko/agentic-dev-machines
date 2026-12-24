@@ -22,7 +22,7 @@ const SLICE: Duration = Duration::from_secs(5);
 const FAILURES: u64 = 3;
 
 #[derive(Debug, PartialEq)]
-enum Pod {
+pub(crate) enum Pod {
     /// Not ready yet; what it is doing.
     Waiting(String),
     /// It can't get ready; why.
@@ -355,6 +355,12 @@ fn state(objects: &[Value], workspace_id: &str) -> Pod {
             waiting("creating its Pod")
         };
     };
+    pod_state(objects, pod)
+}
+
+/// What `pod` is doing, from its status and its events among `objects`.
+pub(crate) fn pod_state(objects: &[Value], pod: &Value) -> Pod {
+    let waiting = |doing: &str| Pod::Waiting(doing.to_owned());
     let events = events_of(objects, pod);
     let messages = |reason: &str| {
         events
