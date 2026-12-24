@@ -39,6 +39,7 @@ elif 'longhorn-default-setting' in args and 'get' in args: there('longhorn',{'da
 elif args[:2]==['get','csidriver']: there('csidriver',{'metadata':{'name':args[2]}})
 elif args[:2]==['get','nodes.longhorn.io']: print(json.dumps({'items':[{'metadata':{'name':'k1'},'status':{}}]}))
 elif args[:2]==['get','storageclass']:
+    if args[2] in classes and (root/'refuse').exists() and (root/'refuse').read_text()==args[2]: sys.exit('Error from server (Forbidden): storageclasses is forbidden')
     if args[2]=='-o': print(json.dumps({'items':list(classes.values())}))
     elif args[2] in classes: print(json.dumps(classes[args[2]]))
     elif '--ignore-not-found' not in args: missing('storageclass '+args[2])
@@ -220,6 +221,20 @@ fn without_longhorn_setup_copies_the_classes_it_is_given() {
     assert_eq!(
         now["adm-scratch"]["metadata"]["annotations"]["adm.dev/copied-from"],
         "local-path"
+    );
+}
+
+/// The access mode of a claim can never change, so a wrong one stays for good.
+#[test]
+fn a_new_bases_claim_follows_the_choice_even_when_the_class_cannot_be_read_back() {
+    let root = cluster();
+    let root = root.path();
+    fs::write(root.join("refuse"), "adm-scratch").unwrap();
+    let text = said(&setup(root, &FLAGS, None));
+    assert!(text.contains("the fixture stops here"), "{text}");
+    assert_eq!(
+        applied(&writes(root), "adm-repository-bases")["spec"]["accessModes"],
+        json!(["ReadWriteOnce"])
     );
 }
 

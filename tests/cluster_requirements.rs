@@ -346,6 +346,13 @@ fn an_installation_without_longhorn_leaves_out_what_only_longhorn_gives() {
         assert!(section.contains(line), "{line:?} in:\n{section}");
     }
     assert!(!section.contains("Missing"), "{section}");
+    // And doctor doesn't ask for an option that a create no longer needs.
+    let human = String::from_utf8(adm(root, &["doctor"], "").stdout).unwrap();
+    assert!(
+        human.contains("Note: Each workspace stays on one node, as accepted in adm setup.")
+            && !human.contains("--allow-node-local-storage"),
+        "{human}"
+    );
     fs::write(root.join("class"), copy("adm-replicated", Value::Null)).unwrap();
     assert!(doctor(root).contains("  Missing: Storage that isn't tied to one node: "));
     // Longhorn installed since: nothing changes until setup is run again.

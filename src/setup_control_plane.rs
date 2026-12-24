@@ -22,9 +22,14 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str, storage: &Storage) -
 
     // First, so ADM's own adm-replicated exists before the lifecycle's class
     // is checked on a fresh cluster (TASK-87).
+    let without_longhorn = match storage {
+        Storage::Copies(_) => true,
+        Storage::Longhorn => false,
+        Storage::AsInstalled => longhorn_storage::runs_without_longhorn(cli),
+    };
     match storage {
         Storage::Copies(copies) => storage_classes::apply_copies(cli, copies)?,
-        Storage::AsInstalled if longhorn_storage::runs_without_longhorn(cli) => {
+        Storage::AsInstalled if without_longhorn => {
             eprintln!("adm: setup: ADM runs without Longhorn; its StorageClasses stay as they are");
         }
         Storage::Longhorn | Storage::AsInstalled => {
@@ -72,10 +77,7 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str, storage: &Storage) -
         })
         .context("lifecycle manifest has no adm-repository-bases PersistentVolumeClaim")?["spec"];
     bases["storageClassName"] = json!(storage_class);
-    if let Some(modes) = bases_access_modes(
-        &installed_bases_claim(cli)?,
-        longhorn_storage::runs_without_longhorn(cli),
-    ) {
+    if let Some(modes) = bases_access_modes(&installed_bases_claim(cli)?, without_longhorn) {
         bases["accessModes"] = modes;
     }
     let deployment = resources
