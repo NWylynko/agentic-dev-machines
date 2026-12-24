@@ -386,8 +386,8 @@ test("a bot sees the question its Claude Code agent is waiting on", async () => 
 });
 
 // TASK-176: coding workspaces on one node share one cache folder for Go's
-// build and module caches, Cargo's registry and git checkouts, and npm's
-// cache. adm-dev has Go and Rust; the CI cluster has one node, so both
+// build and module caches, Cargo's registry and git checkouts, npm's cache
+// and pnpm's store. adm-dev has Go and Rust; the CI cluster has one node, so both
 // workspaces are on it.
 const devImage = () =>
   readFileSync(join(dirname(dirname(realpathSync(admBin))), "CODE_IMAGE"), "utf8").trim().replace("/adm-code", "/adm-dev");
@@ -400,7 +400,7 @@ const GO_PROBE = {
 };
 const CARGO_TOML = '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nitoa = "=1.0.11"\n';
 
-test("a second coding workspace on the node builds Go, fetches crates and installs npm packages from the shared cache", async () => {
+test("a second coding workspace on the node builds Go, fetches crates and installs npm and pnpm packages from the shared cache", async () => {
   const image = devImage();
   for (const name of ["ci-node-cache-a", "ci-node-cache-b"]) {
     await adm("create", name, ...small, "--role", "coding", "--image", image);
@@ -439,6 +439,21 @@ test("a second coding workspace on the node builds Go, fetches crates and instal
     await writeInWorkspace("ci-node-cache-b", `~/probe/npm/${file}`, await inWorkspace("ci-node-cache-a", `cat ~/probe/npm/${file}`));
   }
   await inWorkspace("ci-node-cache-b", "cd ~/probe/npm && npm ci --offline --no-audit --no-fund >/dev/null && test -f node_modules/is-number/package.json");
+
+  // pnpm (ADM-106): the second workspace copies the packages out of the store the first one filled,
+  // and that counts as use for the cleanup, on the disks a real workspace has.
+  const pnpm = "COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm@12.30.1 --reporter=append-only";
+  const packages = "/var/lib/adm-node-cache/pnpm/v11/files";
+  for (const name of ["ci-node-cache-a", "ci-node-cache-b"]) {
+    await writeInWorkspace(name, "~/probe/pnpm/package.json", '{"name":"probe","version":"1.0.0","dependencies":{"is-number":"7.0.0"}}');
+    const output = await inWorkspace(name, `cd ~/probe/pnpm && ${pnpm} install 2>&1`);
+    if (name === "ci-node-cache-b") assert.match(output, /reused 1, downloaded 0/, output);
+    assert.equal((await inWorkspace(name, "stat -c %h ~/probe/pnpm/node_modules/is-number/index.js")).trim(), "1");
+    if (name === "ci-node-cache-a") await inWorkspace(name, `find ${packages} -type f -exec touch -d '3 days ago' {} +`);
+  }
+  assert.equal((await inWorkspace("ci-node-cache-b", `find ${packages} -type f -atime +1 | wc -l`)).trim(), "0");
+  await inWorkspace("ci-node-cache-a", "echo '// edited' >> ~/probe/pnpm/node_modules/is-number/index.js");
+  assert.doesNotMatch(await inWorkspace("ci-node-cache-b", `cat ~/probe/pnpm/node_modules/is-number/index.js && find ${packages} -type f -exec cat {} +`), /\/\/ edited/);
 
   // Nothing above landed on the replicated work volume, so adm status warns about nothing.
   assert.doesNotMatch(await adm("status", "ci-node-cache-b"), /Warning: .* replicated work volume/);
@@ -482,7 +497,7 @@ test("the node cache evicts its least recently used entries past a small cap", a
     assert.equal((await inWorkspace("ci-node-cache-a", `test -e ${dir}/older && echo kept || echo evicted`)).trim(), "kept");
     assert.match(await adm("system-log", "--service", "node-cache", "--since", "10m"), /evicted 1 entry/);
   } finally {
-    await kubectl("-n", "adm-system", "set", "env", "daemonset/adm-node-cache", "ADM_NODE_CACHE_CAP=30Gi", "ADM_NODE_CACHE_INTERVAL_SECONDS-");
+    await kubectl("-n", "adm-system", "set", "env", "daemonset/adm-node-cache", "ADM_NODE_CACHE_CAP=20Gi", "ADM_NODE_CACHE_INTERVAL_SECONDS-");
   }
   await destroyPassed("ci-node-cache-a");
 });

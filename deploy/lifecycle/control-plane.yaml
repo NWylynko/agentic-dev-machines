@@ -520,13 +520,13 @@ spec:
           args: ["node-cache-serve", "--root", "/var/lib/adm-node-cache"]
           env:
             - name: ADM_NODE_CACHE_CAP
-              value: 30Gi
+              value: 20Gi
           resources:
             requests:
               cpu: 10m
               memory: 16Mi
             limits:
-              memory: 256Mi
+              memory: 1Gi
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000

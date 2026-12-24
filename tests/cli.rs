@@ -6584,6 +6584,7 @@ fn coding_workspaces_share_the_node_cache_folder_and_bots_never_get_it() {
         "GOMODCACHE",
         "CARGO_HOME",
         "npm_config_cache",
+        "pnpm_config_store_dir",
         "XDG_CACHE_HOME",
     ] {
         assert!(
@@ -6642,6 +6643,7 @@ fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
             "GOCACHE": "/workspace/.adm/go-build-cache",
             "GOMODCACHE": "/var/lib/adm-node-cache/go-mod",
             "npm_config_cache": "/var/lib/adm-node-cache/npm",
+            "pnpm_config_store_dir": "/var/lib/adm-node-cache/pnpm",
             "CARGO_HOME": cargo_home,
         })
         .to_string(),
@@ -6654,6 +6656,7 @@ fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
             {"name":"GOCACHE","path":"/workspace/.adm/go-build-cache","placement":"replicated"},
             {"name":"GOMODCACHE","path":"/var/lib/adm-node-cache/go-mod","placement":"shared"},
             {"name":"npm cache","path":"/var/lib/adm-node-cache/npm","placement":"shared"},
+            {"name":"pnpm store","path":"/var/lib/adm-node-cache/pnpm","placement":"shared"},
             {"name":"Cargo registry","path":cargo_home.join("registry"),"placement":"local"},
         ])
     );
@@ -6694,6 +6697,7 @@ fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
             "GOCACHE": "/var/lib/adm-node-cache/go-build",
             "GOMODCACHE": "/var/lib/adm-node-cache/go-mod",
             "npm_config_cache": "/var/lib/adm-node-cache/npm",
+            "pnpm_config_store_dir": "/var/lib/adm-node-cache/pnpm",
             "CARGO_HOME": "",
         })
         .to_string(),
@@ -6772,9 +6776,26 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
     // D: an npm content blob, used three days ago.
     let blob = write("npm/_cacache/content-v2/sha512/ab/cd/abcdef", mib);
     age(&blob, days_ago(3));
+    // D2 (ADM-106): in pnpm's store, a package file, and a package that pnpm installed in the
+    // store itself, which goes whole although one of its files is newer than the other.
+    let pnpm_file = write("pnpm/v11/files/ab/cdef", mib);
+    age(&pnpm_file, days_ago(7));
+    let linked = cache.join("pnpm/v11/links/@/tool/1.0.0/0123abcd");
+    let linked_package = "pnpm/v11/links/@/tool/1.0.0/0123abcd/node_modules/tool";
+    let older = write(&format!("{linked_package}/index.js"), mib);
+    let newer = write(&format!("{linked_package}/package.json"), 10);
+    age(&linked, days_ago(20));
+    age(&older, days_ago(20));
+    age(&newer, days_ago(6));
     // E: a Go build output used just now.
     let fresh = write("go-build/ef/ef01-d", mib);
-    // Never evicted: Go's trim stamp and Cargo's package cache lock.
+    // Never evicted: Go's trim stamp, Cargo's package cache lock and pnpm's index, which another
+    // workspace may have open.
+    let pnpm_index = ["index.db", "index.db-wal", "index.db-shm"].map(|name| {
+        let path = write(&format!("pnpm/v11/{name}"), 10);
+        age(&path, days_ago(30));
+        path
+    });
     let trim = write("go-build/trim.txt", 10);
     age(&trim, days_ago(30));
     let lock = write("cargo/.package-cache", 0);
@@ -6808,7 +6829,7 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
     let output = sweep(&(5 * mib / 2).to_string());
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{log}");
-    assert!(log.contains("evicted 3 entries"), "{log}");
+    assert!(log.contains("evicted 5 entries"), "{log}");
     let download = cache.join("go-mod/cache/download/example.com/old/@v");
     for gone in [
         download.join("v1.0.0.zip"),
@@ -6816,6 +6837,8 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
         download.join("v1.0.0.mod"),
         module.clone(),
         krate.clone(),
+        pnpm_file,
+        linked,
     ] {
         assert!(
             !gone.exists(),
@@ -6841,6 +6864,9 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
     assert!(fresh.exists(), "{log}");
     assert!(log.contains("over the cap"), "{log}");
     assert!(log.contains("used within the last 24h"), "{log}");
+    for kept in pnpm_index {
+        assert!(kept.exists(), "{} should be kept: {log}", kept.display());
+    }
 }
 
 #[test]

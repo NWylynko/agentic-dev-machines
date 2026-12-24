@@ -378,10 +378,10 @@ test("adm-node-cache runs the node cache's LRU sweep on every node, with no API 
   assert.deepEqual(container.volumeMounts, [
     { name: "node-cache", mountPath: "/var/lib/adm-node-cache" },
   ]);
-  // The cap is one value, 30Gi by default.
+  // The cap is one value, 20Gi by default (ADM-106).
   assert.deepEqual(
     container.env.find((entry) => entry.name === "ADM_NODE_CACHE_CAP"),
-    { name: "ADM_NODE_CACHE_CAP", value: "30Gi" },
+    { name: "ADM_NODE_CACHE_CAP", value: "20Gi" },
   );
   // Cache files are the workspace user's: the sweep runs as that user, with
   // no capabilities, and never as root.
