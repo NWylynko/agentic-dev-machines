@@ -801,10 +801,13 @@ test(
         }),
       requestId: "finish-model-selection-onboarding",
     });
+    // The model changes only while the bot is idle, and a killed turn goes on
+    // after the restart, so wait for the turn's answer before the kill.
     await nextEvent(
       runner,
       bot.id,
-      (event) => event.kind === "tool" && event.data.name === "saveProfile",
+      (event) =>
+        event.kind === "assistant" && event.data.text === "Setup saved.",
       onboarding.seq,
       true,
     );
