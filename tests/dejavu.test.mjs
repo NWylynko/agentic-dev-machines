@@ -79,6 +79,8 @@ async function startProject(t, { useDejavu = true } = {}) {
   await mkdir(join(project, "scripts"), { recursive: true });
   for (const path of ["ci.mjs", "ci-plan.mjs", "run-suites.mjs", "run-cluster-suite.mjs", "dejavu", "dejavu-verdict"])
     await cp(join(repository, "scripts", path), join(project, "scripts", path), { recursive: true });
+  await mkdir(join(project, "tests/cluster"), { recursive: true });
+  await cp(join(repository, "tests/cluster/one-start.mjs"), join(project, "tests/cluster/one-start.mjs"));
   const switchLine = /^export const useDejavu = (true|false);$/m;
   const planner = await readFile(join(project, "scripts/ci-plan.mjs"), "utf8");
   assert.match(planner, switchLine);
@@ -87,7 +89,7 @@ async function startProject(t, { useDejavu = true } = {}) {
   await writeFile(join(project, "step.mjs"), `${write}see("step");\n`);
   await writeFile(
     join(project, "a.test.mjs"),
-    `${write}import { existsSync } from "node:fs";\nimport { test } from "node:test";\ntest("one", () => see("one"));\ntest("two", () => { see("two"); if (existsSync(${JSON.stringify(join(folder, "break"))})) throw new Error("broken"); });\n`,
+    `import "./tests/cluster/one-start.mjs";\n${write}import { existsSync } from "node:fs";\nimport { test } from "node:test";\ntest("one", () => see("one"));\ntest("two", () => { see("two"); if (existsSync(${JSON.stringify(join(folder, "break"))})) throw new Error("broken"); });\n`,
   );
   await writeFile(join(project, ".gitignore"), "/target/\n");
   await writeFile(join(project, ".dev-image"), `${devImage}\n`);
@@ -331,6 +333,49 @@ test("a cluster part runs in full without Déjà vu, and with the switch off nev
     assert.equal((await project.part("small", { path: pathWithoutDejavu, env: {} })).status, 1, "only a cluster suite");
   }
   assert.equal(service.requests, 0);
+});
+
+// What the tests of a part leave on its cluster would fail them the second time.
+test("a cluster part never runs twice on one cluster, whatever dejavu does", async (t) => {
+  const project = await startProject(t);
+  // Stands in for a `dejavu` that breaks: \$tests is the command it was given.
+  const broken = async (script) => {
+    const folder = await mkdtemp(join(project.folder, "broken-"));
+    const starts = join(folder, "starts");
+    await writeFile(
+      join(folder, "dejavu"),
+      `#!/bin/bash\nwhile [ "$1" != -- ]; do shift; done; shift\ntests() { echo x >> ${starts}; "$@"; }\n${script}\n`,
+      { mode: 0o755 },
+    );
+    const part = await project.part("storage", { path: `${folder}${delimiter}${pathWithoutDejavu}` });
+    return { ...part, starts: existsSync(starts) ? readFileSync(starts, "utf8").length / 2 : 0 };
+  };
+  const message = /::error::storage: its tests had already started on this cluster.*Re-run failed jobs/;
+
+  // Nothing had started, so the plain command is the first to run.
+  const early = await broken("exit 3");
+  assert.deepEqual([early.status, early.ran, early.handedOn, early.starts], [0, tests, "", 0], early.output);
+  assert.doesNotMatch(early.output, message);
+
+  for (const [what, script] of [
+    ["no verdict, so scripts/dejavu runs the tests again", 'tests "$@"; exit 3'],
+    ["killed while the tests run", 'tests "$@"; kill -9 $$'],
+    ["it runs them again itself, and its verdict counts", 'tests "$@"; tests "$@"; s=$?; [ $s = 0 ] && w=passed || w=failed; echo "dejavu-verdict-1 $w exit=$s ran=1 skipped=0" > "$DEJAVU_REPORT_DIR/verdict"; exit $s'],
+  ]) {
+    const late = await broken(script);
+    assert.deepEqual([late.status, late.handedOn], [1, ""], `${what}\n${late.output}`);
+    assert.match(late.output, message, what);
+    assert.equal(late.output.match(/✔ two/g).length, 1, `${what}\n${late.output}`);
+  }
+
+  // The next one has a cluster of its own.
+  assert.equal((await project.part("storage", { path: pathWithoutDejavu })).status, 0);
+});
+
+test("every cluster suite notes that it started", async () => {
+  assert.match(await read("tests/cluster/helpers.mjs"), /^import "\.\/one-start\.mjs";$/m);
+  for (const { command } of ["workspaces", "queue", "storage"].map((name) => suites[name]))
+    assert.match(await read(command.at(-1)), /^import .* from "\.\/helpers\.mjs";$/m, command.at(-1));
 });
 
 test("npm run ci runs every suite of dejavu.json but the cluster's once, and gives no other step the login", async () => {
