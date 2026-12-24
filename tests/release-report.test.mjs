@@ -80,6 +80,22 @@ test("many failed tests don't push each other out, and an unreadable log still n
   assert.match(summary, /test 29/);
 });
 
+test("the job tested is reported only when no other job says what went wrong", async (t) => {
+  const errors = async (jobs) => (await report(t, { jobs, logs: { verify: node } })).said.split("\n").filter((line) => line.startsWith("::error"));
+  const tested = ["tested (manual run)", "failure"];
+  for (const other of [["verify", "failure"], ["cluster (queue)", "cancelled"], ["binaries (linux-amd64)", "timed_out"]]) {
+    for (const jobs of [[other, tested], [tested, other]]) {
+      const said = await errors(jobs);
+      assert.equal(said.length, 1, said.join("\n"));
+      assert.ok(said[0].includes(`released. ${other[0]}`), said[0]);
+    }
+  }
+  // Alone, it is all there is to say about a red run.
+  const alone = await errors([["verify", "success"], ["cluster (queue)", "skipped"], tested]);
+  assert.equal(alone.length, 1);
+  assert.match(alone[0], /released\. tested \(manual run\) failed.*\/job\/2/);
+});
+
 test("a release and an empty window say so, and a green run that released nothing is red", async (t) => {
   const released = await report(t, { results: { release: "success" } });
   assert.equal(released.status, 0);

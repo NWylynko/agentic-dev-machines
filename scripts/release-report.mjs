@@ -35,7 +35,10 @@ if (release.result === "success") {
 } else {
   const answer = await get(`runs/${runId}/attempts/${attempt}/jobs?per_page=100`);
   if (!answer.ok) throw new Error(`GitHub answered ${answer.status} for this run's jobs`);
-  const jobs = (await answer.json()).jobs.filter(({ conclusion }) => ["failure", "cancelled", "timed_out"].includes(conclusion));
+  const red = (await answer.json()).jobs.filter(({ conclusion }) => ["failure", "cancelled", "timed_out"].includes(conclusion));
+  // The job `tested` fails because another one did, so it is left out beside one.
+  const others = red.filter(({ name }) => !/^tested( \(|$)/.test(name));
+  const jobs = others.length ? others : red;
   const summary = [];
   for (const { id, name, conclusion, html_url: url } of jobs) {
     if (conclusion !== "failure") {

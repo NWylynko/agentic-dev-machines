@@ -8,7 +8,7 @@ A merge to main used to become a release, up to 30 a day. Now a merge only pushe
 - **`tested-tree-<tree>` is gone.** It let main skip what a pull request had tested. A release now runs everything, always.
 - **Each merge has a concurrency group of its own.** They shared one, and GitHub keeps only one waiting run: 14 of 57 merges in a day got no images.
 - **A green run that released nothing is red.** If a cluster part doesn't say that it ran every test, `release` is skipped and every job is green. `release-report` fails then.
-- **`release-report` writes annotations,** not only a summary, because `gh run view` prints those and not the summary.
+- **`release-report` writes annotations,** not only a summary, because `gh run view` prints those and not the summary. It leaves out the job `tested`, which only repeats another job's failure, unless that is the only red job.
 - **Gotcha: the workflow file is main's newest, the code is the picked commit's.** They differ when a newer merge has no images yet.
 - **To undo it,** revert its one pull request: a merge then tests and releases again. `latest` still can't move back, which came earlier.
 - **Still to see live:** the first release, an empty window, and the automatic second try.
