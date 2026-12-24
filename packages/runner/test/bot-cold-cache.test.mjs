@@ -168,9 +168,13 @@ test(
     );
     const previous = (await bot.runner.request(bot.path)).body;
     assert.equal(previous.conversationId, old);
-    assert.deepEqual(previous.goals, []);
-    assert.deepEqual(previous.loops, []);
-    assert.equal(previous.wakeup, null);
+    // The schedule is the bot's: it comes along to the old chat too (ADM-202).
+    assert.deepEqual(previous.goals, fresh.goals);
+    assert.deepEqual(
+      previous.loops.map((item) => item.id),
+      fresh.loops.map((item) => item.id),
+    );
+    assert.equal(previous.wakeup.id, fresh.wakeup.id);
   },
 );
 
