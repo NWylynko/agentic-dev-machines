@@ -6,7 +6,8 @@
 # tested exactly its tree, and otherwise runs them first (scripts/ci-plan.mjs).
 # Only a tested build tags the images latest and becomes the GitHub release.
 # Markdown-only pushes do not run this workflow; Markdown-only pull requests run
-# only plan and tested, so that tested can be a required check. FUSE
+# only plan, workflows-reviewed, secrets and tested, so that tested can be a
+# required check. A manual run tests a branch and publishes nothing. FUSE
 # repository tests stay local: this runner does not provide a usable /dev/fuse mount.
 
 name: Build
@@ -37,8 +38,9 @@ concurrency:
   group: build-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-permissions:
-  contents: read
+# Each job names what it needs, and only promote and release may write
+# (ADM-208, "CI's rules" in AGENTS.md).
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -60,6 +62,7 @@ jobs:
       # A pull request's commit is its merge with main; the parent is main.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 2
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -70,6 +73,69 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node scripts/ci-plan.mjs
+
+  # A pull request that changes how CI decides needs the workflows-reviewed label:
+  # the bot that merges sets it once it has read those changes. Set it, then
+  # re-run the failed jobs (ADM-208).
+  workflows-reviewed:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Require the label for changes to CI's own rules
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -eu
+          changed=$(git diff --name-only --no-renames HEAD^1 HEAD -- \
+            .github/workflows .github/actions '.gitleaks*' scripts/ci-plan.mjs)
+          if [ -z "$changed" ]; then echo "Nothing here needs the label."; exit 0; fi
+          echo "$changed"
+          labels=$(gh api "repos/$REPO/issues/$PR/labels?per_page=100" --jq '.[].name')
+          if grep -qxF workflows-reviewed <<<"$labels"; then echo "The label is set."; exit 0; fi
+          echo "::error::These files need the workflows-reviewed label. Whoever merges reads the changes, sets it and re-runs the failed jobs."
+          exit 1
+
+  # The whole history of what would be merged. A key found here is public
+  # already: revoke it (ADM-208).
+  secrets:
+    if: github.event_name != 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    env:
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Install gitleaks
+        run: |
+          set -eu
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/gitleaks.tar.gz" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "$GITLEAKS_SHA256  $RUNNER_TEMP/gitleaks.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/gitleaks.tar.gz" -C "$RUNNER_TEMP" gitleaks
+
+      # remerge shows only what a merge itself changed, so a finding is reported
+      # once, under its own commit.
+      - name: Scan the full history
+        run: |
+          "$RUNNER_TEMP/gitleaks" git --no-banner --no-color --verbose --redact=100 --ignore-gitleaks-allow --log-opts="--diff-merges=remerge HEAD" .
 
   # The same command in the same image as a coding agent's workspace on ADM: only
   # `npm run ci` (scripts/ci.mjs), and no tools installed here (ADM-214).
@@ -86,8 +152,12 @@ jobs:
       options: --init
     # It takes 10 to 13 minutes; a test that hangs ends here (ADM-228).
     timeout-minutes: 25
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       # What npm ci, go and govulncheck download, where the image keeps it.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -107,22 +177,21 @@ jobs:
       - run: npm run ci
         shell: setpriv --reuid=node --regid=node --init-groups env HOME=/home/node bash -e {0}
 
-  # Builds and smoke tests the role images alongside verify. A push build sends
-  # the tested images to GHCR untagged, by digest only; promote tags them once
-  # verify has passed, so a failing commit never gets a pullable tag. A pull
-  # request pushes to a registry on this runner instead, whose files go to the
-  # cluster job as an artifact: nothing of it reaches GHCR.
+  # Builds and smoke tests the role images alongside verify, and hands them on as
+  # the files of a registry on this runner, in an artifact: the cluster job runs
+  # them, and on main promote sends them to GHCR.
   image:
     needs: plan
     if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      packages: write
     outputs:
       digests: ${{ steps.digests.outputs.digests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -131,12 +200,12 @@ jobs:
 
       - run: npm ci
 
-      # The host's network, so the builder reaches the pull request's registry.
+      # The host's network, so the builder reaches the registry below.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
         with:
           driver-opts: network=host
 
-      # Both bake steps read it, so the pushed images are the tested ones.
+      # Both bake steps read it, so the recorded images are the tested ones.
       - name: Name the release the images are labelled with
         run: echo "ADM_IMAGE_RELEASE=sha-${GITHUB_SHA::12}" >> "$GITHUB_ENV"
 
@@ -162,27 +231,15 @@ jobs:
           done
           node --test image/secret-scan.test.mjs
 
-      - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Name the image repository
-        if: github.event_name != 'pull_request'
-        run: echo "IMAGE_REPO=ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
-
-      - name: Start a registry on this runner for the pull request's images
-        if: github.event_name == 'pull_request' && needs.plan.outputs.cluster == 'true'
+      - name: Start a registry on this runner
+        if: github.event_name != 'pull_request' || needs.plan.outputs.cluster == 'true'
         run: |
           tests/cluster/registry.sh "$RUNNER_TEMP/registry"
           echo "IMAGE_REPO=localhost:5000/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_ENV"
 
       # The builder still holds every layer from the tested build, so this
       # rebuild is all cache hits and only uploads.
-      - name: Push tested role images by digest
+      - name: Record the tested images by digest
         id: push
         if: env.IMAGE_REPO != ''
         uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
@@ -195,7 +252,7 @@ jobs:
       # role: a 9-commit push made it too large for an environment variable
       # ("Argument list too long"), so it goes through a file and promote gets
       # only the digests.
-      - name: Record pushed digests
+      - name: Record their digests
         id: digests
         if: env.IMAGE_REPO != ''
         run: |
@@ -208,8 +265,8 @@ jobs:
           echo "digests=$digests" >> "$GITHUB_OUTPUT"
 
       # In that registry the images have the tag this build's binaries name.
-      - name: Pack the pull request's images for the cluster job
-        if: github.event_name == 'pull_request' && needs.plan.outputs.cluster == 'true'
+      - name: Pack the images
+        if: env.IMAGE_REPO != ''
         env:
           DIGESTS: ${{ steps.digests.outputs.digests }}
         run: |
@@ -223,12 +280,13 @@ jobs:
           ls -lh "$RUNNER_TEMP/images.tar"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: github.event_name == 'pull_request' && needs.plan.outputs.cluster == 'true'
+        if: env.IMAGE_REPO != ''
         with:
-          name: pull-request-images
+          name: role-images
           path: ${{ runner.temp }}/images.tar
           if-no-files-found: error
-          retention-days: 1
+          # promote names these 7 days when it can't find them.
+          retention-days: ${{ github.event_name == 'push' && 7 || 1 }}
           # The layers are compressed already.
           compression-level: 0
 
@@ -238,9 +296,12 @@ jobs:
     needs: plan
     if: github.event_name == 'pull_request' && needs.plan.outputs.build == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
@@ -252,17 +313,55 @@ jobs:
           BASE: ${{ github.event.pull_request.base.sha }}
         run: node scripts/release-notes.mjs --check "$BASE" --shipped src/,packages/,image/,deploy/,install.sh
 
-  # verify may be skipped only because its tree was tested already.
+  # The only job that sends images to GHCR, after verify, which may be skipped
+  # only because its tree was tested already. It runs none of the repository's
+  # code: it copies the images that this run's image job recorded, by digest.
   promote:
     if: >-
-      !cancelled() && github.event_name != 'pull_request' && needs.image.result == 'success' &&
+      !cancelled() && github.event_name == 'push' && needs.image.result == 'success' &&
       (needs.verify.result == 'success' || (needs.verify.result == 'skipped' && needs.plan.outputs.verify == 'false'))
     needs: [plan, verify, image]
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
       packages: write
     steps:
+      - id: images
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: role-images
+          path: ${{ runner.temp }}
+
+      - name: Say why there are no images
+        if: failure() && steps.images.outcome == 'failure'
+        run: |
+          echo "::error::This run's images (artifact role-images) could not be downloaded. They are kept for 7 days. If they have expired, choose Re-run all jobs, which builds them again."
+
+      - name: Check the images against their digests
+        env:
+          DIGESTS: ${{ needs.image.outputs.digests }}
+        run: |
+          set -eu
+          repo=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          roles='["adm-bot","adm-code","adm-control","adm-dev","adm-repositories","adm-workspace"]'
+          fail() { echo "::error::$1. Nothing was pushed."; exit 1; }
+          [ "$(jq -c keys <<<"$DIGESTS")" = "$roles" ] || fail "The image job recorded other images than the six roles"
+          mkdir "$RUNNER_TEMP/registry"
+          sudo tar -C "$RUNNER_TEMP/registry" -xf "$RUNNER_TEMP/images.tar"
+          rm "$RUNNER_TEMP/images.tar"
+          # The registry the image job filled, started without a checkout.
+          docker run --detach --name adm-ci-registry --publish 127.0.0.1:5000:5000 \
+            --volume "$RUNNER_TEMP/registry:/var/lib/registry" docker.io/library/registry:3.1.3@sha256:29172d09b5bc18e830ee72cb587f969766f6305b479daacab52575e1bbc27469
+          curl -fsS --retry 50 --retry-delay 1 --retry-all-errors -o /dev/null http://localhost:5000/v2/
+          held=$(curl -fsS "http://localhost:5000/v2/_catalog?n=1000" | jq -c --arg repo "$repo/" '[.repositories[] | ltrimstr($repo)] | sort')
+          [ "$held" = "$roles" ] || fail "The artifact holds $held, not the six roles"
+          for role in $(jq -r '.[]' <<<"$roles"); do
+            recorded=$(jq -r --arg role "$role" '.[$role]' <<<"$DIGESTS")
+            held="sha256:$(curl -fsS \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json' \
+              "http://localhost:5000/v2/$repo/$role/manifests/sha-${GITHUB_SHA::12}" | sha256sum | cut -d' ' -f1)"
+            [ "$held" = "$recorded" ] || fail "The artifact's $role is $held, but the image job recorded $recorded"
+          done
+
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -270,30 +369,22 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Tag tested role images
+      # latest and version tags wait for the cluster tests (release job).
+      - name: Push and tag the tested images
         env:
           DIGESTS: ${{ needs.image.outputs.digests }}
         run: |
           set -eu
-          repo="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-          # latest and version tags wait for the cluster tests (release job).
-          tags="sha-${GITHUB_SHA::12}"
-          {
-            echo "## ADM role images"
-            echo
-          } >> "$GITHUB_STEP_SUMMARY"
-          for role in adm-control adm-repositories adm-workspace adm-code adm-bot adm-dev; do
-            image="$repo/$role"
-            digest=$(jq -er --arg role "$role" '.[$role]' <<<"$DIGESTS")
-            args=""
-            for tag in $tags; do
-              args="$args --tag $image:$tag"
-            done
-            docker buildx imagetools create $args "$image@$digest"
-            for tag in $tags; do
-              echo "- \`$image:$tag\` ($digest)" >> "$GITHUB_STEP_SUMMARY"
-              echo "tagged $image:$tag -> $digest"
-            done
+          repo=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
+          printf '## ADM role images\n\n' >> "$GITHUB_STEP_SUMMARY"
+          for role in $(jq -r 'keys[]' <<<"$DIGESTS"); do
+            digest=$(jq -r --arg role "$role" '.[$role]' <<<"$DIGESTS")
+            image="ghcr.io/$repo/$role:sha-${GITHUB_SHA::12}"
+            docker buildx imagetools create --tag "$image" "localhost:5000/$repo/$role@$digest"
+            published=$(docker buildx imagetools inspect "$image" --format '{{.Manifest.Digest}}')
+            [ "$published" = "$digest" ] || { echo "::error::$image is $published in GHCR, expected $digest"; exit 1; }
+            echo "- \`$image\` ($digest)" >> "$GITHUB_STEP_SUMMARY"
+            echo "tagged $image -> $digest"
           done
 
   # Builds and checks the release binaries alongside verify; release waits on
@@ -314,8 +405,12 @@ jobs:
           - platform: darwin-arm64
             runner: macos-15
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -425,12 +520,13 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
-      packages: read
     env:
       ADM_RELEASE_BASE_URL: http://127.0.0.1:8765
       TESTS: ${{ matrix.tests }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -445,33 +541,18 @@ jobs:
         run: python3 -m http.server 8765 --bind 127.0.0.1 --directory dist >/dev/null 2>&1 &
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: github.event_name == 'pull_request'
         with:
-          name: pull-request-images
+          name: role-images
           path: ${{ runner.temp }}
 
+      # Under the tag this build's binaries name.
       - name: Serve this build's images on this runner
-        env:
-          DIGESTS: ${{ needs.image.outputs.digests }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -eu
           mkdir "$RUNNER_TEMP/registry"
-          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
-            sudo tar -C "$RUNNER_TEMP/registry" -xf "$RUNNER_TEMP/images.tar"
-            rm "$RUNNER_TEMP/images.tar"
-          fi
+          sudo tar -C "$RUNNER_TEMP/registry" -xf "$RUNNER_TEMP/images.tar"
+          rm "$RUNNER_TEMP/images.tar"
           tests/cluster/registry.sh "$RUNNER_TEMP/registry"
-          # Anywhere else they are in GHCR by digest: only promote tags them,
-          # after verify. Here they get the tag this build's binaries name.
-          if [ "$GITHUB_EVENT_NAME" != pull_request ]; then
-            printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
-            repo=$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')
-            for role in $(jq -r 'keys[]' <<<"$DIGESTS"); do
-              digest=$(jq -er --arg role "$role" '.[$role]' <<<"$DIGESTS")
-              docker buildx imagetools create --tag "localhost:5000/$repo/$role:sha-${GITHUB_SHA::12}" "ghcr.io/$repo/$role@$digest"
-            done
-          fi
           # k3s asks this registry before ghcr.io, where these tags are not.
           sudo mkdir -p /etc/rancher/k3s
           printf 'mirrors:\n  ghcr.io:\n    endpoint: ["http://127.0.0.1:5000"]\n' | sudo tee /etc/rancher/k3s/registries.yaml
@@ -514,8 +595,10 @@ jobs:
   # passed, any other job that didn't succeed fails it. When everything ran, it
   # records the tree, and main doesn't test that tree again.
   tested:
+    # The name main requires belongs to a pull request's run.
+    name: ${{ github.event_name == 'pull_request' && 'tested' || 'tested (manual run)' }}
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
-    needs: [plan, verify, image, change-note, binaries, cluster]
+    needs: [plan, workflows-reviewed, secrets, verify, image, change-note, binaries, cluster]
     runs-on: ubuntu-24.04
     permissions: {}
     env:
@@ -528,7 +611,7 @@ jobs:
         run: |
           jq -e --arg event "$EVENT" '
             .plan.outputs as $plan
-            | { plan: true, verify: ($plan.verify == "true"), image: ($plan.build == "true"),
+            | { plan: true, "workflows-reviewed": ($event == "pull_request"), secrets: true, verify: ($plan.verify == "true"), image: ($plan.build == "true"),
                 "change-note": ($event == "pull_request" and $plan.build == "true"),
                 binaries: ($plan.build == "true"), cluster: ($plan.cluster == "true") } as $planned
             | to_entries | map({ job: .key, result: .value.result, planned: $planned[.key] })
@@ -553,7 +636,7 @@ jobs:
   # cluster may be skipped only because its tree was tested already.
   release:
     if: >-
-      !cancelled() && github.event_name != 'pull_request' &&
+      !cancelled() && github.event_name == 'push' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
       needs.promote.result == 'success' && needs.binaries.result == 'success' &&
       (needs.cluster.result == 'success' || (needs.cluster.result == 'skipped' && needs.plan.outputs.cluster == 'false'))
@@ -567,6 +650,7 @@ jobs:
       # since the previous release tag (scripts/release-notes.mjs).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Log in to GHCR

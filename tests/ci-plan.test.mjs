@@ -93,6 +93,15 @@ test("a job left out by plan doesn't hold up a release, and any other missing jo
   assert.equal(runs("release", { event_name, outputs: fresh, results: {}, cancelled: true }), false);
 });
 
+test("a manual run tests everything and publishes nothing, on main too", () => {
+  const event_name = "workflow_dispatch";
+  for (const ref of ["refs/heads/main", "refs/heads/feature"]) {
+    const outputs = text(plan({ event: event_name, ref }));
+    assert.equal(runs("cluster", { event_name, ref, outputs, results: {} }), true);
+    for (const job of ["promote", "release"]) assert.equal(runs(job, { event_name, ref, outputs, results: {} }), false, `${job} ${ref}`);
+  }
+});
+
 test("a pull request tests its own images on the cluster and publishes nothing", () => {
   const event_name = "pull_request", ref = "refs/pull/1/merge";
   const outputs = text(plan({ event: event_name, files: ["src/main.rs"] }));
@@ -103,14 +112,12 @@ test("a pull request tests its own images on the cluster and publishes nothing",
   assert.equal(runs("promote", { event_name, ref, outputs, results: {} }), false);
   assert.equal(runs("release", { event_name, ref, outputs, results: {} }), false);
 
-  const images = jobs.image.steps;
-  const login = images.find((step) => step.uses?.startsWith("docker/login-action@"));
-  assert.equal(login.if, "github.event_name != 'pull_request'", "a pull request never logs in to GHCR");
-  const repositories = images.filter((step) => step.run?.includes("IMAGE_REPO="));
-  assert.deepEqual(
-    repositories.map((step) => [step.if.startsWith("github.event_name != 'pull_request'"), /IMAGE_REPO=(\w+)/.exec(step.run)[1]]),
-    [[true, "ghcr"], [false, "localhost"]],
-  );
+  // One way for the images on every event: the run's own artifact (ADM-208).
+  assert.doesNotMatch(JSON.stringify([jobs.image, jobs.cluster]), /docker\/login-action|docker login|IMAGE_REPO=ghcr/);
+  const uploaded = jobs.image.steps.find((step) => step.uses?.startsWith("actions/upload-artifact@"));
+  assert.ok(jobs.cluster.steps.some((step) => step.with?.name === uploaded.with.name && !step.if));
+  const start = jobs.image.steps.find((step) => step.run?.includes("tests/cluster/registry.sh"));
+  assert.equal(start.if, "github.event_name != 'pull_request' || needs.plan.outputs.cluster == 'true'");
   assert.deepEqual(concurrency, {
     group: "build-${{ github.workflow }}-${{ github.ref }}",
     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
@@ -138,6 +145,8 @@ test("the cluster job runs every cluster test file once, without waiting for ver
 
 test("the tested check passes only when every planned job passed, and always reports on a pull request", () => {
   assert.equal(on.pull_request, null, "a path filter would leave a required check waiting for ever");
+  // The name main requires belongs to a pull request's run.
+  assert.equal(jobs.tested.name, "${{ github.event_name == 'pull_request' && 'tested' || 'tested (manual run)' }}");
   const { steps } = jobs.tested;
   const script = steps.find((step) => step.name === "Require every planned job").run;
   const check = (outputs, results, event = "pull_request") => {
@@ -152,10 +161,18 @@ test("the tested check passes only when every planned job passed, and always rep
   assert.equal(check(all, {}), true);
   assert.equal(check(documents, skip("verify", "image", "change-note", "binaries", "cluster")), true);
   assert.equal(check(tests, skip("cluster")), true);
-  assert.equal(check(all, skip("change-note"), "workflow_dispatch"), true);
+  assert.equal(check(all, skip("change-note", "workflows-reviewed"), "workflow_dispatch"), true);
   assert.equal(check({}, { plan: "failure", ...skip("verify", "image", "change-note", "binaries", "cluster") }), false);
   for (const name of ["verify", "image", "change-note", "binaries", "cluster"])
     for (const result of ["failure", "cancelled", "skipped"]) assert.equal(check(all, { [name]: result }), false, `${name} ${result}`);
+
+  for (const planned of [all, documents, tests])
+    for (const name of ["workflows-reviewed", "secrets"])
+      for (const result of ["failure", "cancelled", "skipped"]) {
+        const left = planned === documents ? skip("verify", "image", "change-note", "binaries", "cluster") : planned === tests ? skip("cluster") : {};
+        assert.equal(check(planned, { ...left, [name]: result }), false, `${name} ${result}`);
+      }
+  assert.equal(check(all, skip("change-note", "workflows-reviewed", "secrets"), "workflow_dispatch"), false);
 
   // Only a run that passed the cluster tests records its tree, after that check.
   const record = steps.findIndex((step) => step.with?.name === "tested-tree-${{ env.TREE }}");

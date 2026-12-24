@@ -81,7 +81,7 @@ The default CLI state directory is `$XDG_DATA_HOME/adm`, or `$HOME/.local/share/
 
 ## Published builds
 
-`.github/workflows/build.yml` checks pull requests in full, tests on a throwaway cluster included, and publishes nothing from them. `main` publishes: it skips the tests when a green run in the last 7 days already tested exactly the same files, and otherwise runs them before it releases. Markdown-only changes skip the tests. FUSE repository tests stay on a machine with `/dev/fuse`. Pushes to `main` that change the build, version tags (`v*`), and manual runs from `main` publish the `linux/amd64` image to `ghcr.io/nwylynko/agentic-dev-machines`:
+`.github/workflows/build.yml` checks pull requests in full, tests on a throwaway cluster included, and publishes nothing from them. `main` publishes: it skips the tests when a green run in the last 7 days already tested exactly the same files, and otherwise runs them before it releases. Markdown-only changes skip the tests. FUSE repository tests stay on a machine with `/dev/fuse`. Pushes to `main` that change the build and version tags (`v*`) publish the `linux/amd64` image to `ghcr.io/nwylynko/agentic-dev-machines`:
 
 | Git ref  | Image tags                                  |
 | -------- | ------------------------------------------- |
@@ -90,7 +90,7 @@ The default CLI state directory is `$XDG_DATA_HOME/adm`, or `$HOME/.local/share/
 
 After verification and image publishing pass on all native client runners, a `main` build automatically creates a GitHub release under `sha-<commit>` and marks it latest. The release includes native archives for Linux amd64/arm64 and macOS x86_64/arm64, plus checksums. Each archive contains the CLI, compiled runner/terminal, native production Node dependencies, and lifecycle deployment manifests; Linux archives also include the repository helper. Both controller images in the bundled manifests match the release image. Installation needs no checkout. The bundle records its matching `sha-<commit>` workspace image reference; setup can select a different image.
 
-The installer consumes the latest successful `main` release automatically. Optional `v*` tags also publish pinned releases; they do not change the installer's latest release. Rerunning the same build preserves published assets. An older or unrelated main build is published under its own tag and is not promoted over a newer published build. A draft left by a failed publish is not reused; delete that draft before rerunning the build. Markdown-only pushes skip publication; a manual Build run on `main` can publish that commit when needed.
+The installer consumes the latest successful `main` release automatically. Optional `v*` tags also publish pinned releases; they do not change the installer's latest release. Rerunning the same build preserves published assets. An older or unrelated main build is published under its own tag and is not promoted over a newer published build. A draft left by a failed publish is not reused; delete that draft before rerunning the build. Markdown-only pushes skip publication, and a manual Build run tests but publishes nothing; the next push to `main` that changes the build includes them.
 
 Each release's notes start with **What's new**: the change notes (`changes/<id>.md`, format in `changes/README.md`) added since the previous release tag, grouped into New, Fixed, Changed and Removed. Internal notes are left out, and a release with none says "No user-facing changes." Because a release covers everything since the previous tag, docs-only merges and red builds in between are included. The full changelog of every release, newest first, is attached to each release as `CHANGELOG.md` (CI never commits it). Releases from before change notes existed are not in it. Render either locally with `node scripts/release-notes.mjs --tag NAME [--all]`. A pull request that touches `src/`, `packages/`, `image/`, `deploy/` or `install.sh` fails the `change-note` check until it adds a note.
 
@@ -100,7 +100,7 @@ Updating has two commands. `adm update` updates ADM itself: the CLI and the clus
 
 The installer preserves settings and leaves services running on updates. Rerun `adm setup` and select the desired image to update the controller and its management connection. Setup retains its existing credential and PVC; its StorageClass cannot be changed in place. Existing workspace Pods keep their own image and storage settings.
 
-The workflow token needs package write access; the first push creates the GHCR package. If that package is private, coding workspaces pull it with the cluster GitHub login (`adm repos login github`); see [custom images](custom-images.md). A node that cannot pull from GHCR still needs the image imported locally.
+Only the workflow's `promote` and `release` jobs have package write access; the first push creates the GHCR package. If that package is private, coding workspaces pull it with the cluster GitHub login (`adm repos login github`); see [custom images](custom-images.md). A node that cannot pull from GHCR still needs the image imported locally.
 
 ## Workspace image and storage
 

@@ -150,15 +150,16 @@ test("the workflow that runs it on GitHub is started by hand, holds no secret an
   );
   const workflow = YAML.parse(text);
   assert.deepEqual(workflow.on, { workflow_dispatch: null });
-  assert.deepEqual(workflow.permissions, { contents: "read" });
+  assert.deepEqual(workflow.permissions, {});
   assert.deepEqual(workflow.concurrency, {
     group: "cluster-tests-${{ github.ref }}",
     "cancel-in-progress": true,
   });
   assert.deepEqual(Object.keys(workflow.jobs), ["cluster-tests"]);
   const { steps, ...job } = workflow.jobs["cluster-tests"];
-  // No permissions, environment or secrets of the job's own.
-  assert.deepEqual(Object.keys(job).sort(), ["runs-on", "timeout-minutes"]);
+  // No environment or secrets of the job's own, and it can only read.
+  assert.deepEqual(Object.keys(job).sort(), ["permissions", "runs-on", "timeout-minutes"]);
+  assert.deepEqual(job.permissions, { contents: "read" });
   // Expressions are the only way to a secret: only the job's own token, once.
   assert.deepEqual(
     [...text.matchAll(/\$\{\{(.*?)\}\}/gs)]
