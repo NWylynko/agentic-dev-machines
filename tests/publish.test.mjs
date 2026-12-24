@@ -495,7 +495,7 @@ test("main and version builds publish only after verify, the image, the binaries
   // on a real cluster; release, the only job that tags images latest, waits
   // for all of them. tests/ci-plan.test.mjs covers what plan may leave out.
   assert.deepEqual(release.needs, ["plan", "promote", "binaries", "cluster"]);
-  assert.deepEqual(workflow.jobs.promote.needs, ["plan", "verify", "image"]);
+  assert.deepEqual(workflow.jobs.promote.needs, ["plan", "verify", "repositories", "image"]);
   assert.deepEqual(workflow.jobs.cluster.needs, ["plan", "image", "binaries"]);
   const promoteScript = workflow.jobs.promote.steps.map((entry) => entry.run ?? "").join("\n");
   assert.doesNotMatch(promoteScript, /tags=.*latest/, "only a cluster-tested build is tagged latest");
