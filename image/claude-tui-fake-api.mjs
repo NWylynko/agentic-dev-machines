@@ -74,8 +74,11 @@ export function startTuiFake({ log } = {}) {
     const afterTool = blocks.some((b) => b.type === "tool_result");
     // A request carrying a tool result continues a turn (a mid-turn message
     // may ride along with it): it never asks for TOOL/HOLD/ASK.
-    const fresh = afterTool ? "" : text;
-    note({ model: body.model, effort: body.output_config?.effort, stream: !!body.stream, messages: body.messages.length, roles: body.messages.map((m) => m.role[0]).join(""), afterTool, text }, body);
+    // Claude's request for the session's title quotes the whole session: it is
+    // no turn, and a test that waits for a text must not find it here.
+    const title = text.includes("</session>");
+    const fresh = afterTool || title ? "" : text;
+    if (!title) note({ model: body.model, effort: body.output_config?.effort, stream: !!body.stream, messages: body.messages.length, roles: body.messages.map((m) => m.role[0]).join(""), afterTool, text }, body);
     // Claude asks for the greyed-out next prompt it suggests in its input box.
     const reply = text.includes("SUGGESTION MODE") ? "run the tests" : `ECHO: ${text}`;
     // A prompt containing BIGCONTEXT reports a 150k-token prompt written to

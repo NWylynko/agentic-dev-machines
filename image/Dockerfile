@@ -1,5 +1,13 @@
 # Build all ADM runtime roles from shared, pinned build stages.
 # Build from the repository root: docker build -f image/Dockerfile --target adm-code .
+#
+# The workspace images (adm-workspace, adm-bot, adm-code, adm-dev) are built in two parts, so that a
+# release makes a node download ADM's changed files and not the tools again (ADM-100). A changed
+# layer makes every layer above it new, so:
+# - NAME-tools stages hold everything that is installed, each on top of the one before, and none of
+#   ADM's own files. A new tool goes there.
+# - NAME-files stages hold ADM's own files at their final paths. Each role copies them in last.
+# tests/image-layers.test.mjs fails when a file of ADM's gets below a tool.
 
 # ADM's own Node: the build, the control plane, and the workspaces' runner and helpers.
 ARG NODE_VERSION=24.18.0
@@ -14,10 +22,12 @@ COPY packages/repositories/go.mod packages/repositories/go.sum ./
 RUN go mod download
 COPY packages/repositories/ ./
 RUN CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/adm-repositories .
+
+FROM golang:${GO_VERSION}-bookworm AS artifactfs-build
 COPY packages/repositories/ARTIFACTFS /tmp/ARTIFACTFS
 RUN go install "github.com/cloudflare/artifact-fs/cmd/artifact-fs@$(tr -d '\n' < /tmp/ARTIFACTFS)"
 
-FROM node:${NODE_VERSION}-bookworm AS js-build
+FROM node:${NODE_VERSION}-bookworm AS js-modules
 WORKDIR /src
 COPY package.json package-lock.json ./
 COPY packages/runner/package.json packages/runner/package.json
@@ -25,14 +35,19 @@ COPY packages/terminal/package.json packages/terminal/package.json
 COPY packages/external-mcp/package.json packages/external-mcp/package.json
 COPY scripts/patch-pi-interactive.mjs scripts/patch-pi-interactive.mjs
 RUN npm ci --ignore-scripts && node scripts/patch-pi-interactive.mjs
+
+# What the runner loads at run time: new only when a dependency changes.
+FROM js-modules AS runtime-modules
+RUN npm prune --omit=dev --ignore-scripts
+
+FROM js-modules AS js-build
 COPY packages/runner packages/runner
 COPY packages/external-mcp packages/external-mcp
 RUN npx esbuild packages/runner/src/main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/runner.mjs \
  && npx esbuild packages/runner/src/bot-mcp.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/bot-mcp.mjs \
  && npx esbuild packages/runner/src/provider-auth-main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/provider-auth.mjs \
  && npx esbuild packages/runner/src/remote-env-server.ts --bundle --platform=node --format=esm --outfile=/out/workspace-env.mjs \
- && npx esbuild packages/external-mcp/src/main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/external-mcp.mjs \
- && npm prune --omit=dev --ignore-scripts
+ && npx esbuild packages/external-mcp/src/main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/external-mcp.mjs
 
 FROM rust:${RUST_VERSION}-bookworm AS adm-build
 WORKDIR /src
@@ -86,10 +101,9 @@ RUN set -eux; case "${TARGETARCH:-amd64}" in \
     echo "$sha  /tmp/fnm.zip" | sha256sum --check; \
     unzip /tmp/fnm.zip -d /usr/local/bin; chmod 0755 /usr/local/bin/fnm; /usr/local/bin/fnm --version
 
-FROM debian:bookworm-slim AS adm-workspace
+FROM debian:bookworm-slim AS workspace-tools
 ARG NODE_VERSION
 ARG OH_MY_ZSH_REVISION=4d4cfc287e9d887b81242c0e431b5f49f9cec5c1
-COPY LICENSE /usr/share/licenses/adm/LICENSE
 RUN apt-get update && apt-get install -y --no-install-recommends bash ca-certificates dtach git tini nano sudo wget zsh \
  && printf '#1000 ALL=(ALL) NOPASSWD: ALL\n' > /etc/sudoers.d/adm && chmod 0440 /etc/sudoers.d/adm \
  && groupadd --gid 1000 node && useradd --uid 1000 --gid 1000 --create-home --shell /usr/bin/zsh node \
@@ -108,20 +122,8 @@ RUN git init /opt/adm/oh-my-zsh \
  && git -C /opt/adm/oh-my-zsh fetch --depth=1 origin "$OH_MY_ZSH_REVISION" \
  && git -C /opt/adm/oh-my-zsh checkout --detach FETCH_HEAD \
  && apt-get purge -y git && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
-COPY image/zshrc /usr/local/share/adm/zshrc
-COPY image/zsh-identity.zsh /usr/local/share/adm/zsh-identity.zsh
-COPY --from=js-build /out/runner.mjs /opt/adm/runner.mjs
-COPY --from=js-build /out/bot-mcp.mjs /opt/adm/bot-mcp.mjs
-COPY --from=js-build /out/workspace-env.mjs /opt/adm/workspace-env.mjs
-COPY --from=js-build /src/node_modules /opt/adm/node_modules
-COPY image/adm-dev-entrypoint /usr/local/bin/adm-dev-entrypoint
-COPY image/adm-after-lease /usr/local/bin/adm-after-lease
-COPY image/adm-init-workspace /usr/local/bin/adm-init-workspace
-COPY image/adm-shell-session /usr/local/bin/adm-shell-session
-COPY image/adm-node-cache-links /usr/local/bin/adm-node-cache-links
-RUN chown root:root /usr/local/bin/adm-dev-entrypoint /usr/local/bin/adm-after-lease /usr/local/bin/adm-init-workspace /usr/local/bin/adm-shell-session /usr/local/bin/adm-node-cache-links /usr/local/share/adm/zshrc /usr/local/share/adm/zsh-identity.zsh \
- && chmod 755 /usr/local/bin/adm-dev-entrypoint /usr/local/bin/adm-after-lease /usr/local/bin/adm-init-workspace /usr/local/bin/adm-shell-session /usr/local/bin/adm-node-cache-links \
- && ln -sfn /workspace/.adm/catalog /repos \
+# These name files that the role copies in last.
+RUN ln -sfn /workspace/.adm/catalog /repos \
  && ln -sfn /workspace/.adm/zsh/.zshrc /home/node/.zshrc \
  && printf '\n# ADM interactive workspace shells.\n. /usr/local/share/adm/zsh-identity.zsh\n' >> /etc/zsh/zshrc
 # TASK-87: caches go on the Pod's scratch disk (/var/lib/adm-scratch, one Longhorn copy on the
@@ -157,22 +159,33 @@ ENV SHELL=/usr/bin/zsh \
 WORKDIR /
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/adm-dev-entrypoint"]
 
+FROM scratch AS workspace-files
+COPY LICENSE /usr/share/licenses/adm/LICENSE
+COPY image/zshrc image/zsh-identity.zsh /usr/local/share/adm/
+COPY --from=js-build /out/runner.mjs /out/bot-mcp.mjs /out/workspace-env.mjs /opt/adm/
+COPY --chmod=755 image/adm-dev-entrypoint image/adm-after-lease image/adm-init-workspace image/adm-shell-session image/adm-node-cache-links /usr/local/bin/
+
+FROM workspace-tools AS adm-workspace
+COPY --link --from=runtime-modules /src/node_modules /opt/adm/node_modules
+COPY --link --from=workspace-files / /
+
 # What coding workspaces and bots share on top of adm-workspace: Claude Code
 # for `adm claude` (TASK-90) in its tmux session, and curl for a bot's shell.
-FROM adm-workspace AS adm-agent
+FROM workspace-tools AS agent-tools
 # Pinned, since the Pod cannot auto-update a root-owned install.
 ARG CLAUDE_CODE_VERSION=2.1.354
 RUN apt-get update && apt-get install -y --no-install-recommends tmux curl \
  && rm -rf /var/lib/apt/lists/*
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force && claude --version
-COPY image/adm-claude /usr/local/bin/adm-claude
-COPY image/adm-claude-mcp /usr/local/bin/adm-claude-mcp
-COPY image/adm-claude-credentials /usr/local/bin/adm-claude-credentials
-COPY image/adm-claude-agents-file /usr/local/bin/adm-claude-agents-file
-COPY image/adm-claude-notes /usr/local/bin/adm-claude-notes
-RUN chmod 0755 /usr/local/bin/adm-claude /usr/local/bin/adm-claude-mcp /usr/local/bin/adm-claude-credentials /usr/local/bin/adm-claude-agents-file /usr/local/bin/adm-claude-notes
 
-FROM adm-agent AS adm-code
+FROM workspace-files AS agent-files
+COPY --chmod=755 image/adm-claude image/adm-claude-mcp image/adm-claude-credentials image/adm-claude-agents-file image/adm-claude-notes /usr/local/bin/
+
+FROM agent-tools AS adm-bot
+COPY --link --from=runtime-modules /src/node_modules /opt/adm/node_modules
+COPY --link --from=agent-files / /
+
+FROM agent-tools AS code-tools
 # Everyday build tools a coding agent expects; npm needs python3, make and g++ for native modules.
 RUN apt-get update && apt-get install -y --no-install-recommends git chromium nano wget ca-certificates tmux \
     build-essential curl python3 pkg-config openssh-client unzip xz-utils bzip2 file patch gnupg \
@@ -183,40 +196,40 @@ RUN apt-get update && apt-get install -y --no-install-recommends git chromium na
  && apt-get update && apt-get install -y --no-install-recommends gh \
  && rm /etc/chromium.d/apikeys \
  && rm -rf /var/lib/apt/lists/*
-COPY image/adm-git-credential /usr/local/bin/adm-git-credential
-COPY image/adm-github-token /usr/local/bin/adm-github-token
-COPY image/adm-git-identity /usr/local/bin/adm-git-identity
-# Ahead of /usr/bin/gh on PATH: gives gh the cluster's GitHub login (TASK-111).
-COPY image/adm-gh /usr/local/bin/gh
-COPY image/browser.mjs /opt/adm/browser.mjs
-# The built-in browser for Pi and Claude Code alike.
-COPY image/adm-browser-mcp /usr/local/bin/adm-browser-mcp
-# ArtifactFS sets core.fsmonitor in each repository to a hook that execs
-# /usr/local/bin/artifact-fs fsmonitor-hook. The hook only reads ArtifactFS state
-# under /workspace/.adm/repositories, so the pinned binary answers it here too,
-# behind ADM's script, which keeps it to the main checkout (ADM-255).
-COPY image/adm-artifact-fs /usr/local/bin/artifact-fs
-COPY --from=go-build /go/bin/artifact-fs /usr/local/lib/adm/artifact-fs
+# The pinned ArtifactFS, behind ADM's script /usr/local/bin/artifact-fs (code-files).
+COPY --chmod=755 --from=artifactfs-build /go/bin/artifact-fs /usr/local/lib/adm/artifact-fs
 # Docker CLI, compose and buildx (static binaries), for the workspace's Docker engine Pod
 # through DOCKER_HOST; same release as the engine image pinned in src/workspaces.rs.
 COPY --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
-# Every new zsh and bash exports a fresh INFISICAL_TOKEN from `adm infisical login` (TASK-138).
-COPY image/adm-infisical-token /usr/local/bin/adm-infisical-token
-COPY image/adm-infisical-env.sh /usr/local/share/adm/infisical-env.sh
-RUN chown root:root /usr/local/bin/artifact-fs /usr/local/lib/adm/artifact-fs \
- && chmod 0755 /usr/local/bin/artifact-fs /usr/local/lib/adm/artifact-fs /usr/local/bin/adm-git-credential /usr/local/bin/adm-github-token /usr/local/bin/adm-git-identity /usr/local/bin/gh /usr/local/bin/adm-infisical-token /usr/local/bin/adm-browser-mcp \
- && chmod 0644 /usr/local/share/adm/infisical-env.sh \
- && printf '\n# ADM: INFISICAL_TOKEN from the cluster login (TASK-138).\n. /usr/local/share/adm/infisical-env.sh\n' | tee -a /etc/zsh/zshenv >> /etc/bash.bashrc \
+# These name files that the role copies in last. Every new zsh and bash exports a fresh
+# INFISICAL_TOKEN from `adm infisical login` (TASK-138).
+RUN printf '\n# ADM: INFISICAL_TOKEN from the cluster login (TASK-138).\n. /usr/local/share/adm/infisical-env.sh\n' | tee -a /etc/zsh/zshenv >> /etc/bash.bashrc \
  && git config --system --add credential.https://github.com.helper '!/usr/local/bin/adm-git-credential' \
  && git config --system include.path /workspace/.adm/gitconfig
 ENV BASH_ENV=/usr/local/share/adm/infisical-env.sh
 
-FROM adm-agent AS adm-bot
+FROM agent-files AS code-files
+COPY --chmod=755 image/adm-git-credential image/adm-github-token image/adm-git-identity image/adm-infisical-token /usr/local/bin/
+# Ahead of /usr/bin/gh on PATH: gives gh the cluster's GitHub login (TASK-111).
+COPY --chmod=755 image/adm-gh /usr/local/bin/gh
+COPY image/browser.mjs /opt/adm/browser.mjs
+# The built-in browser for Pi and Claude Code alike.
+COPY --chmod=755 image/adm-browser-mcp /usr/local/bin/adm-browser-mcp
+# ArtifactFS sets core.fsmonitor in each repository to a hook that execs
+# /usr/local/bin/artifact-fs fsmonitor-hook. The hook only reads ArtifactFS state
+# under /workspace/.adm/repositories, so the pinned binary answers it here too,
+# behind ADM's script, which keeps it to the main checkout (ADM-255).
+COPY --chmod=755 image/adm-artifact-fs /usr/local/bin/artifact-fs
+COPY --chmod=644 image/adm-infisical-env.sh /usr/local/share/adm/infisical-env.sh
+
+FROM code-tools AS adm-code
+COPY --link --from=runtime-modules /src/node_modules /opt/adm/node_modules
+COPY --link --from=code-files / /
 
 # Go without its own tests: they carry private-key fixtures the image credential scan rejects,
 # and building programs never needs them.
-FROM go-build AS go-toolchain
+FROM golang:${GO_VERSION}-bookworm AS go-toolchain
 RUN find /usr/local/go/src \( -name testdata -type d -o -name '*_test.go' \) -prune -exec rm -r {} + \
  && rm /usr/local/go/src/crypto/x509/platform_root_key.pem
 
@@ -226,7 +239,7 @@ RUN rustup component add clippy rustfmt
 # A coding workspace for working on ADM itself: `adm create --role coding --image .../adm-dev:<tag>`.
 # It has everything `npm run ci` needs. Go's caches are in the shared node cache from adm-workspace's ENV;
 # CARGO_HOME is on the per-Pod scratch disk with its registry and git linked there (TASK-176).
-FROM adm-code AS adm-dev
+FROM code-tools AS dev-tools
 # The installer's tests run it on both awks; mawk stays the default, as on Debian and Ubuntu. jq: the tests of build.yml run its scripts.
 RUN apt-get update && apt-get install -y --no-install-recommends gawk jq && update-alternatives --set awk /usr/bin/mawk \
  && rm -rf /var/lib/apt/lists/*
@@ -242,10 +255,14 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     PATH=/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:$PATH
 RUN cargo --version && cargo fmt --version && cargo clippy --version && go version && kubectl version --client
 
+FROM dev-tools AS adm-dev
+COPY --link --from=runtime-modules /src/node_modules /opt/adm/node_modules
+COPY --link --from=code-files / /
+
 FROM debian:bookworm-slim AS adm-repositories
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates fuse3 git util-linux && rm -rf /var/lib/apt/lists/*
 COPY --from=go-build /out/adm-repositories /usr/local/bin/adm-repositories
-COPY --from=go-build /go/bin/artifact-fs /usr/local/bin/artifact-fs
+COPY --from=artifactfs-build /go/bin/artifact-fs /usr/local/bin/artifact-fs
 COPY packages/repositories/git /usr/local/lib/adm-repositories/git
 RUN chown root:root /usr/local/bin/adm-repositories /usr/local/bin/artifact-fs /usr/local/lib/adm-repositories/git \
  && chmod 0755 /usr/local/bin/adm-repositories /usr/local/bin/artifact-fs /usr/local/lib/adm-repositories/git
@@ -262,6 +279,6 @@ COPY --from=gh-build /usr/local/bin/gh /usr/bin/gh
 COPY --from=js-build /out/provider-auth.mjs /opt/adm/provider-auth.mjs
 # The external MCP for Claude (TASK-238): runs this image's adm for approved connectors.
 COPY --from=js-build /out/external-mcp.mjs /opt/adm/external-mcp.mjs
-COPY --from=js-build /src/node_modules /opt/adm/node_modules
+COPY --from=runtime-modules /src/node_modules /opt/adm/node_modules
 ENV NODE_PATH=/opt/adm/node_modules
 WORKDIR /
