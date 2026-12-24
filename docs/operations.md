@@ -192,7 +192,7 @@ docker build -f image/Dockerfile -t adm-dev:0.1.0 .
 
 For local image development, distribute that exact image to the cluster's nodes and pass `--image adm-dev:0.1.0`. Installed releases default to their matching published GHCR reference unless setup configured another image. Building it on the management host does not make it available to Kubernetes. ADM does not install node helpers or change container-runtime configuration.
 
-ADM needs Longhorn, see [storage.md](../deploy/storage.md). `adm setup` creates the default StorageClass `adm-replicated` on it, but doesn't install Longhorn itself. The filesystem must support the required mount behavior. Include the lifecycle service's SQLite PVC and workspace volumes in the backup plan; SQLite WAL compatibility is required for the lifecycle state volume.
+ADM uses Longhorn, or [does less without it](../deploy/storage.md#without-longhorn). `adm setup` creates the default StorageClass `adm-replicated` on it, but doesn't install Longhorn itself. The filesystem must support the required mount behavior. Include the lifecycle service's SQLite PVC and workspace volumes in the backup plan; SQLite WAL compatibility is required for the lifecycle state volume.
 
 When a node stays not Ready for 3 minutes, the lifecycle moves each workspace Pod on it by force deleting that Pod. Its Deployment then starts a replacement on a healthy node, where the replicated volume reattaches. Any agent turn in progress on the dead node is lost and must be resumed. A node that keeps going down and coming back moves its workspaces each time. Kubernetes holds an RWO volume on an unreachable node for up to 6 more minutes (its force-detach timeout) before the replacement can mount it, so expect roughly 10 minutes from failure to a working workspace. The runtime lease ensures a returning old Pod never owns the workspace again. Nothing moves if the lifecycle Pod itself is on the dead node. Node-local volumes cannot move.
 
@@ -619,6 +619,25 @@ adm mcp add github https://api.githubcopilot.com/mcp/ --client-id CLIENT_ID
 
 adm asks for the client secret with a hidden prompt (or reads stdin's first line when it is not a terminal; empty means a public client). The authority keeps the client with the connector, so `adm mcp login` reuses it and refreshes authenticate with it; `adm mcp list --json` shows `clientId`, never the secret. Adding again with another client replaces it and signs in afresh. The CLI also listens on a loopback port, so a browser on the same device finishes sign-in by itself and only the one-time code is passed to the authority. Over SSH the browser is on another device and cannot reach that port: when adm prints `Or paste the URL your browser ended up on:`, paste the full URL from the browser's address bar. Whichever arrives first finishes the sign-in. With stdin closed, adm waits on the loopback port only. The authority stores the grant on its persistent volume beside provider credentials, refreshes it centrally, and gives workspace Pods only access tokens after validating their projected identity. Refresh tokens never reach a Pod, and no token is written to ADM config, workspace files, logs or chat.
 
+A sign-in asks for every scope the server lists. To give agents less, name the scopes with `--scope` (repeat it, or separate them with spaces):
+
+```sh
+adm mcp add NAME URL --scope SCOPE
+```
+
+The connector keeps them, so `adm mcp login` asks for the same ones, and `adm mcp list --json` shows them as `scope`. Adding it again with other scopes signs it out and in again; without `--scope` it keeps the ones it has. To go back to everything the server lists, run `adm mcp remove NAME` and add it again. That doesn't revoke the old login at the server: run `adm mcp logout NAME` first for that.
+
+### Google Search Console
+
+Google's server has two read-only tools: `sites_list`, and `query` for clicks, impressions, click-through rate and position. It lists full access among its scopes, so name the read-only one. In a Google Cloud project, enable the Search Console API, set up the Google Auth Platform (for a Gmail account: External, then Publish app, because a sign-in to an app in Testing ends after 7 days) and create an OAuth client of type Desktop app. Then:
+
+```sh
+adm mcp add search-console https://searchconsole.googleapis.com/mcp --opt-in \
+  --client-id CLIENT_ID --scope https://www.googleapis.com/auth/webmasters.readonly
+```
+
+Google answers `tools/list` without a login, so the tools that `adm` prints don't prove the sign-in works. Ask an agent that has the connector to list the sites.
+
 ### GitHub Actions
 
 The `github` connector shows whether checks passed, but not their logs. GitHub serves its Actions tools at an address of their own, so they are a second connector, with the same OAuth app as `github`, which stays as it is:
@@ -663,6 +682,35 @@ Each name must be in `adm mcp list` (signed out is fine; it works once signed in
 The workspace's list is fixed at create, and `adm inspect NAME` shows it as `MCP connectors` (`none` when it is empty). So a connector you add later, or make `default` later, does not reach workspaces that already exist, and one you make `opt-in` stays with those that have it. Workspaces created without `--mcp` before connectors had an access have no list: they show `all` and keep getting every connector, opt-in and later ones included.
 
 The lifecycle enforces the list from the Pod's identity: the workspace's Pi and Claude Code see only those connectors, and a token request for any other one is refused (403). A listed connector removed later with `adm mcp remove` simply drops out. The built-in `browser`, `bot` and `manager` servers are not connectors and are unaffected.
+
+### A read-only sign-in by default, and one for changes
+
+An agent can do whatever a connector's sign-in allows, also when something it reads misleads it. If a server lets you choose permissions when you sign in, you can add it twice: a read-only sign-in that every new workspace gets, and one that can make changes, only for workspaces that need it. Each connector has its own login, so signing in, refreshing or `adm mcp logout` on one leaves the other alone, unless the server itself ends both.
+
+For Cloudflare, with names that you can choose yourself:
+
+| Connector | Access | What to choose at sign-in | Who gets it |
+| --- | --- | --- | --- |
+| `cloudflare-read` | `default` | Edit Permissions > **Read only** | Every new workspace |
+| `cloudflare` | `opt-in` | The permissions your agents need for changes | Workspaces that ask for it |
+
+```sh
+adm mcp add cloudflare-read https://mcp.cloudflare.com/mcp --opt-in
+adm mcp add cloudflare https://mcp.cloudflare.com/mcp --opt-in
+# Check what each sign-in may do, then:
+adm mcp set cloudflare-read --access default
+```
+
+- **Choose "Read only" at every sign-in of `cloudflare-read`**, also after `adm mcp login cloudflare-read`. Cloudflare selects every permission it is asked for, and ADM neither asks for fewer nor shows what was granted. Before you authorize, check that the permissions you can't turn off only read.
+- **Don't choose "Minimal".** It expects the client to ask for more permissions later, which ADM can't do, so agents would stay without them.
+- "Read only" can still read nearly everything in the account.
+- Cloudflare lists what it granted under Profile > Access Management > Connected Applications. Revoking access there may end both sign-ins.
+
+If you already have a `cloudflare` connector, keep it, add only `cloudflare-read`, and make `cloudflare` opt-in with `adm mcp set cloudflare --access opt-in`. Workspaces that have it keep it.
+
+A workspace that must change something gets the other sign-in when it is created: `adm create my-agent --with-mcp cloudflare`, or `withMcp: ["cloudflare"]` in a bot's `createAgent`.
+
+With the names `cloudflare` and `cloudflare-read`, Claude bots leave out the skills that Cloudflare's server offers, to save tokens. Under another name they are listed. Tools and access are the same either way.
 
 ## GitHub login
 
@@ -873,7 +921,7 @@ gh api "repos/NWylynko/agentic-dev-machines/actions/jobs/$job/logs"
 - **The result:** the run is green when the script exits 0. Bash carries on after a failed command, so use `set -e` or an `exit` of your own. The script's output comes after the line `==> The script starts`. A red run without that line says nothing about ADM: the release name, the script's syntax or the cluster was the problem, and the log says which.
 - **What the script has:** `adm` and `kubectl`, both connected to the cluster as its owner, `sudo`, and this repository's files in the current folder. `sudo systemctl stop k3s` takes the Kubernetes API away and leaves the Pods running, `sudo systemctl start k3s` brings it back. `sudo k3s crictl` shows the containers and images. `tests/cluster/diagnose.sh` prints the state of the whole cluster.
 - **What is real:** ADM, all of it from the published release. The log names the release it installed on the lines `adm --version:` and `in the cluster:`. GitHub's API and Anthropic are fakes, so there are no real logins and Claude gives made-up answers. ghcr.io and github.com are real.
-- **Storage** is a light stand-in for Longhorn. For anything about volumes, add `-f 'inputs[storage]=longhorn'`.
+- **Storage** is k3s's own `local-path`, and ADM runs [without Longhorn](../deploy/storage.md#without-longhorn). For Longhorn, or a release from before ADM could do without it, add `-f 'inputs[storage]=longhorn'`.
 - **Limits:** one node with 4 CPUs, and 60 minutes for everything. The cluster is ready after about 2 minutes, or 3 with Longhorn. Create workspaces with `--no-attach --cpu 1 --memory 2Gi`, or only a few fit.
 
 On 2026-10-16, an isolated Kubernetes permission check verified the lifecycle role against a Pod using an older cached image: target Pod-bound `adm-runtime` TokenRequest succeeded, TokenReview confirmed the namespace, ServiceAccount, Pod UID, and audience, an unrelated audience was rejected, another ServiceAccount name and TokenRequest from the workspace ServiceAccount were forbidden, Pod exec ran as UID 1000, and a namespace apply retry succeeded. The temporary namespaces, ClusterRole, and binding were removed. This validates those API permissions only; it does not validate the new workspace image, full runtime startup, provider access, or persistence across a real Pod replacement.
