@@ -38,14 +38,16 @@ test("a pull request runs what its changes can affect", () => {
   assert.equal(needsBuild(["docs/images/a.png"]), true);
 });
 
-// The switch is one committed value, and both workflows read it (ADM-242).
-test("both workflows get the Déjà vu switch from scripts/ci-plan.mjs", async (t) => {
+// The switch is one committed value, and every workflow reads it (ADM-242).
+test("every workflow gets the Déjà vu switch from scripts/ci-plan.mjs", async (t) => {
   const folder = await mkdtemp(join(tmpdir(), "adm-ci-plan-"));
   t.after(() => rm(folder, { recursive: true }));
   const deleted = YAML.parse(await readFile(".github/workflows/deleted-branches.yml", "utf8")).jobs;
+  const cluster = YAML.parse(await readFile(".github/workflows/cluster-tests.yml", "utf8")).jobs["cluster-tests"];
   const steps = [
     [jobs.plan, jobs.plan.steps.find((step) => step.id === "plan")],
     [deleted.switch, deleted.switch.steps.find((step) => step.id === "switch")],
+    [undefined, cluster.steps.find((step) => step.id === "switch")],
   ];
   assert.equal(typeof useDejavu, "boolean");
   for (const [job, { id, run }] of steps) {
@@ -53,7 +55,7 @@ test("both workflows get the Déjà vu switch from scripts/ci-plan.mjs", async (
     const { status, stderr } = spawnSync("bash", ["-e", "-c", run], { encoding: "utf8", env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_EVENT_NAME: "workflow_dispatch" } });
     assert.equal(status, 0, stderr);
     assert.match(await readFile(output, "utf8"), new RegExp(`^dejavu=${useDejavu}$`, "m"));
-    assert.equal(job.outputs.dejavu, `\${{ steps.${id}.outputs.dejavu }}`);
+    if (job) assert.equal(job.outputs.dejavu, `\${{ steps.${id}.outputs.dejavu }}`);
   }
 });
 

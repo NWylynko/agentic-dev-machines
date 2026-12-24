@@ -327,6 +327,6 @@ test("one commit of deja-vu is used everywhere", async () => {
   const uses = [];
   for (const file of await readdir(new URL("../.github/workflows/", import.meta.url)))
     uses.push(...(await read(`.github/workflows/${file}`)).matchAll(/NWylynko\/deja-vu(\/[a-z-]+)?@(\S+)/gi));
-  assert.deepEqual(uses.map(([, action]) => action).sort(), ["/deleted-branch", undefined].sort());
+  assert.deepEqual(uses.map(([, action]) => action).sort(), ["/deleted-branch", undefined, undefined, undefined].sort());
   for (const [use, , commit] of uses) assert.equal(commit, copied, use);
 });

@@ -53,24 +53,54 @@ function machine(t) {
   return { home, calls, run };
 }
 
-// ADM-243: a file that is missing here would be left out of a full pass.
-test("it runs every cluster test file, the queue tests last", () => {
-  const listed = readFileSync(script, "utf8")
-    .match(/^test_files=\(\n([^)]*)\)$/m)[1]
-    .trim()
-    .split(/\s+/);
-  // The other test files here need no cluster and run in npm test.
-  const files = readdirSync(new URL(".", import.meta.url))
-    .filter((name) => name.endsWith(".test.mjs"))
-    .filter((name) =>
-      /^import .* from "\.\/helpers\.mjs";$/m.test(
-        readFileSync(new URL(name, import.meta.url), "utf8"),
-      ),
-    )
-    .map((name) => `tests/cluster/${name}`);
-  assert.ok(files.length >= 3, files.join(" "));
-  assert.deepEqual([...listed].sort(), files.sort());
-  assert.equal(listed.at(-1), "tests/cluster/agent-queue.test.mjs");
+// The rest of the script needs a machine to wreck, so these run its own
+// functions with other commands.
+const source = readFileSync(script, "utf8");
+const functions = (...names) =>
+  names.map((name) => source.match(new RegExp(`^${name}\\(\\) \\{\\n[^]*?^\\}$`, "m"))[0]).join("\n");
+
+test("only a run of the tests can count as one: when the build or the cluster fails, no test starts", (t) => {
+  const { home } = machine(t);
+  const order = [...source.matchAll(/^ *phase (\S+) (\w+)/gm)].map(([, name, command]) => [name, command]);
+  assert.deepEqual(order.slice(-2), [["cluster", "bring_up_built_cluster"], ['"$part-tests"', "run_tests"]]);
+  assert.equal(source.match(/run-cluster-suite\.mjs/g).length, 1, "only run_tests records anything");
+  for (const [broken, status] of [["images", 3], ["cluster", 3], ["storage-tests", 1], ["", 0]]) {
+    const ran = spawnSync(
+      "bash",
+      ["-uc", `set -o pipefail; logs=$PWD; summary=$PWD/summary; ${functions("finish", "phase")}
+       step() { [ "$1" != "${broken}" ] || false; echo "did $1"; }
+       for name in images cluster storage-tests; do phase $name step $name; done; finish 0 PASSED`],
+      { cwd: mkdtempSync(join(home, "run-")), encoding: "utf8" },
+    );
+    assert.equal(ran.status, status, ran.stdout + ran.stderr);
+    assert.equal(ran.stdout.includes("did storage-tests"), broken === "", ran.stdout);
+  }
+});
+
+test("only the tests' step gets the login to Déjà vu, and the storage tests get Longhorn", (t) => {
+  const { home } = machine(t);
+  const taken = source.match(/^declare -A login\nfor name in [^]*?^done$/m)[0];
+  const run = (part, env) =>
+    spawnSync(
+      "bash",
+      ["-euc", `part=${part}; built=$PWD; ADM_RELEASE_BASE_URL=x; ${taken}
+       sudo() { cat; }; up_cluster() { echo "cluster on $CLUSTER_STORAGE"; env; }
+       node() { echo "node $*"; env; }
+       ${functions("bring_up_built_cluster", "run_tests").replace("tests/cluster/registry.sh", ":")}
+       (bring_up_built_cluster); echo TESTS; (run_tests)`],
+      { cwd: home, encoding: "utf8", env: { PATH: process.env.PATH, ...env } },
+    );
+  const login = { ACTIONS_ID_TOKEN_REQUEST_URL: "the-login", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "the-login" };
+  for (const part of ["workspaces", "queue", "storage"]) {
+    const { status, stdout, stderr } = run(part, login);
+    assert.equal(status, 0, stderr);
+    const [before, tests] = stdout.split("TESTS\n");
+    assert.match(before, new RegExp(`^cluster on ${part === "storage" ? "longhorn" : "light"}$`, "m"));
+    assert.doesNotMatch(before, /the-login/);
+    assert.match(tests, new RegExp(`^node scripts/run-cluster-suite.mjs ${part}$`, "m"));
+    assert.equal(tests.match(/the-login/g).length, 2);
+  }
+  assert.doesNotMatch(run("queue", {}).stdout, /ACTIONS_ID_TOKEN|DEJAVU_TOKEN/, "no login, no empty one");
 });
 
 test("without the explicit flag it only explains itself", (t) => {
@@ -91,7 +121,7 @@ test("it refuses a workspace and a machine that knows a cluster, with every reas
   writeFileSync(join(home, ".kube/config"), "");
   mkdirSync(join(home, ".local/bin"), { recursive: true });
   writeFileSync(join(home, ".local/bin/adm"), "");
-  const { status, stderr } = run(["--throwaway-machine"], {
+  const { status, stderr } = run(["--throwaway-machine", "--part", "queue"], {
     ADM_POD_UID: "pod",
     KUBECONFIG: "/somewhere/config",
   });
@@ -119,6 +149,11 @@ test("a published release gets the same refusals, and can't be mixed with a buil
   for (const args of [
     ["--release"],
     ["--release", "sha-0123456789ab", "--built", home],
+    ["--release", "sha-0123456789ab", "--part", "queue"],
+    ["--built", home],
+    ["--part", "everything"],
+    ["--part"],
+    [],
   ]) {
     const { status, stderr } = run(["--throwaway-machine", ...args]);
     assert.equal(status, 2);
@@ -132,7 +167,7 @@ test("a published release gets the same refusals, and can't be mixed with a buil
 
 test("it takes the GitHub token from the environment and never prints it", (t) => {
   const { home, run } = machine(t);
-  const { status, stdout, stderr } = run(["--throwaway-machine"], {
+  const { status, stdout, stderr } = run(["--throwaway-machine", "--part", "queue"], {
     CLUSTER_GITHUB_TOKEN: "read-only-token-7f3a",
   });
   assert.equal(status, 2);
@@ -158,26 +193,35 @@ test("the workflow that runs it on GitHub is started by hand, holds no secret an
   assert.deepEqual(Object.keys(workflow.jobs), ["cluster-tests"]);
   const { steps, ...job } = workflow.jobs["cluster-tests"];
   // No environment or secrets of the job's own, and it can only read.
-  assert.deepEqual(Object.keys(job).sort(), ["permissions", "runs-on", "timeout-minutes"]);
-  assert.deepEqual(job.permissions, { contents: "read" });
+  assert.deepEqual(Object.keys(job).sort(), ["name", "permissions", "runs-on", "strategy", "timeout-minutes"]);
+  assert.deepEqual(job.permissions, { contents: "read", "id-token": "write" });
+  // The same parts, on the same storage, as in build.yml, or a pass here would
+  // mean something else there.
+  const { cluster } = YAML.parse(readFileSync(new URL("../../.github/workflows/build.yml", import.meta.url), "utf8")).jobs;
+  const parts = cluster.strategy.matrix.include;
+  assert.deepEqual(job.strategy, { "fail-fast": false, matrix: { part: parts.map(({ part }) => part) } });
+  for (const { part, storage } of parts) assert.equal(storage, part === "storage" ? "longhorn" : "light");
   // Expressions are the only way to a secret: only the job's own token, once.
   assert.deepEqual(
     [...text.matchAll(/\$\{\{(.*?)\}\}/gs)]
       .map((match) => match[1].trim())
       .sort(),
-    ["github.ref", "github.sha", "github.token"],
+    ["github.ref", "github.sha", "github.token", "matrix.part", "matrix.part", "matrix.part"],
   );
-  // No action but checkout, so nothing uploads, caches or logs in.
-  const [checkout, command, ...rest] = steps;
+  // No action but checkout and Déjà vu's, so nothing uploads or caches.
+  const [checkout, read, ask, command, diagnose, ...rest] = steps;
+  assert.deepEqual(rest, []);
   assert.match(checkout.uses, /^actions\/checkout@[0-9a-f]{40}$/);
   assert.deepEqual(checkout.with, { "persist-credentials": false });
+  assert.deepEqual([read.id, ask.id], ["switch", "ask"]);
+  assert.equal(ask.if, "steps.switch.outputs.dejavu == 'true'", "with the switch off, nothing is asked");
+  assert.match(ask.uses, /^NWylynko\/deja-vu@/);
+  assert.deepEqual(ask.with, { suites: "${{ matrix.part }}" });
   assert.deepEqual(command, {
-    name: "Build this commit and run the cluster tests",
-    env: { CLUSTER_GITHUB_TOKEN: "${{ github.token }}" },
-    run: "tests/cluster/run-on-throwaway-machine.sh --throwaway-machine",
+    name: "Build this commit and run its cluster tests",
+    if: "steps.ask.outputs.answer != 'passed'",
+    env: { CLUSTER_GITHUB_TOKEN: "${{ github.token }}", PART: "${{ matrix.part }}" },
+    run: 'tests/cluster/run-on-throwaway-machine.sh --throwaway-machine --part "$PART"',
   });
-  assert.deepEqual(
-    rest.map((step) => Object.keys(step).sort()),
-    [["if", "name", "run"]],
-  );
+  assert.equal(diagnose.if, "failure() && steps.ask.outcome != 'failure'");
 });

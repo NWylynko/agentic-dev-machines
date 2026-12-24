@@ -242,6 +242,7 @@ test("only promote and release may write, only on a push, only the jobs named he
   assert.deepEqual(writers, {
     "build.yml verify": { "id-token": "write" },
     "build.yml cluster": { "id-token": "write" },
+    "cluster-tests.yml cluster-tests": { "id-token": "write" },
     "deleted-branches.yml report": { "id-token": "write" },
     "build.yml promote": { packages: "write" },
     "build.yml release": { contents: "write", packages: "write" },
