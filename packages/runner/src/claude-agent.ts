@@ -48,6 +48,7 @@ import {
 } from "./claude-input-box.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
 import type { WorkspaceConnectors } from "./connectors.ts";
+import type { KeptMessages } from "./kept-messages.ts";
 import { clockNote } from "./clock.ts";
 import { shortReason } from "./drain.ts";
 import { diskFullNote } from "./disk-full.ts";
@@ -144,8 +145,9 @@ const chooseConversation = (name: string) =>
 export type ClaudeConversationChoice = "continue" | "clear";
 
 export type ClaudeAgentStatus = {
-  /** runtime-status activity: idle | running | waiting | unavailable | error */
-  status: "idle" | "running" | "waiting" | "unavailable" | "error";
+  /** runtime-status activity. starting: Claude is coming up and has time left
+   * (ADM-299). unavailable: it was never started here. */
+  status: "idle" | "running" | "waiting" | "starting" | "unavailable" | "error";
   error?: string;
   waitingFor?: string;
   /** waiting: the questions of Claude's unanswered AskUserQuestion (TASK-161). */
@@ -192,12 +194,16 @@ export class ClaudeCodeSession {
   readonly state: string;
   readonly configDir: string;
   private reportedStuckPid?: number;
+  /** Since when the Pod's boot, which brings Claude back, runs (main.ts). */
+  bootingSince?: number;
   /** Why the newest login resumes no failed turn (ADM-217). */
   loginResumeError?: string;
   /** "change": loginResumeError was set, which no file Claude writes shows. */
   readonly loginResumeEvents = new EventEmitter().setMaxListeners(0);
   /** The turn this Claude's restart cut off (ADM-180), once a runner looks. */
   restart?: ClaudeRestart;
+  /** A bot's: messages that wait for its Claude to start (ADM-260). */
+  kept?: KeptMessages;
   /** What a conversation that /clear starts should know, besides its prompt. */
   newConversationNote?: (requestId?: string) => Promise<string | undefined>;
   /** What an emptied chat's first prompt should know (ADM-201). */
@@ -457,9 +463,18 @@ export class ClaudeCodeSession {
         () => true,
         () => false,
       );
-      if (!started) return { status: "unavailable" };
+      if (!started)
+        return {
+          status: "unavailable",
+          error: `Claude Code has not been started yet: adm create does that last, once the workspace is ready, and adm ${this.config.name} does it too`,
+        };
       const bootFailure = await this.bootFailure();
       if (bootFailure) return { status: "error", error: bootFailure };
+      if (
+        this.bootingSince !== undefined &&
+        Date.now() - this.bootingSince < CLAUDE_READY_DEADLINE_MS
+      )
+        return { status: "starting" };
       const exit = await this.lastExit();
       return {
         status: "error",
@@ -474,7 +489,7 @@ export class ClaudeCodeSession {
       // No record or status yet: Claude is starting, or stuck on a screen nobody
       // answers. Decided when status is read, so no timer runs.
       if (Date.now() - pane.createdAt < CLAUDE_READY_DEADLINE_MS)
-        return { status: "unavailable" };
+        return { status: "starting" };
       const screen = await this.screen().catch((error) => String(error));
       const error = `Claude Code has not become ready ${Math.round(CLAUDE_READY_DEADLINE_MS / 1000)} s after it started in tmux session claude; its screen:\n${screen}`;
       if (this.reportedStuckPid !== pane.pid) {
@@ -615,7 +630,7 @@ export class ClaudeCodeSession {
         "CLAUDE_CODE_WAITING",
         `Claude Code is waiting for an answer to its own question (${status.waitingFor ?? "input needed"}): a prompt would be typed into that question. Abort it first, or answer it with adm ${this.config.name}`,
       );
-    if (status.status === "error" || status.status === "unavailable")
+    if (["error", "unavailable", "starting"].includes(status.status))
       throw new ApiError(
         409,
         "CLAUDE_CODE_NOT_READY",
@@ -889,7 +904,7 @@ export class ClaudeCodeSession {
     }
     if (status.status === "running" && !status.backgroundShell)
       return ["the current turn"];
-    if (status.status === "unavailable" && (await this.pane()))
+    if (status.status === "starting" && (await this.pane()))
       return ["Claude Code to finish starting"];
     // A Claude that is not up resumes nothing.
     const loginFailure =
@@ -899,7 +914,10 @@ export class ClaudeCodeSession {
     if (loginFailure && claudeLoginResumes(this, loginFailure))
       return ["the current turn, about to resume on the renewed Claude login"];
     return status.status === "idle"
-      ? ((await this.restart?.unfinishedWork()) ?? [])
+      ? [
+          ...((await this.restart?.unfinishedWork()) ?? []),
+          ...(this.kept?.count ? ["a message it has not been given yet"] : []),
+        ]
       : [];
   }
 
@@ -997,12 +1015,16 @@ export class ClaudeCodeSession {
     );
   }
 
-  /** Waits for a Claude that is starting; one that isn't up is no wait. */
-  private async whenStarted() {
+  /** Claude is up and not ready yet. One that isn't up is not starting. */
+  async isStarting() {
     const pane = await this.pane();
     if (!pane || Date.now() - pane.createdAt >= CLAUDE_READY_DEADLINE_MS)
-      return;
-    if ((await this.record(pane))?.status === undefined) await this.whenReady();
+      return false;
+    return (await this.record(pane))?.status === undefined;
+  }
+
+  private async whenStarted() {
+    if (await this.isStarting()) await this.whenReady();
   }
 
   /** Escape to Claude, as a person would: ends the turn or Claude's question. */

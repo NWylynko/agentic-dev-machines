@@ -294,22 +294,27 @@ test(
 );
 
 // TASK-309: when Claude exits at start, adm list/status say how, not just that
-// it "has not become ready 60 s after it started".
+// it "has not become ready 60 s after it started". Until then it is starting,
+// which is no problem to report (ADM-299).
 test(
-  "a Claude that exits at start reports that it exited, and its last screen",
+  "a Claude that starts says so, and one that exits then reports it and its last screen",
   { skip, timeout: 60000 },
   async (t) => {
     const c = await claudeWorkspace(t);
     const bin = join(c.state, "..", "fake-bin");
     await mkdir(bin, { recursive: true });
+    const held = join(bin, "held");
+    await writeFile(held, "");
     await writeFile(
       join(bin, "claude"),
-      "#!/bin/sh\n# A real Claude takes a second or so to give up.\nsleep 0.3\necho 'No conversation found to continue' >&2\nexit 1\n",
+      `#!/bin/sh\nwhile [ -e '${held}' ]; do sleep 0.1; done\necho 'No conversation found to continue' >&2\nexit 1\n`,
       { mode: 0o755 },
     );
     await c.admClaude(["start"], "", {
       PATH: `${bin}:${imageDir}:${process.env.PATH}`,
     });
+    assert.deepEqual(await c.activity(), { status: "starting" });
+    await rm(held);
     // tmux can mark the pane dead a moment before it has the status and the
     // last output, so wait for the report to settle.
     const exited = await c.within(
@@ -335,8 +340,12 @@ test(
     const c = await claudeWorkspace(t);
     assert.deepEqual(
       await c.activity(),
-      { status: "unavailable" },
-      "not started yet",
+      {
+        status: "unavailable",
+        error:
+          "Claude Code has not been started yet: adm create does that last, once the workspace is ready, and adm claude-131 does it too",
+      },
+      "never started: with its cause",
     );
 
     await c.admClaude(["start", "--task"], "first task HOLD");

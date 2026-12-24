@@ -386,6 +386,8 @@ const smokeCiTools = async () => {
     "cargo fmt --version >/dev/null && cargo clippy --version >/dev/null",
     'go=$(sed -n "s/^go //p" packages/repositories/go.mod) && go version | grep -qF "go$go " && test "$(cd packages/repositories && go env GOVERSION)" = "go$go"',
     "kubectl version --client | grep -q 'Client Version: v1\\.36\\.'",
+    // There is no ARM build (ADM-318).
+    'test "$(uname -m)" != x86_64 || test "$(dejavu version)" = "$(sed -n "s/^# Copied from .* (dejavu \\(.*\\))\\.$/\\1/p" scripts/dejavu)"',
   ].join("\n")], { maxBuffer: 1024 * 1024 });
 };
 
@@ -412,7 +414,7 @@ if (role === "adm-dev") {
   await smokeCiTools();
   await smokeDevToolchainsBuildOnTheVolume();
   await smokeKubernetesApiStarts();
-  await smokeAgentShellEnvironment("/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:");
+  await smokeAgentShellEnvironment("/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:/opt/dejavu/bin:");
 } else if (role === "adm-repositories") {
   await smokeImageShipsMtab();
   await run(["test -x /usr/local/bin/adm-repositories", "test -x /usr/local/bin/artifact-fs", "getent passwd 1000 >/dev/null", ...["sudo", "node", "chromium", "gh"].map(absent)].join(" && "));

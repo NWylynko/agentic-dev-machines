@@ -24,6 +24,8 @@ hyper = { version = "1", default-features = false, features = ["http1", "server"
 hyper-util = { version = "0.1", default-features = false, features = ["service", "tokio"] }
 subtle = "2.6"
 tokio = { version = "1", default-features = false, features = ["net", "rt", "time"] }
+kube = { version = "5.3.0", default-features = false, features = ["client", "ring", "rustls-tls"] }
+k8s-openapi = { version = "0.29.0", features = ["v1_36"] }
 
 [dev-dependencies]
 tempfile = "3.23"

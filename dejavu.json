@@ -50,8 +50,10 @@
         "tests/image-layers.test.mjs",
         "tests/ci-plan.test.mjs",
         "tests/publish.test.mjs",
+        "tests/repositories-suite.test.mjs",
         "tests/assemble-release.test.mjs",
         "tests/release-notes.test.mjs",
+        "tests/release-pick.test.mjs",
         "tests/dejavu.test.mjs"
       ],
       "language": "node@24.18.0"
