@@ -269,6 +269,7 @@ fn stop_http_stub(port: u16, server: thread::JoinHandle<()>) {
 /// While `root/runtime-status-hold` exists, the stub never answers: it reads until the
 /// lifecycle gives up on the request, like a runtime whose status read is too slow.
 /// `root/runtime-status-hold-ID` does that to one workspace's runner, while the others answer.
+/// `root/runtime-status-slow-ID` has the seconds one workspace's runner needs for its answer.
 /// `root/runtime-status-ID.json` is workspace
 /// ID's own report, and while `root/runtime-status-down-ID` exists that
 /// workspace's runner answers like one that can't be reached.
@@ -314,6 +315,17 @@ fn start_runtime_status_server(root: &Path) -> (u16, thread::JoinHandle<()>) {
                         while stream.read(&mut [0; 1024]).is_ok_and(|count| count > 0) {}
                     },
                 );
+                continue;
+            }
+            if let Ok(seconds) =
+                fs::read_to_string(root.join(format!("runtime-status-slow-{workspace_id}")))
+            {
+                let needs = Duration::from_secs_f64(seconds.parse().unwrap());
+                thread::spawn(move || {
+                    thread::sleep(needs);
+                    let body = r#"{"activity":{"status":"running"},"selectedModel":null}"#;
+                    answer_fake_server_request(&mut stream, "200 OK", body);
+                });
                 continue;
             }
             if root
@@ -762,6 +774,8 @@ elif args[:3] == ['delete','workloads.kueue.x-k8s.io','agent']:
 elif args[:2] == ['get','storageclass'] and '--ignore-not-found' in args:
     pass  # ADM's own classes (TASK-87) do not exist yet; setup creates them
 elif args[:3] == ['get','storageclass','adm-scratch']:
+    # ADM-323: how many seconds the read of ADM's scratch class takes.
+    if (root/'slow-scratch-class').exists(): time.sleep(float((root/'slow-scratch-class').read_text()))
     print(json.dumps({'provisioner':'driver.longhorn.io','metadata':{'name':args[2]}}))
 elif args[:2] == ['get','storageclass']:
     entered=root/'storage-entered'; entered.write_text('yes')
@@ -15155,10 +15169,10 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     stop_http_stub(runner_port, runner);
 }
 
-/// ADM-315: the runtimes' second starts once the Pods are listed. One that hangs
+/// ADM-315: the runtimes' time starts once the Pods are listed. One that hangs
 /// is given up on after it and costs the others nothing.
 #[test]
-fn a_slow_pod_list_leaves_the_runtimes_their_own_second() {
+fn a_slow_pod_list_leaves_the_runtimes_their_own_time() {
     let fixture = start_maintenance_fixture();
     let (answers, hangs) = (
         fixture.ready_workspace(workspace_spec("answers")),
@@ -15191,8 +15205,97 @@ fn a_slow_pod_list_leaves_the_runtimes_their_own_second() {
     );
 }
 
+/// ADM-323: on a node without spare CPU a runtime gets 3 s to answer, and a list
+/// that took over a second leaves one line that says where the time went.
+#[test]
+fn a_runtime_has_three_seconds_and_a_slow_list_logs_where_the_time_went() {
+    let fixture = start_maintenance_fixture();
+    let [quick, slow, hangs] =
+        ["quick", "slow", "hangs"].map(|name| fixture.ready_workspace(workspace_spec(name)));
+    let file = |name: &str, workspace: &Value| {
+        let id = workspace["id"].as_str().unwrap();
+        fixture.root.path().join(format!("{name}-{id}"))
+    };
+    let slow_lists = || -> Vec<String> {
+        service_log(fixture.root.path())
+            .lines()
+            .filter(|line| line.contains("slow list"))
+            .map(str::to_owned)
+            .collect()
+    };
+    // The three activities, the lines this list logged, and how long it took.
+    let list = || {
+        let before = slow_lists().len();
+        let asked = Instant::now();
+        let (status, list) = fixture.admin("GET", "/v1/workspaces", None);
+        let took = asked.elapsed();
+        assert_eq!(status, 200, "{list}");
+        let activities = [&quick, &slow, &hangs].map(|workspace| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == workspace["id"])
+                .unwrap()["runtime_status"]["activity"]
+                .clone()
+        });
+        (activities, slow_lists().split_off(before), took)
+    };
+    let seconds = |line: &str, part: &str| -> f64 {
+        line.split_once(&format!("{part} "))
+            .and_then(|(_, rest)| rest.split_once(" s"))
+            .and_then(|(seconds, _)| seconds.parse().ok())
+            .unwrap_or_else(|| panic!("no time for {part}: {line}"))
+    };
+
+    // On a busy machine the fake kubectl alone can take a second, so this waits for
+    // a list that was fast.
+    let logged = wait_for(|| {
+        let (_, logged, took) = list();
+        (took < Duration::from_secs(1)).then_some(logged)
+    });
+    assert_eq!(logged, Vec::<String>::new(), "a fast list logs nothing");
+
+    fs::write(file("runtime-status-slow", &slow), "2").unwrap();
+    let (activities, logged, _) = list();
+    for activity in activities {
+        assert_eq!(activity["status"], "running", "{activity}");
+    }
+    let [line] = logged.as_slice() else {
+        panic!("one line for a slow list: {logged:?}")
+    };
+    assert!(seconds(line, "runtimes") >= 2.0, "{line}");
+    assert!(line.contains("for 3 workspaces"), "{line}");
+    assert!(line.ends_with("all 3 runtimes answered"), "{line}");
+
+    fs::write(file("runtime-status-hold", &hangs), "").unwrap();
+    let ([quick_one, slow_one, hung], logged, took) = list();
+    assert_eq!(quick_one["status"], "running", "{quick_one}");
+    assert_eq!(slow_one["status"], "running", "{slow_one}");
+    assert_eq!(hung["status"], "unavailable", "{hung}");
+    assert!(took >= Duration::from_secs(3), "given up after {took:?}");
+    let [line] = logged.as_slice() else {
+        panic!("one line for a slow list: {logged:?}")
+    };
+    // Exactly 3 s when the machine keeps up; the rest is room for a busy one.
+    assert!((3.0..6.0).contains(&seconds(line, "runtimes")), "{line}");
+    assert!(
+        line.ends_with("1 of 3 runtimes gave no answer: hangs"),
+        "{line}"
+    );
+
+    fs::remove_file(file("runtime-status-hold", &hangs)).unwrap();
+    fs::remove_file(file("runtime-status-slow", &slow)).unwrap();
+    fs::write(fixture.root.path().join("slow-pod-list"), "1.5").unwrap();
+    let (_, logged, _) = list();
+    let [line] = logged.as_slice() else {
+        panic!("one line for a slow list: {logged:?}")
+    };
+    assert!(seconds(line, "Pods") >= 1.5, "{line}");
+}
+
 /// ADM-315: a Pod list that doesn't come back is given up on, and `adm list`
-/// blames the list, not the agents, which nobody asked.
+/// blames the list, not the agents, which nobody asked. ADM-323: neither does a
+/// hanging read of the scratch class hold a list up.
 #[test]
 fn a_pod_list_that_hangs_ends_and_is_named_as_the_cause() {
     let fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
@@ -15208,6 +15311,27 @@ fn a_pod_list_that_hangs_ends_and_is_named_as_the_cause() {
     );
     assert!(shown.contains("gave no answer within 5 s"), "{shown}");
     assert!(!shown.contains("Agent unavailable"), "{shown}");
+
+    // The read that asks whether ADM runs without Longhorn is given up on too, and
+    // no answer still means with Longhorn (ADM-295). 20 s is over the 13 s a list may take.
+    fs::remove_file(fixture.root.path().join("slow-pod-list")).unwrap();
+    fs::write(fixture.root.path().join("slow-scratch-class"), "20").unwrap();
+    let asked = Instant::now();
+    let listed = run_released_adm(&fixture, "v9.9.9", fixture.port, &["list", "--json"]);
+    let took = asked.elapsed();
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(took < Duration::from_secs(13), "the list took {took:?}");
+    let list: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let status = &list[0]["runtime_status"];
+    assert_eq!(status["activity"]["status"], "running", "{status}");
+    assert_eq!(status["diskBytes"], 0, "{status}");
+    assert_eq!(status["diskUnavailable"], Value::Null, "{status}");
+    let log = service_log(fixture.root.path());
+    let line = log
+        .lines()
+        .rfind(|line| line.contains("slow list"))
+        .unwrap();
+    assert!(line.contains(", storage class 5."), "{line}");
 }
 
 // --- ADM-250: agent slots follow the live nodes ----------------------------------

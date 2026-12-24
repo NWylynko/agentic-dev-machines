@@ -15,9 +15,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Bound on collecting every runtime's activity for one directory read. Healthy
-/// reads take ~0.25 s live, so one hung runtime delays a list by at most this.
-const RUNTIME_STATUS_TIMEOUT: Duration = Duration::from_secs(1);
+/// Bound on collecting every runtime's activity for one directory read, connecting
+/// included. Healthy reads take ~0.25 s live, so one hung runtime delays a list by at
+/// most this. On a node without spare CPU a runtime can need over a second (ADM-323).
+const RUNTIME_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+/// A list that takes longer logs where the time went.
+const SLOW_LIST: Duration = Duration::from_secs(1);
 const MAX_RUNTIME_STATUS_BYTES: u64 = 64 * 1024;
 pub(crate) const MAX_UPDATE_MAINTENANCE_SECONDS: u64 = 300;
 const UPDATE_MAINTENANCE_ACK_TIMEOUT: Duration = Duration::from_secs(25);
@@ -1170,22 +1173,30 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
     {
         return Ok(());
     }
+    let started = Instant::now();
     // Real bytes on disk per workspace (work + scratch, per copy) from
     // Longhorn, and the CPU and memory in use from metrics-server, read
     // alongside the Pods and runtimes (TASK-87, TASK-114, ADM-265).
-    let (result, disk, without_longhorn, usage) = thread::scope(|scope| {
+    let (reads, disk, without_longhorn, usage) = thread::scope(|scope| {
         let without_longhorn =
-            scope.spawn(|| crate::longhorn_storage::runs_without_longhorn_bounded(cli));
-        let disk = scope.spawn(|| crate::longhorn_storage::namespace_disk_use_bounded(cli));
-        let usage = scope.spawn(|| namespace_usage(cli));
-        let result = enrich_pods_and_runtimes(cli, workspaces);
-        (result, disk.join(), without_longhorn.join(), usage.join())
+            scope.spawn(|| timed(|| crate::longhorn_storage::runs_without_longhorn_bounded(cli)));
+        let disk =
+            scope.spawn(|| timed(|| crate::longhorn_storage::namespace_disk_use_bounded(cli)));
+        let usage = scope.spawn(|| timed(|| namespace_usage(cli)));
+        let reads = enrich_pods_and_runtimes(cli, workspaces);
+        (reads, disk.join(), without_longhorn.join(), usage.join())
     });
-    let disk = disk.unwrap_or_else(|_| Err(anyhow::anyhow!("Longhorn disk read panicked")));
-    let without_longhorn = without_longhorn.unwrap_or(false);
-    let usage = usage.unwrap_or_else(|_| Err(anyhow::anyhow!("metrics read panicked")));
+    let (disk, disk_took) = disk.unwrap_or_else(|_| {
+        let error = anyhow::anyhow!("Longhorn disk read panicked");
+        (Err(error), Duration::ZERO)
+    });
+    let (without_longhorn, class_took) = without_longhorn.unwrap_or((false, Duration::ZERO));
+    let (usage, usage_took) = usage.unwrap_or_else(|_| {
+        let error = anyhow::anyhow!("metrics read panicked");
+        (Err(error), Duration::ZERO)
+    });
     // A queued agent has no Pod yet: its activity is its place in line.
-    crate::agent_queue::show_places_in_line(cli, workspaces);
+    let ((), queue_took) = timed(|| crate::agent_queue::show_places_in_line(cli, workspaces));
     crate::workspace_power::show_power_phases(cli, workspaces)?;
     // What a running create, update or destroy is doing (ADM-221).
     let operations = cli.store()?.running_operations()?;
@@ -1226,7 +1237,45 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
         }
     }
     crate::published_releases::show_versions(workspaces);
-    result
+    let took = started.elapsed();
+    if took > SLOW_LIST {
+        let count = workspaces.iter().filter(|w| w.phase != "deleted").count();
+        let runtimes = match (reads.asked, reads.unanswered.len()) {
+            (0, _) => "no runtime was asked".to_owned(),
+            (asked, 0) => format!("all {asked} runtimes answered"),
+            (asked, silent) => format!(
+                "{silent} of {asked} runtimes gave no answer: {}",
+                reads.unanswered.join(", ")
+            ),
+        };
+        eprintln!(
+            "adm lifecycle: slow list: {:.1} s for {count} workspaces: Pods {:.1} s, then runtimes {:.1} s, then queue {:.1} s; meanwhile disks {:.1} s, metrics {:.1} s, storage class {:.1} s; {runtimes}",
+            took.as_secs_f64(),
+            reads.pods_took.as_secs_f64(),
+            reads.runtimes_took.as_secs_f64(),
+            queue_took.as_secs_f64(),
+            disk_took.as_secs_f64(),
+            usage_took.as_secs_f64(),
+            class_took.as_secs_f64(),
+        );
+    }
+    Ok(())
+}
+
+fn timed<T>(read: impl FnOnce() -> T) -> (T, Duration) {
+    let started = Instant::now();
+    let value = read();
+    (value, started.elapsed())
+}
+
+/// What a list's Pods and runtimes took, for the line a slow list logs.
+struct PodAndRuntimeReads {
+    pods_took: Duration,
+    runtimes_took: Duration,
+    /// How many runtimes were asked for their status.
+    asked: usize,
+    /// The names of those that didn't answer.
+    unanswered: Vec<String>,
 }
 
 /// CPU cores and memory bytes each workspace uses now, from metrics-server:
@@ -1252,7 +1301,8 @@ fn namespace_usage(cli: &crate::Cli) -> Result<HashMap<String, (f64, f64)>> {
     Ok(totals)
 }
 
-fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Result<()> {
+fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> PodAndRuntimeReads {
+    let started = Instant::now();
     let pods = crate::workspaces::kubectl_for_list(
         cli,
         &[
@@ -1267,6 +1317,12 @@ fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> R
         None,
     )
     .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).context("decode workspace Pod list"));
+    let mut reads = PodAndRuntimeReads {
+        pods_took: started.elapsed(),
+        runtimes_took: Duration::ZERO,
+        asked: 0,
+        unanswered: Vec::new(),
+    };
     match pods {
         Ok(pods) => {
             let mut requests = Vec::new();
@@ -1313,9 +1369,16 @@ fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> R
                     );
                 }
             }
-            // The runtimes' own second: a slow Pod list uses none of it (ADM-315).
-            let deadline = Instant::now() + RUNTIME_STATUS_TIMEOUT;
-            collect_runtime_status(cli, workspaces, requests, deadline);
+            // The runtimes' own time: a slow Pod list uses none of it (ADM-315).
+            let asked_at = Instant::now();
+            reads.asked = requests.len();
+            reads.unanswered = collect_runtime_status(
+                cli,
+                workspaces,
+                requests,
+                asked_at + RUNTIME_STATUS_TIMEOUT,
+            );
+            reads.runtimes_took = asked_at.elapsed();
         }
         Err(error) => {
             let cause = format!("Kubernetes did not list the workspace Pods, so no agent was asked for its status: {error:#}").chars().take(2000).collect::<String>();
@@ -1329,19 +1392,24 @@ fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> R
             }
         }
     }
-    Ok(())
+    reads
 }
 
+/// A runtime whose status a list couldn't read.
+struct UnreadRuntime {
+    /// It answered, but not with a status.
+    answered: bool,
+    cause: String,
+}
+
+/// Fills in each runtime's status. Returns the names of those that didn't answer.
 fn collect_runtime_status(
     cli: &crate::Cli,
     workspaces: &mut [Workspace],
     requests: Vec<RuntimeStatusTarget>,
     deadline: Instant,
-) {
-    let client = match reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(1))
-        .build()
-    {
+) -> Vec<String> {
+    let client = match reqwest::blocking::Client::builder().build() {
         Ok(client) => client,
         Err(_) => {
             mark_runtime_status_unavailable(
@@ -1349,9 +1417,13 @@ fn collect_runtime_status(
                 &requests,
                 "runtime status HTTP client is unavailable",
             );
-            return;
+            return requests
+                .iter()
+                .map(|target| workspaces[target.index].name.clone())
+                .collect();
         }
     };
+    let mut unanswered = Vec::new();
     // Every runtime is read at once so a list costs one runtime round trip.
     let (sender, receiver) = mpsc::channel();
     thread::scope(|scope| {
@@ -1367,7 +1439,13 @@ fn collect_runtime_status(
                 if remaining.is_zero() {
                     let _ = sender.send((
                         target.index,
-                        Err("runtime status collection exceeded its 1-second deadline".to_owned()),
+                        Err(UnreadRuntime {
+                            answered: false,
+                            cause: format!(
+                                "runtime status collection exceeded its {}-second deadline",
+                                RUNTIME_STATUS_TIMEOUT.as_secs()
+                            ),
+                        }),
                     ));
                     return;
                 }
@@ -1375,17 +1453,22 @@ fn collect_runtime_status(
                     "http://{host}:{}/v1/workspaces/{}/runtime-status",
                     cli.runtime_status_port, target.workspace_id
                 );
+                let not_a_status = |cause| UnreadRuntime {
+                    answered: true,
+                    cause,
+                };
                 let result = client
                     .get(endpoint)
                     .timeout(remaining)
                     .send()
                     // `{:#}` keeps the source chain (timeout, refused, DNS, ...);
                     // reqwest's own message only says "error sending request".
-                    .map_err(|error| {
-                        format!(
+                    .map_err(|error| UnreadRuntime {
+                        answered: false,
+                        cause: format!(
                             "runtime status request failed: {:#}",
                             anyhow::Error::new(error)
-                        )
+                        ),
                     })
                     .and_then(|response| {
                         let status = response.status();
@@ -1404,23 +1487,29 @@ fn collect_runtime_status(
                                     Some(format!(": {code}: {message}"))
                                 })
                                 .unwrap_or_default();
-                            return Err(format!("runtime status returned HTTP {status}{reported}"));
+                            return Err(not_a_status(format!(
+                                "runtime status returned HTTP {status}{reported}"
+                            )));
                         }
                         let mut body = Vec::new();
                         response
                             .take(MAX_RUNTIME_STATUS_BYTES + 1)
                             .read_to_end(&mut body)
-                            .map_err(|error| {
-                                format!(
+                            .map_err(|error| UnreadRuntime {
+                                answered: false,
+                                cause: format!(
                                     "read runtime status response failed: {:#}",
                                     anyhow::Error::new(error)
-                                )
+                                ),
                             })?;
                         if body.len() as u64 > MAX_RUNTIME_STATUS_BYTES {
-                            return Err("runtime status response exceeded 64 KiB".to_owned());
+                            return Err(not_a_status(
+                                "runtime status response exceeded 64 KiB".to_owned(),
+                            ));
                         }
-                        serde_json::from_slice::<Value>(&body)
-                            .map_err(|_| "runtime status response is invalid JSON".to_owned())
+                        serde_json::from_slice::<Value>(&body).map_err(|_| {
+                            not_a_status("runtime status response is invalid JSON".to_owned())
+                        })
                     });
                 let _ = sender.send((target.index, result));
             });
@@ -1487,10 +1576,17 @@ fn collect_runtime_status(
                     &mut workspaces[index],
                     "runtime returned an invalid status report",
                 ),
-                Err(error) => set_runtime_activity_unavailable(&mut workspaces[index], &error),
+                Err(unread) => {
+                    if !unread.answered {
+                        unanswered.push(workspaces[index].name.clone());
+                    }
+                    set_runtime_activity_unavailable(&mut workspaces[index], &unread.cause);
+                }
             }
         }
     });
+    unanswered.sort();
+    unanswered
 }
 
 fn valid_agents_file_report(agents_file: &Value) -> bool {
