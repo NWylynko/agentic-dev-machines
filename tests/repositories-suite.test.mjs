@@ -118,8 +118,8 @@ test("the repositories job runs the /repos suite as UID 1000 on every run that v
       "Run the /repos tests",
     ],
   );
-  // The merge with main, as every job but Déjà vu's.
-  assert.deepEqual(job.steps[0].with, { "persist-credentials": false });
+  // The merge with main, as every job but Déjà vu's. A release run names its commit.
+  assert.deepEqual(job.steps[0].with, { ref: "${{ needs.plan.outputs.commit }}", "persist-credentials": false });
   assert.equal(job.steps[2].with.targets, "repositories-test");
   for (const step of job.steps) {
     assert.equal(step["continue-on-error"], undefined);

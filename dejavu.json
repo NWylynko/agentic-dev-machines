@@ -54,6 +54,7 @@
         "tests/assemble-release.test.mjs",
         "tests/release-notes.test.mjs",
         "tests/release-pick.test.mjs",
+        "tests/release-report.test.mjs",
         "tests/dejavu.test.mjs"
       ],
       "language": "node@24.18.0"
