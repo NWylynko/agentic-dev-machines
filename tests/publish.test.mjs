@@ -223,7 +223,7 @@ test("every workflow action is pinned to a full commit SHA", async () => {
 // write must not run at all for anything but a push to main or a version tag.
 // The jobs with tests and the one for deleted branches also log in to Déjà vu, which changes
 // nothing in this repository (ADM-242).
-test("only promote and release may write, only on a push, only the jobs named here may log in to Déjà vu, and every job names its permissions", async () => {
+test("only promote and release may publish, only on a push, only rerun may start jobs again, only the jobs named here may log in to Déjà vu, and every job names its permissions", async () => {
   const directory = new URL("../.github/workflows/", import.meta.url);
   const writers = {};
   for (const file of (await readdir(directory)).filter((name) => /\.ya?ml$/.test(name))) {
@@ -246,6 +246,7 @@ test("only promote and release may write, only on a push, only the jobs named he
     "deleted-branches.yml report": { "id-token": "write" },
     "build.yml promote": { packages: "write" },
     "build.yml release": { contents: "write", packages: "write" },
+    "rerun-release.yml rerun": { actions: "write" },
   });
   for (const name of ["promote", "release"])
     assert.match(workflow.jobs[name].if, /^!cancelled\(\) && github\.event_name == 'push' &&/, name);
@@ -255,6 +256,51 @@ test("only promote and release may write, only on a push, only the jobs named he
   assert.deepEqual(report.steps.map((step) => step.uses?.split("@")[0]), ["NWylynko/deja-vu/deleted-branch"], "it runs none of this repository's code");
   assert.deepEqual(workflow.on.push.branches, ["main"]);
   assert.deepEqual(workflow.on.push.tags, ["v[0-9]*"]);
+});
+
+// ADM-305. The workflow runs for every run of Build that ends, a pull request's
+// too, and with a login that may start jobs. So the condition is what protects it.
+test("a failed release run of main is started again once, and no other run ever is", async () => {
+  const file = YAML.parse(await readFile(".github/workflows/rerun-release.yml", "utf8"));
+  assert.deepEqual(file.on, { workflow_run: { workflows: [workflow.name], types: ["completed"] } });
+  assert.deepEqual(Object.keys(file.jobs), ["rerun"]);
+  const { rerun } = file.jobs;
+
+  const repository = { id: 7 };
+  const failed = {
+    id: 42, path: ".github/workflows/build.yml", event: "schedule", head_branch: "main", conclusion: "failure",
+    run_attempt: 1, display_title: "Build", repository, head_repository: { id: 7 },
+  };
+  const urgent = { ...failed, event: "workflow_dispatch", display_title: "Urgent release: agents can't start" };
+  const condition = new Function("github", "startsWith", `return (${rerun.if});`);
+  const starts = (run, run_attempt = "1") =>
+    condition({ event: { workflow_run: run, repository }, run_attempt }, (text, start) => text.toLowerCase().startsWith(start.toLowerCase()));
+  assert.equal(starts(failed), true);
+  assert.equal(starts(urgent), true);
+  for (const [why, run] of Object.entries({
+    "a second failure": { ...failed, run_attempt: 2 },
+    "a second failure of an urgent release": { ...urgent, run_attempt: 2 },
+    "a cancelled run": { ...failed, conclusion: "cancelled" },
+    "a green run": { ...failed, conclusion: "success" },
+    "a skipped run": { ...failed, conclusion: "skipped" },
+    "a pull request": { ...failed, event: "pull_request", head_branch: "feature" },
+    "a pull request from a fork's main": { ...failed, event: "pull_request", head_repository: { id: 8 } },
+    "a pull request with a release's title": { ...urgent, event: "pull_request" },
+    "a fork's run": { ...failed, head_repository: { id: 8 } },
+    "a merge": { ...failed, event: "push" },
+    "a manual run without a reason": { ...urgent, display_title: "Build" },
+    "a trial on a branch": { ...urgent, head_branch: "feature" },
+    "another workflow with the same name": { ...failed, path: ".github/workflows/other.yml" },
+  }))
+    assert.equal(starts(run), false, why);
+  assert.equal(starts(failed, "2"), false, "starting this job again doesn't give the release a third try");
+
+  // It runs none of the repository's code, and the run's texts reach no shell.
+  assert.deepEqual(rerun.steps.map((step) => step.uses), [undefined]);
+  const [{ run, env }] = rerun.steps;
+  assert.deepEqual(env, { GH_TOKEN: "${{ github.token }}", REPO: "${{ github.repository }}", RUN_ID: "${{ github.event.workflow_run.id }}" });
+  assert.doesNotMatch(run, /\$\{\{/);
+  assert.match(run, /gh api --method POST "repos\/\$REPO\/actions\/runs\/\$RUN_ID\/rerun-failed-jobs"/);
 });
 
 const roles = ["adm-bot", "adm-code", "adm-control", "adm-dev", "adm-repositories", "adm-workspace"];
