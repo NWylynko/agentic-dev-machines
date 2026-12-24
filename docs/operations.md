@@ -119,18 +119,62 @@ Read 2m ago, by Claude in worker.
 
 ## Published builds
 
-`.github/workflows/build.yml` checks pull requests in full, tests on a throwaway cluster included, and publishes nothing from them. `main` publishes: it skips the tests when a green run in the last 7 days already tested exactly the same files, and otherwise runs them before it releases. Markdown-only changes skip the tests. FUSE repository tests stay on a machine with `/dev/fuse`. Pushes to `main` that change the build and version tags (`v*`) publish the `linux/amd64` image to `ghcr.io/nwylynko/agentic-dev-machines`:
+`.github/workflows/build.yml` tests pull requests in full, on a throwaway cluster too, and publishes nothing from them. A merge to `main` pushes `linux/amd64` images to `ghcr.io/nwylynko/agentic-dev-machines` and nothing else. ADM is released from `main` in windows, four times a day.
 
-| Git ref  | Image tags                                  |
-| -------- | ------------------------------------------- |
-| `main`   | `latest`, `sha-<commit>`                    |
-| `v0.1.0` | `0.1.0`, `v0.1.0`, `sha-<commit>`           |
+| Tag                           | Moves or appears when                          | Tested                                 |
+| ----------------------------- | ---------------------------------------------- | -------------------------------------- |
+| `sha-<commit>`                | a merge that changes more than Markdown        | **only built and smoke tested**        |
+| `sha-<commit>` with a release | a release run was green                        | in full                                |
+| `latest`                      | together with that GitHub release              | in full                                |
+| `0.1.0`, `v0.1.0`             | the Git tag `v0.1.0` was pushed                | in full, on images of its own          |
 
-After verification and image publishing pass on all native client runners, a `main` build automatically creates a GitHub release under `sha-<commit>` and marks it latest. The release includes native archives for Linux amd64/arm64 and macOS x86_64/arm64, plus checksums. Each archive contains the CLI, compiled runner/terminal, native production Node dependencies, and lifecycle deployment manifests; Linux archives also include the repository helper. Both controller images in the bundled manifests match the release image. Installation needs no checkout. The bundle records its matching `sha-<commit>` workspace image reference; setup can select a different image.
+**So take a `sha-` tag only from [Releases](https://github.com/NWylynko/agentic-dev-machines/releases).** No `adm` command picks another by itself: `adm update` and `install.sh` take the latest release, `adm update-workspace` the images of the installed one, and a custom image its own `latest`. Only `--image` can name one, and `adm list` then shows `beta`.
 
-The installer consumes the latest successful `main` release automatically. Optional `v*` tags also publish pinned releases; they change neither the installer's latest release nor the images' `latest`. Rerunning the same build preserves published assets. An older or unrelated main build is published under its own tag and is not promoted over a newer published build; neither the images' `latest` nor the installer's default moves back when an old run is started again. A draft left by a failed publish is not reused; delete that draft before rerunning the build. Markdown-only pushes skip publication, and a manual Build run tests but publishes nothing; the next push to `main` that changes the build includes them.
+A release includes native archives for Linux amd64/arm64 and macOS x86_64/arm64, plus checksums. Each archive contains the CLI, compiled runner/terminal, native production Node dependencies, and lifecycle deployment manifests; Linux archives also include the repository helper. Both controller images in the bundled manifests match the release image. Installation needs no checkout. The bundle records its matching `sha-<commit>` workspace image reference; setup can select a different image.
 
-Each release's notes start with **What's new**: the change notes (`changes/<id>.md`, format in `changes/README.md`) added since the previous release tag, grouped into New, Fixed, Changed and Removed. Internal notes are left out, and a release with none says "No user-facing changes." Because a release covers everything since the previous tag, docs-only merges and red builds in between are included. The full changelog of every release, newest first, is attached to each release as `CHANGELOG.md` (CI never commits it). Releases from before change notes existed are not in it. Render either locally with `node scripts/release-notes.mjs --tag NAME [--all]`. A pull request that touches `src/`, `packages/`, `image/`, `deploy/` or `install.sh` fails the `change-note` check until it adds a note.
+`v*` tags publish pinned releases; they change neither the installer's latest release nor the images' `latest`. Running a build again keeps published assets, and moves neither `latest` back. A draft left by a failed publish is not reused; delete that draft before running the build again.
+
+### Release runs
+
+**Windows** start at 05:15, 11:15, 17:15 and 23:15 UTC. Each takes the newest commit on `main` that has images, runs every test on it with those images, and only then releases it. It takes about 20 minutes, or 40 with a second try.
+
+- **Nothing to release:** it stops after a minute if only Markdown, `docs/`, `changes/`, tests or CI changed since the last release.
+- **A commit whose images aren't there** is left for the next window, with a warning that names it.
+- **Late or missing:** GitHub can start a window late, or leave it out. The next one takes everything since the last release, and so do its notes.
+- **One at a time:** a release run waits for the one before it, and picks its commit when it really starts.
+
+**Did it work?** Look about 45 minutes after the start:
+
+```sh
+gh run list --workflow build.yml --event schedule --limit 4
+gh run view ID
+```
+
+`gh run view` ends with one of these:
+
+| It says                         | Meaning                                                                    |
+| ------------------------------- | -------------------------------------------------------------------------- |
+| `Released sha-…`                | done                                                                       |
+| `Nothing to release`            | an empty window                                                            |
+| `Nothing was released. JOB: TEST` | red. The job and the test that failed, and a link to the log             |
+| no run at all                   | GitHub left the window out                                                 |
+
+**When it is red,** nothing is released and `latest` stays where it is. The failed jobs start again once by themselves, on the same commit; if they fail again, that window is over. Then merge nothing but the fix or the revert until the cause is known. The next window starts from the newest commit.
+
+**A run that hangs gets no second try.** GitHub cancels a job that runs into its time limit, and only a failed run is started again. Start it again by hand with `gh run rerun ID --failed`, or leave it to the next window.
+
+**An urgent release** doesn't wait for a window:
+
+```sh
+gh workflow run build.yml --ref main -f release-reason="agents can't start since this morning"
+```
+
+- **The reason is public** and opens the release notes: one plain line, at most 200 characters, without `@ < > [ ]` or a backtick.
+- **It runs the same tests,** and none can be left out. It takes `main`'s newest commit, so wait until that commit's images are there, about 10 minutes after the merge.
+- **Look whether it really started,** with `gh run list --workflow build.yml --event workflow_dispatch`. It waits for a release run that is already going, and GitHub keeps only one waiting: a window that comes meanwhile takes its place, and the urgent run shows as cancelled. The window releases the fix too, but without the reason.
+- **If it stops because of the reason,** it is started once more by itself and refuses it again. That does no harm: the reason is checked before any other job. Start a new one with a better reason.
+
+Each release's notes start with **What's new**: the change notes (`changes/<id>.md`, format in `changes/README.md`) added since the previous release tag, grouped into New, Fixed, Changed and Removed. Internal notes are left out, and a release with none says "No user-facing changes." Because a release covers everything since the previous tag, docs-only merges, empty windows and red ones in between are included. The full changelog of every release, newest first, is attached to each release as `CHANGELOG.md` (CI never commits it). Releases from before change notes existed are not in it. Render either locally with `node scripts/release-notes.mjs --tag NAME [--all]`. A pull request that touches `src/`, `packages/`, `image/`, `deploy/` or `install.sh` fails the `change-note` check until it adds a note.
 
 The client and the cluster must run the same release, because the client picks a new workspace's images. Once the cluster is updated, every other client gets ``this is adm sha-X, but the cluster runs sha-Y; run `adm update` ``. `adm update` always gets through. Clients from before this check send no release and get the same message.
 
