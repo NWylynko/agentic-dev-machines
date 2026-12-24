@@ -1395,7 +1395,10 @@ async function runtimeActivityReport(workspace: Workspace) {
   // A Claude Code agent's activity is Claude's, not Pi's (TASK-141).
   if (workspace.claudeCode) {
     const claude = await workspace.claudeCode.status();
+    const waitsFor = await workspace.claudeCode.waitsFor(claude);
     return {
+      // Beside `activity`, whose status scripts read (ADM-307).
+      ...(waitsFor ? { waitsFor } : {}),
       activity: {
         status: claude.status,
         ...(claude.error ? { error: claude.error.slice(0, 2000) } : {}),

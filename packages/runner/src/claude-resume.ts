@@ -143,19 +143,31 @@ function queuedPrompts(entries: TranscriptEntry[]) {
   return waiting;
 }
 
-/** Background commands Claude started and never heard the end of. */
-function lostBackgroundCommands(entries: TranscriptEntry[]) {
-  const running = new Set<string>();
+/** Background commands Claude started and never heard the end of, in order. */
+export function openBackgroundCommands(entries: TranscriptEntry[]) {
+  const calls = new Map<string, string>();
+  const running = new Map<string, string | undefined>();
   for (const entry of entries) {
     if (entry.isSidechain) continue;
+    const content = entry.message?.content;
+    const blocks = Array.isArray(content) ? content : [];
+    for (const { type, id, input } of blocks) {
+      const command = (input as { command?: unknown } | undefined)?.command;
+      if (type === "tool_use" && id && typeof command === "string")
+        calls.set(id, command);
+    }
     const id = entry.toolUseResult?.backgroundTaskId;
-    if (id) running.add(id);
+    if (id) {
+      const call = blocks.find(({ type }) => type === "tool_result");
+      running.set(id, calls.get(call?.tool_use_id ?? ""));
+    }
     const text = userText(entry) ?? entry.attachment?.prompt ?? "";
     if (typeof text === "string" && isNotification(text))
       for (const [, ended] of text.matchAll(/<task-id>([^<]+)<\/task-id>/g))
         running.delete(ended!);
   }
-  return running.size;
+  /** undefined: these entries don't have the call that started it. */
+  return [...running.values()];
 }
 
 type TurnEnded = { entry?: string; stopped?: boolean };
@@ -173,7 +185,7 @@ export function claudeCutOff(
   if (marked && ended.stopped) return undefined;
   let during: ClaudeCutOff["during"];
   if (marked || endsTurn(last)) {
-    if (!lostBackgroundCommands(entries)) return undefined;
+    if (!openBackgroundCommands(entries).length) return undefined;
     during = "background";
   } else {
     during = usesTool(last, "AskUserQuestion")
