@@ -14,6 +14,11 @@ import {
 import { secret, sha256 } from "./secrets.ts";
 
 const APPROVAL_POLL_SECONDS = 25;
+// A token request spends the code or refresh token it brings. Giving up before
+// the lifecycle does would lose the new tokens and leave Claude with a spent
+// one, so this is longer than the lifecycle can wait for its database (ADM-233).
+// src/external_mcp.rs has a test that reads this line.
+const TOKEN_TIMEOUT_MS = 30_000;
 
 export function createOAuth(options: {
   publicUrl: string;
@@ -198,6 +203,10 @@ export function createOAuth(options: {
     if (clientId) context.clientId = clientId;
     const access = secret("adma");
     const refresh = secret("admr");
+    const exchange = (body: Record<string, string>) =>
+      lifecycle("POST", "/v1/external-mcp/token", body, {
+        timeoutMs: TOKEN_TIMEOUT_MS,
+      });
     let exchanged;
     if (grantType === "authorization_code") {
       const code = form.get("code");
@@ -211,7 +220,7 @@ export function createOAuth(options: {
           "invalid_request",
           "code, redirect_uri, client_id and code_verifier are required",
         );
-      exchanged = await lifecycle("POST", "/v1/external-mcp/token", {
+      exchanged = await exchange({
         grantType,
         codeHash: sha256(code),
         clientId,
@@ -230,7 +239,7 @@ export function createOAuth(options: {
           "invalid_request",
           "refresh_token and client_id are required",
         );
-      exchanged = await lifecycle("POST", "/v1/external-mcp/token", {
+      exchanged = await exchange({
         grantType,
         refreshHash: sha256(refreshToken),
         clientId,
