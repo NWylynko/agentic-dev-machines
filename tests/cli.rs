@@ -754,9 +754,11 @@ elif args[:2] == ['get','volumes.longhorn.io']:
     volumes=pathlib.Path(__file__).parent / 'longhorn-volumes.json'
     print(volumes.read_text() if volumes.exists() else json.dumps({'items':[]}))
 elif args[:3] == ['get','pvc','adm-repository-bases']:
-    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
+    modes=pathlib.Path(__file__).parent / 'bases-access-modes'
+    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'accessModes':[modes.read_text() if modes.exists() else 'ReadWriteMany'],'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
 elif args[:3] == ['get','pv','pvc-bases']:
-    print(json.dumps({'metadata':{'name':'pvc-bases'},'spec':{'csi':{'driver':'driver.longhorn.io','volumeHandle':'pvc-bases'}}}))
+    driver=pathlib.Path(__file__).parent / 'bases-driver'
+    print(json.dumps({'metadata':{'name':'pvc-bases'},'spec':{'csi':{'driver':driver.read_text() if driver.exists() else 'driver.longhorn.io','volumeHandle':'pvc-bases'}}}))
 elif args[:2] == ['delete','pv']:
     print('deleted')
 elif args[0] == 'apply':
@@ -7593,6 +7595,69 @@ fn images_lists_cached_and_unpacked_images_and_prune_frees_them() {
     );
     let listed = assert_ok(adm(root.path(), &["images", "list", "--json"]));
     assert_eq!(listed["cache"]["repositories"], json!([]));
+}
+
+/// ADM-295: workspaces share the lifecycle's repository bases only on
+/// Longhorn, and only when the claim itself is Longhorn's and shared.
+#[test]
+fn without_longhorn_or_a_shared_claim_a_workspace_keeps_its_own_repositories() {
+    let root = fixture();
+    let root = root.path();
+    let mounts_bases = |name: &str| {
+        assert_ok(adm(root, &["create", "--json", name]));
+        let applied: Value =
+            serde_json::from_slice(&fs::read(root.join("last-manifest.json")).unwrap()).unwrap();
+        let items = applied["items"].as_array().unwrap();
+        let pod = &items
+            .iter()
+            .find(|item| item["kind"] == "Deployment" && item["metadata"]["name"] == "workspace")
+            .unwrap()["spec"]["template"]["spec"];
+        assert!(
+            pod["containers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|container| container["name"] == "repositories"),
+            "{name} has /repos either way"
+        );
+        let volume = items.iter().any(|item| item["kind"] == "PersistentVolume");
+        assert_eq!(volume, pod.to_string().contains("repository-bases"));
+        volume
+    };
+    let local = r#"{"provisioner":"rancher.io/local-path"}"#;
+    let longhorn = r#"{"provisioner":"driver.longhorn.io"}"#;
+    let refused = "Error from server (Forbidden): adm-scratch is forbidden";
+    for (name, class, mode, driver, shares) in [
+        (
+            "shared",
+            longhorn,
+            "ReadWriteMany",
+            "driver.longhorn.io",
+            true,
+        ),
+        (
+            "doubt",
+            refused,
+            "ReadWriteMany",
+            "driver.longhorn.io",
+            true,
+        ),
+        ("local", local, "ReadWriteOnce", "driver.longhorn.io", false),
+        // Longhorn was added later: the claim is still on the old storage.
+        (
+            "later",
+            longhorn,
+            "ReadWriteOnce",
+            "driver.longhorn.io",
+            false,
+        ),
+        ("nfs", longhorn, "ReadWriteMany", "nfs.csi.k8s.io", false),
+    ] {
+        fs::write(root.join("scratch-class"), class).unwrap();
+        fs::write(root.join("bases-access-modes"), mode).unwrap();
+        fs::write(root.join("bases-driver"), driver).unwrap();
+        assert_eq!(mounts_bases(name), shares, "{name}");
+    }
 }
 
 /// ADM-295: each disk report says that it needs Longhorn, instead of failing

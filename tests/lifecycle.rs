@@ -861,7 +861,7 @@ elif args[:3] == ['get','deployment','workspace']:
 elif args[:3] == ['get','pvc','adm-repository-bases']:
     if (root/'bases-unbound').exists():
         print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{},'status':{'phase':'Pending'}})); sys.exit(0)
-    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
+    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'accessModes':['ReadWriteMany'],'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
 elif args[:3] == ['get','pv','pvc-bases']:
     print(json.dumps({'metadata':{'name':'pvc-bases'},'spec':{'csi':{'driver':'driver.longhorn.io','volumeHandle':'pvc-bases','fsType':'ext4','volumeAttributes':{'share':'true'}}}}))
 elif args[:2] == ['delete','pv']:

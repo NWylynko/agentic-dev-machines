@@ -19,7 +19,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 pub const SCRATCH_STORAGE_CLASS: &str = "adm-scratch";
-const LONGHORN_PROVISIONER: &str = "driver.longhorn.io";
+pub const LONGHORN_PROVISIONER: &str = "driver.longhorn.io";
 /// Why a disk size is missing in `--json` on an installation without Longhorn.
 pub const NEEDS_LONGHORN: &str = "needs Longhorn";
 const LONGHORN_NAMESPACE: &str = "longhorn-system";
