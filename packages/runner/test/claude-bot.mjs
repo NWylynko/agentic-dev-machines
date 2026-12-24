@@ -90,17 +90,19 @@ export async function startClaudeBot(t, botId, runnerEnv = {}) {
     TMUX_TMPDIR: join(directory, "tmux"),
     ADM_CLAUDE_STATE: state,
   };
-  const bot = await startPodRunner(directory, lifecycle, {
-    id: botId,
-    name: botId,
-    role: "bot",
-    host: "127.0.0.1",
-    port,
-    podUid: "11111111-1111-4111-8111-111111111111",
-    harness: "claude",
-    env: { ...podEnv, ...runnerEnv },
-    model: null,
-  });
+  const startPod = () =>
+    startPodRunner(directory, lifecycle, {
+      id: botId,
+      name: botId,
+      role: "bot",
+      host: "127.0.0.1",
+      port,
+      podUid: "11111111-1111-4111-8111-111111111111",
+      harness: "claude",
+      env: { ...podEnv, ...runnerEnv },
+      model: null,
+    });
+  const bot = await startPod();
   const workspaceFile = join(directory, "bot-workspace.json");
   await mkdir(home, { recursive: true });
   await writeFile(
@@ -201,6 +203,11 @@ export async function startClaudeBot(t, botId, runnerEnv = {}) {
     state,
     env,
     logs: () => bot.runner.errors,
+    // The runner alone, as after a crash of its process; Claude goes on.
+    restartRunner: async () => {
+      await bot.runner.stop();
+      bot.runner = (await startPod()).runner;
+    },
     mcp,
     request,
     status,

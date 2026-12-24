@@ -3159,6 +3159,17 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
         "{text}"
     );
 
+    // ADM-201: put off, not lost.
+    let (json, text) = status_with(serde_json::json!({
+        "status":"pending","at":now_ms - 3_600_000,"target":"claude","reason":"waiting on CI",
+        "waitingFor":"the unsent text"
+    }));
+    assert_eq!(json["agent"]["wakeup"]["waitingFor"], "the unsent text");
+    assert!(
+        text.contains("(claude) waits for the unsent text; ADM delivers it once that is gone"),
+        "{text}"
+    );
+
     let (json, text) = status_with(serde_json::json!({
         "status":"failed","at":now_ms - 60_000,"target":"claude","reason":"waiting on CI",
         "error":"Claude Code is not running"

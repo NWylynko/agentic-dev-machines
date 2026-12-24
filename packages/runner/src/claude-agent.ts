@@ -63,6 +63,13 @@ export function claudeAgentUnsupported(action: string): ApiError {
   );
 }
 
+/** What waits while /clear can't be typed safely (claude-input-box.ts). */
+export const CLAUDE_INPUT_BOX_IN_USE =
+  "the unsent text in Claude Code's input box, or the screen open over it";
+
+export const isUnsentTextError = (error: unknown) =>
+  error instanceof ApiError && error.code === "CLAUDE_CODE_UNSENT_TEXT";
+
 type ClaudeSessionRecord = {
   pid: number;
   sessionId: string;
@@ -523,8 +530,8 @@ export class ClaudeCodeSession {
       return before;
     }
     // The turn a restart cut off goes first, and this prompt queues behind it.
-    if (conversation === "clear") await this.restart?.drop();
-    else if (await this.restart?.resume()) {
+    // A new conversation drops it, but only once there is one.
+    if (conversation !== "clear" && (await this.restart?.resume())) {
       whenBusy = "followUp";
       conversation = "continue"; // reloaded already, if it was cold
     }
@@ -539,6 +546,7 @@ export class ClaudeCodeSession {
     // transcript: the prompt is confirmed in that file, from its start.
     const clearedSession =
       conversation === "clear" ? await this.clear() : undefined;
+    if (clearedSession) await this.restart?.drop();
     if (conversation === undefined) await this.refuseColdPrompt();
     const status = await this.status();
     if (status.status === "waiting")

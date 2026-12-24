@@ -80,7 +80,11 @@ import { dockerResetExtension } from "./docker-reset.ts";
 import { clockExtension } from "./clock.ts";
 import { diskFullExtension } from "./disk-full.ts";
 import { managerMessageExtension } from "./manager-messages.ts";
-import { ClaudeCodeSession } from "./claude-agent.ts";
+import {
+  CLAUDE_INPUT_BOX_IN_USE,
+  ClaudeCodeSession,
+  isUnsentTextError,
+} from "./claude-agent.ts";
 import { WorkspaceConnectors, type ConnectorLifecycle } from "./connectors.ts";
 import {
   applyGoal,
@@ -791,29 +795,38 @@ export class Workspace {
 
   /** The bot's armed wakeup (TASK-225), for a Claude bot's status. */
   async wakeup() {
-    return publicSchedule(
-      await this.harness.snapshot(
-        scheduleDocument,
-        this.conversation.id,
-        context,
-      ),
-    ).wakeup;
-  }
-
-  async status() {
-    const inspection = await this.harness.inspect(context);
-    const schedule = publicSchedule(
+    const { wakeup } = publicSchedule(
       await this.harness.snapshot(
         scheduleDocument,
         this.conversation.id,
         context,
       ),
     );
+    const putOff = this.wakeupPutOff;
+    return wakeup && putOff?.id === wakeup.id && wakeup.status === "pending"
+      ? { ...wakeup, waitingFor: putOff.waitingFor }
+      : wakeup;
+  }
+
+  async status() {
+    for (;;) {
+      const { conversation } = this;
+      const status = await this.statusOf(conversation);
+      // The chat may have changed meanwhile, and its loops moved with it.
+      if (this.conversation === conversation) return status;
+    }
+  }
+
+  private async statusOf(conversation: Conversation) {
+    const inspection = await this.harness.inspect(context);
+    const schedule = publicSchedule(
+      await this.harness.snapshot(scheduleDocument, conversation.id, context),
+    );
     const busy = inspection.tasks.some((task) => agentIsBusy(task));
     const activeBash = inspection.tasks.flatMap((task) => {
       if (
         task.record.kind !== "adm.user-bash" ||
-        Number(task.record.conversationId) !== Number(this.conversation.id)
+        Number(task.record.conversationId) !== Number(conversation.id)
       )
         return [];
       const input = task.record.input as BashInput;
@@ -826,7 +839,7 @@ export class Workspace {
         },
       ];
     });
-    const recent = await this.conversation.entries(
+    const recent = await conversation.entries(
       { order: "descending" },
       1000,
       undefined,
@@ -844,7 +857,7 @@ export class Workspace {
       this.config.role === "bot"
         ? await this.harness.snapshot(
             BotProfileDocument,
-            this.conversation.id,
+            conversation.id,
             context,
           )
         : undefined;
@@ -858,9 +871,10 @@ export class Workspace {
             : error
               ? "error"
               : "idle";
+    const { tools } = await conversation.agent(context);
     return {
       ...this.config,
-      conversationId: Number(this.conversation.id),
+      conversationId: Number(conversation.id),
       ...(profile ? { profile } : {}),
       activeBash,
       cacheWarming: this.cacheWarming.status,
@@ -875,9 +889,7 @@ export class Workspace {
       ...(this.agentsFile?.status()
         ? { agentsFile: this.agentsFile.status() }
         : {}),
-      tools: (await this.conversation.agent(context)).tools.map(
-        (tool) => tool.name,
-      ),
+      tools: tools.map((tool) => tool.name),
     };
   }
 
@@ -1056,7 +1068,8 @@ export class Workspace {
         `${this.config.name ?? this.config.id} is a coding agent: only a bot's chat can be cleared. Start its next task in a new chat with adm prompt ${this.config.name ?? "NAME"} TEXT --clear`,
       );
     const cleared = this.claudeCode
-      ? await this.claudeCode.clearChat()
+      ? // Admitted, so no wakeup is typed into the clear.
+        await this.withAdmission(() => this.claudeCode!.clearChat())
       : await this.clearPiChat(by);
     if (!cleared) return { cleared: false };
     const { chat, lastMessage } = cleared;
@@ -1490,29 +1503,13 @@ export class Workspace {
     const requestId = wakeup.pendingRequestId;
     try {
       if (wakeup.target === "claude") {
-        const claude = this.botClaude();
-        await this.admitScheduled(call, async () =>
-          claude.input(
-            wakeup.prompt,
-            requestId,
-            "followUp",
-            await claude.wakeupConversation(),
-          ),
-        );
+        while (!(await this.typeWakeup(wakeup, conversationId, call)))
+          await this.nextEvent("look-again", call);
         return;
       }
       await this.connectors?.refresh();
       await this.admitScheduled(call, async () => {
-        const schedule = await this.harness.snapshot(
-          scheduleDocument,
-          conversationId,
-          call,
-        );
-        if (
-          schedule?.wakeup?.id !== wakeup.id ||
-          schedule.wakeup.pendingRequestId !== requestId
-        )
-          return;
+        if (!(await this.isWakeupDue(wakeup, conversationId, call))) return;
         // The wakeup moves to the new conversation, whose task delivers it.
         if (await this.freshConversationIfCacheExpired(conversationId)) return;
         const owner = await this.harness.conversation(conversationId, call);
@@ -1535,6 +1532,56 @@ export class Workspace {
       );
       throw error;
     }
+  }
+
+  /** Not replaced or stopped since it came due. */
+  private async isWakeupDue(
+    wakeup: WakeupRecord,
+    conversationId: ConversationId,
+    call: Context,
+  ) {
+    const now = (
+      await this.harness.snapshot(scheduleDocument, conversationId, call)
+    )?.wakeup;
+    return (
+      now?.id === wakeup.id && now.pendingRequestId === wakeup.pendingRequestId
+    );
+  }
+
+  /**
+   * Types a due wakeup into the bot's Claude. False when that would need a new
+   * chat and someone's unsent text is in the way (ADM-201): it stays pending.
+   */
+  private async typeWakeup(
+    wakeup: WakeupRecord,
+    conversationId: ConversationId,
+    call: Context,
+  ) {
+    const claude = this.botClaude();
+    try {
+      await this.admitScheduled(call, async () => {
+        if (await this.isWakeupDue(wakeup, conversationId, call))
+          await claude.input(
+            wakeup.prompt,
+            wakeup.pendingRequestId,
+            "followUp",
+            await claude.wakeupConversation(),
+          );
+      });
+    } catch (error) {
+      if (!isUnsentTextError(error)) throw error;
+      if (this.wakeupPutOff?.id !== wakeup.id)
+        console.error(
+          `workspace ${this.config.id}: wakeup ${wakeup.id} is put off: it waits for ${CLAUDE_INPUT_BOX_IN_USE}`,
+        );
+      this.wakeupPutOff = {
+        id: wakeup.id,
+        waitingFor: CLAUDE_INPUT_BOX_IN_USE,
+      };
+      return false;
+    }
+    this.wakeupPutOff = undefined;
+    return true;
   }
 
   async admitLoopInput(
@@ -2427,25 +2474,38 @@ export class Workspace {
         return held ? undefined : { value: await admit() };
       });
       if (admitted) return admitted.value;
-      await new Promise<void>((resolve, reject) => {
-        const signal = call.abortSignal;
-        const settle = (done: () => void) => () => {
-          this.events.off("drain-end", ended);
-          this.events.off("close", closed);
-          signal?.removeEventListener("abort", aborted);
-          done();
-        };
-        const ended = settle(resolve);
-        const closed = settle(() => reject(new Error("the workspace closed")));
-        const aborted = settle(() => reject(signal?.reason));
-        this.events.once("drain-end", ended);
-        this.events.once("close", closed);
-        signal?.addEventListener("abort", aborted, { once: true });
-        if (signal?.aborted) aborted();
-        else if (!this.drains.size) ended();
-      });
+      await this.nextEvent("drain-end", call, () => !this.drains.size);
     }
   }
+
+  /** Resolves on `event`, or at once if it `happened`; rejects on a close. */
+  private nextEvent(event: string, call: Context, happened = () => false) {
+    return new Promise<void>((resolve, reject) => {
+      const signal = call.abortSignal;
+      const settle = (done: () => void) => () => {
+        this.events.off(event, ended);
+        this.events.off("close", closed);
+        signal?.removeEventListener("abort", aborted);
+        done();
+      };
+      const ended = settle(resolve);
+      const closed = settle(() => reject(new Error("the workspace closed")));
+      const aborted = settle(() => reject(signal?.reason));
+      this.events.once(event, ended);
+      this.events.once("close", closed);
+      signal?.addEventListener("abort", aborted, { once: true });
+      if (signal?.aborted) aborted();
+      else if (happened()) ended();
+    });
+  }
+
+  /** On every lease renewal: scheduled work that was put off is tried again. */
+  lookAgain() {
+    this.events.emit("look-again");
+  }
+
+  /** The due wakeup that waits for Claude's input box (ADM-201), and why. */
+  private wakeupPutOff?: { id: string; waitingFor: string };
 
   /** Calls `changed` whenever `unfinishedWork` may have a new answer. */
   async whenWorkChanges(changed: () => void) {

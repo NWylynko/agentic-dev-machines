@@ -174,6 +174,9 @@ fn list(cli: &Cli, name: &str, all: bool, as_json: bool) -> Result<()> {
             );
             println!("        target: {}", text(&item.record["target"]));
         }
+        if let Some(waiting) = item.record["waitingFor"].as_str() {
+            println!("        waits for: {waiting}");
+        }
         if let Some(error) = item.record["error"].as_str() {
             println!("        error: {}", one_line(error, usize::MAX));
         }

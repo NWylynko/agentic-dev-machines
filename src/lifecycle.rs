@@ -1413,19 +1413,20 @@ fn valid_agents_file_report(agents_file: &Value) -> bool {
 /// packages/runner/src/main.ts).
 fn valid_wakeup_report(wakeup: &Value) -> bool {
     wakeup.as_object().is_some_and(|object| {
-        object
-            .keys()
-            .all(|key| ["status", "at", "target", "reason", "error"].contains(&key.as_str()))
+        object.keys().all(|key| {
+            ["status", "at", "target", "reason", "error", "waitingFor"].contains(&key.as_str())
+        })
     }) && ["pending", "failed"].contains(&wakeup["status"].as_str().unwrap_or(""))
         && wakeup["at"].as_u64().is_some()
         && ["pi", "claude"].contains(&wakeup["target"].as_str().unwrap_or(""))
         && wakeup["reason"]
             .as_str()
             .is_some_and(|reason| reason.chars().count() <= 1000)
-        && wakeup.get("error").is_none_or(|error| {
-            error
-                .as_str()
-                .is_some_and(|error| error.chars().count() <= 2000)
+        && ["error", "waitingFor"].iter().all(|key| {
+            wakeup.get(key).is_none_or(|text| {
+                text.as_str()
+                    .is_some_and(|text| text.chars().count() <= 2000)
+            })
         })
 }
 

@@ -1529,6 +1529,9 @@ fn wakeup_line(wakeup: &Value, now_ms: u64) -> Option<String> {
             "Warning: wakeup due {due} ({target}) failed: {} (it was for: {reason})",
             wakeup["error"].as_str().unwrap_or("no error recorded")
         ),
+        _ if let Some(waiting) = wakeup["waitingFor"].as_str() => format!(
+            "Warning: wakeup due {due} ({target}) waits for {waiting}; ADM delivers it once that is gone (it is for: {reason})"
+        ),
         _ if now_ms > at + 60_000 => format!(
             "Warning: wakeup due {due} ({target}) is overdue by {} min and not delivered: {reason}",
             (now_ms - at) / 60_000

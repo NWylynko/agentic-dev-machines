@@ -798,6 +798,7 @@ function startRuntimeLeaseRenewal() {
       // Not awaited: a slow look at the agent never holds up a renewal.
       const agent = workspaces.get(workspaceId);
       if (renewed.name) agent?.renamed(renewed.name);
+      agent?.lookAgain();
       if (agent?.config.role === "bot") {
         const limit = renewed.idleClearAfterSeconds;
         void agent.idle.renewed(limit, () => clearIdleChat(agent, limit!));
@@ -1330,6 +1331,8 @@ async function runtimeWakeupReport(workspace: Workspace) {
     target: wakeup.target,
     // By code point: a cut surrogate pair is JSON the lifecycle refuses.
     reason: [...wakeup.reason].slice(0, 1000).join(""),
+    // Due, but put off (ADM-201).
+    ...("waitingFor" in wakeup ? { waitingFor: wakeup.waitingFor } : {}),
     ...(wakeup.error
       ? { error: [...wakeup.error].slice(0, 2000).join("") }
       : {}),

@@ -414,6 +414,8 @@ function createWakeupTask(admitWakeup: AdmitWakeup) {
           try {
             await admitWakeup(wakeup, runtime.conversationId, call);
           } catch (cause) {
+            // The runner is closing: the next one delivers it.
+            if (call.abortSignal?.aborted) throw cause;
             error = cause instanceof Error ? cause.message : String(cause);
           }
         }
