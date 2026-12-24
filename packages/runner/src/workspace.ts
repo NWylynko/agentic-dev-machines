@@ -6,7 +6,7 @@ import {
   BACKGROUND_CONTEXT as context,
   withAbortSignal,
 } from "@earendil-works/chord/context";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import {
   createRegistry,
   defineExtension,
@@ -1121,11 +1121,11 @@ export class Workspace {
       const notice = doc.noticePending;
       const cleared = doc.cleared;
       doc.noticePending = false;
-      if (!notice) return owner.submit(tx, draft);
+      if (!notice) return owner.admit(tx, draft);
       const { wakeup } = await tx.doc(scheduleDocument, owner.id);
       const requestId = "requestId" in draft ? draft.requestId : undefined;
       const wakeupNote = pendingWakeupNote(wakeup, requestId);
-      return owner.submit(
+      return owner.admit(
         tx,
         cleared
           ? withNotes(draft, undefined, clearedChatNote(cleared, wakeupNote))

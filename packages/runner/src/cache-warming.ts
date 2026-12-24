@@ -10,7 +10,7 @@ import type {
 import { lazyStream } from "@earendil-works/pi-ai";
 import type { Conversation } from "@earendil-works/pi-durable";
 import type { CommitPublication } from "@earendil-works/pi-durable";
-import type { JsonValue } from "@earendil-works/chord";
+import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { CacheWarmingMode } from "./workspace-settings.ts";
 

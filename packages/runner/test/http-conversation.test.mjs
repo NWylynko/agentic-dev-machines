@@ -740,7 +740,10 @@ test("a bot without a selected model waits without admitting onboarding", async 
   assert.equal(input.status, 409);
   assert.equal(input.body.error.code, "MODEL_REQUIRED");
   // The error names a way that needs no terminal (ADM-82).
-  assert.match(input.body.error.message, /adm prompt NAME MESSAGE --model PROVIDER\/MODEL_ID/);
+  assert.match(
+    input.body.error.message,
+    /adm prompt NAME MESSAGE --model PROVIDER\/MODEL_ID/,
+  );
 });
 
 test(
@@ -1653,13 +1656,13 @@ test(
     );
     database.exec(`
       DELETE FROM document_revisions
-      WHERE document_id IN (SELECT id FROM documents WHERE kind = '"adm.bot-profile"');
-      DELETE FROM documents WHERE kind = '"adm.bot-profile"';
+      WHERE document_id IN (SELECT id FROM documents WHERE kind = 'adm.bot-profile');
+      DELETE FROM documents WHERE kind = 'adm.bot-profile';
     `);
     assert.equal(
       database
         .prepare(
-          "SELECT COUNT(*) AS count FROM documents WHERE kind = '\"adm.bot-profile\"'",
+          "SELECT COUNT(*) AS count FROM documents WHERE kind = 'adm.bot-profile'",
         )
         .get().count,
       0,

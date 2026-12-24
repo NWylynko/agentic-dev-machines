@@ -33,18 +33,18 @@
     "runner": "node --import tsx packages/runner/src/main.ts"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.5.0",
-    "@earendil-works/pi-ai": "1.5.0",
-    "@earendil-works/pi-codemode": "1.5.0",
-    "@earendil-works/pi-coding-agent": "1.5.0",
-    "@earendil-works/pi-durable": "1.5.0",
-    "@earendil-works/pi-mcp": "1.5.0",
-    "@earendil-works/pi-schema": "1.5.0",
-    "@earendil-works/pi-tui": "1.5.0",
+    "@earendil-works/chord": "1.11.0",
+    "@earendil-works/pi-ai": "1.11.0",
+    "@earendil-works/pi-codemode": "1.11.0",
+    "@earendil-works/pi-coding-agent": "1.11.0",
+    "@earendil-works/pi-durable": "1.11.0",
+    "@earendil-works/pi-mcp": "1.11.0",
+    "@earendil-works/pi-schema": "1.11.0",
+    "@earendil-works/pi-tui": "1.11.0",
     "@playwright/mcp": "0.0.88"
   },
   "devDependencies": {
-    "@types/node": "24.10.1",
+    "@types/node": "24.19.5",
     "@xterm/headless": "6.0.0",
     "esbuild": "0.28.2",
     "prettier": "3.10.3",
@@ -52,11 +52,8 @@
     "typescript": "7.1.2",
     "yaml": "2.9.0"
   },
-  "//overrides": "Patch releases of what Pi 1.5.0 pins exactly (ADM-162). Remove these when Pi is upgraded.",
+  "//overrides": "Patch release of what Pi 1.11.0 pins exactly (ADM-162). Remove this when Pi is upgraded.",
   "overrides": {
-    "cross-spawn": "7.1.1",
-    "minimatch": "11.0.10",
-    "semver": "7.8.6",
-    "ws": "8.23.1"
+    "semver": "7.8.6"
   }
 }

@@ -78,6 +78,44 @@ async function codingRunner(t: test.TestContext, id: string) {
   return { url, root, directory };
 }
 
+// Pi's terminal is given these objects untyped, so a member a new Pi version
+// starts to call is otherwise missed until someone reaches that code.
+test("everything Pi's terminal calls on its runtime, session and session manager exists", async () => {
+  const connection = new WorkspaceConnection({
+    url: "http://127.0.0.1:1",
+    workspaceId: "unused",
+  });
+  const remote = new DurableInteractiveRuntime(connection);
+  const source = await readFile(
+    fileURLToPath(
+      new URL(
+        "modes/interactive/interactive-mode.js",
+        import.meta.resolve("@earendil-works/pi-coding-agent"),
+      ),
+    ),
+    "utf8",
+  );
+  const surfaces = {
+    runtimeHost: remote,
+    session: remote.session,
+    sessionManager: remote.session.sessionManager,
+  };
+  const missing = [];
+  for (const [name, surface] of Object.entries(surfaces)) {
+    const members = new Set(
+      [...source.matchAll(new RegExp(`\\bthis\\.${name}\\.(\\w+)`, "g"))].map(
+        (match) => match[1]!,
+      ),
+    );
+    assert.ok(members.size > 5, `Pi no longer uses this.${name}`);
+    for (const member of members)
+      if (!(member in surface)) missing.push(`${name}.${member}`);
+  }
+  await remote.dispose();
+  connection.close();
+  assert.deepEqual(missing, []);
+});
+
 test(
   "Pi's session over a workspace reads and changes the workspace's own settings, queue, trust, bash and runs",
   { timeout: TERMINAL_TEST_TIMEOUT_MS },
