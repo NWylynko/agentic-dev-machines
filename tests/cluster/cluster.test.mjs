@@ -32,6 +32,13 @@ test("a new coding workspace commits as the cluster's GitHub account, and again 
       assert.ok(resource.used > 0 && resource.requested > 0 && resource.limits >= resource.requested, JSON.stringify(node));
     }
   });
+  // ADM-265: and adm list shows what the workspace itself uses.
+  await eventually("adm list shows the workspace's CPU and RAM", async () => {
+    const { runtime_status: status } = JSON.parse(await adm("list", "--json")).find((w) => w.name === "ci-git-author");
+    assert.equal(status.usageError, undefined, JSON.stringify(status));
+    assert.ok(status.cpuCores >= 0 && status.memoryBytes > 0, JSON.stringify(status));
+    assert.match(await adm("list"), /^ci-git-author .* \d+\.\dGi /m);
+  });
   await eventually("git author on first start", async () => assert.equal(await author("ci-git-author"), CI_AUTHOR));
   await inWorkspace("ci-git-author", "rm /workspace/.adm/gitconfig");
   await restartPod("ci-git-author");
