@@ -1181,6 +1181,28 @@ mod tests {
         assert_eq!(utc(1_765_459_800), "2025-12-11 13:30Z");
     }
 
+    /// A token request that the server gave up on can still succeed here, and
+    /// then the client's refresh token is spent for nothing (ADM-233).
+    #[test]
+    fn the_server_waits_for_a_token_longer_than_the_database_can_hold_it_up() {
+        let server = include_str!("../packages/external-mcp/src/oauth.ts");
+        let limit = server
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("const TOKEN_TIMEOUT_MS = ")?
+                    .strip_suffix(';')
+            })
+            .expect("TOKEN_TIMEOUT_MS in oauth.ts")
+            .replace('_', "");
+        let limit = Duration::from_millis(limit.parse().unwrap());
+        // Opening the store and the token's own change, and time for the rest.
+        let longest = 2 * crate::workspaces::BUSY_TIMEOUT + Duration::from_secs(5);
+        assert!(
+            limit >= longest,
+            "the external MCP server gives up on a token after {limit:?}, but the lifecycle can take {longest:?}: raise TOKEN_TIMEOUT_MS"
+        );
+    }
+
     thread_local! {
         /// Another connection's write, held open until the code under test
         /// has to wait for it.
