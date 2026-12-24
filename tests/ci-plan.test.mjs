@@ -2,13 +2,13 @@
 // tested without testing it again (ADM-191).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, normalize } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
 import { clusterSuites } from "../scripts/ci.mjs";
-import { useDejavu, needsBuild, needsCluster, plan, recordName, testedBy } from "../scripts/ci-plan.mjs";
+import { useDejavu, needsBuild, needsCluster, plan, readDevImage, recordName, testedBy } from "../scripts/ci-plan.mjs";
 
 const { jobs, concurrency, on } = YAML.parse(await readFile(".github/workflows/build.yml", "utf8"));
 const main = { event: "push", ref: "refs/heads/main" };
@@ -59,6 +59,76 @@ test("every workflow gets the Déjà vu switch from scripts/ci-plan.mjs", async 
   }
 });
 
+const pinned = (character) => `ghcr.io/nwylynko/agentic-dev-machines/adm-dev:sha-${character.repeat(12)}@sha256:${character.repeat(64)}`;
+
+test(".dev-image is one line that names this repository's adm-dev by its whole digest", async () => {
+  assert.equal(readDevImage(await readFile(".dev-image", "utf8")), (await readFile(".dev-image", "utf8")).trimEnd());
+  assert.equal(readDevImage(pinned("a")), pinned("a"));
+  for (const text of [
+    "", "\n", `${pinned("a")}\n\n`, `${pinned("a")}\n${pinned("b")}\n`, `\n${pinned("a")}\n`, `# the image\n${pinned("a")}\n`,
+    ` ${pinned("a")}`, `${pinned("a")} `, `${pinned("a")}\r\n`, pinned("a").slice(0, -1), `${pinned("a")}a`, pinned("a").split("@")[0],
+    pinned("a").replace("/adm-dev", "/adm-code"), pinned("a").replace("ghcr.io/", "ghcr.io.example.com/"), pinned("a").replace("nwylynko", "someone"),
+    pinned("a").replace(":sha-aaaaaaaaaaaa", ""), pinned("a").replace("sha-", "$(id)"), `x\ndejavu=true\n${pinned("a")}`,
+  ])
+    assert.throws(() => readDevImage(text), (error) => /must be one line/.test(error.message) && !error.message.includes("\n"), JSON.stringify(text));
+});
+
+test("plan names the image of the commit that verify checks out, and fails without a usable one", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "adm-dev-image-"));
+  t.after(() => rm(folder, { recursive: true }));
+  const source = await readFile("scripts/ci-plan.mjs", "utf8");
+  let made = 0;
+  // As GitHub does it: a branch, main, and their trial merge, detached.
+  const project = async ({ dejavu, main, branch }) => {
+    const at = join(folder, String(made++));
+    await mkdir(join(at, "scripts"), { recursive: true });
+    const git = (...args) => {
+      const { status, stdout, stderr } = spawnSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: at, encoding: "utf8" });
+      assert.equal(status, 0, stderr);
+      return stdout.trim();
+    };
+    const commit = async (name, files) => {
+      for (const [path, text] of Object.entries(files)) if (text !== undefined) await writeFile(join(at, path), text);
+      git("add", "-A");
+      git("commit", "-q", "--allow-empty", "-m", name);
+    };
+    git("init", "-q", "-b", "main");
+    await commit("start", { "scripts/ci-plan.mjs": source.replace(/^export const useDejavu = .*;$/m, `export const useDejavu = ${dejavu};`) });
+    git("switch", "-q", "-c", "agent/x");
+    await commit("branch", { "a.rs": "", ".dev-image": branch });
+    git("switch", "-q", "main");
+    await commit("main", { "b.rs": "", ".dev-image": main });
+    git("switch", "-q", "--detach");
+    git("merge", "-q", "--no-edit", "-X", "ours", "agent/x");
+    return at;
+  };
+  const run = async (at, event) => {
+    const output = join(at, ".git/output");
+    await writeFile(output, "");
+    const { status, stderr } = spawnSync(process.execPath, ["scripts/ci-plan.mjs"], {
+      cwd: at, encoding: "utf8", env: { PATH: process.env.PATH, GITHUB_OUTPUT: output, GITHUB_EVENT_NAME: event, GITHUB_REF: "refs/pull/1/merge" },
+    });
+    return { status, stderr, image: /^dev-image=(.*)$/m.exec(await readFile(output, "utf8"))?.[1] };
+  };
+  const [ours, theirs] = [`${pinned("a")}\n`, `${pinned("b")}\n`];
+  for (const [dejavu, event, image] of [
+    [true, "pull_request", pinned("b")], [false, "pull_request", pinned("a")],
+    [true, "workflow_dispatch", pinned("a")], [false, "workflow_dispatch", pinned("a")],
+  ]) {
+    const result = await run(await project({ dejavu, main: ours, branch: theirs }), event);
+    assert.deepEqual([result.status, result.image], [0, image], `${dejavu} ${event} ${result.stderr}`);
+  }
+  for (const [dejavu, main, branch, says] of [
+    [true, ours, undefined, /merge main into it/], [true, ours, "secret-text\n", /must be one line/],
+    [false, undefined, undefined, /no \.dev-image/], [false, "secret-text\n", undefined, /must be one line/],
+  ]) {
+    const { status, stderr, image } = await run(await project({ dejavu, main, branch }), "pull_request");
+    assert.deepEqual([status, image], [1, undefined], stderr);
+    assert.match(stderr, says);
+    assert.doesNotMatch(stderr, /secret-text/);
+  }
+});
+
 test("everything the cluster tests import counts as a cluster change", async () => {
   let imports = 0;
   for (const name of await readdir("tests/cluster")) {
@@ -92,7 +162,7 @@ test("main skips its tests only for a tree that a run of this repository tested"
 test("a job left out by plan doesn't hold up a release, and any other missing job does", () => {
   const event_name = "push";
   const fresh = text(plan(main)), known = text(plan({ ...main, testedRun: "x" }));
-  const skipped = { verify: "skipped", cluster: "skipped" };
+  const skipped = { verify: "skipped", repositories: "skipped", cluster: "skipped" };
   assert.equal(runs("promote", { event_name, outputs: fresh, results: {} }), true);
   assert.equal(runs("release", { event_name, outputs: fresh, results: {} }), true);
   assert.equal(runs("cluster", { event_name, outputs: fresh, results: {} }), true);
@@ -109,10 +179,13 @@ test("a job left out by plan doesn't hold up a release, and any other missing jo
     for (const job of ["promote", "binaries"])
       assert.equal(runs("release", { event_name, outputs: known, results: { ...skipped, [job]: result } }), false);
     if (result !== "skipped") {
-      assert.equal(runs("promote", { event_name, outputs: known, results: { verify: result } }), false);
+      for (const job of ["verify", "repositories"])
+        assert.equal(runs("promote", { event_name, outputs: known, results: { ...skipped, [job]: result } }), false, `${job} ${result}`);
       assert.equal(runs("release", { event_name, outputs: known, results: { cluster: result } }), false);
     }
   }
+  for (const result of ["failure", "cancelled", "skipped"])
+    assert.equal(runs("promote", { event_name, outputs: fresh, results: { repositories: result } }), false, `repositories ${result}`);
   assert.equal(runs("release", { event_name, outputs: fresh, results: {}, cancelled: true }), false);
 });
 
@@ -182,17 +255,17 @@ test("the tested check passes only when every planned job passed, and always rep
   const tests = plan({ event: "pull_request", files: ["tests/cli.rs"] });
   const skip = (...names) => Object.fromEntries(names.map((name) => [name, "skipped"]));
   assert.equal(check(all, {}), true);
-  assert.equal(check(documents, skip("verify", "image", "change-note", "binaries", "cluster")), true);
+  assert.equal(check(documents, skip("verify", "repositories", "image", "change-note", "binaries", "cluster")), true);
   assert.equal(check(tests, skip("cluster")), true);
   assert.equal(check(all, skip("change-note", "workflows-reviewed"), "workflow_dispatch"), true);
-  assert.equal(check({}, { plan: "failure", ...skip("verify", "image", "change-note", "binaries", "cluster") }), false);
-  for (const name of ["verify", "image", "change-note", "binaries", "cluster"])
+  assert.equal(check({}, { plan: "failure", ...skip("verify", "repositories", "image", "change-note", "binaries", "cluster") }), false);
+  for (const name of ["verify", "repositories", "image", "change-note", "binaries", "cluster"])
     for (const result of ["failure", "cancelled", "skipped"]) assert.equal(check(all, { [name]: result }), false, `${name} ${result}`);
 
   for (const planned of [all, documents, tests])
     for (const name of ["workflows-reviewed", "secrets"])
       for (const result of ["failure", "cancelled", "skipped"]) {
-        const left = planned === documents ? skip("verify", "image", "change-note", "binaries", "cluster") : planned === tests ? skip("cluster") : {};
+        const left = planned === documents ? skip("verify", "repositories", "image", "change-note", "binaries", "cluster") : planned === tests ? skip("cluster") : {};
         assert.equal(check(planned, { ...left, [name]: result }), false, `${name} ${result}`);
       }
   assert.equal(check(all, skip("change-note", "workflows-reviewed", "secrets"), "workflow_dispatch"), false);
@@ -206,14 +279,15 @@ test("the tested check passes only when every planned job passed, and always rep
   // GitHub takes a missing value for an empty text.
   const records = (needs) => new Function("needs", `return ${everyTestRan.replaceAll(" == ", " === ")};`)(needs);
   const full = { workspaces: "abc", queue: "abc", storage: "abc" };
-  const needs = ({ cluster = "success", parts = full, verify = "success", ran = "abc" } = {}) => ({
+  const needs = ({ cluster = "success", parts = full, verify = "success", ran = "abc", repositories = "abc" } = {}) => ({
     plan: { result: "success", outputs: { tree: "abc" } },
     cluster: { result: cluster, outputs: parts },
     verify: { result: verify, outputs: { "fully-tested-tree": ran } },
+    repositories: { result: "success", outputs: { "fully-tested-tree": repositories } },
   });
   for (const step of [steps[record - 1], steps[record]]) assert.equal(step.if, "env.EVERY_TEST_RAN == 'true'");
   assert.equal(records(needs()), true);
-  for (const left of [{ ran: "" }, { ran: null }, { ran: "abd" }, { cluster: "skipped", parts: {} }, { cluster: "failure" }, { verify: "skipped", ran: "" }, { parts: {} }])
+  for (const left of [{ ran: "" }, { ran: null }, { ran: "abd" }, { cluster: "skipped", parts: {} }, { cluster: "failure" }, { verify: "skipped", ran: "" }, { parts: {} }, { repositories: "" }, { repositories: null }, { repositories: "abd" }])
     assert.equal(records(needs(left)), false, JSON.stringify(left));
   // One part was left out, said nothing, or ran on other code, and the others ran in full.
   for (const part of Object.keys(full))
@@ -223,26 +297,26 @@ test("the tested check passes only when every planned job passed, and always rep
 // GitHub's part in a job: which steps run after each step's outcome, with the
 // login in every step's environment. A step in `answers` ends as given there,
 // and any other command isn't run, except the one that leaves the part out.
-async function walk(t, { event_name, dejavu, answers = {} }) {
+async function walk(t, { job = "cluster", event_name, dejavu, answers = {} }) {
   const folder = await mkdtemp(join(tmpdir(), "adm-cluster-job-"));
   t.after(() => rm(folder, { recursive: true }));
   const variables = join(folder, "env");
   const env = {}, steps = {}, ran = [];
   let failed = false;
-  for (const { id, name = "", uses, run, if: condition = "success()" } of jobs.cluster.steps) {
+  for (const { id, name = "", uses, run, if: condition = "success()" } of jobs[job].steps) {
     const names = ["github", "needs", "inputs", "matrix", "env", "steps", "success", "failure"];
-    const github = { event_name }, inputs = { "cluster-test": "" };
+    const github = { event_name }, inputs = { "cluster-test": "", "repositories-runs": "1" };
     const values = [github, { plan: { outputs: { dejavu } } }, inputs, { part: "storage" }, env, steps, () => !failed, () => failed];
     // Without a word about it, GitHub adds success().
     const whole = /\b(success|failure|always|cancelled)\(\)/.test(condition) ? condition : `success() && (${condition})`;
-    const optional = whole.replace(/steps\.(\w+)\./g, "steps.$1?.").replace(".outputs.answer", ".outputs?.answer").replace("inputs.cluster-test", 'inputs["cluster-test"]');
+    const optional = whole.replace(/steps\.(\w+)\./g, "steps.$1?.").replace(".outputs.answer", ".outputs?.answer").replace(/inputs\.([a-z]+-[a-z]+)/g, 'inputs["$1"]');
     const runs = Boolean(new Function(...names, `return ${optional};`)(...values));
     const step = { outcome: runs ? "success" : "skipped", outputs: {} };
     if (runs) {
       const label = name || uses.split("@")[0];
       ran.push(label);
       Object.assign(step, answers[label]);
-      if (name === "Leave this part out") {
+      if (/^Leave .* out$/.test(name)) {
         const { status, stderr } = spawnSync("bash", ["-e", "-c", run], { encoding: "utf8", env: { PATH: process.env.PATH, GITHUB_ENV: variables } });
         assert.equal(status, 0, stderr);
         for (const line of (await readFile(variables, "utf8")).trim().split("\n")) env[line.split("=")[0]] = line.split("=")[1];
@@ -284,8 +358,46 @@ test("a cluster part asks Déjà vu before a cluster comes up, and only a pull r
   }
 });
 
-test("in a cluster job only the step that runs the tests gets Déjà vu's login, and only through scripts/dejavu", () => {
-  const { defaults, steps, outputs } = jobs.cluster;
+test("only a pull request leaves out the /repos tests, and then builds nothing for them", async (t) => {
+  const job = "repositories", ask = "Ask Déjà vu", leaveOut = "Leave the tests out";
+  const inFull = ["actions/checkout", "actions/setup-node", "docker/setup-buildx-action", "docker/bake-action", "Run the /repos tests"];
+  const asked = [inFull[0], ask, ...inFull.slice(1)];
+  for (const event_name of ["pull_request", "push", "workflow_dispatch"]) {
+    assert.deepEqual(await walk(t, { job, event_name, dejavu: "false" }), { ran: inFull, failed: false });
+    for (const answer of ["run", "", undefined, "odd", "passed"]) {
+      const { ran, failed } = await walk(t, { job, event_name, dejavu: "true", answers: { [ask]: { outcome: "success", outputs: { answer } } } });
+      const left = answer === "passed" && event_name === "pull_request";
+      assert.deepEqual([ran, failed], [left ? [inFull[0], ask, leaveOut] : asked, false], `${event_name} ${answer}`);
+    }
+  }
+  assert.equal(jobs[job].outputs["fully-tested-tree"], "${{ steps.test.outputs.repositories }}");
+});
+
+// ADM-304. Whatever Déjà vu knows, the images are built: the cluster and main need them.
+test("the job image asks about its smoke tests, and only they can be left out", () => {
+  const { steps } = jobs.image;
+  const ask = steps.find((step) => step.name === "Ask Déjà vu");
+  assert.deepEqual([ask.with.suites, ask.if, ask.id], ["images", "needs.plan.outputs.dejavu == 'true'", undefined], "no step can depend on the answer");
+  for (const step of steps) assert.equal(step["continue-on-error"], undefined);
+  assert.match(steps.find((step) => step.name === "Inspect role images").run, /dev\.adm\.release[^]*node image\/scan-secrets\.mjs/);
+});
+
+for (const [job, testStep, suite] of [["repositories", "Run the /repos tests", "repositories"], ["image", "Smoke test role images", "images"]])
+  test(`in the job ${job} only the step that runs the tests gets Déjà vu's login`, () => {
+    assert.deepEqual(stepsWithLogin(jobs[job]), [testStep]);
+    const { run, env } = jobs[job].steps.find((step) => step.name === testStep);
+    assert.equal(run, `node scripts/run-cluster-suite.mjs ${suite} $NO_SKIP`);
+    assert.equal(env.NO_SKIP, "${{ github.event_name != 'pull_request' && '--no-skip' || '' }}");
+  });
+
+// It builds what is released, so it gets no login (ADM-304).
+test("the job binaries has nothing to do with Déjà vu", () => {
+  assert.deepEqual(jobs.binaries.permissions, { contents: "read" });
+  assert.equal(jobs.binaries.defaults, undefined);
+  assert.doesNotMatch(JSON.stringify(jobs.binaries.steps), /deja-vu|run-(cluster-)?suites?\.mjs/);
+});
+
+function stepsWithLogin({ defaults, steps }) {
   const login = { ACTIONS_ID_TOKEN_REQUEST_URL: "the-login", ACTIONS_ID_TOKEN_REQUEST_TOKEN: "the-login" };
   const withLogin = [];
   for (const { name, run, shell = defaults.run.shell } of steps) {
@@ -296,7 +408,12 @@ test("in a cluster job only the step that runs the tests gets Déjà vu's login,
     assert.match(stdout, /^KEPT=1$/m);
     if (stdout.includes("the-login")) withLogin.push(name);
   }
-  assert.deepEqual(withLogin, ["Test"]);
+  return withLogin;
+}
+
+test("in a cluster job only the step that runs the tests gets Déjà vu's login, and only through scripts/dejavu", () => {
+  const { steps, outputs } = jobs.cluster;
+  assert.deepEqual(stepsWithLogin(jobs.cluster), ["Test"]);
   const test = steps.find((step) => step.name === "Test");
   assert.equal(test.env.NO_SKIP, "${{ github.event_name != 'pull_request' && '--no-skip' || '' }}");
   assert.deepEqual(outputs, Object.fromEntries(clusterSuites.map((part) => [part, `\${{ steps.${test.id}.outputs.${part} }}`])));

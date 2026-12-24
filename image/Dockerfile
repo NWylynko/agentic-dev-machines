@@ -68,6 +68,28 @@ RUN set -eux; arch="${TARGETARCH:-amd64}"; \
     curl -fsSLo /tmp/kubectl.sha256 "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/${arch}/kubectl.sha256"; \
     echo "$(cat /tmp/kubectl.sha256)  /usr/local/bin/kubectl" | sha256sum --check; chmod 0755 /usr/local/bin/kubectl
 
+# A real Kubernetes API for the Rust tests, only in adm-dev (ADM-168). Kubernetes is the cluster
+# tests' version (K3S_VERSION in tests/cluster/up.sh), and etcd the one that release is built with.
+FROM debian:bookworm-slim AS kube-apiserver-build
+ARG TARGETARCH
+ARG KUBERNETES_VERSION=1.36.5
+ARG KUBERNETES_SHA256_AMD64=5132c822dd6f8b5713130a006117eb7b800738ac7d4e6d3f0cdd6d306bde14fb
+ARG KUBERNETES_SHA256_ARM64=36ce8c50ea7b8438d345c0c75b97a8ea302a35207c7b04ca34bd0a0fc25b0059
+ARG ETCD_VERSION=3.6.8
+ARG ETCD_SHA256_AMD64=cf9cfe91a4856cb90eed9c99e6aee4b708db2c7888b88a6f116281f04b0ea693
+ARG ETCD_SHA256_ARM64=438f56a700d17ce761510a3e63e6fa5c1d587b2dd4d7a22c179c09a649366760
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN set -eux; arch="${TARGETARCH:-amd64}"; case "$arch" in \
+      amd64) apiserver="$KUBERNETES_SHA256_AMD64"; etcd="$ETCD_SHA256_AMD64" ;; \
+      arm64) apiserver="$KUBERNETES_SHA256_ARM64"; etcd="$ETCD_SHA256_ARM64" ;; \
+      *) echo "no kube-apiserver pinned for ${arch}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /usr/local/bin/kube-apiserver "https://dl.k8s.io/release/v${KUBERNETES_VERSION}/bin/linux/${arch}/kube-apiserver"; \
+    curl -fsSLo /tmp/etcd.tar.gz "https://github.com/etcd-io/etcd/releases/download/v${ETCD_VERSION}/etcd-v${ETCD_VERSION}-linux-${arch}.tar.gz"; \
+    printf '%s\n' "$apiserver  /usr/local/bin/kube-apiserver" "$etcd  /tmp/etcd.tar.gz" | sha256sum --check; \
+    tar -xzf /tmp/etcd.tar.gz -C /usr/local/bin --strip-components=1 --no-same-owner "etcd-v${ETCD_VERSION}-linux-${arch}/etcd"; \
+    chmod 0755 /usr/local/bin/kube-apiserver /usr/local/bin/etcd; kube-apiserver --version; etcd --version
+
 # provider-auth's gh. Pinned, since the login needs --no-expiring (2.108.0 and later, ADM-238);
 # gh's apt repository only has the newest release.
 FROM debian:bookworm-slim AS gh-build
@@ -118,6 +140,20 @@ RUN set -eux; arch="${TARGETARCH:-amd64}"; case "$arch" in \
     curl -fsSLo /tmp/infisical.tar.gz "https://github.com/Infisical/cli/releases/download/v${INFISICAL_VERSION}/cli_${INFISICAL_VERSION}_linux_${arch}.tar.gz"; \
     echo "$sha  /tmp/infisical.tar.gz" | sha256sum --check; \
     tar -xzf /tmp/infisical.tar.gz -C /usr/local/bin --no-same-owner infisical; infisical --version
+
+# Déjà vu's command, only in adm-dev, so that the tests an agent passed are left out in CI (ADM-318).
+# The release that scripts/dejavu names (tests/dejavu.test.mjs). It has no ARM build: there the
+# folder is empty, and scripts/dejavu runs every test.
+FROM debian:bookworm-slim AS dejavu-build
+ARG TARGETARCH
+ARG DEJAVU_VERSION=0.3.0
+ARG DEJAVU_SHA256_AMD64=746072a0d88a9e45ab024add324b6fe20d67c47d5542d3f82c4ccac29faf4e23
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN set -eux; mkdir -p /opt/dejavu/bin; \
+    if [ "${TARGETARCH:-amd64}" != amd64 ]; then echo "no dejavu build for ${TARGETARCH}"; exit 0; fi; \
+    curl -fsSLo /opt/dejavu/bin/dejavu "https://github.com/NWylynko/deja-vu/releases/download/v${DEJAVU_VERSION}/dejavu-linux-x64"; \
+    echo "$DEJAVU_SHA256_AMD64  /opt/dejavu/bin/dejavu" | sha256sum --check; \
+    chmod 0755 /opt/dejavu/bin/dejavu; test "$(/opt/dejavu/bin/dejavu version)" = "$DEJAVU_VERSION"
 
 FROM debian:bookworm-slim AS workspace-tools
 ARG NODE_VERSION
@@ -192,12 +228,18 @@ COPY --link --from=workspace-files / /
 FROM workspace-tools AS agent-tools
 # Pinned, since the Pod cannot auto-update a root-owned install.
 ARG CLAUDE_CODE_VERSION=2.1.354
-RUN apt-get update && apt-get install -y --no-install-recommends tmux curl \
- && rm -rf /var/lib/apt/lists/*
 RUN npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" && npm cache clean --force && claude --version
+# CI's ISO week, such as 2026-W52: a new one makes every RUN below new, here and in the stages on
+# top, so their Debian packages and Chromium are never older than that (ADM-276). upgrade renews the
+# packages of the layers below, and confold keeps the /etc/zsh/zshrc that ADM added a line to.
+# A COPY in those stages uses --link, so that nodes don't download those tools again every week.
+ARG ADM_PACKAGES_WEEK
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends -o Dpkg::Options::=--force-confold \
+ && apt-get install -y --no-install-recommends tmux curl \
+ && rm -rf /var/lib/apt/lists/*
 
 FROM workspace-files AS agent-files
-COPY --chmod=755 image/adm-claude image/adm-claude-mcp image/adm-claude-credentials image/adm-claude-agents-file image/adm-claude-notes /usr/local/bin/
+COPY --chmod=755 image/adm-claude image/adm-claude-mcp image/adm-claude-credentials image/adm-claude-agents-file image/adm-claude-notes image/adm-claude-status-line /usr/local/bin/
 
 FROM agent-tools AS adm-bot
 COPY --link --from=runtime-modules /src/node_modules /opt/adm/node_modules
@@ -215,13 +257,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends git chromium na
  && rm /etc/chromium.d/apikeys \
  && rm -rf /var/lib/apt/lists/*
 # The pinned ArtifactFS, behind ADM's script /usr/local/bin/artifact-fs (code-files).
-COPY --chmod=755 --from=artifactfs-build /go/bin/artifact-fs /usr/local/lib/adm/artifact-fs
+COPY --link --chmod=755 --from=artifactfs-build /go/bin/artifact-fs /usr/local/lib/adm/artifact-fs
 # Docker CLI, compose and buildx (static binaries), for the workspace's Docker engine Pod
 # through DOCKER_HOST; same release as the engine image pinned in src/workspaces.rs.
-COPY --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d /usr/local/bin/docker /usr/local/bin/docker
-COPY --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
+COPY --link --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d /usr/local/bin/docker /usr/local/bin/docker
+COPY --link --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
 # In /usr/bin: in /usr/local/bin it would make `npm install -g @infisical/cli` fail (EEXIST).
-COPY --from=infisical-build /usr/local/bin/infisical /usr/bin/infisical
+COPY --link --from=infisical-build /usr/local/bin/infisical /usr/bin/infisical
 # These name files that the role copies in last. Every new zsh and bash exports a fresh
 # INFISICAL_TOKEN from `adm infisical login` (TASK-138).
 RUN printf '\n# ADM: INFISICAL_TOKEN from the cluster login (TASK-138).\n. /usr/local/share/adm/infisical-env.sh\n' | tee -a /etc/zsh/zshenv >> /etc/bash.bashrc \
@@ -263,16 +305,20 @@ FROM code-tools AS dev-tools
 # The installer's tests run it on both awks; mawk stays the default, as on Debian and Ubuntu. jq: the tests of build.yml run its scripts.
 RUN apt-get update && apt-get install -y --no-install-recommends gawk jq && update-alternatives --set awk /usr/bin/mawk \
  && rm -rf /var/lib/apt/lists/*
-COPY --from=rust-toolchain /usr/local/rustup /usr/local/rustup
-COPY --from=rust-toolchain /usr/local/cargo/bin /usr/local/cargo/bin
-COPY --from=go-toolchain /usr/local/go /usr/local/go
-COPY --from=kubectl-build /usr/local/bin/kubectl /usr/local/bin/kubectl
+COPY --link --from=rust-toolchain /usr/local/rustup /usr/local/rustup
+COPY --link --from=rust-toolchain /usr/local/cargo/bin /usr/local/cargo/bin
+COPY --link --from=go-toolchain /usr/local/go /usr/local/go
+COPY --link --from=kubectl-build /usr/local/bin/kubectl /usr/local/bin/kubectl
+COPY --link --from=kube-apiserver-build /usr/local/bin/kube-apiserver /usr/local/bin/etcd /usr/local/bin/
+# In a folder of its own: build.yml's verify gives the folder of `dejavu` to node, and the tests
+# take that folder off PATH to run without it.
+COPY --link --from=dejavu-build /opt/dejavu /opt/dejavu
 # `cargo install`/`go install` binaries on the work volume.
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/var/lib/adm-scratch/cache/cargo \
     CARGO_INSTALL_ROOT=/workspace/.adm/cargo \
     GOPATH=/workspace/.adm/go \
-    PATH=/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:$PATH
+    PATH=/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:/opt/dejavu/bin:$PATH
 RUN cargo --version && cargo fmt --version && cargo clippy --version && go version && kubectl version --client
 
 FROM dev-tools AS adm-dev
@@ -290,6 +336,17 @@ RUN chown root:root /usr/local/bin/adm-repositories /usr/local/bin/artifact-fs /
 # (containerd does not create it) and a passwd entry for the mounting user.
 RUN ln -s /proc/self/mounts /etc/mtab \
  && groupadd --gid 1000 node && useradd --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin node
+
+# Not a role, and never published: the /repos file system tests, on what the sidecar ships
+# (CI's job `repositories`, ADM-288). Run it privileged, as UID 1000, with the number of runs.
+FROM adm-repositories AS repositories-test
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+COPY --from=go-build --chown=1000:1000 /go/pkg/mod /go/pkg/mod
+ENV PATH=/usr/local/go/bin:$PATH GOPATH=/go GOCACHE=/tmp/go-build HOME=/tmp
+COPY packages/repositories/ /src/packages/repositories/
+COPY image/adm-artifact-fs /src/image/adm-artifact-fs
+USER 1000:1000
+ENTRYPOINT ["/src/packages/repositories/test.sh", "--every-test"]
 
 FROM node:${NODE_VERSION}-bookworm AS adm-control
 COPY --from=adm-build /src/target/release/adm /usr/local/bin/adm

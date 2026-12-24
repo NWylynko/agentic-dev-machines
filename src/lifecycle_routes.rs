@@ -496,7 +496,7 @@ fn admit_bot_operation(call: &Call) -> Answer<Admitted> {
     if prepared.request["kind"] == "create" {
         crate::client_release::apply_release_images_to_bot_create(&mut prepared.request["spec"])?;
         // The creating bot manages the agent (TASK-140), whatever the spec says.
-        prepared.request["spec"]["manager"] = Value::String(bot.id);
+        prepared.request["spec"]["manager"] = Value::String(bot.id.clone());
     }
     let mut request = request_from_json(&prepared.request).map_err(BadBody::from)?;
     match &mut request {
@@ -511,6 +511,7 @@ fn admit_bot_operation(call: &Call) -> Answer<Admitted> {
                 !spec.skip_queue,
                 "a bot's agents always wait in the agent queue; only adm create has --skip-queue"
             );
+            spec.created_by_bot = Some(bot.id);
             crate::claude_agents::refuse_no_agent_from_bot(spec, prepared.default_harness)?;
             // Nobody types to a bot's agent: its Claude starts on the task.
             crate::claude_agents::require_claude_task(spec)?;

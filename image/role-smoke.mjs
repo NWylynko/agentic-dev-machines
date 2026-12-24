@@ -386,6 +386,26 @@ const smokeCiTools = async () => {
     "cargo fmt --version >/dev/null && cargo clippy --version >/dev/null",
     'go=$(sed -n "s/^go //p" packages/repositories/go.mod) && go version | grep -qF "go$go " && test "$(cd packages/repositories && go env GOVERSION)" = "go$go"',
     "kubectl version --client | grep -q 'Client Version: v1\\.36\\.'",
+    // There is no ARM build (ADM-318).
+    'test "$(uname -m)" != x86_64 || test "$(dejavu version)" = "$(sed -n "s/^# Copied from .* (dejavu \\(.*\\))\\.$/\\1/p" scripts/dejavu)"',
+  ].join("\n")], { maxBuffer: 1024 * 1024 });
+};
+
+// ADM-168: the Rust tests start a Kubernetes API server of their own, as the workspace's user.
+const smokeKubernetesApiStarts = async () => {
+  const kubectl = "kubectl --server https://127.0.0.1:6443 --insecure-skip-tls-verify --token smoke";
+  await execute("docker", ["run", "--rm", "--init", "--network", "none", "--user", "1000:1000", "--entrypoint", "/bin/bash", image, "-ec", [
+    'cd "$(mktemp -d)"',
+    "openssl genrsa -out sa.key 2048 2>/dev/null",
+    "echo smoke,smoke,smoke,system:masters > tokens.csv",
+    "etcd --data-dir etcd --listen-peer-urls http://127.0.0.1:0 >etcd.log 2>&1 &",
+    // It takes the address to advertise from the default route, and there is none here.
+    "kube-apiserver --etcd-servers http://127.0.0.1:2379 --bind-address 127.0.0.1 --advertise-address 192.0.2.1 --cert-dir certs --token-auth-file tokens.csv --authorization-mode RBAC --service-account-issuer https://kubernetes.default.svc --service-account-key-file sa.key --service-account-signing-key-file sa.key --service-cluster-ip-range 10.0.0.0/24 >apiserver.log 2>&1 &",
+    "for _ in $(seq 60); do",
+    `  if ${kubectl} get --raw /readyz >/dev/null 2>&1; then ${kubectl} create namespace smoke; exit; fi`,
+    "  sleep 1",
+    "done",
+    "tail -n 20 etcd.log apiserver.log >&2; exit 1",
   ].join("\n")], { maxBuffer: 1024 * 1024 });
 };
 
@@ -393,7 +413,8 @@ if (role === "adm-dev") {
   await execute("docker", ["run", "--rm", image, "/usr/local/bin/adm-dev-entrypoint", "--check"]);
   await smokeCiTools();
   await smokeDevToolchainsBuildOnTheVolume();
-  await smokeAgentShellEnvironment("/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:");
+  await smokeKubernetesApiStarts();
+  await smokeAgentShellEnvironment("/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:/opt/dejavu/bin:");
 } else if (role === "adm-repositories") {
   await smokeImageShipsMtab();
   await run(["test -x /usr/local/bin/adm-repositories", "test -x /usr/local/bin/artifact-fs", "getent passwd 1000 >/dev/null", ...["sudo", "node", "chromium", "gh"].map(absent)].join(" && "));

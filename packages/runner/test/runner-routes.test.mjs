@@ -5,6 +5,7 @@ import "./host-environment.ts";
 // in any other. After a change that is meant to change an answer:
 //   ADM_RECORD_CONTRACT=1 node --test packages/runner/test/runner-routes.test.mjs
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
@@ -24,7 +25,39 @@ const config = (id, more) =>
     ...more,
   });
 
-// {pi} is /v1/workspaces/coder, a Pi agent.
+// {pi} is /v1/workspaces/coder, a Pi agent; {claude} is claudette, a Claude
+// agent whose Claude Code isn't running; {bot} is claudia, a Claude bot like it.
+const paths = {
+  "{pi}": "/v1/workspaces/coder",
+  "{claude}": "/v1/workspaces/claudette",
+  "{bot}": "/v1/workspaces/claudia",
+};
+const written = (request) =>
+  request.replace(/\{(pi|claude|bot)\}/, (name) => paths[name]);
+// Every route of a workspace.
+const routes = Object.entries({
+  GET: "history entries events notes tools branches tree settings models resources trust extensions queue bash/x/events extensions/commands/x/events",
+  PUT: "kubernetes-connection branch settings model trust",
+  POST: "drain agent-ready agent-messages clear input abort resume retry queue/clear new import compact reset tree goals loops wakeup bash bash/x/abort resources/reload extensions/commands extensions/shortcuts extensions/commands/x/ui extensions/commands/x/cancel",
+}).flatMap(([method, actions]) =>
+  actions.split(" ").map((action) => ({ method, action })),
+);
+/** Which error comes first depends on the route, so each is asked. */
+const everyRoute = (workspace) => [
+  `GET ${workspace}`,
+  `PUT ${workspace} {}`,
+  ...routes.map(
+    ({ method, action }) =>
+      `${method} ${workspace}/${action}${method === "GET" ? "" : " {}"}`,
+  ),
+  ...wrongMethods(workspace),
+];
+const wrongMethods = (workspace) => [
+  `PATCH ${workspace}`,
+  `GET ${workspace}/nothing`,
+  ...new Set(routes.map(({ action }) => `PATCH ${workspace}/${action}`)),
+];
+
 const requests = [
   "GET /health",
   "GET /ready",
@@ -71,9 +104,12 @@ const requests = [
   "POST /v1/workspaces/unknown/claude-login",
   "GET {pi}/claude-login",
 
-  "GET /v1/workspaces/shell",
-  "GET /v1/workspaces/shell/queue",
-  "POST /v1/workspaces/shell/input {}",
+  ...everyRoute("/v1/workspaces/shell"),
+  ...everyRoute("/v1/workspaces/unknown"),
+  "GET /v1/workspaces/not%20an%20id/nothing",
+  "GET /v1/workspaces/not%20an%20id/settings",
+  "PATCH /v1/workspaces/%ZZ/settings",
+  ...wrongMethods("{pi}"),
 
   "PUT {pi}/kubernetes-connection {}",
   'PUT {pi}/kubernetes-connection {"kubectl":"kubectl"}',
@@ -118,6 +154,9 @@ const requests = [
   'POST {pi}/input {"message":"Hi.","requestId":1}',
   'POST {pi}/input {"message":"Hi.","waitMs":0}',
   'POST {pi}/input {"message":"Hi.","waitMs":20000}',
+  'POST {pi}/input {"message":"Hi.","conversation":"other"}',
+  'POST {pi}/input {"message":"","images":[{"type":"image","mimeType":"image/png","data":"AAAA"}]}',
+  'POST {pi}/clear {"value":1}',
   "GET {pi}/input",
   "POST {pi}/abort {}",
   "GET {pi}/abort",
@@ -127,8 +166,11 @@ const requests = [
   "GET {pi}/queue/clear",
 
   "PUT {pi}/branch {}",
+  'PUT {pi}/branch {"conversationId":999}',
   "POST {pi}/tree {}",
+  'POST {pi}/tree {"entryId":999}',
   "POST {pi}/import {}",
+  'POST {pi}/import {"entries":[],"session":1}',
   'POST {pi}/compact {"instructions":1}',
   'POST {pi}/reset {"handoff":1}',
   "POST {pi}/goals {}",
@@ -154,6 +196,57 @@ const requests = [
   "POST {pi}/bash/unknown/abort",
   "GET {pi}/bash/unknown",
 
+  `PUT {claude} ${config("claudette", { role: "coding", harness: "claude" })}`,
+  `PUT {bot} ${config("claudia", { role: "bot", harness: "claude" })}`,
+  "GET {claude}",
+  "GET {bot}",
+  "GET {claude}/runtime-status",
+  "GET {claude}/nothing",
+  "GET {claude}/notes",
+  "GET {claude}/history",
+  "GET {claude}/history?last=0",
+  "GET {claude}/entries",
+  "GET {claude}/events",
+  "GET {claude}/queue",
+  "GET {claude}/tools",
+  "GET {claude}/branches",
+  "GET {claude}/tree",
+  "GET {claude}/settings",
+  'PUT {claude}/settings {"nothing":1}',
+  "GET {claude}/models",
+  "GET {claude}/model",
+  "PUT {claude}/model {}",
+  "GET {claude}/goals",
+  "POST {claude}/goals {",
+  "POST {claude}/loops {}",
+  "POST {claude}/wakeup {}",
+  "GET {bot}/loops",
+  "POST {bot}/goals {}",
+  "POST {bot}/loops {}",
+  "POST {bot}/loops {",
+  "POST {bot}/wakeup {}",
+  'POST {bot}/wakeup {"delaySeconds":60,"reason":"r","prompt":"p"}',
+  'POST {bot}/wakeup {"target":"claude"}',
+  'POST {bot}/wakeup {"stop":true}',
+  "POST {claude}/input {}",
+  'POST {claude}/input {"message":"Hi.","images":[]}',
+  'POST {claude}/input {"message":"Hi.","requestId":1}',
+  'POST {claude}/input {"message":"Hi.","whenBusy":"never"}',
+  'POST {claude}/input {"message":"Hi.","waitMs":0}',
+  'POST {claude}/input {"message":"Hi.","conversation":"other"}',
+  'POST {claude}/clear {"value":1}',
+  "POST {claude}/abort",
+  "POST {claude}/resume {}",
+  "POST {claude}/retry {}",
+  "POST {claude}/compact {}",
+  "POST {claude}/clear {}",
+  "POST {claude}/bash {}",
+  "GET {claude}/resources",
+  "GET {claude}/trust",
+  "GET {claude}/extensions",
+  ...wrongMethods("{claude}"),
+  ...wrongMethods("{bot}"),
+
   // What a router that tidies requests up would answer otherwise.
   "HEAD /health",
   "HEAD /ready",
@@ -172,16 +265,16 @@ const requests = [
   "DELETE {pi}/queue",
   "DELETE /v1/workspaces/unknown",
   "DELETE {pi}",
-  "GET {pi}",
-  "GET {pi}/queue",
-  "POST {pi}/new {}",
+  ...everyRoute("{pi}"),
   "DELETE {pi}",
+  "DELETE {claude}",
+  ...everyRoute("{claude}"),
 ];
 
 /** One request as written, over a raw socket: a client would tidy it up. */
 async function ask(url, line, headers = `Authorization: Bearer ${TOKEN}\r\n`) {
   const [, method, target, body = ""] = /^(\S+) (\S+)(?: (.*))?$/s.exec(
-    line.replace("{pi}", "/v1/workspaces/coder"),
+    written(line),
   );
   const socket = connect(Number(new URL(url).port), "127.0.0.1");
   const answer = await new Promise((resolve, reject) => {
@@ -189,10 +282,12 @@ async function ask(url, line, headers = `Authorization: Bearer ${TOKEN}\r\n`) {
     socket.on("error", reject).on("close", () => resolve(text));
     socket.setEncoding("utf8").on("data", (chunk) => {
       text += chunk;
-      // A stream stays open; its first event is enough.
+      // A stream stays open; its first event or line is enough.
       if (
-        /^content-type: text\/event-stream/im.test(text) &&
-        /^data: .*\n\n/m.test(text)
+        (/^content-type: text\/event-stream/im.test(text) &&
+          /^data: .*\n\n/m.test(text)) ||
+        (/^content-type: application\/x-ndjson/im.test(text) &&
+          /^\{.*\}\n/m.test(text))
       )
         socket.destroy();
     });
@@ -228,9 +323,10 @@ function unchunked(text) {
 /** Errors whole. Of anything else the names: the values are other tests' job. */
 function shown({ type, body }) {
   if (type === "text/event-stream") return /^event: .*$/m.exec(body)?.[0] ?? "";
+  if (type === "application/x-ndjson") return body.split("\n")[0];
   if (!body) return "";
   const value = JSON.parse(body);
-  if (value.error?.code) return JSON.stringify(value);
+  if (value === null || value.error?.code) return JSON.stringify(value);
   return Array.isArray(value)
     ? "[]"
     : `{${Object.keys(value).sort().join(" ")}}`;
@@ -240,7 +336,16 @@ async function started(t) {
   const directory = await mkdtemp(join(tmpdir(), "adm-runner-routes-"));
   const tokenFile = join(directory, "token");
   await writeFile(tokenFile, `${TOKEN}\n`, { mode: 0o600 });
-  const runner = await startRunner(join(directory, "state"), {}, { tokenFile });
+  const runner = await startRunner(
+    join(directory, "state"),
+    {
+      TMUX_TMPDIR: directory,
+      ADM_CLAUDE_STATE: join(directory, "claude"),
+      // No Claude Code gets ready here.
+      ADM_CLAUDE_READY_DEADLINE_MS: "100",
+    },
+    { tokenFile },
+  );
   t.after(() => runner.stop());
   return runner;
 }
@@ -274,9 +379,7 @@ test(
   { timeout: 120_000 },
   async (t) => {
     const runner = await started(t);
-    for (const request of requests.map((r) =>
-      r.replace("{pi}", "/v1/workspaces/coder"),
-    ))
+    for (const request of requests.map(written))
       for (const headers of [
         "",
         "Authorization: Bearer made-up-wrong\r\n",
@@ -322,3 +425,46 @@ test("a request that is no URL is an unknown endpoint, not a failure of the runn
   );
   assert.equal((await ask(runner.url, "GET //", "")).status, 401);
 });
+
+for (const [stream, first] of [
+  ["GET {pi}/events", /event: view\ndata: .*\n\n/],
+  // What the lifecycle keeps open while a stop waits.
+  ["POST {pi}/drain", /\{"drained":true\}\n/],
+  ["GET {pi}/bash/ID/events", /event: output\ndata: .*started/],
+])
+  test(`a runner that stops ends an open ${stream}, and refuses the client that comes back on its connection`, async (t) => {
+    const runner = await started(t);
+    const coder = config("coder", { role: "coding" });
+    assert.equal((await ask(runner.url, `PUT {pi} ${coder}`)).status, 200);
+    let request = stream;
+    if (stream.includes("/bash/")) {
+      const bash = '{"command":"echo started; sleep 60","requestId":"open"}';
+      const { body } = await ask(runner.url, `POST {pi}/bash ${bash}`);
+      request = stream.replace("ID", JSON.parse(body).operationId);
+    }
+    const socket = connect(Number(new URL(runner.url).port), "127.0.0.1");
+    const closed = once(socket, "close");
+    let text = "";
+    socket.setEncoding("utf8").on("data", (chunk) => (text += chunk));
+    const until = async (end) => {
+      while (!end.test(text)) await once(socket, "data");
+    };
+    socket.write(
+      `${written(request)} HTTP/1.1\r\nHost: adm\r\nAuthorization: Bearer ${TOKEN}\r\nContent-Length: 0\r\n\r\n`,
+    );
+    await until(first);
+
+    const exited = once(runner.child, "exit");
+    runner.child.kill("SIGTERM");
+    await until(/\r\n0\r\n\r\n$/);
+    if (stream.endsWith("{pi}/events"))
+      assert.match(runner.errors, /"event":"workspace_events_closed"/);
+    text = "";
+    socket.write("GET /health HTTP/1.1\r\nHost: adm\r\n\r\n");
+    // An open connection would keep the runner from exiting.
+    await closed;
+    assert.match(text, /^HTTP\/1\.1 503 /);
+    assert.match(text, /^connection: close\r$/im);
+    assert.match(text, /\{"error":\{"code":"RUNNER_STOPPING",/);
+    assert.deepEqual(await exited, [0, null]);
+  });

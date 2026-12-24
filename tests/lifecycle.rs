@@ -215,6 +215,8 @@ fn start_service(root: &Path, port: u16) -> ServiceProcess {
             .arg(root.join("state"))
             .args(["--kubectl"])
             .arg(root.join("kubectl"))
+            .arg("--kubeconfig")
+            .arg(support::lease_stub::serve(root))
             // The service fixture must never fall through to a shared host runner.
             .args(["--runner-url", runner_url.trim()])
             .args(["--runtime-status-port", status_port.trim()])
@@ -264,6 +266,7 @@ fn stop_http_stub(port: u16, server: thread::JoinHandle<()>) {
 
 /// While `root/runtime-status-hold` exists, the stub never answers: it reads until the
 /// lifecycle gives up on the request, like a runtime whose status read is too slow.
+/// `root/runtime-status-hold-ID` does that to one workspace's runner, while the others answer.
 /// `root/runtime-status-ID.json` is workspace
 /// ID's own report, and while `root/runtime-status-down-ID` exists that
 /// workspace's runner answers like one that can't be reached.
@@ -300,6 +303,17 @@ fn start_runtime_status_server(root: &Path) -> (u16, thread::JoinHandle<()>) {
                 .strip_prefix("GET /v1/workspaces/")
                 .and_then(|rest| rest.split_once('/'))
                 .map_or("", |(id, _)| id);
+            if root
+                .join(format!("runtime-status-hold-{workspace_id}"))
+                .exists()
+            {
+                thread::spawn(
+                    move || {
+                        while stream.read(&mut [0; 1024]).is_ok_and(|count| count > 0) {}
+                    },
+                );
+                continue;
+            }
             if root
                 .join(format!("runtime-status-down-{workspace_id}"))
                 .exists()
@@ -356,10 +370,22 @@ fn fake_servers_survive_connections_that_close_without_a_request() {
     }
 }
 
+/// Where a test's lifecycle will be, also after a restart. The port is held
+/// until the test's process ends: a server that got it in between, such as a
+/// Lease stub, would answer in the lifecycle's place (ADM-319).
+#[cfg(target_os = "linux")]
+fn lifecycle_url() -> (String, u16) {
+    let (port, held) = support::reserve_port(libc::SO_REUSEADDR);
+    std::mem::forget(held);
+    (format!("http://127.0.0.1:{port}"), port)
+}
+
+/// macOS lets no server on a port that is held, so there another one can still
+/// get it.
+#[cfg(not(target_os = "linux"))]
 fn lifecycle_url() -> (String, u16) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    drop(listener);
     (format!("http://127.0.0.1:{port}"), port)
 }
 
@@ -479,7 +505,6 @@ root=pathlib.Path(__file__).parent
 args=sys.argv[1:]
 args=[arg for arg in args if not arg.startswith('--request-timeout=')]
 state_path=root/'cluster.json'
-lease_path=root/'lease.json'
 # Every fixture file shared between concurrent kubectl processes (and the Rust test) is replaced by atomic rename,
 # and each read-modify-write holds this exclusive lock for its whole duration so updates are never lost.
 @contextlib.contextmanager
@@ -519,13 +544,6 @@ def pod_resources(namespace):
 # Every invocation is recorded so tests can bound how many kubectl processes the lifecycle starts (TASK-96).
 with locked():
     with (root/'kubectl-invocations').open('a') as invocations: invocations.write(json.dumps(sys.argv[1:])+'\n')
-def validate_lease_microtime(doc):
-    import datetime
-    for field in ['acquireTime','renewTime']:
-        value=doc['spec'].get(field,'')
-        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z',value):
-            print('Error from server (BadRequest): Lease '+field+' requires Kubernetes MicroTime with six fractional digits',file=sys.stderr); sys.exit(1)
-        datetime.datetime.strptime(value,'%Y-%m-%dT%H:%M:%S.%fZ')
 # ADM-250: while `kueue-slots` exists, a small Kueue works in this cluster. It lends the slots in
 # ADM's Cohort (`cohort.json`) to the waiting Workloads by priority, then age, and takes none back.
 def merge(target, patch):
@@ -642,18 +660,6 @@ elif args[:2] == ['get','pv'] and args[2]=='-o':
     print(json.dumps({'items':[]}))
 elif args[:2] == ['get','namespaces']:
     with locked(): print(json.dumps({'items':list(load_state().values())}))
-elif args[:2] == ['get','lease']:
-    while (root/'hold-lease-get').exists(): time.sleep(.01)
-    count_path=root/'lease-gets'
-    with count_path.open('a+') as counter:
-        fcntl.flock(counter, fcntl.LOCK_EX)
-        counter.seek(0)
-        count=int(counter.read() or '0')
-        counter.seek(0); counter.truncate(); counter.write(str(count+1)); counter.flush()
-    with locked():
-        if not lease_path.exists():
-            print('Error from server (NotFound): leases not found',file=sys.stderr); sys.exit(1)
-        print(lease_path.read_text())
 # `adm update` reads and replaces the lifecycle control plane itself (adm-system). The applied image lands in
 # `controller-image`, and a rollout replaces the lifecycle Pod, which breaks the client's existing port-forward:
 # the test's lifecycle proxy drops the next connection.
@@ -753,6 +759,8 @@ elif args[:3] == ['delete','workloads.kueue.x-k8s.io','agent']:
         print('error: timed out waiting for the condition on workloads/agent',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['get','storageclass'] and '--ignore-not-found' in args:
     pass  # ADM's own classes (TASK-87) do not exist yet; setup creates them
+elif args[:3] == ['get','storageclass','adm-scratch']:
+    print(json.dumps({'provisioner':'driver.longhorn.io','metadata':{'name':args[2]}}))
 elif args[:2] == ['get','storageclass']:
     entered=root/'storage-entered'; entered.write_text('yes')
     while not (root/'storage-release').exists(): time.sleep(.01)
@@ -775,6 +783,8 @@ elif args[:2] == ['get','volumes.longhorn.io']:
     volumes=root/'longhorn-volumes.json'
     print(volumes.read_text() if volumes.exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','pods']:
+    # ADM-315: how many seconds a list of every workspace's Pods takes.
+    if '--all-namespaces' in args and (root/'slow-pod-list').exists(): time.sleep(float((root/'slow-pod-list').read_text()))
     count_path=root/'pod-list-requests'
     with locked():
         count=int(count_path.read_text()) if count_path.exists() else 0
@@ -859,7 +869,7 @@ elif args[:3] == ['get','deployment','workspace']:
 elif args[:3] == ['get','pvc','adm-repository-bases']:
     if (root/'bases-unbound').exists():
         print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{},'status':{'phase':'Pending'}})); sys.exit(0)
-    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
+    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'accessModes':['ReadWriteMany'],'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
 elif args[:3] == ['get','pv','pvc-bases']:
     print(json.dumps({'metadata':{'name':'pvc-bases'},'spec':{'csi':{'driver':'driver.longhorn.io','volumeHandle':'pvc-bases','fsType':'ext4','volumeAttributes':{'share':'true'}}}}))
 elif args[:2] == ['delete','pv']:
@@ -933,24 +943,7 @@ elif args[:2] == ['create','-f']:
         doc['metadata']['resourceVersion']='1'
         with locked(): put(root/'cohort.json', json.dumps(doc))
         sys.exit(0)
-    validate_lease_microtime(doc)
-    doc['metadata']['resourceVersion']='1'
-    with locked():
-        put(lease_path, json.dumps(doc))
-        put(root/'lease-initial.json', json.dumps(doc))
-    print(json.dumps(doc))
-elif args[:2] == ['replace','-f']:
-    doc=json.load(sys.stdin)
-    validate_lease_microtime(doc)
-    with locked():
-        current=json.loads(lease_path.read_text())
-        if doc['metadata'].get('resourceVersion') != current['metadata']['resourceVersion']:
-            print('Error from server (Conflict): resourceVersion conflict',file=sys.stderr); sys.exit(1)
-        doc['metadata']['resourceVersion']=str(int(current['metadata']['resourceVersion'])+1)
-        put(lease_path, json.dumps(doc))
-    if doc['spec']['holderIdentity']==current['spec']['holderIdentity']:
-        (root/'lease-renewed').write_text('yes')
-    print(json.dumps(doc))
+    print('unexpected kubectl create: '+json.dumps(doc),file=sys.stderr); sys.exit(1)
 # ADM-221: while `slow-pod.json` (the workspace's Pod and its events) exists, no
 # workspace gets ready: each wait ends at its --timeout, without the time passing.
 elif (args[0] == 'wait' or args[:2] == ['rollout','status']) and 'deployment/workspace' in args and (root/'slow-pod.json').exists():
@@ -1078,19 +1071,6 @@ fn fake_kubectl_concurrent_processes_never_tear_or_lose_shared_state() {
     let root = tempfile::tempdir().unwrap();
     let kubectl = root.path().join("kubectl");
     support::write_python_kubectl(&kubectl, FAKE_KUBECTL);
-    let lease = |version: &str| {
-        json!({
-            "metadata": {"resourceVersion": version},
-            "spec": {
-                "holderIdentity": "stress",
-                "acquireTime": "2026-01-01T00:00:00.000000Z",
-                "renewTime": "2026-01-01T00:00:00.000000Z"
-            }
-        })
-        .to_string()
-    };
-    let created = run_fake_kubectl(root.path(), &["create", "-f", "-"], Some(&lease("0")));
-    assert!(created.status.success());
     let failures = std::sync::Mutex::new(Vec::<String>::new());
     let record = |what: &str, output: &std::process::Output| {
         if !output.status.success() {
@@ -1123,26 +1103,9 @@ fn fake_kubectl_concurrent_processes_never_tear_or_lose_shared_state() {
             scope.spawn(move || {
                 for _ in 0..ROUNDS {
                     record("get pods", &run_fake_kubectl(root, &["get", "pods"], None));
-                    let lease = run_fake_kubectl(root, &["get", "lease"], None);
-                    record("get lease", &lease);
-                    if lease.status.success() {
-                        serde_json::from_slice::<Value>(&lease.stdout)
-                            .expect("lease read must be a whole document");
-                    }
                 }
             });
         }
-        let (root, record) = (root.path(), &record);
-        scope.spawn(move || {
-            for round in 1..=ROUNDS {
-                let replaced = run_fake_kubectl(
-                    root,
-                    &["replace", "-f", "-"],
-                    Some(&lease(&round.to_string())),
-                );
-                record("replace lease", &replaced);
-            }
-        });
     });
     assert_eq!(*failures.lock().unwrap(), Vec::<String>::new());
     let cluster: Value =
@@ -1151,12 +1114,6 @@ fn fake_kubectl_concurrent_processes_never_tear_or_lose_shared_state() {
         cluster.as_object().unwrap().len(),
         WRITERS * ROUNDS,
         "concurrent applies must not overwrite each other's namespaces"
-    );
-    let lease: Value =
-        serde_json::from_slice(&fs::read(root.path().join("lease.json")).unwrap()).unwrap();
-    assert_eq!(
-        lease["metadata"]["resourceVersion"],
-        (ROUNDS + 1).to_string()
     );
     assert_eq!(
         fs::read_to_string(root.path().join("pod-list-requests")).unwrap(),
@@ -1607,17 +1564,15 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         200
     );
     let initial_lease: Value =
-        serde_json::from_slice(&fs::read(root.path().join("lease-initial.json")).unwrap()).unwrap();
-    wait_for(|| root.path().join("lease-renewed").exists().then_some(()));
-    let renewed_lease: Value =
         serde_json::from_slice(&fs::read(root.path().join("lease.json")).unwrap()).unwrap();
+    let renewed_lease: Value = wait_for(|| {
+        let lease: Value =
+            serde_json::from_slice(&fs::read(root.path().join("lease.json")).unwrap()).unwrap();
+        (lease["spec"]["renewTime"] != initial_lease["spec"]["renewTime"]).then_some(lease)
+    });
     assert_eq!(
         renewed_lease["spec"]["acquireTime"], initial_lease["spec"]["acquireTime"],
         "renewing the owner must preserve the acquisition time"
-    );
-    assert_ne!(
-        renewed_lease["spec"]["renewTime"], initial_lease["spec"]["renewTime"],
-        "the running lifecycle owner must renew its Kubernetes Lease"
     );
     let forged = json!({"operationId":"f199aa5e-a626-4d96-bcea-89092d725d83","kind":"create","spec":{
         "name":"forged","role":"coding","image":"test-image","storage_class":"test-storage",
@@ -1758,10 +1713,10 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
 
     let lease_path = root.path().join("lease.json");
     let mut stale_lease: Value = serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
-    stale_lease["metadata"]["annotations"]["adm.dev/renew-unix"] = "0".into();
+    stale_lease["spec"]["holderIdentity"] = "another-owner".into();
     fs::write(&lease_path, serde_json::to_vec(&stale_lease).unwrap()).unwrap();
     // The owner fences from memory (TASK-96): its renewal loop, which runs every
-    // 5 s, is what reads the Lease and sees it expired.
+    // 5 s, is what reads the Lease and sees another holder.
     wait_for(|| (request(&url, "GET", "/health", None).ok()?.status() == 503).then_some(()));
     let expired_request = json!({"operationId":"64f88d94-b96e-4fbb-a752-83dc912cecee","kind":"create","spec":workspace_spec("expired-owner-must-not-admit")});
     assert_eq!(
@@ -1775,7 +1730,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .unwrap()
         .status(),
         503,
-        "an expired same-holder lease cannot authorize another mutation"
+        "a lifecycle that lost its Lease cannot authorize another mutation"
     );
     assert_eq!(
         request_with_token(
@@ -1788,7 +1743,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .unwrap()
         .status(),
         404,
-        "expired owner must not insert operation receipts"
+        "a lifecycle that lost its Lease must not insert operation receipts"
     );
     stale_lease = serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
     let epoch = stale_lease["metadata"]["annotations"]["adm.dev/fencing-token"]
@@ -2201,9 +2156,8 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             .any(|item| item["id"] == replacement_id && item["phase"] == "ready")
     );
     assert!(directory.iter().any(|item| item["name"] == "cli-created"));
-    // Listing the Pods and reading their runtimes share one second, and on a busy
-    // machine the fake kubectl alone can use it up, so a listing may say
-    // "unavailable" (ADM-150). A later one has the report.
+    // On a busy machine a listing may still give up on a runtime (ADM-150). A later
+    // one has the report.
     let replacement_entry = &wait_for(|| {
         list_workspaces().into_iter().find(|item| {
             item["id"] == replacement_id
@@ -4460,13 +4414,9 @@ fn the_lifecycle_runs_no_node_failover_sweep() {
     let _service = start_service(root.path(), port);
     wait_for(|| request(&url, "GET", "/health", None).ok());
     // The old sweep ran at start and every 10 s; wait one lease renewal (every 5 s) past start.
-    let renewals = |root: &Path| {
-        kubectl_invocations(root)
-            .iter()
-            .filter(|args| args.first().map(String::as_str) == Some("replace"))
-            .count()
-    };
-    wait_for(|| (renewals(root.path()) >= 1).then_some(()));
+    let lease = || fs::read(root.path().join("lease.json")).unwrap();
+    let taken = lease();
+    wait_for(|| (lease() != taken).then_some(()));
     assert!(
         !kubectl_invocations(root.path()).iter().any(
             |args| args.starts_with(&["get".to_owned(), "nodes".to_owned()])
@@ -4485,16 +4435,6 @@ fn kubectl_invocations(root: &Path) -> Vec<Vec<String>> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
-}
-
-/// The lease renewal loop runs kubectl on its own
-/// schedule, whatever requests arrive.
-fn is_background_kubectl(args: &[String]) -> bool {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    matches!(
-        args.as_slice(),
-        ["get", "lease", "adm-lifecycle-owner", "-n", _, "-o", "json"] | ["replace", "-f", "-"]
-    )
 }
 
 #[test]
@@ -4604,11 +4544,7 @@ fn authenticated_runtime_requests_and_health_start_a_constant_number_of_kubectl_
     for _ in 0..100 {
         assert_eq!(request(&url, "GET", "/health", None).unwrap().status(), 200);
     }
-    let health_kubectl: Vec<_> = kubectl_invocations(root.path())[before_health..]
-        .iter()
-        .filter(|args| !is_background_kubectl(args))
-        .cloned()
-        .collect();
+    let health_kubectl = &kubectl_invocations(root.path())[before_health..];
     assert!(
         health_kubectl.is_empty(),
         "/health must not start kubectl: {health_kubectl:#?}"
@@ -4701,11 +4637,11 @@ fn lifecycle_fences_itself_within_the_lease_duration_when_renewal_hangs() {
         wait_for(|| request(&url, "GET", "/health", None).ok()).status(),
         200
     );
-    // The API server stops answering: the renewal loop's `get lease` never
-    // returns, so the owner can no longer prove it still holds the Lease. A
+    // The API server stops answering: the renewal loop's requests never
+    // return, so the owner can no longer prove it still holds the Lease. A
     // replacement may acquire it once the last renewal is 15 s old.
     let hung = Instant::now();
-    fs::write(root.path().join("hold-lease-get"), "").unwrap();
+    fs::write(root.path().join("hold-lease"), "").unwrap();
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(1))
         .build()
@@ -4737,7 +4673,7 @@ fn lifecycle_fences_itself_within_the_lease_duration_when_renewal_hangs() {
         503,
         "a fenced owner must not admit work"
     );
-    fs::remove_file(root.path().join("hold-lease-get")).unwrap();
+    fs::remove_file(root.path().join("hold-lease")).unwrap();
     stop_http_stub(runner_port, runner);
 }
 
@@ -4993,11 +4929,11 @@ fn a_lifecycle_without_its_lease_or_store_fence_answers_runtime_renewals_503() {
     let (status, answer) = fixture.runtime(&renew_path, &lease_body);
     assert_eq!(status, 200, "fence restored: {answer}");
 
-    // The lifecycle's own Kubernetes Lease goes stale, as in an API outage.
+    // Another lifecycle takes the Kubernetes Lease.
     let lease_path = fixture.root.path().join("lease.json");
-    let mut stale: Value = serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
-    stale["metadata"]["annotations"]["adm.dev/renew-unix"] = "0".into();
-    fs::write(&lease_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+    let mut taken: Value = serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
+    taken["spec"]["holderIdentity"] = "another-owner".into();
+    fs::write(&lease_path, serde_json::to_vec(&taken).unwrap()).unwrap();
     wait_for(|| {
         (request(&fixture.url, "GET", "/health", None).ok()?.status() == 503).then_some(())
     });
@@ -6144,6 +6080,66 @@ fn update_workspace_leaves_a_stock_workspace_on_the_installed_release_running() 
     // A check that fails never stops an update.
     fs::write(fixture.root.path().join("fail-diff"), "").unwrap();
     fixture.update_workspace(proxy, &names, &all, &all);
+}
+
+/// ADM-303: a workspace learns its image build from `DEV_IMAGE`. One that an
+/// older release started has none: a new lifecycle and `adm update` leave it
+/// running, and only `adm update-workspace` replaces it.
+#[test]
+fn a_running_workspace_without_dev_image_gets_it_only_from_update_workspace() {
+    let registry = FakeRegistry::start();
+    let mut fixture = registry.fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let path = "nwylynko/homelab-workspace";
+    let digest = registry.publish(path, &["latest"], json!({}));
+    let image = format!("{HOMELAB}@{digest}");
+    let workspace = fixture.ready_workspace(on_installed_release(custom_workspace_spec(
+        "pinned", &image,
+    )));
+    let dev_image = |deployment: &Value| {
+        deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "DEV_IMAGE")
+            .map(|entry| entry["value"].clone())
+    };
+    assert_eq!(
+        dev_image(&fixture.applied_deployment(&workspace)),
+        Some(json!(image))
+    );
+
+    let live_path = fixture.root.path().join("live.json");
+    let mut live: Value = serde_json::from_str(&fs::read_to_string(&live_path).unwrap()).unwrap();
+    let namespace = workspace["namespace"].as_str().unwrap();
+    live[format!("apps.v1.Deployment.{namespace}.workspace")]["spec"]["template"]["spec"]
+        ["containers"][0]["env"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| entry["name"] != "DEV_IMAGE");
+    fs::write(&live_path, live.to_string()).unwrap();
+    let older = fixture.applied_deployment(&workspace);
+    assert_eq!(dev_image(&older), None);
+
+    let output = run_released_adm(&fixture, "v9.9.9", proxy, &["__update-services"]);
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    fixture.restart();
+    let (_, after) = fixture.admin(
+        "GET",
+        &format!("/v1/workspaces/{}", workspace["id"].as_str().unwrap()),
+        None,
+    );
+    assert_eq!(after["phase"], "ready", "{after}");
+    assert_eq!(fixture.applied_deployment(&workspace), older, "{report}");
+
+    let names = ["pinned"];
+    fixture.update_workspace(proxy, &names, &[&workspace], &[&workspace]);
+    assert_eq!(
+        dev_image(&fixture.applied_deployment(&workspace)),
+        Some(json!(image))
+    );
+    fixture.update_workspace(proxy, &names, &[&workspace], &[]);
 }
 
 /// ADM-215: a custom workspace whose latest build can't be looked up (no
@@ -8266,6 +8262,43 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
     assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
     let agent = completed_workspace(agent_operation);
     assert_eq!(agent["manager"], json!(boss_id), "{agent}");
+    // ADM-264: the bot that made it, from its Pod's identity.
+    assert_eq!(agent["created_by_bot"], json!(boss_id), "{agent}");
+    assert!(loner.get("created_by_bot").is_none(), "{loner}");
+    let mut managed_spec = workspace_spec("managed");
+    managed_spec["manager"] = json!(boss_id);
+    let managed = create("6f1c0a52-58f4-4a39-9d55-0b7f4a1f3b10", managed_spec);
+    assert_eq!(managed["manager"], json!(boss_id), "{managed}");
+    assert!(
+        managed.get("created_by_bot").is_none(),
+        "--manager says who it reports to, not who made it: {managed}"
+    );
+    for (path, token, claimed) in [
+        ("/v1/runtime/operations", "bot-token", &other_bot_id),
+        ("/v1/runtime/operations", "bot-token", &boss_id),
+        ("/v1/operations", "synthetic-lifecycle-token", &boss_id),
+    ] {
+        let mut spec = workspace_spec("claimed");
+        spec["created_by_bot"] = json!(claimed);
+        let refused = request_with_token(
+            &url,
+            "POST",
+            path,
+            Some(
+                &json!({"operationId":"6f1c0a52-58f4-4a39-9d55-0b7f4a1f3b11","kind":"create","spec":spec}),
+            ),
+            Some(token),
+        )
+        .unwrap();
+        assert_eq!(refused.status(), 400, "{path}");
+        let refused = refused.text().unwrap();
+        assert!(
+            refused.contains("unknown field `created_by_bot`"),
+            "{path}: {refused}"
+        );
+    }
+    let listed = operator("GET", "/v1/workspaces", None).text().unwrap();
+    assert!(!listed.contains("claimed"), "{listed}");
     let agent_token = coding_token(&agent);
 
     let delivered = request_with_token(
@@ -8541,6 +8574,11 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
             shown["createdByName"]
         ]),
         json!([other_bot_id, "other-bot", boss_id, "first-bot"])
+    );
+    assert_eq!(
+        shown["created_by_bot"],
+        json!(boss_id),
+        "adopting an agent doesn't change who made it: {shown}"
     );
     // The agent's Pod still names the manager it started with; the lifecycle
     // delivers to the one that adopted it.
@@ -15113,6 +15151,61 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     );
     stop_http_stub(authority_port, authority);
     stop_http_stub(runner_port, runner);
+}
+
+/// ADM-315: the runtimes' second starts once the Pods are listed. One that hangs
+/// is given up on after it and costs the others nothing.
+#[test]
+fn a_slow_pod_list_leaves_the_runtimes_their_own_second() {
+    let fixture = start_maintenance_fixture();
+    let (answers, hangs) = (
+        fixture.ready_workspace(workspace_spec("answers")),
+        fixture.ready_workspace(workspace_spec("hangs")),
+    );
+    let activities = || {
+        let (status, list) = fixture.admin("GET", "/v1/workspaces", None);
+        assert_eq!(status, 200, "{list}");
+        [&answers, &hangs].map(|workspace| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == workspace["id"])
+                .unwrap()["runtime_status"]["activity"]
+                .clone()
+        })
+    };
+    fs::write(fixture.root.path().join("slow-pod-list"), "1.5").unwrap();
+    for activity in activities() {
+        assert_eq!(activity["status"], "running", "{activity}");
+    }
+    let hold = format!("runtime-status-hold-{}", hangs["id"].as_str().unwrap());
+    fs::write(fixture.root.path().join(hold), "").unwrap();
+    let [answered, hung] = activities();
+    assert_eq!(answered["status"], "running", "{answered}");
+    assert_eq!(hung["status"], "unavailable", "{hung}");
+    assert!(
+        hung["error"].as_str().unwrap().contains("timed out"),
+        "it was asked: {hung}"
+    );
+}
+
+/// ADM-315: a Pod list that doesn't come back is given up on, and `adm list`
+/// blames the list, not the agents, which nobody asked.
+#[test]
+fn a_pod_list_that_hangs_ends_and_is_named_as_the_cause() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
+    fixture.ready_workspace(workspace_spec("unread"));
+    // Far longer than the list may take: it only comes back if kubectl is ended.
+    fs::write(fixture.root.path().join("slow-pod-list"), "600").unwrap();
+    let listed = run_released_adm(&fixture, "v9.9.9", fixture.port, &["list"]);
+    let shown = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(
+        shown.contains("Kubernetes did not list the workspace Pods"),
+        "{shown}"
+    );
+    assert!(shown.contains("gave no answer within 5 s"), "{shown}");
+    assert!(!shown.contains("Agent unavailable"), "{shown}");
 }
 
 // --- ADM-250: agent slots follow the live nodes ----------------------------------
