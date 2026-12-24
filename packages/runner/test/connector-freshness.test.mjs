@@ -43,12 +43,13 @@ async function startInstallation(holder, directory) {
     });
     assert.ok(response.ok, `${path}: ${response.status}`);
   };
+  const signIn = (name) => signInConnector(url, holder[name], name);
   const add = async (name) => {
     await admin("", { name, url: holder[name].url });
-    await signInConnector(url, holder[name], name);
+    await signIn(name);
   };
   await add("linear");
-  return { add, signOut: (name) => admin(`/${name}/logout`) };
+  return { add, signIn, signOut: (name) => admin(`/${name}/logout`) };
 }
 
 async function stopInstallation(holder) {
@@ -324,5 +325,76 @@ test(
     holder.release();
     assert.ok((await piTurn()).includes(signedOutLine));
     assert.ok((await note()).includes(signedOutLine));
+  },
+);
+
+test(
+  "a slow connector server keeps its connector in the turn, and a sign-out shows at once",
+  { timeout: 90000 },
+  async (t) => {
+    const holder = {};
+    t.after(async () => {
+      holder.release?.();
+      await holder.pi?.stop();
+      await stopInstallation(holder);
+    });
+    const directory = (holder.directory = await mkdtemp(
+      join(tmpdir(), "adm-connector-slow-"),
+    ));
+    const { add, signIn, signOut } = await startInstallation(holder, directory);
+    await add("github");
+    holder.pi = await startPodRunner(directory, holder.lifecycle, {
+      id: "pi",
+      name: "pi",
+      role: "coding",
+      env: { ADM_CONNECTOR_CHECK_INTERVAL_MS: "0" },
+    });
+    const piTurn = piReader(holder.pi);
+    const tools = async () =>
+      (await holder.pi.request()).body.tools.filter((name) =>
+        name.startsWith("mcp_"),
+      );
+    assert.match(await piTurn(), /- linear: connected/);
+
+    // Signed in again, so its session is opened anew, which the server holds.
+    await signIn("linear");
+    holder.linear.holdSessions = new Promise((resolve) => {
+      holder.release = resolve;
+    });
+    await signOut("github");
+    const during = await piTurn();
+    assert.match(during, /- linear: connected/);
+    assert.match(during, /- github: unavailable\..*needs sign-in/);
+    assert.deepEqual(await tools(), ["mcp_linear_lookup", "mcp_linear_hang"]);
+    // The session from before still serves its calls.
+    await holder.pi.request("/input", "POST", {
+      message: `/faux ${JSON.stringify({ calls: [{ tool: "mcp_linear_lookup", args: { query: "meanwhile" } }] })}`,
+      requestId: "lookup-meanwhile",
+    });
+    const looked = await holder.pi.event(
+      (event) =>
+        event.kind === "tool" &&
+        event.data.name === "mcp_linear_lookup" &&
+        event.data.text.includes("issue meanwhile"),
+    );
+    assert.equal(looked.data.isError, false);
+
+    // Signed out while its new session is still being opened.
+    await signOut("linear");
+    const started = performance.now();
+    assert.ok((await piTurn()).includes(signedOutLine));
+    const seconds = (performance.now() - started) / 1000;
+    assert.ok(seconds < 4, `the turn waited ${seconds} s`);
+    assert.deepEqual(await tools(), []);
+
+    // The held session is answered at last: it doesn't bring the tools back.
+    holder.linear.holdSessions = undefined;
+    holder.release();
+    assert.ok((await piTurn()).includes(signedOutLine));
+    assert.deepEqual(await tools(), []);
+
+    await signIn("linear");
+    assert.match(await piTurn(), /- linear: connected/);
+    assert.equal((await tools()).length, 2);
   },
 );

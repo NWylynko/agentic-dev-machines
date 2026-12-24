@@ -25,6 +25,8 @@ export async function startPodLifecycle({
   const connectorRequests: { sourceId: string; path: string }[] = [];
   const agentsFileRequests: { sourceId: string; path: string }[] = [];
   let failAgentsFile = false;
+  /** Agents file requests get no answer until it resolves. */
+  let holdAgentsFile: Promise<void> | undefined;
   /** Every connector request answers 503. */
   let failConnectors = false;
   /** Connector requests get no answer until it resolves: a slow lifecycle. */
@@ -57,13 +59,14 @@ export async function startPodLifecycle({
             },
           }),
         );
+      agentsFileRequests.push({ sourceId, path: requestUrl });
+      await holdAgentsFile;
       if (failAgentsFile)
         return response.writeHead(503, headers).end(
           JSON.stringify({
             error: { message: "agents file authority is down" },
           }),
         );
-      agentsFileRequests.push({ sourceId, path: requestUrl });
       const upstream = await fetch(authorityUrl + requestUrl);
       return response
         .writeHead(upstream.status, headers)
@@ -148,6 +151,9 @@ export async function startPodLifecycle({
     },
     set failAgentsFile(value: boolean) {
       failAgentsFile = value;
+    },
+    set holdAgentsFile(value: Promise<void> | undefined) {
+      holdAgentsFile = value;
     },
     set failConnectors(value: boolean) {
       failConnectors = value;

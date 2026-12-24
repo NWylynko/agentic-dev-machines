@@ -1463,6 +1463,41 @@ test(
   },
 );
 
+// ADM-258: Claude marks its record idle some 85 ms before it writes a tool's
+// result and its final answer, so the newest text is then the one from before
+// the tool.
+for (const conversation of ["continue", "clear"])
+  test(
+    `a prompt's wait answers with what Claude says after its tools (${conversation})`,
+    { skip, timeout: 120000 },
+    async (t) => {
+      const c = await claudeWorkspace(t);
+      await c.admClaude(["start", "--task"], "one");
+      await c.within(
+        c.api.waitFor((line) => line.text === "one"),
+        "the task",
+      );
+      await c.within(
+        c.activityUntil((a) => a.status === "idle"),
+        "idle",
+      );
+      for (let turn = 0; turn < 3; turn++) {
+        const waited = await within(
+          c.runner.request(`/v1/workspaces/${id}/input`, "POST", {
+            message: `go ${turn}\nSAY:STARTING NOW\nTOOL:sleep 0.3`,
+            conversation,
+            waitMs: 60000,
+          }),
+          75000,
+          "the waited reply",
+        );
+        assert.equal(waited.status, 200, JSON.stringify(waited.body));
+        assert.equal(waited.body.turn.status, "completed");
+        assert.equal(waited.body.turn.reply, "ECHO: ");
+      }
+    },
+  );
+
 // ADM-68: adm stop waits for a Claude agent's work through the same /drain,
 // and adm start waits on /agent-ready until Claude takes a prompt.
 test(

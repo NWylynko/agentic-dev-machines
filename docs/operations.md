@@ -503,7 +503,7 @@ adm mcp add linear https://mcp.linear.app/mcp
 adm mcp list
 adm mcp login linear    # sign in again, for example after the grant was revoked
 adm mcp set linear --access opt-in   # new workspaces get it only when asked
-adm mcp logout linear   # every agent loses its tools until the next sign-in
+adm mcp logout linear   # every agent loses its tools until the next sign-in; also revokes the login at the server
 adm mcp remove linear
 ```
 
@@ -535,7 +535,8 @@ Every agent, Pi or Claude Code, coding agent or bot, checks the connectors it wa
 | --- | --- |
 | A connector was added, and the workspace gets it (it shows `all`, below) | Restart Claude Code: `adm NAME`, `/exit`, `adm NAME` again. The conversation continues |
 | A connector that was signed out when Claude started is signed in | Type `/mcp reconnect CONNECTOR` in Claude Code |
-| A connector was signed out or removed | Nothing: Claude is told. Its tools can keep working until the server refuses the last access token |
+| A connector was signed out | Nothing: Claude is told, and `adm mcp logout` revokes the login at the connector's server. When the server can't or won't do that, `adm` says how long an agent that is already connected may keep access |
+| A connector was removed | Nothing: Claude is told. `adm mcp remove` doesn't revoke the login, so its tools can keep working until the last access token expires. Run `adm mcp logout` first to end that |
 
 If the check fails or takes longer than 5 seconds, the turn goes on with the connectors the agent already knew.
 
@@ -588,7 +589,7 @@ adm infisical status
 adm infisical logout
 ```
 
-One Infisical [Universal Auth machine identity](https://infisical.com/docs/documentation/platform/identities/universal-auth) serves the whole installation: every new shell (zsh or bash, interactive or not, including Claude Code's and Pi's bash tools) in every coding workspace, including ones a bot creates, starts with a short-lived access token for it in `INFISICAL_TOKEN`. So `infisical run --projectId … --env=dev -- …` works with no per-workspace login, including a project's own npm `@infisical/cli` under `pnpm` (which a PATH wrapper could not reach). `--domain URL` points at a self-hosted Infisical; the default is `https://app.infisical.com`.
+One Infisical [Universal Auth machine identity](https://infisical.com/docs/documentation/platform/identities/universal-auth) serves the whole installation: every new shell (zsh or bash, interactive or not, including Claude Code's and Pi's bash tools) in every coding workspace, including ones a bot creates, starts with a short-lived access token for it in `INFISICAL_TOKEN`. The `infisical` command is in the coding image (not in a bot's), so `infisical run --projectId … --env=dev -- …` works with nothing to install and no per-workspace login. So does a project's own npm `@infisical/cli` under `pnpm` (which a PATH wrapper could not reach). `--domain URL` points at a self-hosted Infisical; the default is `https://app.infisical.com`.
 
 Set the identity up for development secrets only, because every coding workspace (and so every agent) can read whatever it can read:
 
@@ -700,7 +701,7 @@ Deletion writes a durable tombstone before cancellation and runtime cleanup. Rep
 
 ```sh
 cargo fmt --check
-cargo test
+npm run test:rust
 npm run check
 npm test
 npm run test:install

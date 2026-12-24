@@ -263,6 +263,27 @@ const smokeInfisicalTokenInEveryShell = async () => {
   if (off.stdout.trim() !== "zsh=\nzsh-i=\nbash=\nbash-i=" || off.stderr !== "") throw new Error(`not logged in, shells printed ${JSON.stringify(off)}`);
 };
 
+// The image's own infisical (ADM-271) reads a project's secrets from a new shell with nothing
+// installed or logged in first. One stand-in server is both the lifecycle and Infisical's API.
+const smokeInfisicalRunReadsSecrets = async () => {
+  const servers = `require("node:http").createServer((request, response) => {
+    const reply = (status, value) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+    if (request.url === "/v1/runtime/infisical/token") return reply(200, { token: "smoke-infisical", expiresAt: "2099-01-01T00:00:00Z" });
+    if (!request.url.startsWith("/api/v4/secrets")) return reply(404, { message: "Not Found" });
+    if (request.headers.authorization !== "Bearer smoke-infisical") return reply(401, { message: "Token invalid" });
+    reply(200, { secrets: [{ _id: "1", version: 1, workspace: "P", type: "shared", environment: "dev", secretKey: "SMOKE", secretValue: "from-infisical", secretComment: "", secretPath: "/", tags: [] }], imports: [] });
+  }).listen(7433, "127.0.0.1")`;
+  const script = [
+    `(node -e '${servers}' &)`,
+    "echo identity > /tmp/identity",
+    "export ADM_LIFECYCLE_URL=http://127.0.0.1:7433 ADM_LIFECYCLE_TOKEN_FILE=/tmp/identity",
+    "i=0; until node -e 'fetch(\"http://127.0.0.1:7433\").catch(() => process.exit(1))'; do i=$((i+1)); [ $i -lt 100 ] || exit 1; sleep 0.1; done",
+    ...["bash", "zsh"].map((shell) => `${shell} -c 'infisical run --domain http://127.0.0.1:7433 --projectId P --env dev -- printenv SMOKE'`),
+  ].join("\n");
+  const { stdout, stderr } = await execute("docker", ["run", "--rm", "--user", "1000:1000", "-e", "HOME=/tmp", "--entrypoint", "/bin/sh", image, "-ec", script]);
+  if (stdout !== "from-infisical\nfrom-infisical\n") throw new Error(`infisical run printed ${JSON.stringify(stdout)} (stderr ${JSON.stringify(stderr)}), expected the secret from bash and zsh`);
+};
+
 // The bundled Playwright MCP, as Pi and Claude start it (image/adm-browser-mcp): over stdio as
 // UID 1000 with the Pod's dropped capabilities, driving system chromium to a data: page.
 const smokeBrowserMcp = async () => {
@@ -403,6 +424,7 @@ if (role === "adm-dev") {
   await smokeShellSessionTool();
   await smokeAgentShellEnvironment();
   await smokeInfisicalTokenInEveryShell();
+  await smokeInfisicalRunReadsSecrets();
   await smokeClaudeCodeRunsAsTheWorkspaceUser();
   await smokeClaudeSessionSurvivesDetachAndRestart();
   await smokeClaudeAgentOnThePinnedClaude();

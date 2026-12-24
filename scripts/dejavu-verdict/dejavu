@@ -1,0 +1,8 @@
+#!/bin/sh
+# In front of the real `dejavu` on PATH during `npm run ci`. scripts/dejavu deletes
+# the verdict once it has read it; this keeps a copy, so that scripts/ci.mjs knows
+# whether any test was left out.
+"$DEJAVU_PROGRAM" "$@"
+status=$?
+cat "$DEJAVU_REPORT_DIR/verdict" >> "$DEJAVU_VERDICTS"
+exit "$status"
