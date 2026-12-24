@@ -2,6 +2,8 @@
 mod agent_states;
 #[path = "lifecycle/contract.rs"]
 mod contract;
+#[path = "lifecycle/refused_prompt.rs"]
+mod refused_prompt;
 #[path = "lifecycle/server.rs"]
 mod server;
 mod support;
