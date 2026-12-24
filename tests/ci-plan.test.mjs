@@ -92,7 +92,7 @@ test("main skips its tests only for a tree that a run of this repository tested"
 test("a job left out by plan doesn't hold up a release, and any other missing job does", () => {
   const event_name = "push";
   const fresh = text(plan(main)), known = text(plan({ ...main, testedRun: "x" }));
-  const skipped = { verify: "skipped", cluster: "skipped" };
+  const skipped = { verify: "skipped", repositories: "skipped", cluster: "skipped" };
   assert.equal(runs("promote", { event_name, outputs: fresh, results: {} }), true);
   assert.equal(runs("release", { event_name, outputs: fresh, results: {} }), true);
   assert.equal(runs("cluster", { event_name, outputs: fresh, results: {} }), true);
@@ -109,10 +109,13 @@ test("a job left out by plan doesn't hold up a release, and any other missing jo
     for (const job of ["promote", "binaries"])
       assert.equal(runs("release", { event_name, outputs: known, results: { ...skipped, [job]: result } }), false);
     if (result !== "skipped") {
-      assert.equal(runs("promote", { event_name, outputs: known, results: { verify: result } }), false);
+      for (const job of ["verify", "repositories"])
+        assert.equal(runs("promote", { event_name, outputs: known, results: { ...skipped, [job]: result } }), false, `${job} ${result}`);
       assert.equal(runs("release", { event_name, outputs: known, results: { cluster: result } }), false);
     }
   }
+  for (const result of ["failure", "cancelled", "skipped"])
+    assert.equal(runs("promote", { event_name, outputs: fresh, results: { repositories: result } }), false, `repositories ${result}`);
   assert.equal(runs("release", { event_name, outputs: fresh, results: {}, cancelled: true }), false);
 });
 
@@ -182,17 +185,17 @@ test("the tested check passes only when every planned job passed, and always rep
   const tests = plan({ event: "pull_request", files: ["tests/cli.rs"] });
   const skip = (...names) => Object.fromEntries(names.map((name) => [name, "skipped"]));
   assert.equal(check(all, {}), true);
-  assert.equal(check(documents, skip("verify", "image", "change-note", "binaries", "cluster")), true);
+  assert.equal(check(documents, skip("verify", "repositories", "image", "change-note", "binaries", "cluster")), true);
   assert.equal(check(tests, skip("cluster")), true);
   assert.equal(check(all, skip("change-note", "workflows-reviewed"), "workflow_dispatch"), true);
-  assert.equal(check({}, { plan: "failure", ...skip("verify", "image", "change-note", "binaries", "cluster") }), false);
-  for (const name of ["verify", "image", "change-note", "binaries", "cluster"])
+  assert.equal(check({}, { plan: "failure", ...skip("verify", "repositories", "image", "change-note", "binaries", "cluster") }), false);
+  for (const name of ["verify", "repositories", "image", "change-note", "binaries", "cluster"])
     for (const result of ["failure", "cancelled", "skipped"]) assert.equal(check(all, { [name]: result }), false, `${name} ${result}`);
 
   for (const planned of [all, documents, tests])
     for (const name of ["workflows-reviewed", "secrets"])
       for (const result of ["failure", "cancelled", "skipped"]) {
-        const left = planned === documents ? skip("verify", "image", "change-note", "binaries", "cluster") : planned === tests ? skip("cluster") : {};
+        const left = planned === documents ? skip("verify", "repositories", "image", "change-note", "binaries", "cluster") : planned === tests ? skip("cluster") : {};
         assert.equal(check(planned, { ...left, [name]: result }), false, `${name} ${result}`);
       }
   assert.equal(check(all, skip("change-note", "workflows-reviewed", "secrets"), "workflow_dispatch"), false);

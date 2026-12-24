@@ -184,3 +184,11 @@ test("a shell the tests start from $SHELL under npm run ci has no INFISICAL_TOKE
   const env = cleanEnvironment({ ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/usr/bin/zsh" }, "/home/node", bin);
   assert.equal(execFileSync(env.SHELL, ["-c", 'printf %s "${INFISICAL_TOKEN-none}"'], { env, encoding: "utf8" }), "none");
 });
+
+// ADM-168: what has moved to kube-rs stays there. The CLI keeps kubectl.
+test("the lifecycle's Lease is read and written through kube-rs, not kubectl", async () => {
+  for (const file of ["src/cluster.rs", "src/lease.rs"]) {
+    const code = (await read(file)).replace(/^\s*\/\/.*$/gm, "");
+    assert.doesNotMatch(code, /kubectl/, file);
+  }
+});

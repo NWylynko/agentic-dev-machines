@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const TOKEN: &str = "synthetic-api-server-token";
+pub const TOKEN: &str = "synthetic-api-server-token";
 
 /// Killed when the test lets go of it, passed or failed, and by the kernel
 /// when the test itself is killed.
@@ -32,7 +32,7 @@ impl Drop for Program {
 
 pub struct ApiServer {
     // In this order: the API server goes before its etcd.
-    _server: Program,
+    server: Option<Program>,
     _etcd: Program,
     port: u16,
     /// Keeps `port` for this server from one start to the next.
@@ -70,7 +70,7 @@ impl ApiServer {
         );
         let (port, reserved) = reserve_port();
         let server = Self {
-            _server: spawn_server(path, port),
+            server: Some(spawn_server(path, port)),
             _etcd: etcd,
             port,
             _reserved: reserved,
@@ -79,6 +79,38 @@ impl ApiServer {
         server.write_kubeconfig();
         server.wait_until_ready();
         server
+    }
+
+    /// Every connection is refused until `start_again`; `etcd` keeps the objects.
+    pub fn stop(&mut self) {
+        self.server = None;
+    }
+
+    pub fn start_again(&mut self) {
+        self.server = Some(spawn_server(self.folder.path(), self.port));
+        self.wait_until_ready();
+    }
+
+    /// Connections are taken and nothing is answered, until `resume`.
+    pub fn hang(&self) {
+        self.signal(libc::SIGSTOP);
+    }
+
+    pub fn resume(&self) {
+        self.signal(libc::SIGCONT);
+    }
+
+    fn signal(&self, signal: i32) {
+        let server = self.server.as_ref().expect("a running API server");
+        assert_eq!(unsafe { libc::kill(server.0.id() as i32, signal) }, 0);
+    }
+
+    pub fn url(&self) -> String {
+        format!("https://127.0.0.1:{}", self.port)
+    }
+
+    pub fn certificate(&self) -> PathBuf {
+        self.folder.path().join("certificates/apiserver.crt")
     }
 
     pub fn kubeconfig(&self) -> PathBuf {
@@ -93,10 +125,9 @@ impl ApiServer {
     }
 
     fn write_kubeconfig(&self) {
-        let certificate = self.folder.path().join("certificates/apiserver.crt");
         let config = serde_json::json!({
             "apiVersion":"v1","kind":"Config","current-context":"test",
-            "clusters":[{"name":"test","cluster":{"server":format!("https://127.0.0.1:{}", self.port),"certificate-authority":certificate}}],
+            "clusters":[{"name":"test","cluster":{"server":self.url(),"certificate-authority":self.certificate()}}],
             "users":[{"name":"test","user":{"token":TOKEN}}],
             "contexts":[{"name":"test","context":{"cluster":"test","user":"test"}}],
         });

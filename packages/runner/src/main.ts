@@ -46,10 +46,12 @@ import {
 } from "./manager-messages.ts";
 import { chatClears } from "./chat-clear.ts";
 import { createApp, serveApp } from "./http-app.ts";
-import { streamWorkspaceDrain } from "./drain.ts";
 import { ApiError, workspaceIdPattern, type WorkspaceConfig } from "./types.ts";
+import { bashRoutes } from "./routes/bash.ts";
 import { scheduleRoutes } from "./routes/schedule.ts";
 import { settingsRoutes } from "./routes/settings.ts";
+import { lifecycleRoutes } from "./routes/lifecycle.ts";
+import { viewRoutes } from "./routes/view.ts";
 import {
   agentWorkspaceId,
   body,
@@ -58,18 +60,9 @@ import {
   type Runner,
   type RunnerVariables,
 } from "./routes/workspace-route.ts";
-import {
-  attachEntriesPage,
-  attachWindow,
-  publicBotView,
-} from "./attach-view.ts";
 import { RESPONSE_ALREADY_SENT } from "@hono/node-server/utils/response";
 import type { Context } from "hono";
 import type { Message } from "@earendil-works/pi-ai";
-import {
-  BACKGROUND_CONTEXT,
-  withAbortSignal,
-} from "@earendil-works/chord/context";
 
 const { values } = parseArgs({
   options: {
@@ -1670,9 +1663,21 @@ app.get("/v1/workspaces", async (c) =>
   }),
 );
 
-const runner: Runner = { configs, workspaces, assertActive, serialized };
-for (const routes of [settingsRoutes(runner), scheduleRoutes(runner)])
-  app.route("/v1/workspaces/:id", routes);
+const runner: Runner = {
+  configs,
+  workspaces,
+  eventsKeepaliveMs,
+  assertActive,
+  serialized,
+};
+for (const routes of [
+  lifecycleRoutes,
+  bashRoutes,
+  viewRoutes,
+  settingsRoutes,
+  scheduleRoutes,
+])
+  app.route("/v1/workspaces/:id", routes(runner));
 
 app.all("*", async (c) => {
   await workspaceRoute(
@@ -1737,35 +1742,6 @@ async function workspaceRoute(
       );
     });
   }
-  if (request.method === "POST" && action === "drain") {
-    const data = await body(request);
-    const workspace = workspaces.get(id);
-    if (!workspace)
-      throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
-    return await streamWorkspaceDrain(
-      workspace,
-      data.force === true,
-      response,
-      // After any prompt that is being taken right now.
-      typeof data.idleSeconds === "number"
-        ? () =>
-            serialized(async () =>
-              workspace.idle.notIdleFor(data.idleSeconds as number),
-            )
-        : undefined,
-    );
-  }
-  if (request.method === "POST" && action === "agent-ready") {
-    await body(request);
-    const workspace = workspaces.get(id);
-    if (!workspace)
-      throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
-    return json(
-      response,
-      200,
-      (await workspace.claudeCode?.whenReady()) ?? { status: "ready" },
-    );
-  }
   // A Claude Code agent (TASK-141/142): Claude in tmux answers status;
   // routes that would run Pi refuse.
   const claudeCode = workspaces.get(id)?.claudeCode;
@@ -1812,12 +1788,6 @@ async function workspaceRoute(
     // UserPromptSubmit hook (TASK-314, image/adm-claude-notes).
     if (request.method === "GET" && action === "notes")
       return json(response, 200, { notes: await claudeCode.notes() });
-    if (request.method === "GET" && action === "history")
-      return json(
-        response,
-        200,
-        await claudeCode.history(historyPageQuery(url)),
-      );
     if (request.method === "POST" && action === "input") {
       const data = await body(request);
       if (typeof data.message !== "string" || data.images !== undefined)
@@ -1871,104 +1841,6 @@ async function workspaceRoute(
           ...(await claudeCode.abort()),
         });
       });
-    }
-  }
-  if (action === "bash" && request.method === "POST") {
-    const data = await body(request);
-    if (
-      typeof data.command !== "string" ||
-      typeof data.requestId !== "string" ||
-      (data.excludeFromContext !== undefined &&
-        typeof data.excludeFromContext !== "boolean")
-    )
-      throw new ApiError(
-        400,
-        "INVALID_BASH",
-        "Bash requires command, requestId, and an optional boolean excludeFromContext",
-      );
-    const workspace = workspaces.get(id);
-    if (!workspace)
-      throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Workspace was not found");
-    return json(
-      response,
-      202,
-      await workspace.startBash(
-        data.command,
-        data.requestId,
-        data.excludeFromContext === true,
-      ),
-    );
-  }
-  const bashOperation = /^bash\/([^/]+)(?:\/(events|abort))?$/.exec(
-    action ?? "",
-  );
-  if (bashOperation && bashOperation[1]) {
-    const operationId = decodeURIComponent(bashOperation[1]);
-    const workspace = workspaces.get(id);
-    if (!workspace)
-      throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Workspace was not found");
-    if (bashOperation[2] === "abort" && request.method === "POST")
-      return json(response, 200, await workspace.abortBash(operationId));
-    if (bashOperation[2] === "events" && request.method === "GET") {
-      response.writeHead(200, {
-        "content-type": "text/event-stream",
-        "cache-control": "no-store",
-        connection: "keep-alive",
-      });
-      response.flushHeaders();
-      let closed = false;
-      let cursor = Number(url.searchParams.get("after") ?? 0);
-      const sendChunk = (chunk: {
-        operationId: string;
-        sequence: number;
-        text: string;
-        stream: "stdout" | "stderr";
-      }) => {
-        if (
-          chunk.operationId !== operationId ||
-          chunk.sequence <= cursor ||
-          closed
-        )
-          return;
-        cursor = chunk.sequence;
-        response.write(
-          `id: ${cursor}\nevent: output\ndata: ${JSON.stringify(chunk)}\n\n`,
-        );
-      };
-      const onOutput = (chunk: {
-        operationId: string;
-        text: string;
-        stream: "stdout" | "stderr";
-      }) => {
-        sendChunk(chunk as typeof chunk & { sequence: number });
-      };
-      const waiting = new AbortController();
-      workspace.events.on("bash", onOutput);
-      response.once("close", () => {
-        closed = true;
-        waiting.abort();
-        workspace.events.off("bash", onOutput);
-      });
-      const replay = await workspace.bashReplay(operationId, cursor);
-      for (const chunk of replay.chunks) sendChunk(chunk);
-      const result =
-        replay.result ??
-        (await workspace.waitForBash(operationId, waiting.signal));
-      if (closed) return;
-      closed = true;
-      workspace.events.off("bash", onOutput);
-      if (!result)
-        throw new ApiError(
-          404,
-          "BASH_NOT_FOUND",
-          "No bash operation with this ID ran in this conversation",
-        );
-      if (result.output && cursor === 0)
-        response.write(
-          `event: output\ndata: ${JSON.stringify({ operationId, text: result.output, stream: "stdout" })}\n\n`,
-        );
-      response.end(`event: result\ndata: ${JSON.stringify(result)}\n\n`);
-      return;
     }
   }
   if (request.method === "PUT" && !action) {
@@ -2093,17 +1965,6 @@ async function workspaceRoute(
         ),
       );
     });
-  }
-  if (request.method === "GET" && action === "history") {
-    const diagnostics = url.searchParams.get("diagnostics") === "true";
-    const page = historyPageQuery(url);
-    return json(
-      response,
-      200,
-      "last" in page
-        ? await workspace.newestHistory(page.last, diagnostics)
-        : await workspace.history(page.after, page.limit, diagnostics),
-    );
   }
   await assertActive(id, requestSignal);
   if (request.method === "GET" && action === "branches")
@@ -2618,124 +2479,6 @@ async function workspaceRoute(
       return json(response, 202, await workspace.resume());
     });
   }
-  if (request.method === "GET" && action === "entries")
-    return json(
-      response,
-      200,
-      await attachEntriesPage(
-        workspace.conversation,
-        url,
-        workspace.config.role === "bot" &&
-          url.searchParams.get("diagnostics") !== "true",
-      ),
-    );
-  // Attach: the selected conversation's Durable view, then the Chord ops of
-  // every commit that changes it. A bot's users get only its public view.
-  if (request.method === "GET" && action === "events") {
-    const diagnostics = url.searchParams.get("diagnostics") === "true";
-    const publicOnly = workspace.config.role === "bot" && !diagnostics;
-    const window = attachWindow(url);
-    const conversationIdParam = url.searchParams.get("conversationId");
-    const requestedConversationId = Number(conversationIdParam ?? 0);
-    if (
-      conversationIdParam !== null &&
-      (!Number.isSafeInteger(requestedConversationId) ||
-        requestedConversationId < 1)
-    )
-      throw new ApiError(
-        400,
-        "INVALID_CONVERSATION_ID",
-        "conversationId must be a positive Durable conversation ID",
-      );
-    const streamConversation = workspace.conversation;
-    if (
-      requestedConversationId &&
-      requestedConversationId !== Number(streamConversation.id)
-    )
-      throw new ApiError(
-        409,
-        "WORKSPACE_SESSION_CHANGED",
-        "The selected workspace session changed; reconnect to load it",
-      );
-    const watching = new AbortController();
-    const watch = await streamConversation.watch(
-      withAbortSignal(watching.signal, BACKGROUND_CONTEXT),
-      window,
-    );
-    response.writeHead(200, {
-      "content-type": "text/event-stream",
-      "cache-control": "no-cache",
-      connection: "keep-alive",
-      "x-adm-events-keepalive-ms": String(eventsKeepaliveMs),
-    });
-    response.flushHeaders();
-    const streamOpenedAt = Date.now();
-    workspace.attached++;
-    const eventsKeepalive = setInterval(() => {
-      if (!response.destroyed) response.write(": keepalive\n\n");
-    }, eventsKeepaliveMs);
-    let ended = false;
-    const send = (event: "view" | "ops" | "error", data: unknown) => {
-      if (!ended && !response.destroyed)
-        response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-    };
-    const close = (cause: "client" | "branch" | "workspace" | "watch") => {
-      if (ended) return;
-      ended = true;
-      workspace.attached--;
-      workspace.lastWorkAt = Date.now();
-      clearInterval(eventsKeepalive);
-      process.stderr.write(
-        `${JSON.stringify({
-          event: "workspace_events_closed",
-          workspaceId: id,
-          conversationId: Number(streamConversation.id),
-          cause,
-          upMs: Date.now() - streamOpenedAt,
-        })}\n`,
-      );
-      watching.abort();
-      void watch.stop();
-      workspace.events.off("branch", closeOnBranch);
-      workspace.events.off("close", closeOnWorkspace);
-      response.end();
-    };
-    const closeOnBranch = () => close("branch"),
-      closeOnWorkspace = () => close("workspace");
-    workspace.events.once("branch", closeOnBranch);
-    workspace.events.once("close", closeOnWorkspace);
-    response.once("close", () => close("client"));
-    let shown = publicOnly ? publicBotView(watch.value) : watch.value;
-    send("view", {
-      workspaceId: id,
-      conversationId: Number(streamConversation.id),
-      value: shown,
-    });
-    watch.start(async (call) => {
-      if (call.kind !== "value") return;
-      if (!publicOnly) return send("ops", { ops: call.ops });
-      const next = publicBotView(call.value);
-      if (JSON.stringify(next) === JSON.stringify(shown)) return;
-      shown = next;
-      send("ops", { ops: [["r", next]] });
-    });
-    void watch.closed.then((end) => {
-      if (ended) return;
-      if (end.kind === "failed" || end.kind === "listener_error") {
-        process.stderr.write(
-          `${JSON.stringify({
-            event: "workspace_events_failed",
-            workspaceId: id,
-            end: end.kind,
-            error: String(end.error).slice(0, 2000),
-          })}\n`,
-        );
-        send("error", { error: "The workspace conversation view failed" });
-      }
-      close("watch");
-    });
-    return;
-  }
   throw new ApiError(404, "NOT_FOUND", "Endpoint is not implemented");
 }
 
@@ -2842,43 +2585,6 @@ if (!stopping) {
         pid: process.pid,
       }),
     );
-}
-
-/**
- * A history page: `after`/`limit` pages forward from a cursor; `last` is the
- * newest N events, for a bot catching up without reading everything.
- */
-function historyPageQuery(
-  url: URL,
-): { after: number; limit: number } | { last: number } {
-  const last = url.searchParams.get("last");
-  if (last !== null) {
-    const value = Number(last);
-    if (url.searchParams.has("after") || url.searchParams.has("limit"))
-      throw new ApiError(
-        400,
-        "INVALID_CURSOR",
-        "last cannot be combined with after or limit",
-      );
-    if (!Number.isInteger(value) || value < 1 || value > 1000)
-      throw new ApiError(400, "INVALID_CURSOR", "last must be 1..1000");
-    return { last: value };
-  }
-  const after = Number(url.searchParams.get("after") ?? 0);
-  const limit = Number(url.searchParams.get("limit") ?? 200);
-  if (
-    !Number.isSafeInteger(after) ||
-    after < 0 ||
-    !Number.isInteger(limit) ||
-    limit < 1 ||
-    limit > 1000
-  )
-    throw new ApiError(
-      400,
-      "INVALID_CURSOR",
-      "after must be nonnegative; limit must be 1..1000",
-    );
-  return { after, limit };
 }
 
 /** Input's `conversation`: keep it ("continue") or start fresh ("clear"). */
