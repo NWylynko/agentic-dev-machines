@@ -23,7 +23,7 @@ The client needs Node.js 24+, `curl`, `tar`, a SHA-256 utility, and `kubectl` co
 **Some of these can't be read from the cluster.** They show as "not checked" until something proves them:
 
 - **Rootless Docker:** met once a workspace's Docker engine runs on every node.
-- **Network policy:** `adm doctor` has a Pod of ADM's own try to reach a running workspace that must turn it away. Before the first workspace runs, `adm setup` can't tell.
+- **Network policy:** `adm doctor` has a Pod of ADM's own try to reach a running workspace that must turn it away. Before the first workspace runs, `adm setup` can't tell. If the check can't run, setup warns and goes on, so that it can repair those Pods.
 - **The shared volume:** setup makes it, and stops with the reason if it can't.
 - **Whether other storage than Longhorn survives losing a node:** ADM never knows.
 

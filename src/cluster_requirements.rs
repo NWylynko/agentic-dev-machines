@@ -403,17 +403,18 @@ fn network_policy(cli: &Cli, pods: &Value) -> Result<Finding> {
         let forbidden = connect(failover, "failover");
         (joined(allowed), forbidden)
     });
-    let (allowed, forbidden) = (allowed?, forbidden?);
     let namespace = workspace["metadata"]["namespace"].as_str().unwrap_or("?");
-    Ok(if forbidden == "reached" {
-        missing(
+    if forbidden? == "reached" {
+        return Ok(missing(
             format!(
                 "Pod {} reached workspace {namespace}, which that workspace's network policy forbids",
                 name_of(failover)
             ),
             "workspaces can reach each other and your private network. Use a network plugin that enforces NetworkPolicy, such as k3s's own, Calico or Cilium",
-        )
-    } else if allowed == "reached" {
+        ));
+    }
+    let allowed = allowed?;
+    Ok(if allowed == "reached" {
         met(format!(
             "workspace {namespace} turned away a Pod that may not reach it"
         ))
@@ -515,7 +516,9 @@ fn shared_volume(cli: &Cli) -> Result<Finding> {
 }
 
 /// Before `adm setup` changes anything. Stops with everything that is missing
-/// at once, and also when a check failed: that is no proof that all is well.
+/// at once, and also when the API refused a read: that is no proof that all is
+/// well. The network policy check runs a command in ADM's own Pods instead, and
+/// setup has to be able to repair those.
 pub fn before_setup(cli: &Cli, storage_class: &str) -> Result<()> {
     eprintln!("adm: setup: checking what ADM needs from the cluster");
     let requirements = check(cli, storage_class);
@@ -530,11 +533,19 @@ pub fn before_setup(cli: &Cli, storage_class: &str) -> Result<()> {
             requirement.name, requirement.detail
         );
     }
+    let (probe, unread): (Vec<_>, Vec<_>) =
+        with(Status::Unavailable).partition(|requirement| requirement.name == NETWORK_POLICY);
+    for requirement in probe {
+        eprintln!(
+            "adm: setup: warning: couldn't check: {}: {}",
+            requirement.name, requirement.detail
+        );
+    }
     // An earlier setup left this claim waiting. What it waits for may be what
     // this one installs, and setup says why when it still can't be bound.
     let problems = with(Status::Missing)
         .filter(|requirement| requirement.name != SHARED_VOLUME)
-        .chain(with(Status::Unavailable))
+        .chain(unread)
         .flat_map(lines)
         .collect::<Vec<_>>();
     if problems.is_empty() {

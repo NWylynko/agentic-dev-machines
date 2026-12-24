@@ -398,3 +398,35 @@ fn setup_names_everything_that_is_missing_at_once_and_changes_nothing() {
     );
     assert!(!root.join("config/adm/config.json").exists());
 }
+
+#[test]
+fn setup_goes_on_when_only_the_network_policy_check_cannot_run() {
+    let root = cluster();
+    let root = root.path();
+    let setup = || {
+        let output = adm(root, &["setup"], "\n\n\n\n");
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let past_the_checks = |error: &str| !error.contains("doesn't have everything ADM needs");
+    // The Pods that would prove it are ADM's own, and setup may be repairing them.
+    for file in ["from-failover", "from-lifecycle"] {
+        healthy(root);
+        fs::remove_file(root.join(file)).unwrap();
+        let error = setup();
+        assert!(
+            error.contains("warning: couldn't check: Network policy that is enforced: "),
+            "{error}"
+        );
+        assert!(past_the_checks(&error), "{error}");
+    }
+    // A Pod that got in is a finding, whatever the other one says.
+    healthy(root);
+    fs::remove_file(root.join("from-lifecycle")).unwrap();
+    fs::write(root.join("from-failover"), "reached\n").unwrap();
+    let error = setup();
+    assert!(!past_the_checks(&error), "{error}");
+    assert!(
+        error.contains("  Missing: Network policy that is enforced: "),
+        "{error}"
+    );
+}
