@@ -1284,7 +1284,6 @@ fn a_stopped_lifecycle_stops_writing_then_releases_its_lease_and_the_next_one_go
     thread::sleep(Duration::from_millis(500));
     assert!(!applied(), "a kubectl outlived the lifecycle's Lease");
 
-    // Started once: with the Lease still held it would exit.
     fixture.service = start_service(&root, fixture.port);
     wait_for(|| request(&fixture.url, "GET", "/health", None).ok());
     let next = lease();
@@ -1301,9 +1300,12 @@ fn a_stopped_lifecycle_stops_writing_then_releases_its_lease_and_the_next_one_go
 
     fixture.service.crash();
     assert_ne!(lease()["spec"]["holderIdentity"], "");
-    let mut refused = start_service(&root, fixture.port);
-    assert!(!wait_for(|| refused.try_wait().unwrap()).success());
-    assert!(service_log(&root).contains("lifecycle Lease is held by another active owner"));
+    let _next = start_service(&root, fixture.port);
+    wait_for(|| {
+        service_log(&root)
+            .contains("lifecycle Lease is held by another active owner")
+            .then_some(())
+    });
 }
 
 /// ADM-243: the control plane's other `adm` processes end on SIGTERM too.
@@ -1548,13 +1550,18 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
     let initial_health = wait_for(|| request(&url, "GET", "/health", None).ok());
     assert_eq!(initial_health.status(), 200);
     assert_eq!(initial_health.json::<Value>().unwrap()["ownerEpoch"], 1);
-    let (_, competing_port) = lifecycle_url();
+    let (competing_url, competing_port) = lifecycle_url();
     let mut competing_owner = start_service(root.path(), competing_port);
-    let competing_result = wait_for(|| competing_owner.try_wait().ok().flatten());
+    wait_for(|| {
+        service_log(root.path())
+            .contains("held by another active owner")
+            .then_some(())
+    });
     assert!(
-        !competing_result.success(),
+        request(&competing_url, "GET", "/health", None).is_err(),
         "a second service must not own the Lease"
     );
+    competing_owner.crash();
     assert_eq!(
         request(&url, "GET", "/v1/workspaces", None)
             .unwrap()

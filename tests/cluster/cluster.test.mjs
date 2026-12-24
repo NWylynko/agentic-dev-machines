@@ -604,9 +604,9 @@ test("when the lifecycle is killed during a create, its replacement takes over w
   }
   const next = seen.findIndex(({ token }) => token > first.token);
   assert.ok(seen[next].renewed - seen[next - 1].renewed >= 14_000, history);
-  // The Lease's 15 s, and what the kubelet adds before it starts a container
-  // again that found the Lease held.
-  assert.ok(seen[next].renewed - killed < 60_000, history);
+  // The Lease's 15 s, and a few for a slow runner. Waiting for the kubelet to
+  // start an exited container again would take longer.
+  assert.ok(seen[next].renewed - killed < 25_000, history);
   t.diagnostic(`the next owner took the Lease ${seen[next].renewed - killed} ms after the kill`);
   // What the first owner made is what the second one finished.
   assert.deepEqual((await ours()).map(({ uid }) => uid), [namespace.uid]);
