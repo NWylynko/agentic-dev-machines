@@ -1,7 +1,7 @@
 [
   {
     "name": "browser_close",
-    "description": "Close the page",
+    "description": "Close the browser and all open tabs.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -43,7 +43,7 @@
   },
   {
     "name": "browser_console_messages",
-    "description": "Returns all console messages",
+    "description": "Returns all console messages of the page and of its service workers",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -198,6 +198,11 @@
         "filename": {
           "description": "File name to save the result to. Relative file names are resolved against the workspace root. If not provided, result is returned as text.",
           "type": "string"
+        },
+        "format": {
+          "description": "Result format: \"json\" uses JSON.stringify, \"string\" uses String, and \"default\" (the default) uses JSON for JSON-compatible values and JavaScript inspection otherwise. Applies to both inline and file results, regardless of filename extension.",
+          "type": "string",
+          "enum": ["json", "string", "default"]
         }
       },
       "required": ["function"],
@@ -460,7 +465,7 @@
   },
   {
     "name": "browser_network_requests",
-    "description": "Returns a numbered list of network requests since loading the page. Use browser_network_request with the number to get full details.",
+    "description": "Returns a numbered list of up to 1000 most recent network requests of the page and of its service workers since loading the page. Use browser_network_request with the number to get full details.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -475,7 +480,7 @@
           "type": "string"
         },
         "all": {
-          "description": "Return all network requests since the beginning of the session, not just since the last navigation. Defaults to false.",
+          "description": "Include retained network requests from earlier navigations, not just since the last navigation. Defaults to false.",
           "type": "boolean"
         },
         "filename": {
@@ -558,7 +563,7 @@
   },
   {
     "name": "browser_take_screenshot",
-    "description": "Take a screenshot of the current page. You can't perform actions based on the screenshot, use browser_snapshot for actions.",
+    "description": "Take a screenshot of the current page. Use browser_snapshot for actions by default. With the vision capability enabled, use screenshot coordinates with the coordinate-based mouse tools for elements not exposed in the accessibility snapshot.",
     "inputSchema": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "type": "object",
@@ -589,6 +594,10 @@
           "description": "Image resolution scale. \"css\" produces a screenshot sized in CSS pixels (smaller, consistent across devices). \"device\" produces a high-resolution screenshot using device pixels (larger, accounts for the device pixel ratio). Default is css.",
           "type": "string",
           "enum": ["css", "device"]
+        },
+        "omitBackground": {
+          "description": "When true, hides the default white background, so that png and webp screenshots can be transparent. Does not remove CSS backgrounds. Not applicable to jpeg. Not supported in Firefox.",
+          "type": "boolean"
         }
       },
       "required": ["scale"],

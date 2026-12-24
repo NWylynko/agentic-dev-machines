@@ -73,6 +73,7 @@ try {
     join(project, "node_modules/.bin/tsc"),
     [
       "--noEmit",
+      "--ignoreConfig",
       "--skipLibCheck",
       "--target",
       "ES2022",
@@ -101,7 +102,6 @@ try {
         strict: true,
         skipLibCheck: true,
         allowImportingTsExtensions: true,
-        baseUrl: project,
         paths: {
           "@earendil-works/pi-coding-agent": [join(copied, "dist/index.d.ts")],
         },
