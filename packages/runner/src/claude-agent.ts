@@ -22,6 +22,7 @@ import {
   claudeLoginFailureText,
   claudeLoginResumes,
 } from "./claude-login.ts";
+import type { ChatClear } from "./chat-clear.ts";
 import type { ClaudeRestart } from "./claude-resume.ts";
 import { isEmptyInputBox } from "./claude-input-box.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
@@ -986,7 +987,7 @@ export class ClaudeCodeSession {
    * (a new transcript and session ID) and the old one stays on disk. Only
    * while idle: typed mid-turn it would queue behind the turn.
    */
-  private async clear(): Promise<string> {
+  private async clear(settleMs = CLAUDE_SCREEN_SETTLE_MS): Promise<string> {
     const status = await this.status();
     if (status.status === "waiting")
       throw new ApiError(
@@ -1004,7 +1005,7 @@ export class ClaudeCodeSession {
       );
     const pane = await this.pane();
     if (!pane) throw new Error("Claude Code's tmux session ended");
-    if (!(await this.hasEmptyInputBox()))
+    if (!(await this.showsEmptyInputBox(settleMs)))
       throw new ApiError(
         409,
         "CLAUDE_CODE_UNSENT_TEXT",
@@ -1047,13 +1048,28 @@ export class ClaudeCodeSession {
       },
       CLAUDE_INPUT_DEADLINE_MS,
     );
+    this.clearedTo = sessionId;
     process.stderr.write(
       `${JSON.stringify({ level: "info", event: "claude_conversation_cleared", workspace: this.config.id, previousSessionId: status.sessionId, sessionId })}\n`,
     );
     return sessionId;
   }
 
-  /** Whether /clear can be typed without touching anyone's unsent text. */
+  /**
+   * Whether /clear can be typed without touching anyone's unsent text. Claude's
+   * record says idle a moment before its screen does: until then the box is
+   * still the turn's, or half drawn. Nothing announces the new screen, so it
+   * is looked at again for a moment; a draft is still there after it.
+   */
+  private async showsEmptyInputBox(settleMs: number) {
+    const deadline = Date.now() + settleMs;
+    while (!(await this.hasEmptyInputBox())) {
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    return true;
+  }
+
   private async hasEmptyInputBox() {
     // One tmux call, so the cursor and the screen belong together.
     const output = await this.tmux(
@@ -1081,7 +1097,7 @@ export class ClaudeCodeSession {
    * Empties the bot's chat with no prompt to follow (ADM-201). Refuses while
    * anything is unfinished. Undefined when the chat is empty already.
    */
-  async clearChat() {
+  async clearChat(by: ChatClear["by"]) {
     await this.whenStarted();
     const work = await this.unfinishedWork();
     if (work.length)
@@ -1094,7 +1110,9 @@ export class ClaudeCodeSession {
     const lastMessage = claudeTranscriptHistory(
       await this.transcriptEntries(),
     ).findLast((event) => event.kind === "assistant")?.text;
-    const chat = await this.clear();
+    // The idle clear looks once: someone may attach while it waits for the
+    // screen, and it comes round again by itself.
+    const chat = await this.clear(by === "idle" ? 0 : CLAUDE_SCREEN_SETTLE_MS);
     // A turn that a restart cut off belongs to the old chat.
     await this.restart?.drop();
     return { chat, lastMessage };
@@ -1344,6 +1362,8 @@ export class ClaudeCodeSession {
         () => false,
       );
       if (written) return file;
+      // Just cleared: empty until Claude writes to it, not the old one.
+      if (current === this.clearedTo) return undefined;
     }
     let names: string[];
     try {
@@ -1363,6 +1383,8 @@ export class ClaudeCodeSession {
     return files.sort((a, b) => b.modified - a.modified)[0]?.file;
   }
 
+  /** The conversation the last /clear from here started. */
+  private clearedTo?: string;
   private deliveredInputs = new Map<string, InputResult>();
 }
 
@@ -1404,6 +1426,8 @@ function takenText(entry: TranscriptEntry) {
 
 /** How long Claude may take to show a prompt or an Escape in its files. */
 const CLAUDE_INPUT_DEADLINE_MS = 15_000;
+/** How long Claude's screen may lag behind its session record. */
+const CLAUDE_SCREEN_SETTLE_MS = 2_000;
 /** Claude's 250 ms answer grace on a new question, plus timer slack. */
 const CLAUDE_QUESTION_ANSWER_GRACE_MS = 300;
 

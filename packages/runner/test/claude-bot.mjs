@@ -221,6 +221,26 @@ export async function startClaudeBot(t, botId, runnerEnv = {}) {
         async () => (await status()).status === "idle",
         "the bot's Claude is idle",
       ),
+    // Claude writes a turn to its transcript a moment after it is idle.
+    turnWritten: (text) =>
+      until(async () => {
+        const projects = join(state, "config", "projects");
+        for (const project of await readdir(projects))
+          for (const name of await readdir(join(projects, project))) {
+            if (!name.endsWith(".jsonl")) continue;
+            const lines = (
+              await readFile(join(projects, project, name), "utf8")
+            ).split("\n");
+            const prompt = lines.findLastIndex(
+              (line) => line.includes('"type":"user"') && line.includes(text),
+            );
+            if (
+              prompt >= 0 &&
+              lines.slice(prompt).some((line) => line.includes("turn_duration"))
+            )
+              return true;
+          }
+      }, `the turn of ${text} is in the transcript`),
     // A wakeup due in half a second, as the MCP server arms it but sooner.
     armDue: (prompt) =>
       request(`/v1/workspaces/${botId}/wakeup`, "POST", {

@@ -1069,7 +1069,7 @@ export class Workspace {
       );
     const cleared = this.claudeCode
       ? // Admitted, so no wakeup is typed into the clear.
-        await this.withAdmission(() => this.claudeCode!.clearChat())
+        await this.withAdmission(() => this.claudeCode!.clearChat(by))
       : await this.clearPiChat(by);
     if (!cleared) return { cleared: false };
     const { chat, lastMessage } = cleared;

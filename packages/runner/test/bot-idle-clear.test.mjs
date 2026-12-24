@@ -112,11 +112,12 @@ describe("idle clear", { concurrency: true }, () => {
 
       await person("kill-server");
       await until(
-        async () => (await bot.status()).sessionId !== sessionId,
+        async () => (await bot.runtimeStatus()).clears,
         "the idle chat is emptied",
         30_000,
       );
       assert.equal((await bot.runtimeStatus()).clears[0].by, "idle");
+      assert.notEqual((await bot.status()).sessionId, sessionId);
       // "Yes" must still mean something in the new chat.
       await bot.request(`/v1/workspaces/${id}/input`, "POST", {
         message: "yes, do it",
