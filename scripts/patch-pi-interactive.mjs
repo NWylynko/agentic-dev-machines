@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
-// Reproducible minimal patch to MIT-licensed @earendil-works/pi-coding-agent 1.5.0.
+// Reproducible minimal patch to MIT-licensed @earendil-works/pi-coding-agent 1.11.0.
 // Its upstream LICENSE is preserved in dependency installs and release archives.
 
 const packageRoot = resolve(
@@ -14,10 +14,10 @@ const manifest = JSON.parse(
 );
 if (
   manifest.name !== "@earendil-works/pi-coding-agent" ||
-  manifest.version !== "1.5.0"
+  manifest.version !== "1.11.0"
 )
   throw new Error(
-    `ADM InteractiveMode patch requires @earendil-works/pi-coding-agent@1.5.0; got ${manifest.name}@${manifest.version}`,
+    `ADM InteractiveMode patch requires @earendil-works/pi-coding-agent@1.11.0; got ${manifest.name}@${manifest.version}`,
   );
 
 // Apply one group of replacements to a file, each matching exactly `expected`
@@ -196,12 +196,12 @@ function isEmbeddedStatus(editor) {`,
             }`,
   ],
   [
-    "(onProgress, signal) => SessionManager.list(this.sessionManager.getCwd(), this.sessionManager.getSessionDir(), onProgress, signal)",
-    "(onProgress, signal) => this.runtimeHost.remotePorts?.isRemote ? this.runtimeHost.listSessions() : SessionManager.list(this.sessionManager.getCwd(), this.sessionManager.getSessionDir(), onProgress, signal)",
+    "(onProgress, signal) => SessionManager.list(this.sessionManager.getCwd(), this.sessionManager.getCustomSessionDir(), onProgress, signal)",
+    "(onProgress, signal) => this.runtimeHost.remotePorts?.isRemote ? this.runtimeHost.listSessions() : SessionManager.list(this.sessionManager.getCwd(), this.sessionManager.getCustomSessionDir(), onProgress, signal)",
   ],
   [
-    "(onProgress, signal) => this.sessionManager.usesDefaultSessionDir()\n                ? SessionManager.listAll(onProgress, signal)\n                : SessionManager.listAll(this.sessionManager.getSessionDir(), onProgress, signal)",
-    "(onProgress, signal) => this.runtimeHost.remotePorts?.isRemote ? this.runtimeHost.listSessions() : this.sessionManager.usesDefaultSessionDir()\n                ? SessionManager.listAll(onProgress, signal)\n                : SessionManager.listAll(this.sessionManager.getSessionDir(), onProgress, signal)",
+    "(onProgress, signal) => SessionManager.listAll(this.sessionManager.getCustomSessionDir(), onProgress, signal)",
+    "(onProgress, signal) => this.runtimeHost.remotePorts?.isRemote ? this.runtimeHost.listSessions() : SessionManager.listAll(this.sessionManager.getCustomSessionDir(), onProgress, signal)",
   ],
   [
     '    async showOAuthSelector(mode) {\n        if (mode === "login") {',
@@ -256,7 +256,7 @@ export interface InteractiveModeAuthMetadataPort {
 /** Durable-backed session surface consumed by the pinned InteractiveMode implementation. */
 export type RemoteInteractiveModeSession = {
     agent: object;
-    sessionManager: Pick<SessionManager, "getCwd" | "getSessionName" | "getSessionFile" | "getSessionDir" | "usesDefaultSessionDir" | "getSessionId" | "getEntries" | "getEntryCount" | "getLeafId" | "getLeafEntry" | "getBranch" | "buildContextEntries" | "getTree">;
+    sessionManager: Pick<SessionManager, "getCwd" | "getSessionName" | "getSessionFile" | "getSessionDir" | "getCustomSessionDir" | "usesDefaultSessionDir" | "getSessionId" | "getEntries" | "getEntry" | "getEntryCount" | "getLeafId" | "getLeafEntry" | "getBranch" | "buildContextEntries" | "getTree">;
     settingsManager: AgentSession["settingsManager"];
     modelRuntime: object;
     resourceLoader: object;
@@ -269,6 +269,7 @@ export type RemoteInteractiveModeSession = {
 export type RemoteInteractiveModeRuntime = {
     session: RemoteInteractiveModeSession;
     services: Pick<AgentSessionServices, "agentDir">;
+    takeUnreportedDiagnostics(): ReturnType<AgentSessionRuntime["takeUnreportedDiagnostics"]>;
     setBeforeSessionInvalidate(callback?: () => void): void;
     setRebindSession(callback?: (session: RemoteInteractiveModeSession) => Promise<void>): void;
     dispose(): Promise<void>;

@@ -1,6 +1,6 @@
 import { createInterface } from "node:readline";
 import { BACKGROUND_CONTEXT, withCancel } from "@earendil-works/chord/context";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import { ExecutionError, FileError } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
 import { decode, encode } from "./env-protocol.ts";
@@ -39,6 +39,7 @@ const simple = new Set([
   "appendFile",
   "truncateFile",
   "flushFile",
+  "flushDir",
   "renameFile",
   "fileInfo",
   "listDir",

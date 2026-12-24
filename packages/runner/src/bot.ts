@@ -7,7 +7,7 @@ import {
   opt,
   str,
 } from "@earendil-works/pi-schema";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import {
   defineDoc,
   defineExtension,

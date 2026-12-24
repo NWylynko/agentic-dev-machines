@@ -105,6 +105,27 @@ test(
   },
 );
 
+test(
+  "/reload reads the workspace's resources again and keeps the terminal usable",
+  { timeout: TERMINAL_TEST_TIMEOUT_MS },
+  async (t) => {
+    const attached = await attachThroughProxy(t, "reload");
+    const reloaded = attached.proxyControl.nextRequest(
+      (request) =>
+        request.method === "POST" && request.path.endsWith("/resources/reload"),
+    );
+    await attached.submit("/reload");
+    await reloaded;
+    await attached.waitScreen(
+      "the finished reload with the chat commands hint",
+      (text) =>
+        text.includes("Reloaded keybindings") && text.includes("/new new chat"),
+    );
+    await attached.submit(fauxPrompt({ answer: "Reply after the reload" }));
+    await attached.settledReply("Reply after the reload");
+  },
+);
+
 test("a terminal re-reads the verified Pod identity, so a rotated token keeps the attach and prompts authorized", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "adm-terminal-identity-"));
   t.after(() => rm(directory, { recursive: true }));
