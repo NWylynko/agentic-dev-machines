@@ -21,7 +21,7 @@
     "test:terminal": "node --import tsx --test packages/terminal/test/*.test.ts",
     "test:install": "node --test tests/install.test.mjs",
     "test:release": "node --test tests/release.test.mjs",
-    "test:publish": "node --test tests/ci.test.mjs tests/ci-plan.test.mjs tests/publish.test.mjs tests/assemble-release.test.mjs tests/release-notes.test.mjs",
+    "test:publish": "node --test tests/ci.test.mjs tests/image-layers.test.mjs tests/ci-plan.test.mjs tests/publish.test.mjs tests/assemble-release.test.mjs tests/release-notes.test.mjs",
     "test:pi-patch": "node scripts/test-pi-interactive-patch.mjs",
     "test:repositories": "PATH=\"$(go env GOPATH)/bin:$PATH\" go test -C packages/repositories -count=1 -timeout 180s",
     "test:cluster": "node tests/live-cluster.mjs",
