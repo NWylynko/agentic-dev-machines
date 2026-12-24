@@ -233,6 +233,9 @@ test(
       ...["respawn-pane", "-k", "-t", "=claude:"],
       ...["-e", "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="],
       ...["-e", "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=1"],
+      // Without styling a suggestion looks like a draft, so ADM keeps these
+      // from Claude, and forces no colours on the commands Claude runs.
+      ...["-e", "CI=true", "-e", "NO_COLOR=1", "-e", "FORCE_COLOR=0"],
     );
     await until(async () => {
       const { status, sessionId } = await bot.status();
@@ -251,6 +254,14 @@ test(
     const cleared = await bot.request(`/v1/workspaces/${id}/clear`, "POST", {});
     assert.equal(cleared.status, 200, JSON.stringify(cleared.body));
     assert.equal(cleared.body.cleared, true);
+    await bot.request(`/v1/workspaces/${id}/input`, "POST", {
+      message: `TOOL:printf 'forced=%s.' "$FORCE_COLOR" | cat`,
+    });
+    const ran = await within(
+      bot.api.waitFor((entry) => entry.afterTool),
+      "Claude's command ran",
+    );
+    assert.match(JSON.stringify(ran.body.messages.at(-1)), /forced=\./);
   },
 );
 
