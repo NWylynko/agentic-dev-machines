@@ -16,12 +16,15 @@
 //! agent's Pod keeps the manager it started with in its messageManager path,
 //! so a message naming the current manager or a previous one is delivered to
 //! the current manager.
+//!
+//! A bot messages another bot over the same route and delivery (ADM-185);
+//! `bot_messages.rs` has what is different.
 
 use crate::{
     lifecycle_http::{Answer, Call, Refusal},
-    lifecycle_routes::{Authorized, SpeakingAgent},
+    lifecycle_routes::{Authorized, Speaker},
     token_digest::TokenDigest,
-    workspaces::WorkspaceStore,
+    workspaces::{Workspace, WorkspaceStore},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -30,13 +33,16 @@ use std::{collections::BTreeMap, io::Read, net::IpAddr, sync::Mutex, time::Durat
 
 /// Prefix of the bearer a bot runner receives with one agent message.
 const AGENT_MESSAGE_DELIVERY_BEARER_PREFIX: &str = "adm-agent-message-delivery.";
-const AGENT_MESSAGE_FORWARD_TIMEOUT: Duration = Duration::from_secs(15);
+/// Under the 30 s that the sender waits. A receiver may first start a new
+/// conversation.
+const AGENT_MESSAGE_FORWARD_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_AGENT_MESSAGE_RESPONSE_BYTES: u64 = 64 * 1024;
 
 struct AgentMessageDelivery {
-    manager_id: String,
-    agent_id: String,
-    agent_name: String,
+    receiver_id: String,
+    sender_id: String,
+    sender_name: String,
+    from_bot: bool,
 }
 
 /// Deliveries in flight, by bearer. An entry lives only while its forward to
@@ -89,30 +95,13 @@ struct AgentMessage {
     request_id: Option<String>,
 }
 
-/// `POST /v1/workspaces/MANAGER/runtime/message`, from a coding Pod. The answer
-/// is the bot runner's, unless the message has to start the bot first.
-pub(crate) fn deliver_agent_message(call: &Call) -> Answer<Value> {
-    let cli = call.cli();
-    cli.check_lifecycle_fence()?;
-    let (manager_id, authorization) = (call.id(), call.authorization());
-    let request: AgentMessage = call.body()?;
-    let text = request
-        .text
-        .as_deref()
-        .filter(|text| !text.trim().is_empty())
-        .context("agent message needs text")?;
-    let request_id = request
-        .request_id
-        .as_deref()
-        .filter(|id| !id.is_empty() && id.len() <= 128)
-        .context("agent message needs a requestId of 1-128 characters")?;
-    let mut store = cli.store()?;
-    let agent = crate::lifecycle::authorize_runtime_caller(cli, &store, authorization)?;
+/// The bot an agent's report goes to: its current manager.
+fn manager_of(store: &WorkspaceStore, agent: &Workspace, named: &str) -> Result<Workspace> {
     ensure!(
         agent.role == "coding"
-            && (agent.manager.as_deref() == Some(manager_id)
-                || agent.previous_managers.iter().any(|id| id == manager_id)),
-        "runtime caller is not authorized for workspace {manager_id}: it is not this agent's manager"
+            && (agent.manager.as_deref() == Some(named)
+                || agent.previous_managers.iter().any(|id| id == named)),
+        "runtime caller is not authorized for workspace {named}: it is not this agent's manager"
     );
     let manager_id = agent
         .manager
@@ -130,20 +119,81 @@ pub(crate) fn deliver_agent_message(call: &Call) -> Answer<Value> {
             manager.id
         );
     }
+    Ok(manager)
+}
+
+/// `POST /v1/workspaces/BOT/runtime/message`: a coding agent reports to its
+/// manager, or a bot messages another bot. The answer is the receiver's
+/// runner's, unless the message has to start the receiver first.
+pub(crate) fn deliver_message(call: &Call) -> Answer<Value> {
+    let cli = call.cli();
+    cli.check_lifecycle_fence()?;
+    let request: AgentMessage = call.body()?;
+    let text = request
+        .text
+        .as_deref()
+        .filter(|text| !text.trim().is_empty())
+        .context("agent message needs text")?;
+    let request_id = request
+        .request_id
+        .as_deref()
+        .filter(|id| !id.is_empty() && id.len() <= 128)
+        .context("agent message needs a requestId of 1-128 characters")?;
+    let mut store = cli.store()?;
+    let sender = crate::lifecycle::authorize_runtime_caller(cli, &store, call.authorization())?;
+    if sender.role != "bot" {
+        let manager = manager_of(&store, &sender, call.id())?;
+        return hand_over(call, store, &sender, &manager, text, request_id);
+    }
+    let receiver = crate::bot_messages::receiver(&store, &sender, call.id())?;
+    let text = crate::bot_messages::as_the_receiver_reads_it(&sender, text)?;
+    store.count_bot_message(&sender, &receiver, request_id)?;
+    let answer = hand_over(call, store, &sender, &receiver, &text, request_id);
+    let may_have_arrived = match &answer {
+        Ok((status, _)) => !(400..500).contains(status),
+        Err(error) => error
+            .downcast_ref::<Refusal>()
+            .is_some_and(|refusal| refusal.status() == MESSAGE_UNCONFIRMED),
+    };
+    if !may_have_arrived {
+        cli.store()?
+            .uncount_bot_message(&sender, &receiver, request_id)?;
+    }
+    answer
+}
+
+/// The receiver was reached, but hasn't said whether it took the message.
+const MESSAGE_UNCONFIRMED: u16 = 504;
+
+fn hand_over(
+    call: &Call,
+    mut store: WorkspaceStore,
+    sender: &Workspace,
+    receiver: &Workspace,
+    text: &str,
+    request_id: &str,
+) -> Answer<Value> {
+    let cli = call.cli();
+    let from_bot = sender.role == "bot";
+    let (speaker, called) = if from_bot {
+        ("bot", "bot")
+    } else {
+        ("agent", "manager bot")
+    };
     ensure!(
-        manager.phase != crate::workspace_power::STOPPING,
-        "manager bot {} is stopping and takes no new work; send this again in a while (once it has stopped, a message starts it)",
-        manager.name
+        receiver.phase != crate::workspace_power::STOPPING,
+        "{called} {} is stopping and takes no new work; send this again in a while (once it has stopped, a message starts it)",
+        receiver.name
     );
-    // The report starts a stopped bot and waits for it (ADM-68).
-    if crate::workspace_power::needs_start(&manager) {
-        let conversation = (manager.harness.as_deref()
+    // The message starts a stopped bot and waits for it (ADM-68).
+    if crate::workspace_power::needs_start(receiver) {
+        let conversation = (receiver.harness.as_deref()
             == Some(crate::claude_agents::CLAUDE_HARNESS))
         .then(|| {
             // Its cache is cold after a stop, and nobody could answer the
             // question what to do about that: a new conversation, as for a
-            // bot's wakeup. Later reports join it.
-            if store.waiting_prompts(&manager.id)? == 0 {
+            // bot's wakeup. Later messages join it.
+            if store.waiting_prompts(&receiver.id)? == 0 {
                 anyhow::Ok("clear".to_owned())
             } else {
                 anyhow::Ok("continue".to_owned())
@@ -154,18 +204,22 @@ pub(crate) fn deliver_agent_message(call: &Call) -> Answer<Value> {
             &mut store,
             &crate::lifecycle::OperationRequest::Start {
                 operation_id: uuid::Uuid::new_v4().to_string(),
-                workspace_id: manager.id.clone(),
+                workspace_id: receiver.id.clone(),
                 prompt: Some(crate::workspace_power::WaitingPrompt {
-                    message: format!("[agent {} {}] {text}", agent.name, agent.id),
-                    request_id: format!("agent-message:{}:{request_id}", agent.id),
+                    message: if from_bot {
+                        text.to_owned()
+                    } else {
+                        format!("[agent {} {}] {text}", sender.name, sender.id)
+                    },
+                    request_id: format!("{speaker}-message:{}:{request_id}", sender.id),
                     when_busy: Some("followUp".into()),
                     conversation,
                 }),
             },
         )?;
         eprintln!(
-            "adm lifecycle: agent {} ({}) message {request_id} starts manager bot {} ({}), operation {}",
-            agent.name, agent.id, manager.name, manager.id, receipt.operation_id
+            "adm lifecycle: {speaker} {} ({}) message {request_id} starts {called} {} ({}), operation {}",
+            sender.name, sender.id, receiver.name, receiver.id, receipt.operation_id
         );
         call.wake(&receipt.operation_id);
         return Ok((
@@ -186,20 +240,26 @@ pub(crate) fn deliver_agent_message(call: &Call) -> Answer<Value> {
         .insert(
             digest,
             AgentMessageDelivery {
-                manager_id: manager.id.clone(),
-                agent_id: agent.id.clone(),
-                agent_name: agent.name.clone(),
+                receiver_id: receiver.id.clone(),
+                sender_id: sender.id.clone(),
+                sender_name: sender.name.clone(),
+                from_bot,
             },
         );
     let _bearer = AgentMessageDeliveryBearer(digest);
     let not_running = |cause: String| {
-        anyhow::anyhow!(
-            "manager bot {} ({}) is not running: {cause}",
-            manager.name,
-            manager.id
-        )
+        Refusal::new(410, "WORKSPACE_UNAVAILABLE").because(format!(
+            "{called} {} ({}) is not running: {cause}",
+            receiver.name, receiver.id
+        ))
     };
-    let ip = workspace_pod_ip(cli, &manager).map_err(|error| not_running(format!("{error:#}")))?;
+    let unconfirmed = |cause: String| {
+        Refusal::new(MESSAGE_UNCONFIRMED, "MESSAGE_UNCONFIRMED").because(format!(
+            "{called} {} ({}) did not confirm the message ({cause}); it may still have arrived",
+            receiver.name, receiver.id
+        ))
+    };
+    let ip = workspace_pod_ip(cli, receiver).map_err(|error| not_running(format!("{error:#}")))?;
     let host = match ip {
         IpAddr::V4(ip) => ip.to_string(),
         IpAddr::V6(ip) => format!("[{ip}]"),
@@ -210,23 +270,31 @@ pub(crate) fn deliver_agent_message(call: &Call) -> Answer<Value> {
         .build()?
         .post(format!(
             "http://{host}:{}/v1/workspaces/{}/agent-messages",
-            cli.runtime_status_port, manager.id
+            cli.runtime_status_port, receiver.id
         ))
         .bearer_auth(&bearer)
         .json(&json!({"text":text,"requestId":request_id}))
         .send()
-        .map_err(|error| not_running(format!("{:#}", anyhow::Error::new(error))))?;
+        .map_err(|error| {
+            let reached = !error.is_connect();
+            let cause = format!("{:#}", anyhow::Error::new(error));
+            if reached {
+                unconfirmed(cause)
+            } else {
+                not_running(cause)
+            }
+        })?;
     let status = response.status().as_u16();
     let mut reply = Vec::new();
     response
         .take(MAX_AGENT_MESSAGE_RESPONSE_BYTES)
         .read_to_end(&mut reply)
-        .map_err(|error| not_running(format!("read reply: {error}")))?;
+        .map_err(|error| unconfirmed(format!("read reply: {error}")))?;
     let reply: Value = serde_json::from_slice(&reply)
-        .map_err(|_| not_running(format!("HTTP {status} with an invalid reply")))?;
+        .map_err(|_| unconfirmed(format!("HTTP {status} with an invalid reply")))?;
     eprintln!(
-        "adm lifecycle: agent {} ({}) message {request_id} to manager bot {} ({}): HTTP {status}",
-        agent.name, agent.id, manager.name, manager.id
+        "adm lifecycle: {speaker} {} ({}) message {request_id} to {called} {} ({}): HTTP {status}",
+        sender.name, sender.id, receiver.name, receiver.id
     );
     if status == 503 {
         return Err(not_running(
@@ -234,16 +302,23 @@ pub(crate) fn deliver_agent_message(call: &Call) -> Answer<Value> {
                 .as_str()
                 .unwrap_or("runner unavailable")
                 .to_owned(),
-        ));
+        )
+        .into());
+    }
+    // A runner from before ADM-185 takes messages only from agents.
+    if from_bot && status == 403 && reply["error"]["code"] == "AGENT_MESSAGE_FORBIDDEN" {
+        return Err(Refusal::new(409, "BOT_RELEASE_TOO_OLD")
+            .because(format!(
+                "bot {} runs an older ADM release that takes no messages from bots; ask the user to run adm update-workspace {}",
+                receiver.name, receiver.name
+            ))
+            .into());
     }
     Ok((status, reply))
 }
 
 /// The address of a workspace's one Pod.
-pub(crate) fn workspace_pod_ip(
-    cli: &crate::Cli,
-    workspace: &crate::workspaces::Workspace,
-) -> Result<IpAddr> {
+pub(crate) fn workspace_pod_ip(cli: &crate::Cli, workspace: &Workspace) -> Result<IpAddr> {
     let pods: Value = serde_json::from_slice(&crate::workspaces::kubectl(
         cli,
         &[
@@ -274,7 +349,7 @@ pub(crate) fn workspace_pod_ip(
 }
 
 /// `runtime/authorize` for action `message`: only a delivery bearer the
-/// lifecycle handed this bot passes, once. Returns the speaking agent.
+/// lifecycle handed this bot passes, once. Returns the speaking agent or bot.
 /// `None` when the bearer is not a delivery bearer.
 pub(crate) fn authorize_agent_message_delivery(
     authorization: &str,
@@ -289,11 +364,16 @@ pub(crate) fn authorize_agent_message_delivery(
         .expect("agent message deliveries lock")
         .remove(&TokenDigest::of(bearer));
     Some(match delivery {
-        Some(delivery) if action == "message" && delivery.manager_id == target_id => {
-            Ok(Authorized::message_from(SpeakingAgent {
-                id: delivery.agent_id,
-                name: delivery.agent_name,
-            }))
+        Some(delivery) if action == "message" && delivery.receiver_id == target_id => {
+            let speaker = Speaker {
+                id: delivery.sender_id,
+                name: delivery.sender_name,
+            };
+            Ok(if delivery.from_bot {
+                Authorized::message_from_bot(speaker)
+            } else {
+                Authorized::message_from_agent(speaker)
+            })
         }
         _ => Err(anyhow::anyhow!(
             "runtime caller is not authorized for workspace {target_id}: unknown or used agent message delivery"

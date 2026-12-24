@@ -110,6 +110,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/v1/runtime/repos/registry", ""),
     ("POST", "/v1/runtime/repos/opened/example/app", "{}"),
     ("GET", "/v1/runtime/workspaces", ""),
+    ("GET", "/v1/runtime/bots", ""),
     ("POST", "/v1/runtime/operations", "{}"),
     ("GET", "/v1/runtime/operations/{nowhere}", ""),
     ("POST", "/v1/workspaces/{boss}/runtime/message", "{}"),

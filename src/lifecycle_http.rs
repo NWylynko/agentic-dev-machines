@@ -250,6 +250,10 @@ impl Refusal {
         }
     }
 
+    pub(crate) fn status(&self) -> u16 {
+        self.status
+    }
+
     pub(crate) fn because(self, message: String) -> Self {
         Self {
             message: Some(message),

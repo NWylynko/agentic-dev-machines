@@ -14,6 +14,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { claudeUnderTest } from "./claude-under-test.mjs";
 import { startFakeAnthropic } from "./fake-anthropic.mjs";
+import { OTHER_BOTS_NOTE } from "../packages/runner/src/bot-messages.ts";
 import { GUIDE_AGENTS_BOT_NOTE, MANAGED_AGENT_NOTE } from "../packages/runner/src/manager-messages.ts";
 
 const admClaude = new URL("./adm-claude", import.meta.url).pathname;
@@ -137,6 +138,7 @@ test(
     // A Claude bot (TASK-255) gets every report, not only its own agents'.
     assert.ok(sent.includes("Every coding agent you manage"), "the bot's Claude is told its agents report to it");
     assert.ok(sent.includes(JSON.stringify(GUIDE_AGENTS_BOT_NOTE).slice(1, -1)), "the bot's Claude is told to guide its agents");
+    assert.ok(sent.includes(JSON.stringify(OTHER_BOTS_NOTE).slice(1, -1)), "the bot's Claude is told how to take another bot's message");
     assert.ok(!sent.includes("You work for a bot that manages you"), "a workspace with no manager is not told it has one");
     const tools = turn.tools.map((tool) => tool.name);
     for (const name of ["mcp__bot__listAgents", "mcp__bot__promptAgent", "mcp__bot__createAgent"])

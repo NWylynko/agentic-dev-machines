@@ -121,9 +121,15 @@ test(
     assert.equal(admitted.status, 202, JSON.stringify(admitted.body));
     const fresh = (await bot.runner.request(bot.path)).body;
     assert.notEqual(fresh.conversationId, old, "a new conversation");
-    assert.deepEqual(await userTexts(bot), [
-      `${freshConversationNotice}\n\nreport from an agent`,
-    ]);
+    // With the wakeup, because the next scheduleWakeup replaces it (ADM-185).
+    const [first, ...others] = await userTexts(bot);
+    assert.ok(
+      first.startsWith(
+        `${freshConversationNotice}\n\nreport from an agent\n\n[ADM] You set a wakeup before`,
+      ) && first.endsWith("\n\nlook again"),
+      first,
+    );
+    assert.deepEqual(others, []);
     assert.deepEqual(
       fresh.goals.map((item) => item.id),
       [goal.id],
