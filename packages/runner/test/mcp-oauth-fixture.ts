@@ -76,6 +76,7 @@ export async function startMcpOAuthServer({
   let base = "";
   let holdSessions: Promise<void> | undefined;
   let holdRefresh: Promise<void> | undefined;
+  let holdSignIn: Promise<void> | undefined;
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", base);
     let raw = "";
@@ -203,6 +204,10 @@ export async function startMcpOAuthServer({
       accessTokens.set(access, grant);
       refreshTokens.set(refresh, grant);
       if (form.get("grant_type") === "refresh_token") await holdRefresh;
+      else {
+        events.push({ type: "code" });
+        await holdSignIn;
+      }
       events.push({ type: "token", grant: form.get("grant_type") });
       return json(200, {
         access_token: access,
@@ -332,6 +337,10 @@ export async function startMcpOAuthServer({
     /** Token refreshes get no answer until it resolves; the new tokens work. */
     set holdRefresh(value: Promise<void> | undefined) {
       holdRefresh = value;
+    },
+    /** A sign-in's code gets no tokens until it resolves. */
+    set holdSignIn(value: Promise<void> | undefined) {
+      holdSignIn = value;
     },
     /** Expire every issued access token, as an authorization server would. */
     expireAccessTokens() {

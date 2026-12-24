@@ -169,6 +169,36 @@ test("other scopes end the login they replace, the same ones don't", async (t) =
   assert.equal((await add("read")).body.signedIn, true);
 });
 
+test("a sign-in under way when the scopes change doesn't store the wider access", async (t) => {
+  const adm = await installation(t);
+  const { server } = adm;
+  const add = (scope) =>
+    adm.post("connectors", { name: "search", url: server.url, scope });
+  await add("read write");
+  const started = await adm.post("connectors/search/sign-in", {
+    redirectUrl: "http://127.0.0.1:45871/callback",
+  });
+  const callback = await server.approve(started.body.authorizationUrl);
+  let release;
+  server.holdSignIn = new Promise((resolve) => (release = resolve));
+  t.after(() => release());
+  const completed = adm.post("connectors/search/sign-in/complete", {
+    state: callback.searchParams.get("state"),
+    code: callback.searchParams.get("code"),
+  });
+  while (!server.events.some(({ type }) => type === "code"))
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal((await add("read")).status, 200);
+  release();
+
+  const { status, body } = await completed;
+  assert.equal(status, 409, JSON.stringify(body));
+  assert.equal(body.error.code, "CONNECTOR_CHANGED");
+  assert.equal((await adm.listed()).signedIn, false);
+  const token = await adm.post("runtime/connectors/token", { name: "search" });
+  assert.equal(token.status, 401);
+});
+
 test("scopes that no server could have are refused", async (t) => {
   const adm = await installation(t);
   const { url } = adm.server;

@@ -581,7 +581,7 @@ A sign-in asks for every scope the server lists. To give agents less, name the s
 adm mcp add NAME URL --scope SCOPE
 ```
 
-The connector keeps them, so `adm mcp login` asks for the same ones, and `adm mcp list --json` shows them as `scope`. Adding it again with other scopes signs it out and in again; without `--scope` it keeps the ones it has. That doesn't revoke the old login at the server: run `adm mcp logout NAME` first for that.
+The connector keeps them, so `adm mcp login` asks for the same ones, and `adm mcp list --json` shows them as `scope`. Adding it again with other scopes signs it out and in again; without `--scope` it keeps the ones it has. To go back to everything the server lists, run `adm mcp remove NAME` and add it again. That doesn't revoke the old login at the server: run `adm mcp logout NAME` first for that.
 
 ### Google Search Console
 

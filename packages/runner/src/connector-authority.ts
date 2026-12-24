@@ -410,7 +410,7 @@ export async function createConnectorAuthority({
     );
     await persist((draft) => {
       const target = draft.connectors[name];
-      if (!target || target.url !== signIn.url)
+      if (!target || target.url !== signIn.url || target.scope !== signIn.scope)
         throw new ConnectorError(
           409,
           "CONNECTOR_CHANGED",
