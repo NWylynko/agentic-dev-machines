@@ -44,13 +44,13 @@
     "@playwright/mcp": "0.0.88"
   },
   "devDependencies": {
-    "@types/node": "24.10.1",
+    "@types/node": "24.19.5",
     "@xterm/headless": "6.0.0",
     "esbuild": "0.28.2",
     "prettier": "3.10.3",
     "tsx": "4.23.16",
     "typescript": "7.1.2",
-    "yaml": "2.9.0"
+    "yaml": "2.9.1"
   },
   "//overrides": "Patch releases of what Pi 1.5.0 pins exactly (ADM-162). Remove these when Pi is upgraded.",
   "overrides": {
