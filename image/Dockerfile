@@ -320,6 +320,17 @@ RUN chown root:root /usr/local/bin/adm-repositories /usr/local/bin/artifact-fs /
 RUN ln -s /proc/self/mounts /etc/mtab \
  && groupadd --gid 1000 node && useradd --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin node
 
+# Not a role, and never published: the /repos file system tests, on what the sidecar ships
+# (CI's job `repositories`, ADM-288). Run it privileged, as UID 1000, with the number of runs.
+FROM adm-repositories AS repositories-test
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+COPY --from=go-build --chown=1000:1000 /go/pkg/mod /go/pkg/mod
+ENV PATH=/usr/local/go/bin:$PATH GOPATH=/go GOCACHE=/tmp/go-build HOME=/tmp
+COPY packages/repositories/ /src/packages/repositories/
+COPY image/adm-artifact-fs /src/image/adm-artifact-fs
+USER 1000:1000
+ENTRYPOINT ["/src/packages/repositories/test.sh", "--every-test"]
+
 FROM node:${NODE_VERSION}-bookworm AS adm-control
 COPY --from=adm-build /src/target/release/adm /usr/local/bin/adm
 COPY --from=kubectl-build /usr/local/bin/kubectl /usr/local/bin/kubectl

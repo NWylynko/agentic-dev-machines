@@ -10,8 +10,7 @@
 # Only a tested build tags the images latest and becomes the GitHub release.
 # Markdown-only pushes do not run this workflow; Markdown-only pull requests run
 # only plan, workflows-reviewed, secrets and tested, so that tested can be a
-# required check. A manual run tests a branch and publishes nothing. FUSE
-# repository tests stay local: this runner does not provide a usable /dev/fuse mount.
+# required check. A manual run tests a branch and publishes nothing.
 
 name: Build
 
@@ -34,6 +33,10 @@ on:
         default: "10"
       kueue-runs:
         description: "How many times to run the Kueue full-queue cluster test"
+        required: false
+        default: "1"
+      repositories-runs:
+        description: "How many times in a row to run the /repos file system tests, 1 to 30"
         required: false
         default: "1"
 
@@ -218,6 +221,40 @@ jobs:
       - id: every-test-ran
         run: if [ -f target/ci-ran-every-test ]; then echo "tree=$(cat target/ci-ran-every-test)" >> "$GITHUB_OUTPUT"; fi
 
+  # The /repos file system tests (ADM-288). They mount FUSE, which verify's container
+  # and a workspace can't, so npm run ci doesn't have them. They run in the sidecar's
+  # own image plus Go, always whole and on the merge with main: Déjà vu has no part in
+  # it. Only the tests are privileged. As UID 1000 they hold no capabilities, like the
+  # sidecar in a Pod, and the container gets nothing of GitHub's environment.
+  repositories:
+    needs: plan
+    if: needs.plan.outputs.verify == 'true'
+    runs-on: ubuntu-24.04
+    # A manual run may ask for many runs in a row.
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 75 || 15 }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # Reads the roles' layer cache and writes none (image/docker-bake.hcl).
+      - uses: docker/bake-action@59cb1203cd42bcefd40a1b6d73b589e48c86040e # v7.5.0
+        with:
+          source: .
+          files: image/docker-bake.hcl
+          targets: repositories-test
+          vars: CACHE=gha
+
+      # packages/repositories/test.sh: a skipped test fails here, and nothing is retried.
+      - name: Run the /repos tests
+        env:
+          RUNS: ${{ inputs.repositories-runs || '1' }}
+        run: docker run --rm --init --privileged --device /dev/fuse --user 1000:1000 repositories-test:ci "$RUNS"
+
   # Builds and smoke tests the role images alongside verify, and hands them on as
   # the files of a registry on this runner, in an artifact: the cluster job runs
   # them, and on main promote sends them to GHCR.
@@ -366,8 +403,9 @@ jobs:
   promote:
     if: >-
       !cancelled() && github.event_name == 'push' && needs.image.result == 'success' &&
-      (needs.verify.result == 'success' || (needs.verify.result == 'skipped' && needs.plan.outputs.verify == 'false'))
-    needs: [plan, verify, image]
+      (needs.verify.result == 'success' || (needs.verify.result == 'skipped' && needs.plan.outputs.verify == 'false')) &&
+      (needs.repositories.result == 'success' || (needs.repositories.result == 'skipped' && needs.plan.outputs.verify == 'false'))
+    needs: [plan, verify, repositories, image]
     runs-on: ubuntu-24.04
     permissions:
       packages: write
@@ -691,7 +729,7 @@ jobs:
     # The name main requires belongs to a pull request's run.
     name: ${{ github.event_name == 'pull_request' && 'tested' || 'tested (manual run)' }}
     if: always() && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
-    needs: [plan, workflows-reviewed, secrets, verify, image, change-note, binaries, cluster]
+    needs: [plan, workflows-reviewed, secrets, verify, repositories, image, change-note, binaries, cluster]
     runs-on: ubuntu-24.04
     permissions: {}
     env:
@@ -712,7 +750,7 @@ jobs:
         run: |
           jq -e --arg event "$EVENT" '
             .plan.outputs as $plan
-            | { plan: true, "workflows-reviewed": ($event == "pull_request"), secrets: true, verify: ($plan.verify == "true"), image: ($plan.build == "true"),
+            | { plan: true, "workflows-reviewed": ($event == "pull_request"), secrets: true, verify: ($plan.verify == "true"), repositories: ($plan.verify == "true"), image: ($plan.build == "true"),
                 "change-note": ($event == "pull_request" and $plan.build == "true"),
                 binaries: ($plan.build == "true"), cluster: ($plan.cluster == "true") } as $planned
             | to_entries | map({ job: .key, result: .value.result, planned: $planned[.key] })
