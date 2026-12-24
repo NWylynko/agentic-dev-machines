@@ -120,27 +120,36 @@
         additionalProperties: false,
       },
     };
+    // Reports whose delivery failed or wasn't confirmed, by text: sent again,
+    // one keeps its request ID, so a bot that did get it reads it once (ADM-260).
+    const unconfirmed = new Map();
+    const sendAgain = ". If you send it again, use exactly the same text: your manager then reads it once";
     const deliver = async (text) => {
       if (typeof text !== "string" || !text.trim() || text.length > 20000)
         throw new Error("text must be 1-20000 characters");
       const identity = fs.readFileSync(tokenFile, "utf8").trim();
+      const requestId = unconfirmed.get(text) ?? `${id}:${crypto.randomUUID()}`;
+      unconfirmed.set(text, requestId);
       const response = await fetch(
         `${base.replace(/\/$/, "")}/v1/workspaces/${encodeURIComponent(manager)}/runtime/message`,
         {
           method: "POST",
           headers: { authorization: `Bearer ${identity}`, "content-type": "application/json" },
-          body: JSON.stringify({ text, requestId: `${id}:${crypto.randomUUID()}` }),
+          body: JSON.stringify({ text, requestId }),
           signal: AbortSignal.timeout(30_000),
         },
-      );
+      ).catch((error) => {
+        throw new Error(`Message to manager bot ${manager} got no answer: ${error.message}${sendAgain}`);
+      });
       const value = await response.json().catch(() => ({}));
       if (!response.ok)
         throw new Error(
-          `Message to manager bot ${manager} failed with HTTP ${response.status}: ${value.error?.message ?? "no detail"}`,
+          `Message to manager bot ${manager} failed with HTTP ${response.status}: ${value.error?.message ?? "no detail"}${response.status >= 500 ? sendAgain : ""}`,
         );
-      // The lifecycle starts a stopped bot and keeps the message (ADM-68).
+      unconfirmed.delete(text);
+      // The bot was stopped (ADM-68) or its Claude is starting (ADM-260).
       if (value.status === "waiting")
-        return `Manager bot ${manager} was stopped and is starting; your message is kept and delivered once when it is ready.`;
+        return `Manager bot ${manager} can't take your message yet; it is kept and delivered once when it can.`;
       return `Delivered to manager bot ${manager}.`;
     };
     const handle = async (request) => {
