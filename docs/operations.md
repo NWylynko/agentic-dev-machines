@@ -18,7 +18,7 @@ Setup creates the internal lifecycle credential in Kubernetes only when its Secr
 
 `adm storage` (`--json`) shows each node's room up to Longhorn's 85% line and what uses it (workspaces, repository bases, image cache, ADM system, container images, other), then the workspaces and repositories that can be removed, biggest first, with the command for each. It only reads. `adm nodes` (`--json`) does the same for memory and CPU: for each node its capacity, what Pods can use of it (allocatable), what is used now, what ADM's workspaces reserve (requests) and may use at most (limits), and how many workspaces it runs. Docker engines and `/repos` sidecars count. It warns when a node's limits add up to more than its allocatable, by the same rule as `adm create` and `adm resize`. Current use comes from metrics-server; without it that column says `metrics unavailable`. `adm images list` shows the cluster image cache (Docker Hub images are downloaded once and shared over the LAN) and each image unpacked in a workspace's Docker with its size and nodes; `adm images prune` empties the cache and `adm images prune --workspaces` removes images no container uses from every workspace's Docker. `adm status NAME` splits one workspace's disk into repos, agent history, Docker, caches and other. A workspace's size counts each of its volumes once: its work volume has a copy on every node, its scratch disks one copy on the node named.
 
-Make sure `$HOME/.local/bin` is on your shell's PATH. `adm doctor` reports local tools, cluster readiness, the default StorageClass, and the selected CLI state directory. Use `adm doctor --storage-class NAME` to inspect another class; node-local storage is labeled explicitly. Diagnostics do not allocate a workspace or install missing prerequisites. Its Workspaces section names each workspace that should run and doesn't, with the reason, and it shows whether GitHub still accepts the cluster's login. Its Failover section says whether the service that moves workspaces off a dead node is running, and on which release (see [node failover](node-failover.md)).
+Make sure `$HOME/.local/bin` is on your shell's PATH. `adm doctor` starts with [what ADM needs from the cluster](installation.md#what-the-cluster-needs), each as met, missing or not checked. It then reports local tools, cluster readiness, the default StorageClass, and the selected CLI state directory. Use `adm doctor --storage-class NAME` to inspect another class; node-local storage is labeled explicitly. Diagnostics do not allocate a workspace or install missing prerequisites. Its Workspaces section names each workspace that should run and doesn't, with the reason, and it shows whether GitHub still accepts the cluster's login. Its Failover section says whether the service that moves workspaces off a dead node is running, and on which release (see [node failover](node-failover.md)).
 
 Coding workspaces on the same node share one cache folder for Go's build and module caches, Cargo's registry and git checkouts, and npm's cache: `/var/lib/adm/node-cache` on the node, `/var/lib/adm-node-cache` in the workspace. A second workspace on the same repository starts with a warm build, and the cached files are on the node once instead of once per workspace. The `adm-node-cache` DaemonSet keeps each node's folder under 30Gi, deleting the least recently used entries first and never one used within the last day; change the cap with `ADM_NODE_CACHE_CAP` in `deploy/lifecycle/control-plane.yaml`, and read what it deleted with `adm system-log --service node-cache`. Bots never get the folder. Coding workspaces on the same node trust each other's build caches: Go's build cache, extracted Go modules and unpacked crates are not checked again when read, so a compromised workspace could plant build outputs that the others on its node then use. This is accepted because every coding workspace belongs to the same operator. A project image that sets its own cache location keeps it; when that location is on the replicated work volume, `adm status NAME` and `adm doctor` warn (see [custom images](custom-images.md#use-adms-shared-cache)).
 
@@ -131,7 +131,7 @@ docker build -f image/Dockerfile -t adm-dev:0.1.0 .
 
 For local image development, distribute that exact image to the cluster's nodes and pass `--image adm-dev:0.1.0`. Installed releases default to their matching published GHCR reference unless setup configured another image. Building it on the management host does not make it available to Kubernetes. ADM does not install node helpers or change container-runtime configuration.
 
-Configure a replicated StorageClass as described in [storage.md](../deploy/storage.md). The default is `adm-replicated`; this repository does not install a storage backend. The filesystem must support the required mount behavior. Include the lifecycle service's SQLite PVC and workspace volumes in the backup plan; SQLite WAL compatibility is required for the lifecycle state volume.
+ADM needs Longhorn, see [storage.md](../deploy/storage.md). `adm setup` creates the default StorageClass `adm-replicated` on it, but doesn't install Longhorn itself. The filesystem must support the required mount behavior. Include the lifecycle service's SQLite PVC and workspace volumes in the backup plan; SQLite WAL compatibility is required for the lifecycle state volume.
 
 When a node stays not Ready for 3 minutes, the lifecycle moves each workspace Pod on it by force deleting that Pod. Its Deployment then starts a replacement on a healthy node, where the replicated volume reattaches. Any agent turn in progress on the dead node is lost and must be resumed. A node that keeps going down and coming back moves its workspaces each time. Kubernetes holds an RWO volume on an unreachable node for up to 6 more minutes (its force-detach timeout) before the replacement can mount it, so expect roughly 10 minutes from failure to a working workspace. The runtime lease ensures a returning old Pod never owns the workspace again. Nothing moves if the lifecycle Pod itself is on the dead node. Node-local volumes cannot move.
 
@@ -788,5 +788,31 @@ tests/cluster/run-on-throwaway-machine.sh --throwaway-machine --part storage
 ```
 
 It installs a cluster as root and doesn't clean up, so delete the machine afterwards. It refuses to run in an ADM workspace or where it finds a cluster. `--help` lists what the machine needs and the exit codes.
+
+### Try a release on a throwaway cluster
+
+`.github/workflows/throwaway-cluster.yml` installs a published release on a single-node cluster on a GitHub machine, runs your bash script on it and ends (ADM-262). Use it to break ADM on purpose, which the live cluster is no place for. **The script and everything it prints are public: never put anything private in it.**
+
+Write the script to a file, then start a run and find it:
+
+```sh
+gh api -X POST repos/NWylynko/agentic-dev-machines/actions/workflows/throwaway-cluster.yml/dispatches \
+  -f ref=main -f 'inputs[release]=sha-0123456789ab' -F 'inputs[script]=@script.sh'
+gh api 'repos/NWylynko/agentic-dev-machines/actions/workflows/throwaway-cluster.yml/runs?per_page=5' \
+  --jq '.workflow_runs[] | [.id, .status, .conclusion, .display_title, .created_at] | @tsv'
+```
+
+Read its log once the run has ended:
+
+```sh
+job=$(gh api repos/NWylynko/agentic-dev-machines/actions/runs/RUN_ID/jobs --jq '.jobs[0].id')
+gh api "repos/NWylynko/agentic-dev-machines/actions/jobs/$job/logs"
+```
+
+- **The result:** the run is green when the script exits 0. Bash carries on after a failed command, so use `set -e` or an `exit` of your own. The script's output comes after the line `==> The script starts`. A red run without that line says nothing about ADM: the release name, the script's syntax or the cluster was the problem, and the log says which.
+- **What the script has:** `adm` and `kubectl`, both connected to the cluster as its owner, `sudo`, and this repository's files in the current folder. `sudo systemctl stop k3s` takes the Kubernetes API away and leaves the Pods running, `sudo systemctl start k3s` brings it back. `sudo k3s crictl` shows the containers and images. `tests/cluster/diagnose.sh` prints the state of the whole cluster.
+- **What is real:** ADM, all of it from the published release. The log names the release it installed on the lines `adm --version:` and `in the cluster:`. GitHub's API and Anthropic are fakes, so there are no real logins and Claude gives made-up answers. ghcr.io and github.com are real.
+- **Storage** is a light stand-in for Longhorn. For anything about volumes, add `-f 'inputs[storage]=longhorn'`.
+- **Limits:** one node with 4 CPUs, and 60 minutes for everything. The cluster is ready after about 2 minutes, or 3 with Longhorn. Create workspaces with `--no-attach --cpu 1 --memory 2Gi`, or only a few fit.
 
 On 2026-10-16, an isolated Kubernetes permission check verified the lifecycle role against a Pod using an older cached image: target Pod-bound `adm-runtime` TokenRequest succeeded, TokenReview confirmed the namespace, ServiceAccount, Pod UID, and audience, an unrelated audience was rejected, another ServiceAccount name and TokenRequest from the workspace ServiceAccount were forbidden, Pod exec ran as UID 1000, and a namespace apply retry succeeded. The temporary namespaces, ClusterRole, and binding were removed. This validates those API permissions only; it does not validate the new workspace image, full runtime startup, provider access, or persistence across a real Pod replacement.

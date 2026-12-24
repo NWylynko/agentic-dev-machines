@@ -19,7 +19,8 @@
         "tests/lifecycle-rbac.test.mjs",
         "tests/cluster/status-row.test.mjs",
         "tests/cluster/wait.test.mjs",
-        "tests/cluster/run-on-throwaway-machine.test.mjs"
+        "tests/cluster/run-on-throwaway-machine.test.mjs",
+        "tests/cluster/throwaway-cluster.test.mjs"
       ],
       "language": "node@24.18.0"
     },

@@ -82,10 +82,452 @@ GET {pi}/claude-login
   404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
 GET /v1/workspaces/shell
   409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PUT /v1/workspaces/shell {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/history
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/entries
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/events
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/notes
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/tools
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/branches
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/tree
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/settings
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/models
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/resources
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/trust
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/extensions
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
 GET /v1/workspaces/shell/queue
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/bash/x/events
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/extensions/commands/x/events
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PUT /v1/workspaces/shell/kubernetes-connection {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PUT /v1/workspaces/shell/branch {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PUT /v1/workspaces/shell/settings {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PUT /v1/workspaces/shell/model {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PUT /v1/workspaces/shell/trust {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/drain {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/agent-ready {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/agent-messages {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/clear {}
   409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
 POST /v1/workspaces/shell/input {}
   409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/abort {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/resume {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/retry {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/queue/clear {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/new {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/import {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/compact {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/reset {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/tree {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/goals {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/loops {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/wakeup {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/bash {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/bash/x/abort {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/resources/reload {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/extensions/commands {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/extensions/shortcuts {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/extensions/commands/x/ui {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/extensions/commands/x/cancel {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/shell/nothing
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+PATCH /v1/workspaces/shell/history
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/entries
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/events
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/notes
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/tools
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/branches
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/tree
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/settings
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/models
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/resources
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/trust
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/extensions
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/queue
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/bash/x/events
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/extensions/commands/x/events
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/kubernetes-connection
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/branch
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/model
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/drain
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/agent-ready
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/agent-messages
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/clear
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/input
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/abort
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/resume
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/retry
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/queue/clear
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/new
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/import
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/compact
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/reset
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/goals
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/loops
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/wakeup
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/bash
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/bash/x/abort
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/resources/reload
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/extensions/commands
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/extensions/shortcuts
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/extensions/commands/x/ui
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/extensions/commands/x/cancel
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+GET /v1/workspaces/unknown
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PUT /v1/workspaces/unknown {}
+  400 application/json no-store {"error":{"code":"INVALID_WORKSPACE","message":"id, role, and environment must be valid"}}
+GET /v1/workspaces/unknown/history
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/entries
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/events
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/notes
+  409 application/json no-store {"error":{"code":"NOT_A_CLAUDE_AGENT","message":"Workspace notes are for a Claude Code agent's hook; a Pi agent has them in its prompt"}}
+GET /v1/workspaces/unknown/tools
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/branches
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/tree
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/settings
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/models
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/resources
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/trust
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/extensions
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/queue
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/bash/x/events
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Workspace was not found"}}
+GET /v1/workspaces/unknown/extensions/commands/x/events
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PUT /v1/workspaces/unknown/kubernetes-connection {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PUT /v1/workspaces/unknown/branch {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PUT /v1/workspaces/unknown/settings {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PUT /v1/workspaces/unknown/model {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PUT /v1/workspaces/unknown/trust {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/drain {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/agent-ready {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/agent-messages {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Agent messages go to a bot workspace on this runner"}}
+POST /v1/workspaces/unknown/clear {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/input {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/abort {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/resume {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/retry {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/queue/clear {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/new {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/import {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/compact {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/reset {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/tree {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/goals {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/loops {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/wakeup {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/bash {}
+  400 application/json no-store {"error":{"code":"INVALID_BASH","message":"Bash requires command, requestId, and an optional boolean excludeFromContext"}}
+POST /v1/workspaces/unknown/bash/x/abort {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Workspace was not found"}}
+POST /v1/workspaces/unknown/resources/reload {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/extensions/commands {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/extensions/shortcuts {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/extensions/commands/x/ui {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+POST /v1/workspaces/unknown/extensions/commands/x/cancel {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/unknown/nothing
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+PATCH /v1/workspaces/unknown/history
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/entries
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/events
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/notes
+  409 application/json no-store {"error":{"code":"NOT_A_CLAUDE_AGENT","message":"Workspace notes are for a Claude Code agent's hook; a Pi agent has them in its prompt"}}
+PATCH /v1/workspaces/unknown/tools
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/branches
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/tree
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/settings
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/models
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/resources
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/trust
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/extensions
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/queue
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/bash/x/events
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Workspace was not found"}}
+PATCH /v1/workspaces/unknown/extensions/commands/x/events
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/kubernetes-connection
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/branch
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/model
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/drain
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/agent-ready
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/agent-messages
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/clear
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/input
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/abort
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/resume
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/retry
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/queue/clear
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/new
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/import
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/compact
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/reset
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/goals
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/loops
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/wakeup
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/bash
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/bash/x/abort
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Workspace was not found"}}
+PATCH /v1/workspaces/unknown/resources/reload
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/extensions/commands
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/extensions/shortcuts
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/extensions/commands/x/ui
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/extensions/commands/x/cancel
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+GET /v1/workspaces/not%20an%20id/nothing
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET /v1/workspaces/not%20an%20id/settings
+  400 application/json no-store {"error":{"code":"INVALID_ID","message":"Invalid immutable workspace ID"}}
+PATCH /v1/workspaces/%ZZ/settings
+  400 application/json no-store {"error":{"code":"INVALID_ID","message":"Workspace ID must use valid URL encoding"}}
+PATCH {pi}
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+GET {pi}/nothing
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+PATCH {pi}/history
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/entries
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/events
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/notes
+  409 application/json no-store {"error":{"code":"NOT_A_CLAUDE_AGENT","message":"Workspace notes are for a Claude Code agent's hook; a Pi agent has them in its prompt"}}
+PATCH {pi}/tools
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/branches
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/tree
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/settings
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/models
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/resources
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/trust
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/extensions
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/queue
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/bash/x/events
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/extensions/commands/x/events
+  404 application/json no-store {"error":{"code":"EXTENSION_OPERATION_NOT_FOUND","message":"Unknown or completed extension operation"}}
+PATCH {pi}/kubernetes-connection
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/branch
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/model
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/drain
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/agent-ready
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/agent-messages
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/clear
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/input
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/abort
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/resume
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/retry
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/queue/clear
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/new
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/import
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/compact
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/reset
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/goals
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/loops
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/wakeup
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/bash
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/bash/x/abort
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/resources/reload
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/extensions/commands
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/extensions/shortcuts
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/extensions/commands/x/ui
+  404 application/json no-store {"error":{"code":"EXTENSION_OPERATION_NOT_FOUND","message":"Unknown or completed extension operation"}}
+PATCH {pi}/extensions/commands/x/cancel
+  404 application/json no-store {"error":{"code":"EXTENSION_OPERATION_NOT_FOUND","message":"Unknown or completed extension operation"}}
 PUT {pi}/kubernetes-connection {}
   400 application/json no-store {"error":{"code":"INVALID_KUBECTL","message":"kubectl must be a command name or path without spaces"}}
 PUT {pi}/kubernetes-connection {"kubectl":"kubectl"}
@@ -168,6 +610,12 @@ POST {pi}/input {"message":"Hi.","waitMs":0}
   400 application/json no-store {"error":{"code":"INVALID_WAIT","message":"waitMs must be a whole number of milliseconds from 1 to 3600000"}}
 POST {pi}/input {"message":"Hi.","waitMs":20000}
   200 application/json no-store {status submissionId turn}
+POST {pi}/input {"message":"Hi.","conversation":"other"}
+  400 application/json no-store {"error":{"code":"INVALID_CONVERSATION","message":"conversation must be \"continue\" or \"clear\""}}
+POST {pi}/input {"message":"","images":[{"type":"image","mimeType":"image/png","data":"AAAA"}]}
+  400 application/json no-store {"error":{"code":"IMAGE_MIME_MISMATCH","message":"Image bytes do not match their declared PNG, JPEG, or WebP MIME type"}}
+POST {pi}/clear {"value":1}
+  409 application/json no-store {"error":{"code":"NOT_A_BOT","message":"coder is a coding agent: only a bot's chat can be cleared. Start its next task in a new chat with adm prompt coder TEXT --clear"}}
 GET {pi}/input
   404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
 POST {pi}/abort {}
@@ -184,9 +632,15 @@ GET {pi}/queue/clear
   404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
 PUT {pi}/branch {}
   400 application/json no-store {"error":{"code":"INVALID_CONVERSATION_ID","message":"conversationId must be a positive Durable conversation ID"}}
+PUT {pi}/branch {"conversationId":999}
+  404 application/json no-store {"error":{"code":"BRANCH_NOT_FOUND","message":"Unknown workspace conversation"}}
 POST {pi}/tree {}
   400 application/json no-store {"error":{"code":"INVALID_ENTRY_ID","message":"entryId must be a positive Durable entry ID"}}
+POST {pi}/tree {"entryId":999}
+  404 application/json no-store {"error":{"code":"ENTRY_NOT_FOUND","message":"Entry is not part of the selected workspace conversation"}}
 POST {pi}/import {}
+  400 application/json no-store {"error":{"code":"INVALID_IMPORT","message":"Pi tree import requires one to 1000 entries and a selected leaf"}}
+POST {pi}/import {"entries":[],"session":1}
   400 application/json no-store {"error":{"code":"INVALID_IMPORT","message":"Pi tree import requires one to 1000 entries and a selected leaf"}}
 POST {pi}/compact {"instructions":1}
   400 application/json no-store {"error":{"code":"INVALID_COMPACTION_INSTRUCTIONS","message":"instructions must be text"}}
@@ -234,6 +688,274 @@ POST {pi}/bash/unknown/abort
   200 application/json no-store {status}
 GET {pi}/bash/unknown
   404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PUT {claude} {"id":"claudette","name":"claudette","localRoot":"/tmp/adm-test-runner-routes","environment":"pod","role":"coding","harness":"claude"}
+  200 application/json no-store {activeBash browser cacheWarming connectors conversationId environment goals harness id localRoot loops model name role status tasks tools wakeup}
+PUT {bot} {"id":"claudia","name":"claudia","localRoot":"/tmp/adm-test-runner-routes","environment":"pod","role":"bot","harness":"claude"}
+  200 application/json no-store {activeBash cacheWarming connectors conversationId environment goals harness id localRoot loops model name onboardingRequired profile role status tasks tools wakeup}
+GET {claude}
+  200 application/json no-store {harness id name promptCache status}
+GET {bot}
+  200 application/json no-store {harness id loops name promptCache status wakeup}
+GET {claude}/runtime-status
+  200 application/json no-store {activity idle idleSeconds}
+GET {claude}/nothing
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+GET {claude}/notes
+  200 application/json no-store {notes}
+GET {claude}/history
+  200 application/json no-store {events harness hasMore nextAfter}
+GET {claude}/history?last=0
+  400 application/json no-store {"error":{"code":"INVALID_CURSOR","message":"last must be 1..1000"}}
+GET {claude}/entries
+  200 application/json no-store {hasMore items}
+GET {claude}/events
+  200 text/event-stream no-cache event: view
+GET {claude}/queue
+  200 application/json no-store {followUp steering}
+GET {claude}/tools
+  200 application/json no-store {activeToolNames tools}
+GET {claude}/branches
+  200 application/json no-store {activeConversationId branches}
+GET {claude}/tree
+  200 application/json no-store {activeConversationId events hasMore nextAfter}
+GET {claude}/settings
+  200 application/json no-store {autoCompact cacheWarmingMode followUpMode steeringMode thinkingLevel}
+PUT {claude}/settings {"nothing":1}
+  400 application/json no-store {"error":{"code":"INVALID_SETTINGS","message":"Settings must contain supported thinkingLevel, steeringMode, followUpMode, autoCompact, sessionName, scopedModels, or cacheWarmingMode values"}}
+GET {claude}/models
+  200 application/json no-store {models providerErrors providers selected}
+GET {claude}/model
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"model is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PUT {claude}/model {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"model is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+GET {claude}/goals
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"goals is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {claude}/goals {
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"goals is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {claude}/loops {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"loops is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {claude}/wakeup {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"wakeup is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+GET {bot}/loops
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+POST {bot}/goals {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"goals is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {bot}/loops {}
+  400 application/json no-store {"error":{"code":"INVALID_LOOP","message":"A new loop needs a prompt, and intervalMs or daily for when it runs"}}
+POST {bot}/loops {
+  400 application/json no-store {"error":{"code":"INVALID_JSON","message":"Request body must be JSON"}}
+POST {bot}/wakeup {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"a Pi wakeup is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {bot}/wakeup {"delaySeconds":60,"reason":"r","prompt":"p"}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"a Pi wakeup is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {bot}/wakeup {"target":"claude"}
+  400 application/json no-store {"error":{"code":"INVALID_WAKEUP","message":"delaySeconds must be a whole number of seconds from 60 to 3600"}}
+POST {bot}/wakeup {"stop":true}
+  200 application/json no-store null
+POST {claude}/input {}
+  400 application/json no-store {"error":{"code":"INVALID_MESSAGE","message":"A Claude Code agent takes text input only"}}
+POST {claude}/input {"message":"Hi.","images":[]}
+  400 application/json no-store {"error":{"code":"INVALID_MESSAGE","message":"A Claude Code agent takes text input only"}}
+POST {claude}/input {"message":"Hi.","requestId":1}
+  400 application/json no-store {"error":{"code":"INVALID_REQUEST_ID","message":"requestId must be a string"}}
+POST {claude}/input {"message":"Hi.","whenBusy":"never"}
+  400 application/json no-store {"error":{"code":"INVALID_QUEUE_MODE","message":"Invalid whenBusy"}}
+POST {claude}/input {"message":"Hi.","waitMs":0}
+  400 application/json no-store {"error":{"code":"INVALID_WAIT","message":"waitMs must be a whole number of milliseconds from 1 to 3600000"}}
+POST {claude}/input {"message":"Hi.","conversation":"other"}
+  400 application/json no-store {"error":{"code":"INVALID_CONVERSATION","message":"conversation must be \"continue\" or \"clear\""}}
+POST {claude}/clear {"value":1}
+  409 application/json no-store {"error":{"code":"NOT_A_BOT","message":"claudette is a coding agent: only a bot's chat can be cleared. Start its next task in a new chat with adm prompt claudette TEXT --clear"}}
+POST {claude}/abort
+  200 application/json no-store {harness id name status}
+POST {claude}/resume {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"resume is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {claude}/retry {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"retry is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {claude}/compact {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"compact is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {claude}/clear {}
+  409 application/json no-store {"error":{"code":"NOT_A_BOT","message":"claudette is a coding agent: only a bot's chat can be cleared. Start its next task in a new chat with adm prompt claudette TEXT --clear"}}
+POST {claude}/bash {}
+  400 application/json no-store {"error":{"code":"INVALID_BASH","message":"Bash requires command, requestId, and an optional boolean excludeFromContext"}}
+GET {claude}/resources
+  200 application/json no-store {agentsFiles appendSystemPrompt appendSystemPromptSources cwd diagnostics extensions prompts skills themes trust}
+GET {claude}/trust
+  200 application/json no-store {source trustRequired trusted}
+GET {claude}/extensions
+  200 application/json no-store {diagnostics extensions}
+PATCH {claude}
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+GET {claude}/nothing
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+PATCH {claude}/history
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/entries
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/events
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/notes
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/tools
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/branches
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/tree
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/settings
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/models
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/resources
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/trust
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/extensions
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/queue
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/bash/x/events
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/extensions/commands/x/events
+  404 application/json no-store {"error":{"code":"EXTENSION_OPERATION_NOT_FOUND","message":"Unknown or completed extension operation"}}
+PATCH {claude}/kubernetes-connection
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/branch
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/model
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"model is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/drain
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/agent-ready
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/agent-messages
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/clear
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/input
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/abort
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/resume
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"resume is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/retry
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"retry is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/queue/clear
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/new
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/import
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/compact
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"compact is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/reset
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/goals
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"goals is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/loops
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"loops is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/wakeup
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"wakeup is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/bash
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/bash/x/abort
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/resources/reload
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/extensions/commands
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/extensions/shortcuts
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/extensions/commands/x/ui
+  404 application/json no-store {"error":{"code":"EXTENSION_OPERATION_NOT_FOUND","message":"Unknown or completed extension operation"}}
+PATCH {claude}/extensions/commands/x/cancel
+  404 application/json no-store {"error":{"code":"EXTENSION_OPERATION_NOT_FOUND","message":"Unknown or completed extension operation"}}
+PATCH {bot}
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+GET {bot}/nothing
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+PATCH {bot}/history
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/entries
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/events
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/notes
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/tools
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/branches
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/tree
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/settings
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/models
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/resources
+  403 application/json no-store {"error":{"code":"CODING_RESOURCES_REQUIRED","message":"Bots cannot inspect coding resources or change project trust"}}
+PATCH {bot}/trust
+  403 application/json no-store {"error":{"code":"CODING_RESOURCES_REQUIRED","message":"Bots cannot inspect coding resources or change project trust"}}
+PATCH {bot}/extensions
+  403 application/json no-store {"error":{"code":"CODING_RESOURCES_REQUIRED","message":"Bots cannot inspect coding resources or change project trust"}}
+PATCH {bot}/queue
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/bash/x/events
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/extensions/commands/x/events
+  403 application/json no-store {"error":{"code":"CODING_RESOURCES_REQUIRED","message":"Bots cannot inspect coding resources or change project trust"}}
+PATCH {bot}/kubernetes-connection
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/branch
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/model
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"model is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {bot}/drain
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/agent-ready
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/agent-messages
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/clear
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/input
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/abort
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/resume
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"resume is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {bot}/retry
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"retry is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {bot}/queue/clear
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/new
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/import
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/compact
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"compact is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {bot}/reset
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/goals
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"goals is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {bot}/loops
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/wakeup
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/bash
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/bash/x/abort
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/resources/reload
+  403 application/json no-store {"error":{"code":"CODING_RESOURCES_REQUIRED","message":"Bots cannot inspect coding resources or change project trust"}}
+PATCH {bot}/extensions/commands
+  403 application/json no-store {"error":{"code":"CODING_RESOURCES_REQUIRED","message":"Bots cannot inspect coding resources or change project trust"}}
+PATCH {bot}/extensions/shortcuts
+  403 application/json no-store {"error":{"code":"CODING_RESOURCES_REQUIRED","message":"Bots cannot inspect coding resources or change project trust"}}
+PATCH {bot}/extensions/commands/x/ui
+  403 application/json no-store {"error":{"code":"CODING_RESOURCES_REQUIRED","message":"Bots cannot inspect coding resources or change project trust"}}
+PATCH {bot}/extensions/commands/x/cancel
+  403 application/json no-store {"error":{"code":"CODING_RESOURCES_REQUIRED","message":"Bots cannot inspect coding resources or change project trust"}}
 HEAD /health
   404 application/json no-store
 HEAD /ready
@@ -268,9 +990,361 @@ DELETE {pi}
   200 application/json no-store {id status}
 GET {pi}
   410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PUT {pi} {}
+  400 application/json no-store {"error":{"code":"INVALID_WORKSPACE","message":"id, role, and environment must be valid"}}
+GET {pi}/history
+  200 application/json no-store {activeConversationId events hasMore nextAfter}
+GET {pi}/entries
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {pi}/events
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {pi}/notes
+  409 application/json no-store {"error":{"code":"NOT_A_CLAUDE_AGENT","message":"Workspace notes are for a Claude Code agent's hook; a Pi agent has them in its prompt"}}
+GET {pi}/tools
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {pi}/branches
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {pi}/tree
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {pi}/settings
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {pi}/models
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {pi}/resources
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {pi}/trust
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {pi}/extensions
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
 GET {pi}/queue
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {pi}/bash/x/events
+  200 text/event-stream no-store
+GET {pi}/extensions/commands/x/events
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PUT {pi}/kubernetes-connection {}
+  400 application/json no-store {"error":{"code":"INVALID_KUBECTL","message":"kubectl must be a command name or path without spaces"}}
+PUT {pi}/branch {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PUT {pi}/settings {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PUT {pi}/model {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PUT {pi}/trust {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/drain {}
+  200 application/x-ndjson no-store {"error":"This workspace is no longer accepting work"}
+POST {pi}/agent-ready {}
+  200 application/json no-store {status}
+POST {pi}/agent-messages {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Agent messages go to a bot workspace on this runner"}}
+POST {pi}/clear {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/input {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/abort {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/resume {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/retry {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/queue/clear {}
   410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
 POST {pi}/new {}
   410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/import {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/compact {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/reset {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/tree {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/goals {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/loops {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/wakeup {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/bash {}
+  400 application/json no-store {"error":{"code":"INVALID_BASH","message":"Bash requires command, requestId, and an optional boolean excludeFromContext"}}
+POST {pi}/bash/x/abort {}
+  200 application/json no-store {status}
+POST {pi}/resources/reload {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/extensions/commands {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/extensions/shortcuts {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/extensions/commands/x/ui {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {pi}/extensions/commands/x/cancel {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {pi}/nothing
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+PATCH {pi}/history
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/entries
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/events
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/notes
+  409 application/json no-store {"error":{"code":"NOT_A_CLAUDE_AGENT","message":"Workspace notes are for a Claude Code agent's hook; a Pi agent has them in its prompt"}}
+PATCH {pi}/tools
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/branches
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/tree
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/settings
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/models
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/resources
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/trust
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/extensions
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/queue
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/bash/x/events
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/extensions/commands/x/events
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/kubernetes-connection
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/branch
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/model
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/drain
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/agent-ready
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/agent-messages
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/clear
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/input
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/abort
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/resume
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/retry
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/queue/clear
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/new
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/import
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/compact
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/reset
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/goals
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/loops
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/wakeup
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/bash
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/bash/x/abort
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/resources/reload
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/extensions/commands
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/extensions/shortcuts
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/extensions/commands/x/ui
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/extensions/commands/x/cancel
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
 DELETE {pi}
   200 application/json no-store {id status}
+DELETE {claude}
+  200 application/json no-store {id status}
+GET {claude}
+  200 application/json no-store {harness id name promptCache status}
+PUT {claude} {}
+  400 application/json no-store {"error":{"code":"INVALID_WORKSPACE","message":"id, role, and environment must be valid"}}
+GET {claude}/history
+  200 application/json no-store {events harness hasMore nextAfter}
+GET {claude}/entries
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {claude}/events
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {claude}/notes
+  200 application/json no-store {notes}
+GET {claude}/tools
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {claude}/branches
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {claude}/tree
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {claude}/settings
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {claude}/models
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {claude}/resources
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {claude}/trust
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {claude}/extensions
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {claude}/queue
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {claude}/bash/x/events
+  200 text/event-stream no-store
+GET {claude}/extensions/commands/x/events
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PUT {claude}/kubernetes-connection {}
+  400 application/json no-store {"error":{"code":"INVALID_KUBECTL","message":"kubectl must be a command name or path without spaces"}}
+PUT {claude}/branch {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PUT {claude}/settings {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PUT {claude}/model {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"model is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PUT {claude}/trust {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {claude}/drain {}
+  200 application/x-ndjson no-store {"drained":true}
+POST {claude}/agent-ready {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_NOT_READY","message":"Claude Code did not start within 0.1 s"}}
+POST {claude}/agent-messages {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Agent messages go to a bot workspace on this runner"}}
+POST {claude}/clear {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {claude}/input {}
+  400 application/json no-store {"error":{"code":"INVALID_MESSAGE","message":"A Claude Code agent takes text input only"}}
+POST {claude}/abort {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {claude}/resume {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"resume is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {claude}/retry {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"retry is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {claude}/queue/clear {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {claude}/new {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {claude}/import {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {claude}/compact {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"compact is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {claude}/reset {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {claude}/tree {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {claude}/goals {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"goals is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {claude}/loops {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"loops is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {claude}/wakeup {}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"wakeup is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+POST {claude}/bash {}
+  400 application/json no-store {"error":{"code":"INVALID_BASH","message":"Bash requires command, requestId, and an optional boolean excludeFromContext"}}
+POST {claude}/bash/x/abort {}
+  200 application/json no-store {status}
+POST {claude}/resources/reload {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {claude}/extensions/commands {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {claude}/extensions/shortcuts {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {claude}/extensions/commands/x/ui {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+POST {claude}/extensions/commands/x/cancel {}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+GET {claude}/nothing
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Unknown endpoint"}}
+PATCH {claude}/history
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/entries
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/events
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/notes
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/tools
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/branches
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/tree
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/settings
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/models
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/resources
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/trust
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/extensions
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/queue
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/bash/x/events
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/extensions/commands/x/events
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/kubernetes-connection
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/branch
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/model
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"model is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/drain
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/agent-ready
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/agent-messages
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/clear
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/input
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/abort
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/resume
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"resume is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/retry
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"retry is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/queue/clear
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/new
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/import
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/compact
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"compact is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/reset
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/goals
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"goals is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/loops
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"loops is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/wakeup
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"wakeup is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
+PATCH {claude}/bash
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/bash/x/abort
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/resources/reload
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/extensions/commands
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/extensions/shortcuts
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/extensions/commands/x/ui
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/extensions/commands/x/cancel
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
