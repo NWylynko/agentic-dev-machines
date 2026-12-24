@@ -905,6 +905,18 @@ function validateConfig(id: string, input: unknown): WorkspaceConfig {
       "INVALID_HARNESS",
       "harness none is only for a coding workspace's Pod; a bot is an agent",
     );
+  if (
+    config.hiddenTools !== undefined &&
+    (!Array.isArray(config.hiddenTools) ||
+      !config.hiddenTools.every(
+        (hidden) => typeof hidden === "string" && /^[^:]+:.+$/.test(hidden),
+      ))
+  )
+    throw new ApiError(
+      400,
+      "INVALID_HIDDEN_TOOLS",
+      "hiddenTools must be a list of CONNECTOR:TOOL",
+    );
   if (Object.hasOwn(config, "mcpServers"))
     throw new ApiError(
       400,
@@ -1297,7 +1309,13 @@ async function claudeCodeEnabled(workspace: Workspace) {
   }
 }
 
+const secondsSince = (at: number) =>
+  Math.max(0, Math.floor((Date.now() - at) / 1000));
+
 async function runtimeStatusReport(workspace: Workspace) {
+  const report = await runtimeActivityReport(workspace);
+  // For `adm list`; what stops an agent for being idle is `idle` (ADM-263).
+  const working = ["running", "waiting"].includes(report.activity.status);
   const { loops, wakeup } = await runtimeScheduleReport(workspace);
   const clears =
     workspace.config.role === "bot"
@@ -1307,7 +1325,10 @@ async function runtimeStatusReport(workspace: Workspace) {
     ...(workspace.config.role === "coding"
       ? { idle: workspace.idle.report() }
       : {}),
-    ...(await runtimeActivityReport(workspace)),
+    ...(working
+      ? {}
+      : { idleSeconds: secondsSince(await workspace.lastWorkedAt()) }),
+    ...report,
     ...((await claudeCodeEnabled(workspace)) ? { claudeCode: true } : {}),
     ...(wakeup ? { wakeup } : {}),
     ...(loops.length ? { loops } : {}),

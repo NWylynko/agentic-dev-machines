@@ -487,10 +487,17 @@ fn open_browser(url: &str) {
 /// and refuses one naming a connector the installation doesn't have.
 /// Signed-out connectors count: they work once signed in.
 pub(crate) fn admit_create_connectors(spec: &mut crate::lifecycle::CreateIntent) -> Result<()> {
-    ensure!(
-        spec.connectors.is_none() || spec.with_connectors.is_none(),
-        "--mcp names a workspace's MCP connectors exactly, so it can't be combined with --with-mcp"
-    );
+    let chosen = installed_connectors().and_then(|installed| choose_connectors(spec, &installed));
+    spec.admitted_connectors = Some(crate::templates::explain(spec.template.as_deref(), chosen)?);
+    Ok(())
+}
+
+pub(crate) struct InstalledConnector {
+    pub(crate) name: String,
+    by_default: bool,
+}
+
+pub(crate) fn installed_connectors() -> Result<Vec<InstalledConnector>> {
     let (status, installed) = crate::provider_auth_routes::proxy_provider_auth(
         &reqwest::Method::GET,
         "/v1/connectors",
@@ -500,8 +507,7 @@ pub(crate) fn admit_create_connectors(spec: &mut crate::lifecycle::CreateIntent)
         status == 200,
         "cannot read the installation's MCP connectors (provider auth answered {status}): {installed}"
     );
-    let mut known = Vec::new();
-    let mut defaults = Vec::new();
+    let mut connectors = Vec::new();
     for connector in installed
         .as_array()
         .context("provider auth returned an invalid MCP connector list")?
@@ -509,22 +515,44 @@ pub(crate) fn admit_create_connectors(spec: &mut crate::lifecycle::CreateIntent)
         let name = connector["name"]
             .as_str()
             .context("provider auth returned an MCP connector without a name")?;
-        known.push(name);
-        match connector["access"].as_str() {
-            Some("default") => defaults.push(name.to_owned()),
-            Some("opt-in") => {}
+        let by_default = match connector["access"].as_str() {
+            Some("default") => true,
+            Some("opt-in") => false,
             _ => bail!("provider auth returned MCP connector {name} without its access"),
-        }
+        };
+        connectors.push(InstalledConnector {
+            name: name.to_owned(),
+            by_default,
+        });
     }
+    Ok(connectors)
+}
+
+/// The connectors a create gets: exactly `--mcp`, or the default ones and
+/// `--with-mcp`.
+pub(crate) fn choose_connectors(
+    spec: &crate::lifecycle::CreateIntent,
+    installed: &[InstalledConnector],
+) -> Result<Vec<String>> {
+    ensure!(
+        spec.connectors.is_none() || spec.with_connectors.is_none(),
+        "--mcp names a workspace's MCP connectors exactly, so it can't be combined with --with-mcp"
+    );
+    let known: Vec<&str> = installed.iter().map(|c| c.name.as_str()).collect();
     for (option, names) in [
         ("--mcp", &spec.connectors),
         ("--with-mcp", &spec.with_connectors),
     ] {
         require_known_connectors(option, names.as_deref().unwrap_or_default(), &known)?;
     }
-    spec.admitted_connectors = Some(match &spec.connectors {
+    Ok(match &spec.connectors {
         Some(exactly) => exactly.clone(),
         None => {
+            let mut defaults: Vec<String> = installed
+                .iter()
+                .filter(|connector| connector.by_default)
+                .map(|connector| connector.name.clone())
+                .collect();
             for name in spec.with_connectors.iter().flatten() {
                 if !defaults.contains(name) {
                     defaults.push(name.clone());
@@ -532,11 +560,14 @@ pub(crate) fn admit_create_connectors(spec: &mut crate::lifecycle::CreateIntent)
             }
             defaults
         }
-    });
-    Ok(())
+    })
 }
 
-fn require_known_connectors(option: &str, names: &[String], known: &[&str]) -> Result<()> {
+pub(crate) fn require_known_connectors(
+    option: &str,
+    names: &[String],
+    known: &[&str],
+) -> Result<()> {
     for (index, name) in names.iter().enumerate() {
         validate_connector_name(name)
             .with_context(|| format!("invalid MCP connector name {name:?} in {option}"))?;

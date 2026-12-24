@@ -29,6 +29,7 @@ export async function startMcpOAuthServer({
   dynamicRegistration = true,
   revocation,
   onWait,
+  extraTools = [],
 }: {
   /** null: the server doesn't say when its tokens expire. */
   accessTokenSeconds?: number | null;
@@ -37,6 +38,8 @@ export async function startMcpOAuthServer({
   dynamicRegistration?: boolean;
   /** Offer a `wait` tool whose call holds until the test releases it. */
   onWait?: (release: (text: string) => void) => void;
+  /** Names of more tools to offer, each answering "NAME answered". */
+  extraTools?: string[];
 } = {}) {
   const clients = new Map<
     string,
@@ -269,6 +272,11 @@ export async function startMcpOAuthServer({
                   },
                 ]
               : []),
+            ...extraTools.map((name) => ({
+              name,
+              description: `Fixture tool ${name}`,
+              inputSchema: { type: "object" },
+            })),
           ],
         });
       const tool = message.method === "tools/call" ? message.params.name : "";
@@ -282,6 +290,8 @@ export async function startMcpOAuthServer({
             },
           ],
         });
+      if (extraTools.includes(tool))
+        return reply({ content: [{ type: "text", text: `${tool} answered` }] });
       if (tool === "hang") {
         response.once("close", () => events.push({ type: "hang-closed" }));
         return;

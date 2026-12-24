@@ -15,7 +15,9 @@ const RECENT_IMAGES: usize = 5;
 /// Fills `options` from a person's answers, asking only for what the command
 /// line didn't give.
 pub fn ask_missing(cli: &Cli, options: &mut workspaces::CreateOptions) -> Result<()> {
-    let given = |id: &str| options.given.iter().any(|given| given == id);
+    // What a template sets isn't asked either (ADM-84).
+    let decided: Vec<String> = [&options.given[..], &options.from_template].concat();
+    let given = |id: &str| decided.iter().any(|given| given == id);
     if options.name.is_empty() {
         options.name = ask_name(cli)?;
     }

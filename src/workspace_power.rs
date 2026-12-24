@@ -455,6 +455,17 @@ pub fn cancel_idle_stop(store: &mut WorkspaceStore, w: &Workspace) -> Result<Opt
     Ok((store.find(&w.id)?.phase == "ready").then_some(receipt.operation_id))
 }
 
+/// One rounded unit: "45s", "12m", "2h", "3d".
+pub fn describe_roughly(seconds: u64) -> String {
+    let rounded = |unit: u64| (seconds + unit / 2) / unit;
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        _ if rounded(60) < 60 => format!("{}m", rounded(60)),
+        _ if rounded(3600) < 24 => format!("{}h", rounded(3600)),
+        _ => format!("{}d", rounded(86400)),
+    }
+}
+
 /// "45s", "12m", "2h 5m", "3d 4h".
 pub fn describe_duration(seconds: u64) -> String {
     let (large, unit, small, small_unit) = match seconds {
@@ -479,17 +490,43 @@ fn idle_report<'a>(workspace: &'a Value, activity: &Value) -> Option<&'a Value> 
         .flatten()
 }
 
-/// `adm list`'s ACTIVITY for an idle or stopped agent: "idle 1h 5m",
+/// How long ago the agent last worked (ADM-263). A runner from before says
+/// only for how long a coding agent has counted as idle, which starts again
+/// while something such as an open shell keeps it from being stopped.
+pub fn worked_seconds_ago(workspace: &Value, activity: &Value) -> Option<u64> {
+    if matches!(activity["status"].as_str()?, "running" | "waiting") {
+        return None;
+    }
+    workspace["runtime_status"]["idleSeconds"]
+        .as_u64()
+        .or_else(|| {
+            let idle = idle_report(workspace, activity)?;
+            idle.get("blockedBy")
+                .is_none()
+                .then(|| idle["forSeconds"].as_u64())?
+        })
+}
+
+/// `adm status`'s ACTIVITY for an idle or stopped agent: "idle 1h 5m",
 /// "needs_model, idle 1h 5m", "stopped (idle)".
 pub fn describe_idle(workspace: &Value, activity: &Value) -> Option<String> {
+    describe_idle_as(workspace, activity, describe_duration)
+}
+
+/// The same for `adm list`, with the time as `describe` writes it.
+pub fn describe_idle_as(
+    workspace: &Value,
+    activity: &Value,
+    describe: fn(u64) -> String,
+) -> Option<String> {
     let status = activity["status"].as_str()?;
     if status == STOPPED {
         return (workspace["idle_stop"] == true).then(|| "stopped (idle)".into());
     }
-    let seconds = idle_report(workspace, activity)?["forSeconds"]
-        .as_u64()
-        .filter(|seconds| *seconds >= 60)?;
-    let idle = format!("idle {}", describe_duration(seconds));
+    let idle = format!(
+        "idle {}",
+        describe(worked_seconds_ago(workspace, activity)?)
+    );
     Some(if status == "idle" {
         idle
     } else {
@@ -1196,11 +1233,13 @@ pub fn start_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
 /// workspace is `queued` and the admission watcher wakes the start later.
 fn take_slot(cli: &Cli, w: &mut Workspace, operation_id: &str) -> Result<bool> {
     if w.queue.is_none() && crate::agent_queue::takes_a_slot(w) {
-        let queue = lifecycle_stage(cli, "start", &w.name, "checking the agent queue", || {
-            crate::agent_queue::plan(cli, w)
-        })?;
+        let (queue, url) =
+            lifecycle_stage(cli, "start", &w.name, "checking the agent queue", || {
+                crate::agent_queue::plan(cli, w)
+            })?;
         (*w, ()) = cli.store()?.step(&w.id, operation_id, |_, w| {
             w.queue = queue;
+            w.ticket_url = url.or(w.ticket_url.take());
             Ok(())
         })?;
         crate::agent_queue::notify_queued();

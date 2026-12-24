@@ -41,7 +41,7 @@ export type ClaudeLoginFailure = {
   aborted: boolean;
 };
 
-const mainThreadMessage = (entry: TranscriptEntry) =>
+export const mainThreadMessage = (entry: TranscriptEntry) =>
   !entry.isSidechain &&
   (entry.type === "assistant" || (entry.type === "user" && !entry.isMeta));
 

@@ -81,6 +81,10 @@ rules:
   - apiGroups: ["longhorn.io"]
     resources: ["nodes", "volumes"]
     verbs: ["get", "list"]
+  # What each workspace uses now, from metrics-server (ADM-265). Read-only.
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["pods"]
+    verbs: ["get", "list"]
   # Each coding workspace gets a read-only PersistentVolume onto the shared
   # repository bases volume, since a claim cannot cross namespaces (TASK-113).
   - apiGroups: [""]

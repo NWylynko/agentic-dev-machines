@@ -13,6 +13,8 @@ export type WorkspaceConfig = {
   model?: { provider: string; id: string };
   /** /repos shows the registered repositories (set by the lifecycle). */
   repositories?: boolean;
+  /** MCP tools the agent is never offered, as CONNECTOR:TOOL (ADM-84). */
+  hiddenTools?: string[];
   /** The bot (immutable ID) this coding agent reports to with messageManager. */
   manager?: string;
   /**

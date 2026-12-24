@@ -197,6 +197,7 @@ export async function startPodRunner(
     repositories = false,
     harness,
     cwd,
+    hiddenTools,
   }: {
     id: string;
     name: string;
@@ -207,6 +208,8 @@ export async function startPodRunner(
     /** "claude": the runner drives Claude Code in tmux instead of Pi. */
     harness?: "claude";
     cwd?: string;
+    /** CONNECTOR:TOOL, as the lifecycle writes them from a template (ADM-84). */
+    hiddenTools?: string[];
   },
 ) {
   const directory = join(root, id);
@@ -228,6 +231,7 @@ export async function startPodRunner(
       ...(repositories ? { repositories: true } : {}),
       ...(harness ? { harness } : {}),
       ...(cwd ? { cwd } : {}),
+      ...(hiddenTools ? { hiddenTools } : {}),
     }),
     { mode: 0o600 },
   );

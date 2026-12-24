@@ -77,6 +77,13 @@ pub(crate) fn require_no_agent_options(
     if spec.harness.as_deref() != Some(NO_AGENT_HARNESS) {
         return Ok(());
     }
+    crate::templates::explain(
+        spec.template.as_deref(),
+        refuse_agent_options(spec, defaulted),
+    )
+}
+
+fn refuse_agent_options(spec: &crate::lifecycle::CreateIntent, defaulted: bool) -> Result<()> {
     if spec.role != "coding" {
         if defaulted {
             bail!(
@@ -93,6 +100,7 @@ pub(crate) fn require_no_agent_options(
         (spec.with_connectors.is_some(), "--with-mcp"),
         (spec.manager.is_some(), "--manager"),
         (spec.prompt.is_some(), "--prompt"),
+        (!spec.hidden_tools.is_empty(), "--hide-tool"),
     ] {
         ensure!(
             !given,

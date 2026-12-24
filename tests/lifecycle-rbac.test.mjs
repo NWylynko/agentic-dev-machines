@@ -124,6 +124,13 @@ test("lifecycle may request tokens only for workspace runtime service accounts",
       .map(({ resources, verbs }) => ({ resources, verbs })),
     [{ resources: ["nodes", "volumes"], verbs: ["get", "list"] }],
   );
+  // ADM-265: CPU and memory in use, read-only.
+  assert.deepEqual(
+    role.rules
+      .filter((rule) => rule.apiGroups.includes("metrics.k8s.io"))
+      .map(({ resources, verbs }) => ({ resources, verbs })),
+    [{ resources: ["pods"], verbs: ["get", "list"] }],
+  );
 });
 
 test("provider auth authority shares the lifecycle image and persistent state without a public port", async () => {

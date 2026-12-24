@@ -21,6 +21,7 @@ import {
   claudeLoginFailure,
   claudeLoginFailureText,
   claudeLoginResumes,
+  mainThreadMessage,
 } from "./claude-login.ts";
 import {
   type ChatClear,
@@ -1244,8 +1245,8 @@ export class ClaudeCodeSession {
    * The conversation's newest entries: its last 256 KiB, because status reads
    * them on every `adm list` and a long transcript is many megabytes.
    */
-  async transcriptTail() {
-    const file = await this.transcriptFile();
+  async transcriptTail(transcript?: string) {
+    const file = transcript ?? (await this.transcriptFile());
     if (!file) return [];
     const handle = await open(file);
     try {
@@ -1258,6 +1259,40 @@ export class ClaudeCodeSession {
     } finally {
       await handle.close();
     }
+  }
+
+  /**
+   * When Claude last worked (ADM-263): its newest answer. A cleared chat has
+   * none, so then the newest of the chats before it. All are on the volume, so
+   * a Pod restart changes nothing.
+   */
+  async lastWorkedAt(): Promise<number | undefined> {
+    const answeredAt = async (file: string) => {
+      const answer = (await this.transcriptTail(file)).findLast(
+        (entry) => mainThreadMessage(entry) && entry.type === "assistant",
+      );
+      const at = Date.parse(answer?.timestamp ?? "");
+      return Number.isNaN(at) ? undefined : at;
+    };
+    const current = await this.transcriptFile();
+    const at = current && (await answeredAt(current));
+    if (at) return at;
+    const directory = this.transcriptDirectory();
+    const names = await readdir(directory).catch((error) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    const earlier = await Promise.all(
+      names
+        .map((name) => join(directory, name))
+        .filter((file) => file.endsWith(".jsonl") && file !== current)
+        .map(async (file) => ({ file, at: (await stat(file)).mtimeMs })),
+    );
+    for (const { file } of earlier.sort((a, b) => b.at - a.at)) {
+      const before = await answeredAt(file);
+      if (before) return before;
+    }
+    return undefined;
   }
 
   /** How many history events the current conversation has. */

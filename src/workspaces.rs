@@ -151,10 +151,21 @@ pub struct Workspace {
     /// from before ADM-218, is every connector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connectors: Option<Vec<String>>,
+    /// The template it was created from, by its name then (ADM-84).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// MCP tools its agent is never offered, as CONNECTOR:TOOL, from that
+    /// template at create.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_tools: Vec<String>,
     /// The Tracker ticket a coding agent works on (`--ticket ADM-184`): its
     /// project and priority place the agent in Kueue's line (ADM-184).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket: Option<String>,
+    /// That ticket's page, as Tracker gave it when its priority was read; what
+    /// `adm list` links the key to (ADM-265).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ticket_url: Option<String>,
     /// `adm create --skip-queue` (ADM-197): never waits in the agent queue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_queue: bool,
@@ -253,6 +264,12 @@ pub struct CreateOptions {
     /// `adm create` asks only for the rest (TASK-255).
     #[arg(skip)]
     pub given: Vec<String>,
+    /// Options --template sets and the command line doesn't, by argument ID.
+    #[arg(skip)]
+    pub from_template: Vec<String>,
+    /// Start from this template (adm template list): it sets every option it has that isn't given here.
+    #[arg(long, value_name = "NAME")]
+    pub template: Option<String>,
     /// Return the created workspace without opening an attached terminal.
     #[arg(long, conflicts_with_all = ["herdr", "herdr_space"])]
     pub no_attach: bool,
@@ -485,7 +502,7 @@ fn parse_credential_env_ref(reference: &str) -> Result<CredentialEnvRef> {
 
 /// The CPU and memory limits `adm create` gives a role without `--cpu` and
 /// `--memory`. Bots are mostly idle and use about half of theirs (ADM-210).
-fn default_size(role: &str) -> (&'static str, &'static str) {
+pub(crate) fn default_size(role: &str) -> (&'static str, &'static str) {
     if role == "bot" {
         ("500m", "1Gi")
     } else {
@@ -587,7 +604,10 @@ impl CreateOptions {
             prompt: self.prompt.clone(),
             effort: self.effort.clone(),
             connectors: self.mcp.clone(),
+            template: self.template.clone(),
+            hidden_tools: Vec::new(),
             ticket: self.ticket.clone(),
+            ticket_url: None,
             skip_queue: self.skip_queue,
             queue: None,
             lost_node: None,
@@ -794,6 +814,7 @@ impl WorkspaceStore {
         connection.execute_batch(crate::repo_registry::REGISTRY_TABLES)?;
         connection.execute_batch(crate::external_mcp::EXTERNAL_MCP_TABLES)?;
         connection.execute_batch(crate::settings::SETTINGS_TABLES)?;
+        connection.execute_batch(crate::templates::TEMPLATE_TABLES)?;
         connection.execute_batch(crate::workspace_power::POWER_TABLES)?;
         connection.execute_batch(crate::bot_messages::BOT_MESSAGE_TABLES)?;
         connection.execute(
@@ -2465,6 +2486,9 @@ pub(crate) fn manifest(
     if let Some(effort) = &w.effort {
         workspace_config["effort"] = json!(effort);
     }
+    if !w.hidden_tools.is_empty() {
+        workspace_config["hiddenTools"] = json!(w.hidden_tools);
+    }
     let runtime_config = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":metadata(w,"workspace-runtime"),"data":{"workspace.json":serde_json::to_string(&workspace_config)?}});
     let service = json!({"apiVersion":"v1","kind":"Service","metadata":metadata(w,"workspace"),"spec":{"selector":labels,"ports":[{"name":"http","port":7432,"targetPort":7432}]}});
     let mounts = vec![
@@ -2899,9 +2923,10 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
     // Kueue decides when a coding agent starts, if the cluster has a queue
     // for them (ADM-184). Asked once: a resumed create keeps its place.
     if w.queue.is_none() && crate::agent_queue::takes_a_slot(&w) {
-        w.queue = lifecycle_stage(cli, "create", &w.name, "checking the agent queue", || {
-            crate::agent_queue::plan(cli, &w)
-        })?;
+        (w.queue, w.ticket_url) =
+            lifecycle_stage(cli, "create", &w.name, "checking the agent queue", || {
+                crate::agent_queue::plan(cli, &w)
+            })?;
         if w.queue.is_some() {
             store.save(&w)?;
             crate::agent_queue::notify_queued();
@@ -3499,6 +3524,8 @@ fn same_creation_spec(existing: &Workspace, requested: &Workspace) -> bool {
         && existing.prompt == requested.prompt
         && existing.effort == requested.effort
         && existing.connectors == requested.connectors
+        && existing.template == requested.template
+        && existing.hidden_tools == requested.hidden_tools
         && existing.ticket == requested.ticket
         && existing.skip_queue == requested.skip_queue
 }

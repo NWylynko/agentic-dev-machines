@@ -137,6 +137,19 @@ pub fn default_image(cli: &Cli) -> Result<String> {
     default_role_image(cli, "CODE_IMAGE")
 }
 
+/// The image a create for `role` runs when nothing names one.
+pub fn create_image(cli: &Cli, config: &Config, role: &str) -> Result<String> {
+    let (configured, file) = if role == "bot" {
+        (&config.bot_image, "BOT_IMAGE")
+    } else {
+        (&config.image, "CODE_IMAGE")
+    };
+    match configured {
+        Some(image) => Ok(image.clone()),
+        None => default_role_image(cli, file),
+    }
+}
+
 pub fn default_role_image(cli: &Cli, filename: &str) -> Result<String> {
     let path = cli.project_dir.join(filename);
     match fs::read_to_string(&path) {

@@ -96,6 +96,11 @@ test(
   async (t) => {
     const bot = await startAgent(t, "cold-prompt");
     const old = await oldTurn(bot, minutes(6));
+    // For adm list, a bot's too (ADM-263): since its last answer.
+    const { idleSeconds } = (
+      await bot.runner.request(bot.path + "/runtime-status")
+    ).body;
+    assert.ok(idleSeconds >= 360 && idleSeconds < 400, String(idleSeconds));
     const goal = (
       await bot.runner.request(bot.path + "/goals", "POST", {
         description: "keep the queue empty",

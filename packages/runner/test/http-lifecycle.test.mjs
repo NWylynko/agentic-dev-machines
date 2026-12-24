@@ -196,16 +196,17 @@ test(
       assert.equal(status.status, 200);
       // Coding Pod runtimes also report the built-in browser (TASK-115),
       // idle until the first browser call starts its server.
-      const { browser, idle, ...rest } = status.body;
+      const { browser, idle, idleSeconds, ...rest } = status.body;
       assert.deepEqual(browser, { status: "idle" });
       assert.ok(idle.forSeconds < 60, JSON.stringify(idle));
+      assert.ok(idleSeconds < 60, String(idleSeconds));
       assert.deepEqual(rest, {
         activity: { status: "idle" },
         selectedModel: { provider: "anthropic", id: "claude-sonnet-4-5" },
       });
     }
     // Once adm-claude has marked Claude Code enabled here, the status says
-    // so (TASK-240): adm list shows the workspace as claude+pi.
+    // so (TASK-240): adm status shows the workspace as claude+pi.
     await mkdir(join(directory, "claude-state"), { recursive: true });
     await writeFile(join(directory, "claude-state", "enabled"), "");
     const withClaude = await runner.request(

@@ -344,6 +344,41 @@ test("a workspace Claude creates follows the installation's default-harness and 
   );
 });
 
+// ADM-84: templates are saved, used and refused as on a client.
+test("Claude saves a template and creates a workspace from it", async (t) => {
+  const cluster = await startCluster(t);
+  const { replicas } = await cluster.startServers();
+  const session = await connect(cluster, new URL(replicas[0].url).origin);
+  const call = async (code) =>
+    (await execute(replicas[0].url, session.access_token, code)).value;
+  const set = await call(
+    'return await adm(["template","set","small","--harness","pi","--cpu","1","--memory","2Gi"])',
+  );
+  assert.equal(set.exitCode, 0, set.stderr);
+  const created = await call(
+    'return await adm(["create","--json","from-small","--template","small","--memory","3Gi"])',
+  );
+  assert.equal(created.exitCode, 0, created.stderr);
+  const workspace = JSON.parse(created.stdout);
+  assert.deepEqual(
+    [workspace.template, workspace.cpu, workspace.memory],
+    ["small", "1", "3Gi"],
+  );
+  const unknown = await call(
+    'return await adm(["create","--json","from-none","--template","nope"])',
+  );
+  assert.equal(unknown.exitCode, 1);
+  assert.match(
+    unknown.stderr,
+    /unknown template nope; this installation's templates are: small/,
+  );
+  const listed = await call('return await adm(["list","--json"])');
+  assert.deepEqual(
+    JSON.parse(listed.stdout).map(({ name }) => name),
+    ["from-small"],
+  );
+});
+
 // TASK-244: adm prompt --wait must answer inside the call's timeoutSeconds,
 // so the server gives it a --timeout that fits unless the script set one.
 test("adm prompt --wait through MCP waits only as long as the call may run", async (t) => {

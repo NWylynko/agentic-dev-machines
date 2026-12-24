@@ -260,6 +260,7 @@ export class Workspace {
   >();
   closed = false;
   passive = false;
+  private readonly openedAt = Date.now();
   /** Since when the agent has been idle (ADM-198). */
   readonly idle = new IdleWatch(this);
   /** Open attach streams, and when work last began: what `idle` looks at. */
@@ -587,12 +588,14 @@ export class Workspace {
         }
       }
       if (connectorLifecycle && !passive) {
-        // Every agent, coding or bot, receives every installation connector.
+        // Coding agents and bots alike; the lifecycle's catalog has only this
+        // workspace's connectors.
         connectors = new WorkspaceConnectors(
           connectorLifecycle,
           // Claude Code connects by itself; its runner only reads the catalog.
           config.harness === "claude" ? undefined : registry,
           assertActive,
+          config.hiddenTools,
         );
         await connectors.reconcile();
       }
@@ -1032,6 +1035,42 @@ export class Workspace {
   }
 
   private unknownCacheProviders = new Set<string>();
+
+  /**
+   * When the agent last worked (ADM-263): its newest answer, which a Pod
+   * restart keeps. A cleared chat has none, so then the newest of the chats
+   * before it. Before any, when this runner started.
+   */
+  async lastWorkedAt() {
+    if (this.claudeCode)
+      return (await this.claudeCode.lastWorkedAt()) ?? this.openedAt;
+    const at = await this.lastAnswerAt(this.conversation);
+    if (at !== undefined) return at;
+    const { branches } = await workspaceBranches(this.harness);
+    for (const { conversationId } of branches.toReversed()) {
+      const conversation = await this.harness.conversation(
+        conversationId as unknown as ConversationId,
+        context,
+      );
+      const before = conversation && (await this.lastAnswerAt(conversation));
+      if (before !== undefined) return before;
+    }
+    return this.openedAt;
+  }
+
+  private async lastAnswerAt(conversation: Conversation) {
+    const page = await conversation.entries(
+      { order: "descending" },
+      1000,
+      undefined,
+      context,
+    );
+    for (const entry of page.items) {
+      const message = entry.model?.find((item) => item.role === "assistant");
+      if (message?.role === "assistant") return message.timestamp;
+    }
+    return undefined;
+  }
 
   /** The active conversation's newest model call: an answer or a cache warm. */
   private async lastModelCall() {
