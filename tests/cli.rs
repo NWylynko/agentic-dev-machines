@@ -2844,9 +2844,8 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
         ],
     );
     lan.wait_for("the forward", |_| port_forward_starts(root.path()) == 1);
-    lan.wait_for("the LAN listener", |_| {
-        std::net::TcpStream::connect(("127.0.0.1", local)).is_ok()
-    });
+    // Read before anything connects: nothing listens on the "Pod" port, so a
+    // connection ends this kubectl and the next one writes the file again.
     let lan_args = port_forward_args(root.path());
     assert!(
         lan_args
@@ -2855,11 +2854,15 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
         "{lan_args:?}"
     );
     assert_eq!(lan_args.last().unwrap(), ":3000", "{lan_args:?}");
+    lan.wait_for("the LAN listener", |_| {
+        std::net::TcpStream::connect(("127.0.0.1", local)).is_ok()
+    });
+    // The port is open before adm prints anything. The warning comes last.
+    lan.wait_for("the warning", |lan| {
+        lan.stderr()
+            .contains("anyone on this network can open this port with no authentication")
+    });
     let lan_err = lan.stderr();
-    assert!(
-        lan_err.contains("anyone on this network can open this port with no authentication"),
-        "{lan_err}"
-    );
     assert!(
         preview_hosts(&lan_err)
             .iter()
@@ -2885,29 +2888,35 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
     bound.wait_for("the bound listener", |_| {
         std::net::TcpStream::connect(("127.0.0.2", local)).is_ok()
     });
-    assert!(
+    bound.wait_for("the bound URL", |bound| {
         bound
             .stderr()
-            .contains(&format!("http://127.0.0.2:{local}")),
-        "{}",
-        bound.stderr()
-    );
+            .contains(&format!("http://127.0.0.2:{local}"))
+    });
     drop(bound);
 
     let local = free_port();
     let local_arg = local.to_string();
+    // Its own remote port, to tell its kubectl from the earlier sessions'.
     let mut default = PortSession::start(
         root.path(),
-        &["port", "preview", "3000", "--local-port", &local_arg],
+        &["port", "preview", "3001", "--local-port", &local_arg],
     );
     default.wait_for("the loopback listener", |_| {
         std::net::TcpStream::connect(("127.0.0.1", local)).is_ok()
     });
+    default.wait_for("the loopback URL", |default| {
+        default
+            .stderr()
+            .contains(&format!("http://127.0.0.1:{local}"))
+    });
+    // adm starts kubectl once it has printed everything, a warning included.
+    default.wait_for("the forward", |_| {
+        fs::read_to_string(root.path().join("port-forward-starts"))
+            .unwrap_or_default()
+            .contains("\":3001\"")
+    });
     let default_err = default.stderr();
-    assert!(
-        default_err.contains(&format!("http://127.0.0.1:{local}")),
-        "{default_err}"
-    );
     assert!(!default_err.contains("no authentication"), "{default_err}");
 }
 
@@ -5397,6 +5406,11 @@ fn repository_sidecar_runs_as_the_development_user_and_catalog_is_the_repos_view
     assert_eq!(dev["readinessProbe"]["httpGet"]["path"], "/ready");
     assert_eq!(dev["readinessProbe"]["httpGet"]["port"], 7432);
     assert_eq!(dev["livenessProbe"]["httpGet"]["path"], "/health");
+    // Asked every second from the start, so a ready runner is noticed at once
+    // (ADM-100); unready after 6 s without an answer.
+    assert_eq!(dev["readinessProbe"]["periodSeconds"], 1);
+    assert_eq!(dev["readinessProbe"]["failureThreshold"], 6);
+    assert!(dev["readinessProbe"].get("initialDelaySeconds").is_none());
     let sidecar = pod["containers"]
         .as_array()
         .unwrap()
