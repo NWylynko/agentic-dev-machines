@@ -508,6 +508,74 @@ test("adm-failover moves to its new release when no other node is free", async (
   );
 });
 
+// ADM-168: the lifecycle dies without a word in the middle of a create, so its
+// Lease stays held, and its Pod is deleted at once, so a new one starts beside
+// what is left of the old. Every write of the Lease is watched meanwhile.
+test("when the lifecycle is killed during a create, its replacement takes over within the Lease time and finishes that create once", async (t) => {
+  const lease = ["-n", "adm-system", "get", "lease", "adm-lifecycle-owner"];
+  const fields = '{.metadata.annotations.adm\\.dev/fencing-token} {.spec.renewTime} {.spec.holderIdentity}{"\\n"}';
+  const watch = spawn("kubectl", [...lease, "--watch", "-o", `jsonpath=${fields}`], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => watch.kill());
+  let output = "";
+  watch.stdout.on("data", (chunk) => (output += chunk));
+  const writes = () =>
+    output.split("\n").slice(0, -1).map((line) => {
+      const [token, renewed, holder = ""] = line.split(" ");
+      return { token: Number(token), renewed: Date.parse(renewed), holder };
+    });
+  const [first] = await eventually("the Lease's owner", async () => {
+    assert.ok(writes().length > 0);
+    return writes();
+  });
+
+  // Its command may fail with the lifecycle: the operation is stored.
+  const create = adm("create", "ci-crash", "--harness", "none", ...small).catch(() => {});
+  const namespaces = async () =>
+    JSON.parse(await kubectl("get", "namespaces", "-l", "adm.dev/workspace-id", "-o", "json")).items.map(({ metadata }) => metadata);
+  const record = async () => JSON.parse(await adm("list", "--json")).filter((w) => w.name === "ci-crash");
+  const [{ id }] = await eventually("the create admitted", async () => {
+    const found = await record();
+    assert.equal(found.length, 1);
+    return found;
+  });
+  const ours = async () => (await namespaces()).filter(({ labels }) => labels["adm.dev/workspace-id"] === id);
+  const [namespace] = await eventually("its namespace", async () => {
+    assert.equal((await ours()).length, 1);
+    return ours();
+  });
+
+  const pod = (await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-lifecycle", "-o", "name")).trim();
+  await run("sudo", ["pkill", "-KILL", "-f", "^adm .*lifecycle-serve"]);
+  const killed = Date.now();
+  await kubectl("-n", "adm-system", "delete", pod, "--force", "--grace-period=0");
+  await eventually("a new owner", async () => assert.ok(writes().at(-1).token > first.token));
+  await create;
+  await eventually("the create finished", async () => {
+    const found = await record();
+    assert.deepEqual(found.map((w) => [w.id, w.phase]), [[id, "ready"]]);
+  }, 300_000);
+
+  // One owner at a time: a token has one holder, and never comes back after a
+  // higher one. The next owner waited until the dead one's Lease had run out.
+  const seen = writes();
+  const history = JSON.stringify(seen);
+  const holders = new Map();
+  for (const [index, { token, holder }] of seen.entries()) {
+    assert.ok(index === 0 || token >= seen[index - 1].token, history);
+    if (!holder) continue;
+    assert.equal(holders.get(token) ?? holder, holder, history);
+    holders.set(token, holder);
+  }
+  const next = seen.findIndex(({ token }) => token > first.token);
+  assert.ok(seen[next].renewed - seen[next - 1].renewed >= 14_000, history);
+  // The Lease's 15 s, and what the kubelet adds before it starts a container
+  // again that found the Lease held.
+  assert.ok(seen[next].renewed - killed < 60_000, history);
+  // What the first owner made is what the second one finished.
+  assert.deepEqual((await ours()).map(({ uid }) => uid), [namespace.uid]);
+  await destroyPassed("ci-crash");
+});
+
 // ADM-255: ArtifactFS's fsmonitor hook answers for the main checkout only, and
 // git believed it in linked worktrees too, so commits left edits out. Here the
 // sidecar's real hook runs the agent image's artifact-fs.
