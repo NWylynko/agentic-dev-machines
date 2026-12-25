@@ -197,7 +197,16 @@ pub async fn current(client: &Client) -> Result<Option<Value>> {
 /// last change. So any change of a node is a write, even one that leaves the
 /// number alone, and a replica that was cut off can't put back a number it
 /// worked out before that change: Kubernetes refuses it as a conflict.
-pub async fn follow_nodes(client: &Client, cohort: &Value, nodes: &[Node]) -> Result<()> {
+///
+/// `waiting` agents keep their slot while they wait for the dead node that
+/// holds their files (ADM-295). Each adds one, or it would take the slot of an
+/// agent on a live node.
+pub async fn follow_nodes(
+    client: &Client,
+    cohort: &Value,
+    nodes: &[Node],
+    waiting: usize,
+) -> Result<()> {
     let setting = |name: &str| {
         annotation(cohort, name).with_context(|| {
             format!("Cohort {COHORT} has no annotation {name}; run adm update to put it back")
@@ -219,12 +228,15 @@ pub async fn follow_nodes(client: &Client, cohort: &Value, nodes: &[Node]) -> Re
         .iter()
         .filter(|(_, state, _)| *state == "live")
         .count();
-    let wanted = per_node * live;
-    let counted = counted
+    let wanted = per_node * live + waiting;
+    let mut counted = counted
         .iter()
         .map(|(name, state, since)| format!("{name} {state} since {since}"))
         .collect::<Vec<_>>()
         .join(", ");
+    if waiting > 0 {
+        counted += &format!(", and {waiting} agents that wait for a down node");
+    }
     let before = slots(cohort, resource);
     if before == Some(wanted) && annotation(cohort, COUNTED_NODES) == Some(&counted) {
         return Ok(());

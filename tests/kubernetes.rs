@@ -775,6 +775,55 @@ fn failover_moves_adm_pods_and_the_lifecycle_off_a_dead_node_and_releases_only_t
     assert_eq!((pods(), attachments()), left);
 }
 
+/// ADM-295: a workspace whose files are on the dead node's own disk keeps its
+/// Pods, unless it was stopped or destroyed, which waits for them to go.
+#[test]
+fn failover_leaves_a_workspace_alone_whose_files_are_on_the_dead_node() {
+    let (api, folder) = failover_cluster();
+    let mut dead = node("dead-node", "Unknown", 240);
+    dead["metadata"]["labels"] = json!({"kubernetes.io/hostname":"dead-node"});
+    let mut objects = vec![dead, node("healthy-node", "True", 86_400)];
+    for (id, replicas) in [
+        ("waits", Some(1)),
+        ("stopped", Some(0)),
+        ("destroyed", None),
+    ] {
+        let name = format!("adm-ws-{id}");
+        let labels = workspace_labels(&format!("ws-{id}"));
+        objects.extend(namespace(&name, labels.clone()));
+        let mut volume = volume(&format!("pv-{id}"), &name);
+        volume["spec"]["nodeAffinity"] = json!({"required":{"nodeSelectorTerms":[{"matchExpressions":[
+            {"key":"kubernetes.io/hostname","operator":"In","values":["dead-node"]}]}]}});
+        objects.extend([
+            volume,
+            attachment(&format!("csi-{id}"), &format!("pv-{id}"), "dead-node"),
+            pod(&name, "workspace-1", "dead-node", labels.clone()),
+            pod(
+                &name,
+                "docker-1",
+                "dead-node",
+                engine_labels(&format!("ws-{id}")),
+            ),
+        ]);
+        if let Some(replicas) = replicas {
+            objects.push(json!({"apiVersion":"apps/v1","kind":"Deployment",
+                "metadata":{"name":"workspace","namespace":name},
+                "spec":{"replicas":replicas,"selector":{"matchLabels":labels},"template":{
+                    "metadata":{"labels":labels},
+                    "spec":{"containers":[{"name":"main","image":"registry.test/image"}]}}}}));
+        }
+    }
+    create_all(&api, &objects);
+    let log = swept(start_sweep(&folder.path().join("failover")));
+    assert_eq!(
+        names(&api, &["pods", "--all-namespaces"]),
+        ["adm-ws-waits/docker-1", "adm-ws-waits/workspace-1"],
+        "{log}"
+    );
+    assert_eq!(names(&api, &["volumeattachments"]), ["csi-waits"], "{log}");
+    assert!(!log.contains("failed"), "{log}");
+}
+
 /// A replica is cut off just as it deletes something. By the time its request
 /// arrives, the same name is something else, which has to stay.
 #[test]

@@ -144,23 +144,39 @@ async fn sweep(cli: &crate::Cli) -> Result<()> {
     let cohort = crate::agent_slots::current(client).await;
     let everything = ListParams::default();
     let nodes: Vec<Node> = all(client, &everything).await?;
+    let down: HashMap<String, i64> = nodes
+        .iter()
+        .filter_map(|node| Some((node.name_any(), down_seconds(node)?)))
+        .collect();
+    let volumes: Result<Vec<PersistentVolume>> = if down.is_empty() {
+        Ok(Vec::new())
+    } else {
+        all(client, &everything).await
+    };
+    let waiting = match &volumes {
+        Ok(volumes) => waiting_for_down_nodes(volumes, &nodes, &down),
+        // As if every volume can move, which all of Longhorn's can.
+        Err(error) => {
+            eprintln!("adm failover: can't tell which files are tied to a node: {error:#}");
+            HashSet::new()
+        }
+    };
     // Whether a dead node's agents wait in line again. Not known, or the slots
     // not lowered yet: they stay where they are until a sweep that knows, or
     // the slots they free would go to agents beyond the live nodes' number.
     let requeue = match cohort {
-        Ok(Some(cohort)) => crate::agent_slots::follow_nodes(client, &cohort, &nodes)
-            .await
-            .map(|()| true),
+        Ok(Some(cohort)) => {
+            let waiting = waiting_slot_holders(client, &waiting).await;
+            crate::agent_slots::follow_nodes(client, &cohort, &nodes, waiting)
+                .await
+                .map(|()| true)
+        }
         Ok(None) => Ok(false),
         Err(error) => Err(error),
     };
     if let Err(error) = &requeue {
         eprintln!("adm failover: agent slots not updated, trying again: {error:#}");
     }
-    let down: HashMap<String, i64> = nodes
-        .iter()
-        .filter_map(|node| Some((node.name_any(), down_seconds(node)?)))
-        .collect();
     if down.is_empty() {
         return Ok(());
     }
@@ -171,7 +187,8 @@ async fn sweep(cli: &crate::Cli) -> Result<()> {
     }
     let lifecycle_namespace = cli.lifecycle_namespace.as_str();
     let pods: Vec<Pod> = all(client, &everything).await?;
-    let held = hold_agents(client, &pods, &down, requeue).await;
+    let mut held = hold_agents(client, &pods, &down, requeue, &waiting).await;
+    held.extend(leave_alone(client, &pods, &down, &waiting).await);
     let force = DeleteParams {
         grace_period_seconds: Some(0),
         propagation_policy: Some(PropagationPolicy::Background),
@@ -215,7 +232,7 @@ async fn sweep(cli: &crate::Cli) -> Result<()> {
         .collect();
     owners.retain(|namespace, _| !held.contains(namespace));
     owners.insert(lifecycle_namespace.to_owned(), "adm-lifecycle".to_owned());
-    let volumes: Vec<PersistentVolume> = all(client, &everything).await?;
+    let volumes = volumes?;
     let volume_owners: HashMap<String, &String> = volumes
         .iter()
         .filter_map(|volume| {
@@ -245,6 +262,66 @@ async fn sweep(cli: &crate::Cli) -> Result<()> {
     Ok(())
 }
 
+/// The namespaces of the workspaces whose files only down nodes can reach.
+fn waiting_for_down_nodes(
+    volumes: &[PersistentVolume],
+    nodes: &[Node],
+    down: &HashMap<String, i64>,
+) -> HashSet<String> {
+    let is_up = |node: &Node| !down.contains_key(&node.name_any());
+    crate::node_files::waiting_for_nodes(volumes, nodes, is_up)
+        .into_iter()
+        .filter(|(_, nodes)| nodes.iter().any(|node| down.contains_key(node)))
+        .map(|(namespace, _)| namespace)
+        .collect()
+}
+
+/// How many of the `waiting` hold an agent slot. Not known counts as none:
+/// that only lets fewer agents start.
+async fn waiting_slot_holders(client: &Client, waiting: &HashSet<String>) -> usize {
+    if waiting.is_empty() {
+        return 0;
+    }
+    match crate::lost_agents::slot_holders(client).await {
+        Ok(holders) => holders.intersection(waiting).count(),
+        Err(error) => {
+            eprintln!("adm failover: can't tell which waiting agents hold a slot: {error:#}");
+            0
+        }
+    }
+}
+
+/// The `waiting` workspaces whose Pods on a down node stay: no other node could
+/// run them, and one that comes back carries on (ADM-295). Not one that was
+/// stopped or destroyed, which waits for its Pods to go.
+async fn leave_alone(
+    client: &Client,
+    pods: &[Pod],
+    down: &HashMap<String, i64>,
+    waiting: &HashSet<String>,
+) -> HashSet<String> {
+    let there: HashSet<String> = pods
+        .iter()
+        .filter(|pod| node_of(pod).is_some_and(|node| down.contains_key(node)))
+        .filter_map(|pod| pod.namespace())
+        .filter(|namespace| waiting.contains(namespace))
+        .collect();
+    let mut left = HashSet::new();
+    for namespace in there {
+        match crate::lost_agents::should_run(client, &namespace).await {
+            Ok(false) => continue,
+            Ok(true) => {
+                eprintln!("adm failover: {namespace} waits for its node, which holds its files")
+            }
+            Err(error) => eprintln!(
+                "adm failover: {namespace} stays on its node for now, trying again: {error:#}"
+            ),
+        }
+        left.insert(namespace);
+    }
+    left
+}
+
 /// Gives up the dead node for each agent there that holds a slot. Returns the
 /// namespaces whose Pods and volumes must stay for now, since deleting them
 /// first would restart the agent without a slot; the next sweep tries again.
@@ -253,6 +330,7 @@ async fn hold_agents(
     pods: &[Pod],
     down: &HashMap<String, i64>,
     requeue: Result<bool>,
+    waiting: &HashSet<String>,
 ) -> HashSet<String> {
     let mut held = HashSet::new();
     if matches!(requeue, Ok(false)) {
@@ -268,6 +346,7 @@ async fn hold_agents(
         };
         let workspace = label(pod, "adm.dev/workspace-id");
         if !down.contains_key(node)
+            || waiting.contains(&namespace)
             || label(pod, "app.kubernetes.io/managed-by") != Some("adm")
             || workspace
                 .or(label(pod, "adm.dev/docker-engine-of"))
