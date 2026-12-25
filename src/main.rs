@@ -17,6 +17,7 @@ mod dev_images;
 mod diagnostics;
 mod external_mcp;
 mod failover;
+mod helm_install;
 mod herdr;
 mod image_builds;
 mod images;
