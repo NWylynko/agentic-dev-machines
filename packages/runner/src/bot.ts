@@ -236,7 +236,7 @@ export function botExtension(
         description:
           "List live coding agents in this ADM installation, with immutable IDs, names, runtime phase, agent activity, the bot that manages each (manager, an ID; yours is " +
           config.id +
-          "), for a Claude Code agent waiting on its own question, pendingQuestions, for a stopped agent (status stopped, or stopped (idle) when ADM stopped it because it was idle; a prompt starts either again) stoppedSince, for an idle one idleSeconds, or notIdleBecause when something such as a background process keeps it from being stopped, and for an agent queued for a slot (status queued), estimatedPlaceInLine (1 is next) of waiting; it is an estimate, because a smaller agent can start ahead of a larger one.",
+          "), waitsFor when a Claude Code agent's turn is over and it only waits, for how many seconds, and for what (kind command: a command it left running in the background, although its status is running; kind answer: an answer to its own question, in pendingQuestions), for a stopped agent (status stopped, or stopped (idle) when ADM stopped it because it was idle; a prompt starts either again) stoppedSince, for an idle one idleSeconds, or notIdleBecause when something such as a background process keeps it from being stopped, and for an agent queued for a slot (status queued), estimatedPlaceInLine (1 is next) of waiting; it is an estimate, because a smaller agent can start ahead of a larger one.",
         parameters: obj({}),
         replay: "safe",
         execute: async (_args, _api, context) => {
@@ -277,6 +277,10 @@ export function botExtension(
                             notIdleBecause: agent.runtime_status.idle.blockedBy,
                           }
                         : { idleSeconds: agent.runtime_status.idle.forSeconds }
+                      : {}),
+                    // Its status stays running or waiting (ADM-307).
+                    ...(agent.runtime_status?.waitsFor
+                      ? { waitsFor: agent.runtime_status.waitsFor }
                       : {}),
                     ...(agent.runtime_status?.activity?.error
                       ? { error: agent.runtime_status.activity.error }
@@ -614,7 +618,7 @@ export function botExtension(
             str({
               minLength: 1,
               description:
-                "Coding image. Omit it to run the cluster release's coding image.",
+                "Coding image. Leave it out: the agent then starts from the image its repository names in .dev-image, the one its CI uses, if an operator allowed that, else from the cluster release's coding image. Name one only for a reason.",
             }),
           ),
           storageClass: opt(

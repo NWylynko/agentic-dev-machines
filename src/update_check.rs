@@ -36,11 +36,18 @@ pub struct UpdateCheck {
 /// Asks the lifecycle about `update`, an `Update` request as `/v1/operations`
 /// takes it. `release_image`: its role image is the installed release's own,
 /// whose tag never moves.
-pub fn check_update(cli: &crate::Cli, update: &Value, release_image: bool) -> Result<UpdateCheck> {
+/// `record_digest`: a workspace whose record has no digest isn't current, also
+/// when it runs that build, because `DEV_IMAGE` can't say which it is.
+pub fn check_update(
+    cli: &crate::Cli,
+    update: &Value,
+    release_image: bool,
+    record_digest: bool,
+) -> Result<UpdateCheck> {
     let answer = cli.request_lifecycle(
         "POST",
         UPDATE_CHECK_ROUTE,
-        Some(&json!({"update":update,"releaseImage":release_image})),
+        Some(&json!({"update":update,"releaseImage":release_image,"recordDigest":record_digest})),
     )?;
     serde_json::from_value(answer).context("decode the workspace update check")
 }
@@ -57,6 +64,8 @@ struct CheckRequest {
     update: Value,
     #[serde(default)]
     release_image: bool,
+    #[serde(default)]
+    record_digest: bool,
 }
 
 fn answer_check(call: &Call) -> Answer<UpdateCheck> {
@@ -65,10 +74,41 @@ fn answer_check(call: &Call) -> Answer<UpdateCheck> {
     let update: OperationRequest = serde_json::from_value(request.update)
         .context("decode the workspace update to check")
         .map_err(BadBody::from)?;
-    Ok((200, check(call.cli(), &update, request.release_image)?))
+    let CheckRequest {
+        release_image,
+        record_digest,
+        ..
+    } = request;
+    let found = check(call.cli(), &update, release_image, record_digest)?;
+    Ok((200, found))
 }
 
-fn check(cli: &crate::Cli, update: &OperationRequest, release_image: bool) -> Result<UpdateCheck> {
+/// The digest of the build a workspace runs: the recorded one, else what the
+/// node pulled for the tag.
+fn digest_of(workspace: &Workspace, running: Option<&Value>) -> Option<String> {
+    if let Some(digest) = split_image(&workspace.image).2 {
+        return Some(digest.to_owned());
+    }
+    let (_, digest) = running?["imageID"].as_str()?.rsplit_once('@')?;
+    Some(digest.to_owned())
+}
+
+/// The digest of the build `workspace` runs, or none when that can't be told.
+pub fn running_digest(cli: &crate::Cli, workspace: &Workspace) -> Result<Option<String>> {
+    let stopped = workspace.phase == crate::workspace_power::STOPPED;
+    if split_image(&workspace.image).2.is_some() || stopped {
+        return Ok(digest_of(workspace, None));
+    }
+    let running = ready_container(cli, workspace)?;
+    Ok(digest_of(workspace, running.as_ref()))
+}
+
+fn check(
+    cli: &crate::Cli,
+    update: &OperationRequest,
+    release_image: bool,
+    record_digest: bool,
+) -> Result<UpdateCheck> {
     let OperationRequest::Update {
         workspace_id,
         image,
@@ -114,14 +154,7 @@ fn check(cli: &crate::Cli, update: &OperationRequest, release_image: bool) -> Re
             return Ok(UpdateCheck::default());
         }
     } else {
-        // What runs: the recorded digest, else what the node pulled for the tag.
-        let running = split_image(&workspace.image).2.or_else(|| {
-            running["imageID"]
-                .as_str()?
-                .rsplit_once('@')
-                .map(|(_, digest)| digest)
-        });
-        let Some(running) = running else {
+        let Some(running) = digest_of(&workspace, Some(&running)) else {
             return Ok(not_current("the build it runs is unknown".into()));
         };
         let target = match build_digest(image) {
@@ -144,6 +177,13 @@ fn check(cli: &crate::Cli, update: &OperationRequest, release_image: bool) -> Re
                 ..Default::default()
             });
         }
+    }
+    if record_digest && split_image(&workspace.image).2.is_none() {
+        return Ok(UpdateCheck {
+            same_build: true,
+            reason: "its record names the image by a tag only".into(),
+            ..Default::default()
+        });
     }
     let mut updated = workspace.clone();
     updated.apply_update(update);

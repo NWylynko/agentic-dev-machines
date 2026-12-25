@@ -51,6 +51,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/workspace-egress/apply", ""),
     ("POST", "/v1/update-check", "{}"),
     ("POST", "/v1/image-builds/latest", "{}"),
+    ("POST", "/v1/dev-image-update", "{}"),
     ("POST", "/v1/runtime/maintenance/extend", "{}"),
     ("POST", "/v1/runtime/maintenance/await", "{}"),
     ("POST", "/v1/runtime/maintenance/complete", "{}"),
@@ -58,6 +59,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/v1/repos/registry", ""),
     ("POST", "/v1/repos/registry", "{}"),
     ("DELETE", "/v1/repos/registry/example/app", ""),
+    ("PUT", "/v1/repos/dev-image/example/app", "{}"),
+    ("DELETE", "/v1/repos/dev-image/example/app", ""),
     ("POST", "/v1/external-mcp/clients", "{}"),
     ("GET", "/v1/external-mcp/clients/{nowhere}", ""),
     ("POST", "/v1/external-mcp/approvals", "{}"),
@@ -892,6 +895,13 @@ fn the_api_answers_every_caller_as_recorded() {
         r#"{"repo":"example/app"}"#,
     ] {
         api.ask("operator", "POST", "/v1/repos/registry", body);
+    }
+    for body in [
+        "not JSON",
+        r#"{"imageRepository":"ghcr.io/example/app-dev:latest"}"#,
+        r#"{"imageRepository":"ghcr.io/example/app-dev"}"#,
+    ] {
+        api.ask("operator", "PUT", "/v1/repos/dev-image/example/app", body);
     }
 
     api.section("External MCP");

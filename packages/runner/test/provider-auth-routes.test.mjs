@@ -134,6 +134,7 @@ const requests = [
   "GET /v1/repos/nothing",
   "POST /v1/repos/create {}",
   "POST /v1/repos/check {}",
+  "POST /v1/repos/dev-image {}",
   "POST /v1/repos/login {}",
   "GET /v1/repos/login",
   `DELETE /v1/repos/login/${NOWHERE}`,

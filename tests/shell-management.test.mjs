@@ -91,6 +91,12 @@ const server = createServer(async (request, response) => {
     response.end(JSON.stringify({ repo: body.repo, ref: "main" }));
     return;
   }
+  // And its question whether the repository names an image (ADM-303).
+  if (path === "/v1/repos/dev-image") {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ missing: true }));
+    return;
+  }
   if (path === "/v1/connectors") {
     response.writeHead(200, { "content-type": "application/json" });
     response.end("[]");
@@ -163,7 +169,7 @@ try {
   await writeFile(join(root, "package.json"), '{"type":"module"}');
   await mkdir(join(root, "remote-tmp"));
   await writeFile(wrongKubeconfig, "parent context");
-  stopLease = await serveLease(selectedKubeconfig);
+  stopLease = await serveLease(selectedKubeconfig, kube);
   await mkdir(mappedRepository, { recursive: true });
   await writeFile(join(mappedRepository, "README.md"), "selected repository\n");
   await writeFile(
@@ -292,8 +298,6 @@ else if (args[0] === "exec") {
     const [code, signal] = await new Promise(resolve => child.once("exit", (code, signal) => resolve([code, signal])));
     if (signal) process.exitCode = signal === "SIGTERM" ? 143 : 130; else process.exitCode = code ?? 1;
   } else { process.stderr.write("unexpected exec payload\\n"); process.exitCode = 2; }
-} else if (args[0] === "get" && args[1] === "nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services") { process.stdout.write(JSON.stringify({"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]})); // The cluster's own addresses, which workspaces are kept from (ADM-161).
-} else if (args[0] === "get" && args.includes("--watch")) { setInterval(() => { if (process.ppid === 1) process.exit(); }, 50); // nothing changes here
 } else if (args[0] === "get" && args[1] === "nodes") { process.stdout.write(JSON.stringify({ kind: "NodeList", items: [] })); // the size check (TASK-310) has no node to judge by
 } else { process.stderr.write("unexpected kubectl args: " + JSON.stringify(args) + "\\n"); process.exitCode = 2; }
 `,

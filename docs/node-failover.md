@@ -38,6 +38,16 @@ With Kueue, a dead node takes its agent slots with it, so its agents can't all r
 
 **Rights** (ClusterRole `adm-failover`): get and patch on the one Cohort `adm-coding-agents`; list Workloads; get and patch on Deployments named `workspace`. It can't create a Cohort (RBAC can't limit a create to one name), so `adm setup` and `adm update` do. Without Kueue, or without the Cohort, failover works as described above and none of this runs.
 
+## Files on the dead node's own disk (ADM-295)
+
+Without Longhorn a work volume can sit on one node, as `local-path` volumes do. No other node can run that workspace, so `adm-failover` leaves its Pods and volumes alone, and it carries on when the node is back.
+
+- **Which ones:** the node affinity of the volume behind claim `work` leaves only nodes that are down (`src/node_files.rs`). A cloud disk that another live node of its zone can attach moves as always. So does a Longhorn volume, and any volume whose affinity ADM doesn't understand or can't read.
+- **Its slot:** the agent keeps it, and the Cohort gets one slot more for each such agent. Otherwise it would take one from a live node while it can't run. The annotation `adm.dev/counted-nodes` holds that number too, so a stale replica still conflicts. When such an agent ends, its extra slot goes with the next sweep; in those seconds one agent too many can start.
+- **Stopping one:** `adm stop` waits for its runner to answer, so use `adm stop --force`, or `adm destroy`. Once it is meant to have no Pod, `adm-failover` force deletes what is on the dead node. An update waits for the node.
+- **What you see:** `adm list` and `adm status` say `waiting for node k2, which holds its files`, as soon as the node isn't Ready.
+- **A node that never comes back** took the files with it. Destroy the workspace. If the node was also deleted from the cluster, its waiting agents no longer add slots, and hold theirs until they are destroyed.
+
 ## Known costs
 
 - A runner cut off from the lifecycle but still alive (network partition, not a dead node) keeps acting for up to 5 min after its workspace has been moved: pushing commits, calling providers. Its volume is detached, so it cannot corrupt the workspace's files, and the moved Pod owns the lease.

@@ -13,9 +13,11 @@ mod cluster_requirements;
 mod connectors;
 mod controller_rollout;
 mod create_dialogue;
+mod dev_images;
 mod diagnostics;
 mod external_mcp;
 mod failover;
+mod helm_install;
 mod herdr;
 mod image_builds;
 mod images;
@@ -32,6 +34,7 @@ mod lost_agents;
 mod manager_messages;
 mod models;
 mod node_cache;
+mod node_files;
 mod node_report;
 mod pod_wait;
 mod port_forward;
@@ -1348,6 +1351,7 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
             "status": activity["status"],
             "error": activity["error"],
             "pendingQuestions": activity.get("pendingQuestions"),
+            "waitsFor": workspace.runtime_status.as_ref().and_then(|status| status.get("waitsFor")),
             "selectedModel": workspace.runtime_status.as_ref().and_then(|status| status.get("selectedModel")),
             "wakeup": workspace.runtime_status.as_ref().and_then(|status| status.get("wakeup")).filter(|wakeup| !wakeup.is_null()),
             "loops": workspace.runtime_status.as_ref().and_then(|status| status.get("loops")).filter(|loops| !loops.is_null()),
@@ -1950,6 +1954,9 @@ fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Wo
         })),
     )?;
     print_warnings(&receipt);
+    if let Some(image) = receipt["image"].as_str() {
+        eprintln!("adm: image {image}");
+    }
     let operation_id = receipt["operationId"]
         .as_str()
         .context("lifecycle receipt omitted operationId")?;

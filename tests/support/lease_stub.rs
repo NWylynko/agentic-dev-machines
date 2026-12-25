@@ -1,5 +1,6 @@
 //! The Kubernetes API for a test that needs a lifecycle but isn't about its
-//! Lease (ADM-168): one Lease, in `lease.json` beside the test's fake kubectl.
+//! Lease (ADM-168): one Lease, in `lease.json` beside the test's fake kubectl,
+//! which answers everything else (`kubectl_api.rs`).
 //! A real API server costs each test 3 s of CPU. What the lifecycle does with
 //! its Lease is tested on one, in `tests/kubernetes.rs`.
 
@@ -15,7 +16,7 @@ use std::{
 };
 
 /// Serves until the test's process ends; the kubeconfig that leads to it.
-/// While `hold-lease` exists in `folder`, no request is answered.
+/// While `hold-lease` exists in `folder`, no request for the Lease is answered.
 pub fn serve(folder: &Path) -> PathBuf {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let kubeconfig = folder.join("lease-kubeconfig");
@@ -78,9 +79,87 @@ pub fn read_request(connection: &TcpStream) -> Option<Request> {
     Some(request)
 }
 
-fn answer(mut connection: TcpStream, folder: &Path) -> Option<()> {
+pub fn respond(mut connection: TcpStream, code: u16, document: &Value) -> Option<()> {
+    let document = document.to_string();
+    write!(
+        connection,
+        "HTTP/1.1 {code} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{document}",
+        document.len()
+    )
+    .ok()
+}
+
+/// Which of the cluster's own addresses, which workspaces are kept from
+/// (ADM-161), the lifecycle asks for; and whether it follows them.
+fn cluster_address(request: &Request) -> Option<(&'static str, bool)> {
+    let (path, query) = request.path.split_once('?')?;
+    let kind = match path {
+        "/api/v1/nodes" => "Node",
+        "/apis/networking.k8s.io/v1/servicecidrs" => "ServiceCIDR",
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices" => "EndpointSlice",
+        "/api/v1/namespaces/default/services" => "Service",
+        _ => return None,
+    };
+    Some((kind, query.contains("watch=true")))
+}
+
+/// Those in the test's `cluster-network.json`. No fake kubectl, since every
+/// lifecycle asks for them and follows them all the time.
+fn cluster_addresses(
+    mut connection: TcpStream,
+    folder: &Path,
+    kind: &str,
+    watch: bool,
+) -> Option<()> {
+    let items = || {
+        let text = fs::read_to_string(folder.join("cluster-network.json"));
+        let text = text.as_deref().unwrap_or(super::CLUSTER_ADDRESSES);
+        let mut objects: Value = serde_json::from_str(text).unwrap();
+        let mut items = objects["items"].take();
+        let items = items.as_array_mut().unwrap();
+        items.retain(|item| item["kind"] == kind);
+        std::mem::take(items)
+    };
+    if !watch {
+        let list = json!({"metadata":{"resourceVersion":"1"},"items":items()});
+        return respond(connection, 200, &list);
+    }
+    // Ends with its connection, which `close` says it does. Real watches
+    // start at the list's version; here a change right between the two is
+    // seen because the first look is always news.
+    write!(
+        connection,
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n"
+    )
+    .ok()?;
+    connection
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .ok()?;
+    let mut seen = None;
+    loop {
+        let now = items();
+        if seen.as_ref() != Some(&now) {
+            let event = json!({"type":"MODIFIED","object":{"metadata":{"name":"changed"}}});
+            writeln!(connection, "{event}").ok()?;
+            seen = Some(now);
+        }
+        // The lifecycle that asked has ended.
+        if matches!(connection.read(&mut [0]), Ok(0)) {
+            return None;
+        }
+    }
+}
+
+fn answer(connection: TcpStream, folder: &Path) -> Option<()> {
     static LEASE: Mutex<()> = Mutex::new(());
     let request = read_request(&connection)?;
+    if let Some((kind, watch)) = cluster_address(&request) {
+        return cluster_addresses(connection, folder, kind, watch);
+    }
+    if !request.path.contains("/leases") {
+        let (code, document) = super::kubectl_api::answer(&request, folder, &[]);
+        return respond(connection, code, &document);
+    }
     while folder.join("hold-lease").exists() {
         thread::sleep(Duration::from_millis(10));
     }
@@ -123,11 +202,5 @@ fn answer(mut connection: TcpStream, folder: &Path) -> Option<()> {
         }
         _ => failure(404, "NotFound"),
     };
-    let document = document.to_string();
-    write!(
-        connection,
-        "HTTP/1.1 {code} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{document}",
-        document.len()
-    )
-    .ok()
+    respond(connection, code, &document)
 }

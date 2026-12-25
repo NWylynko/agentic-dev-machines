@@ -150,7 +150,8 @@ fn inspect(cli: &Cli, storage_class: &str) -> Value {
     let external_mcp = external_mcp_report(cli, &lifecycle);
     let failover = failover_report(cli, nodes.as_array().map(Vec::len));
     let agent_slots = crate::agent_slots::report(cli);
-    json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"workspaces":health,"lifecycle":lifecycle,"externalMcp":external_mcp,"failover":failover,"agentSlots":agent_slots,"providers":providers,"github":github,"infisical":infisical,"state":cli.state_path()})
+    let helm = crate::helm_install::report(cli);
+    json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"workspaces":health,"lifecycle":lifecycle,"externalMcp":external_mcp,"failover":failover,"agentSlots":agent_slots,"helm":helm,"providers":providers,"github":github,"infisical":infisical,"state":cli.state_path()})
 }
 
 /// Workspaces that should run and don't (ADM-82), from the lifecycle's own
@@ -760,6 +761,7 @@ fn print_doctor_report(report: &Value) {
     print_replicated_caches(&report["caches"]);
     print_models_harnesses_cannot_run(&report["models"]);
 
+    crate::helm_install::print(&report["helm"]);
     println!("Lifecycle service:");
     println!(
         "  {}",

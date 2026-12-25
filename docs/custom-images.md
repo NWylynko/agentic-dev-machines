@@ -47,13 +47,14 @@ Coding workspaces on the same node share one cache folder, `/var/lib/adm-node-ca
 | Go build cache | `GOCACHE=/var/lib/adm-node-cache/go-build` |
 | Go module cache | `GOMODCACHE=/var/lib/adm-node-cache/go-mod` |
 | npm cache | `npm_config_cache=/var/lib/adm-node-cache/npm` |
+| pnpm store | `pnpm_config_store_dir=/var/lib/adm-node-cache/pnpm`, `pnpm_config_package_import_method=copy` and `pnpm_config_enable_global_virtual_store=false`; for pnpm 8 to 10, `~/.config/pnpm/rc` |
 | Cargo registry and git checkouts | links in `CARGO_HOME` to `/var/lib/adm-node-cache/cargo/registry` and `cargo/git` |
 
 Cargo has no setting of its own for the registry, so the entrypoint makes those links when the container starts. It does this only when `CARGO_HOME` is unset (`~/.cargo`) or under `/var/lib/adm-scratch`, the Pod's own scratch disk. An existing `registry` folder is never replaced.
 
 What that means for your image:
 
-- **Don't set** `GOCACHE`, `GOMODCACHE` or `npm_config_cache`. If you already do, delete the line.
+- **Don't set** `GOCACHE`, `GOMODCACHE`, `npm_config_cache` or the `pnpm_config_` variables above. If you already do, delete the line.
 - **Set `CARGO_HOME` only under `/var/lib/adm-scratch`**, as `adm-dev` does (`CARGO_HOME=/var/lib/adm-scratch/cache/cargo`), or leave it unset. Set `CARGO_INSTALL_ROOT` so `cargo install` still lands on the volume.
 - **Don't write into `/var/lib/adm-node-cache` at build time.** The node's folder is mounted over it, so anything the image puts there is hidden. Run build-time installs with their own cache, e.g. `RUN --mount=type=cache,target=/root/.npm npm ci`.
 - Other caches (pip, Gradle, Maven) are not shared yet. Put them under `/var/lib/adm-scratch/cache`, the Pod's scratch disk, not on the volume.
@@ -67,10 +68,10 @@ Warning: GOCACHE is /workspace/.adm/go-build-cache, on the replicated work volum
 Check your image before pushing it:
 
 ```sh
-docker run --rm --user 1000:1000 --entrypoint sh "$IMAGE" -c 'echo "$GOCACHE $GOMODCACHE $npm_config_cache ${CARGO_HOME:-~/.cargo}"'
+docker run --rm --user 1000:1000 --entrypoint sh "$IMAGE" -c 'echo "$GOCACHE $GOMODCACHE $npm_config_cache $pnpm_config_store_dir ${CARGO_HOME:-~/.cargo}"'
 ```
 
-The folder is capped per node (30Gi by default) and least recently used entries are deleted first, so a cache entry can disappear. The tools download or rebuild it. Bots never get the folder. Workspaces on a node trust each other's build caches (see [operations](operations.md)).
+The folder is capped per node (20Gi by default) and least recently used entries are deleted first, so a cache entry can disappear. The tools download or rebuild it. Bots never get the folder. Workspaces on a node trust each other's build caches (see [operations](operations.md)).
 
 ### Leave the base alone
 
@@ -158,6 +159,35 @@ adm create my-project --repo OWNER/REPO --role coding --image registry.example.c
 ```
 
 `--image` replaces only the agent container. The init and repositories containers still come from the release. The Pod also gets `DOCKER_HOST`, `TESTCONTAINERS_HOST_OVERRIDE=docker`, `DEV_IMAGE` (the image it was started from) and `TZ` from the lifecycle, so don't set them in the image.
+
+### Let the repository name the image
+
+With `--image`, everyone who starts an agent has to know the image. Instead the repository can name it, in the same file its CI can run from, so an agent starts in the build that CI uses.
+
+1. Put one line in `.dev-image` at the top of the repository: the image with its whole digest. The tag is optional and only for people.
+
+   ```text
+   registry.example.com/my-project-dev:sha-<commit>@sha256:<digest>
+   ```
+
+2. Allow it, once per repository. An image runs with the workspace's logins, so the file can only pick a build in the image repository you name here:
+
+   ```sh
+   adm repos dev-image OWNER/REPO registry.example.com/my-project-dev
+   ```
+
+Then `adm create NAME --repo OWNER/REPO`, and a bot's `createAgent` for that repository, start from that build and print it.
+
+- **What wins:** `--image` (or a bot's `image`), then the template's image, then `.dev-image`, then the default image. A named image that isn't the repository's works, with a warning.
+- **Which file:** the one on GitHub's default branch when the agent is created. An agent that waits in the queue keeps that image.
+- **If the image can't be had,** because GitHub doesn't answer, the file is missing or not one such line, or the build is gone, nothing is created and the reason is shown. ADM never takes another image instead.
+- **Its age:** from 10 days after the ADM release it is built on, or if that can't be told, create warns. It never refuses an image for its age.
+- **To move it,** change the line with a pull request.
+- **Existing agents:** `adm update-workspace NAME` moves an agent that was created with `--repo` and runs a build of that image to the one `.dev-image` names now, instead of to `latest`. It never goes back by itself: if the named image is older than the one that runs, or ADM can't tell, it leaves the agent alone and says why. The ADM release an image is built on counts first, then when it was built. To go back anyway, use `--image`. An agent on another image, the stock one included, keeps following its own.
+- `adm repos list` shows what is allowed. `adm repos dev-image OWNER/REPO --clear` takes it back, and so does `adm repos remove`.
+- Without `--repo`, or for a repository that isn't allowed one, create works as before. If such a repository has the file, create says that it isn't used.
+
+### Move it to a newer build
 
 Moving a workspace to the newest build of your image:
 

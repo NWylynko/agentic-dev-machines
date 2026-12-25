@@ -2817,7 +2817,7 @@ export class Workspace {
     if (this.closed) return undefined;
     if (this.claudeCode) {
       const { status, backgroundShell } = await this.claudeCode.status();
-      if (status === "unavailable") return undefined;
+      if (status === "unavailable" || status === "starting") return undefined;
       if (status === "waiting") return "waiting";
       // As everywhere else, a background shell is no turn.
       return status === "running" && !backgroundShell ? "working" : "idle";

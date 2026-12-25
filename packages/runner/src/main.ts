@@ -686,14 +686,22 @@ function runAfterLeaseCommand() {
   const command = values["after-lease-command"];
   if (!command) return;
   const reconnectsAtStart = lifecycleReconnects();
+  // Until it ends, a Claude that isn't up yet is starting (ADM-299).
+  const claudeBoots = (since?: number) => {
+    for (const { claudeCode } of workspaces.values())
+      if (claudeCode) claudeCode.bootingSince = since;
+  };
+  claudeBoots(Date.now());
   // stdout carries the runner's ready line; the helper's output goes to stderr.
   const child = spawn(command, [], { stdio: ["ignore", 2, 2] });
-  child.once("error", (error) =>
+  child.once("error", (error) => {
+    claudeBoots(undefined);
     process.stderr.write(
       `${JSON.stringify({ level: "error", event: "after_lease_command_failed", command, error: error.message })}\n`,
-    ),
-  );
+    );
+  });
   child.once("exit", (code, signal) => {
+    claudeBoots(undefined);
     if (code === 0) return;
     const reconnectedMeanwhile = lifecycleReconnects() !== reconnectsAtStart;
     process.stderr.write(
@@ -1124,7 +1132,10 @@ async function runtimeActivityReport(workspace: Workspace) {
   // A Claude Code agent's activity is Claude's, not Pi's (TASK-141).
   if (workspace.claudeCode) {
     const claude = await workspace.claudeCode.status();
+    const waitsFor = await workspace.claudeCode.waitsFor(claude);
     return {
+      // Beside `activity`, whose status scripts read (ADM-307).
+      ...(waitsFor ? { waitsFor } : {}),
       activity: {
         status: claude.status,
         ...(claude.error ? { error: claude.error.slice(0, 2000) } : {}),
