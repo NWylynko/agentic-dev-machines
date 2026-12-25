@@ -71,7 +71,7 @@ fn command(request: &Request) -> Vec<String> {
             let mut command = words(&format!("get {kind}"));
             if namespace.is_some() {
                 command.extend(place);
-            } else if ["pods", "workloads"].contains(&plural) {
+            } else if ["networkpolicies", "pods", "workloads"].contains(&plural) {
                 command.push("--all-namespaces".into());
             }
             if let Some(selector) = selector {

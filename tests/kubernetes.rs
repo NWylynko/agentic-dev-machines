@@ -412,23 +412,29 @@ fn runtime(api: &ApiServer, namespace: &str, id: &str, pod_name: &str) -> (Strin
     (uid, token)
 }
 
-/// A runtime shows who it is with its Pod's token, which Kubernetes checks,
-/// and a second Pod gets the lease only once the first is gone. While the API
-/// server is away the answer is 503, which a runner waits out.
-#[test]
-fn a_runtime_is_known_by_its_pods_token_and_an_api_outage_is_no_refusal() {
-    let (mut api, folder) = cluster();
+/// A machine that has joined the cluster, with this Pod range.
+fn machine(name: &str, address: &str, pods: &str) -> Value {
+    let mut machine = node(name, "True", 86_400);
+    machine["spec"] = json!({"podCIDR":pods,"podCIDRs":[pods]});
+    machine["status"]["addresses"] = json!([{"type":"InternalIP","address":address}]);
+    machine
+}
+
+/// Creates one through the lifecycle, on a first machine `node-a`; its ID and
+/// namespace, once its objects are there. Nothing starts its Pods here.
+fn workspace(api: &ApiServer, lifecycle: &Lifecycle) -> (String, String) {
     let class = |name: &str| {
         json!({"apiVersion":"storage.k8s.io/v1","kind":"StorageClass","metadata":{"name":name},
             "provisioner":"registry.test/disk"})
     };
-    let mut machine = node("node-a", "True", 86_400);
-    machine["spec"] = json!({"podCIDR":"10.42.0.0/24","podCIDRs":["10.42.0.0/24"]});
     create_all(
-        &api,
-        &[machine, class("adm-scratch"), class("test-storage")],
+        api,
+        &[
+            machine("node-a", "203.0.113.1", "10.42.0.0/24"),
+            class("adm-scratch"),
+            class("test-storage"),
+        ],
     );
-    let lifecycle = Lifecycle::start(folder.path(), &api.kubeconfig());
     let (status, created) = lifecycle.ask(
         "POST",
         "/v1/operations",
@@ -439,7 +445,7 @@ fn a_runtime_is_known_by_its_pods_token_and_an_api_outage_is_no_refusal() {
             "catalog":{"repositories":[]},"repository":null,"cwd":"/repos","model":null,"herdr_space":null}}),
     );
     assert_eq!(status, 202, "{created}");
-    let id = created["workspaceId"].as_str().unwrap();
+    let id = created["workspaceId"].as_str().unwrap().to_owned();
     let list = || lifecycle.ask("GET", "/v1/workspaces", TOKEN, Value::Null).1;
     let namespace = wait_for("the workspace", || {
         Some(list()[0]["namespace"].as_str()?.to_owned())
@@ -449,12 +455,24 @@ fn a_runtime_is_known_by_its_pods_token_and_an_api_outage_is_no_refusal() {
         let found = api.kubectl().args(account).output().unwrap();
         found.status.success().then_some(())
     });
+    (id, namespace)
+}
+
+/// A runtime shows who it is with its Pod's token, which Kubernetes checks,
+/// and a second Pod gets the lease only once the first is gone. While the API
+/// server is away the answer is 503, which a runner waits out.
+#[test]
+fn a_runtime_is_known_by_its_pods_token_and_an_api_outage_is_no_refusal() {
+    let (mut api, folder) = cluster();
+    let lifecycle = Lifecycle::start(folder.path(), &api.kubeconfig());
+    let (id, namespace) = workspace(&api, &lifecycle);
+    let list = || lifecycle.ask("GET", "/v1/workspaces", TOKEN, Value::Null).1;
     let claim = |(uid, token): &(String, String)| {
         let path = format!("/v1/workspaces/{id}/runtime/lease");
         lifecycle.ask("POST", &path, token, json!({"holder":uid}))
     };
 
-    let old = runtime(&api, &namespace, id, "old");
+    let old = runtime(&api, &namespace, &id, "old");
     let (status, lease) = claim(&old);
     assert_eq!(status, 200, "{lease}");
     let shown = &list()[0]["runtime_status"];
@@ -471,7 +489,7 @@ fn a_runtime_is_known_by_its_pods_token_and_an_api_outage_is_no_refusal() {
         json!({"holder":old.0}),
     );
     assert_eq!(status, 403, "{refused}");
-    let new = runtime(&api, &namespace, id, "new");
+    let new = runtime(&api, &namespace, &id, "new");
     let (status, refused) = claim(&new);
     assert_eq!(status, 403, "{refused}");
     kubectl(
@@ -498,6 +516,32 @@ fn a_runtime_is_known_by_its_pods_token_and_an_api_outage_is_no_refusal() {
     assert_eq!(status, 200, "{lease}");
     let (status, revoked) = claim(&old);
     assert_eq!(status, 403, "{revoked}");
+}
+
+/// Workspaces are kept from every machine of the cluster, so the lifecycle
+/// follows which there are (ADM-161), also after the API server was away.
+#[test]
+fn a_machine_that_joins_is_closed_to_the_workspaces() {
+    let (mut api, folder) = cluster();
+    let lifecycle = Lifecycle::start(folder.path(), &api.kubeconfig());
+    let (_, namespace) = workspace(&api, &lifecycle);
+    let closed = |api: &ApiServer| {
+        let policy = ["networkpolicy", "workspace-isolation", "-n", &namespace];
+        read(api, &policy)["spec"]["egress"].to_string()
+    };
+    assert!(closed(&api).contains("203.0.113.1/32"), "{}", closed(&api));
+
+    create_all(&api, &[machine("node-b", "203.0.113.2", "10.42.1.0/24")]);
+    wait_for("the second machine to be closed", || {
+        closed(&api).contains("203.0.113.2/32").then_some(())
+    });
+
+    api.stop();
+    api.start_again();
+    create_all(&api, &[machine("node-c", "203.0.113.3", "10.42.2.0/24")]);
+    wait_for("the third machine to be closed", || {
+        closed(&api).contains("203.0.113.3/32").then_some(())
+    });
 }
 
 // --- adm-failover ----------------------------------------------------------------

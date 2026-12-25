@@ -650,11 +650,7 @@ with open(pathlib.Path(__file__).parent / 'kubectl-all-calls', 'a') as calls: ca
 # A test may give nodes, the Pods on them and their metrics (ADM-173).
 # The cluster's own addresses, which workspaces are kept from (ADM-161).
 if args[:2] == ['get','nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services']:
-    print('{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}'); sys.exit(0)
-# The fixture's lifecycle follows them; nothing changes here.
-if args[0] == 'get' and '--watch' in args and args[1] in ('nodes','endpointslices.discovery.k8s.io'):
-    while os.getppid() != 1: __import__('time').sleep(.05)
-    sys.exit(0)
+    print((pathlib.Path(__file__).parent / 'cluster-addresses.json').read_text()); sys.exit(0)
 for resource, name in [('nodes','nodes.json'),('nodes.metrics.k8s.io','node-metrics.json'),('pods','node-pods.json')]:
     given = pathlib.Path(__file__).parent / name
     if args[:2] == ['get',resource] and given.exists() and (resource != 'pods' or '-A' in args):

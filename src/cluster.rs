@@ -4,13 +4,15 @@
 
 use crate::Cli;
 use anyhow::{Context, Result, bail};
+use futures_util::StreamExt;
 use k8s_openapi::api::core::v1::Pod;
 use kube::{
     Api, Client, Config,
-    api::ListParams,
+    api::{ListParams, WatchEvent, WatchParams},
     config::{KubeConfigOptions, Kubeconfig},
     core::{ApiResource, GroupVersionKind},
 };
+use serde::de::DeserializeOwned;
 use std::{fmt, future::Future, sync::Mutex, thread, time::Duration};
 use tokio::runtime::Handle;
 
@@ -110,6 +112,39 @@ pub fn pods(cli: &Cli, limit: Duration, namespace: Option<&str>, labels: &str) -
         pods.list(&ListParams::default().labels(labels)).await
     })?;
     Ok(list.items)
+}
+
+/// Calls `changed` once it knows what there is, and then for each change, until
+/// the API server ends the watch, as it does after some minutes.
+pub fn follow<K>(
+    cli: &Cli,
+    objects: impl Fn(Client) -> Api<K>,
+    labels: &str,
+    mut changed: impl FnMut() -> Result<()>,
+) -> Result<()>
+where
+    K: Clone + fmt::Debug + DeserializeOwned,
+{
+    let there = ListParams::default().labels(labels);
+    let there = ask(cli, READ_LIMIT, "list them", async |client| {
+        objects(client).list_metadata(&there).await
+    })?;
+    changed()?;
+    let version = there.metadata.resource_version.unwrap_or_default();
+    let watch = WatchParams::default().labels(labels);
+    let events = ask(cli, READ_LIMIT, "watch them", async |client| {
+        objects(client).watch_metadata(&watch, &version).await
+    })?;
+    let mut events = std::pin::pin!(events);
+    let (runtime, _) = shared(cli)?;
+    while let Some(event) = runtime.block_on(events.next()) {
+        match event? {
+            WatchEvent::Bookmark(_) => {}
+            WatchEvent::Error(error) => bail!("{}", error.message),
+            _ => changed()?,
+        }
+    }
+    Ok(())
 }
 
 /// Kueue's objects, which have no Rust types.
