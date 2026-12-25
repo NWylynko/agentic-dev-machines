@@ -1677,6 +1677,8 @@ fn valid_runtime_status_report(report: &Value) -> bool {
             "idle",
             "unavailable",
             "waiting",
+            // Claude Code is coming up (ADM-299).
+            "starting",
             // A workspace with no agent (harness none, TASK-268).
             "none",
         ]

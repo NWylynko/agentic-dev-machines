@@ -60,7 +60,7 @@ async function botWithSlowClaude(t, id) {
         stdio: ["ignore", "ignore", "inherit"],
       });
       assert.equal((await once(started, "close"))[0], 0);
-      assert.equal((await bot.status()).status, "unavailable");
+      assert.equal((await bot.status()).status, "starting");
     },
     letClaudeStart: () => rm(held),
     /** How often the model was given exactly this text as a prompt. */
