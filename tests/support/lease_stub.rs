@@ -1,5 +1,6 @@
 //! The Kubernetes API for a test that needs a lifecycle but isn't about its
-//! Lease (ADM-168): one Lease, in `lease.json` beside the test's fake kubectl.
+//! Lease (ADM-168): one Lease, in `lease.json` beside the test's fake kubectl,
+//! which answers everything else (`kubectl_api.rs`).
 //! A real API server costs each test 3 s of CPU. What the lifecycle does with
 //! its Lease is tested on one, in `tests/kubernetes.rs`.
 
@@ -15,7 +16,7 @@ use std::{
 };
 
 /// Serves until the test's process ends; the kubeconfig that leads to it.
-/// While `hold-lease` exists in `folder`, no request is answered.
+/// While `hold-lease` exists in `folder`, no request for the Lease is answered.
 pub fn serve(folder: &Path) -> PathBuf {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let kubeconfig = folder.join("lease-kubeconfig");
@@ -78,9 +79,23 @@ pub fn read_request(connection: &TcpStream) -> Option<Request> {
     Some(request)
 }
 
-fn answer(mut connection: TcpStream, folder: &Path) -> Option<()> {
+pub fn respond(mut connection: TcpStream, code: u16, document: &Value) -> Option<()> {
+    let document = document.to_string();
+    write!(
+        connection,
+        "HTTP/1.1 {code} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{document}",
+        document.len()
+    )
+    .ok()
+}
+
+fn answer(connection: TcpStream, folder: &Path) -> Option<()> {
     static LEASE: Mutex<()> = Mutex::new(());
     let request = read_request(&connection)?;
+    if !request.path.contains("/leases") {
+        let (code, document) = super::kubectl_api::answer(&request, folder, &[]);
+        return respond(connection, code, &document);
+    }
     while folder.join("hold-lease").exists() {
         thread::sleep(Duration::from_millis(10));
     }
@@ -123,11 +138,5 @@ fn answer(mut connection: TcpStream, folder: &Path) -> Option<()> {
         }
         _ => failure(404, "NotFound"),
     };
-    let document = document.to_string();
-    write!(
-        connection,
-        "HTTP/1.1 {code} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{document}",
-        document.len()
-    )
-    .ok()
+    respond(connection, code, &document)
 }

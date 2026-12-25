@@ -201,3 +201,12 @@ test("the lifecycle's Lease and the failover sweep use kube-rs, not kubectl", as
     assert.doesNotMatch(code, /kubectl/, file);
   }
 });
+
+test("what the lifecycle reads for a request uses kube-rs, not kubectl", async () => {
+  const runs = /\bkubectl(_bounded|_for_list)?\(/g;
+  for (const file of ["src/claude_login.rs", "src/manager_messages.rs"]) {
+    assert.doesNotMatch(await read(file), runs, file);
+  }
+  // The one left is the CLI's, for the operator's token.
+  assert.equal((await read("src/lifecycle.rs")).match(runs)?.length, 1);
+});
