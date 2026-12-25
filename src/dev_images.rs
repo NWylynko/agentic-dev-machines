@@ -8,9 +8,10 @@
 //! GitHub's default branch, never from a pull request.
 
 use crate::image_builds::{ImageBuild, pinned_build, split_image};
-use crate::lifecycle_http::{Answer, Api, Call, Refusal, operator_as_sent};
+use crate::lifecycle_http::{Answer, Api, Call, Refusal, operator, operator_as_sent};
 use crate::provider_auth_routes::proxy_provider_auth;
-use crate::workspaces::{WorkspaceStore, now, validate_repository_ref};
+use crate::update_check::running_digest;
+use crate::workspaces::{Workspace, WorkspaceStore, now, validate_repository_ref};
 use anyhow::{Context, Result, bail, ensure};
 use axum::{Router, http::Method};
 use rusqlite::{OptionalExtension, params};
@@ -22,6 +23,7 @@ pub const DEV_IMAGE_TABLES: &str = "CREATE TABLE IF NOT EXISTS repository_dev_im
 
 const FILE: &str = ".dev-image";
 const ROUTE: &str = "/v1/repos/dev-image/";
+const UPDATE_ROUTE: &str = "/v1/dev-image-update";
 /// An image built on an ADM release older than this is worth moving.
 const OLD_AFTER_DAYS: u64 = 10;
 /// Where the image came from, in the stored request; only admission sets it.
@@ -77,10 +79,12 @@ impl WorkspaceStore {
 }
 
 pub(crate) fn routes() -> Router<Arc<Api>> {
-    Router::new().route(
-        &format!("{ROUTE}{{*repo}}"),
-        operator_as_sent(&Method::PUT, allow).merge(operator_as_sent(&Method::DELETE, clear)),
-    )
+    Router::new()
+        .route(
+            &format!("{ROUTE}{{*repo}}"),
+            operator_as_sent(&Method::PUT, allow).merge(operator_as_sent(&Method::DELETE, clear)),
+        )
+        .route(UPDATE_ROUTE, operator(&Method::POST, answer_update))
 }
 
 #[derive(Deserialize)]
@@ -312,17 +316,160 @@ pub(crate) fn apply(store: &WorkspaceStore, request: &mut Value) -> Result<Vec<S
     Ok(warnings)
 }
 
+/// What `adm update-workspace` does about a workspace's repository.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinnedUpdate {
+    /// The build its repository names, which it moves to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Why it is left alone instead. With neither, the repository doesn't decide.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub left_alone: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Asks the lifecycle which build `workspace`'s repository moves it to.
+pub fn pinned_update(cli: &crate::Cli, workspace: &Workspace) -> Result<PinnedUpdate> {
+    // GitHub and the registry are each asked more than once.
+    let answer = cli.request_lifecycle_wait(
+        "POST",
+        UPDATE_ROUTE,
+        Some(&json!({"workspaceId":workspace.id})),
+    )?;
+    serde_json::from_value(answer).context("decode the repository's image")
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct UpdateRequest {
+    workspace_id: String,
+}
+
+fn answer_update(call: &Call) -> Answer<PinnedUpdate> {
+    call.cli().check_lifecycle_fence()?;
+    let UpdateRequest { workspace_id } = call.body()?;
+    let store = call.cli().store()?;
+    let workspace = store.find(&workspace_id)?;
+    let Some(repo) = workspace.repository.as_deref() else {
+        return Ok((200, PinnedUpdate::default()));
+    };
+    let Some(allowed) = store.allowed_dev_image(repo)? else {
+        return Ok((200, PinnedUpdate::default()));
+    };
+    if split_image(&workspace.image).0 != allowed {
+        let warning = format!(
+            "{} runs {}, not a build of {allowed}, where {repo} names its agents' image, so it keeps following its own image. To move it, name the image in {FILE}: adm update-workspace {} --image IMAGE",
+            workspace.name, workspace.image, workspace.name
+        );
+        return Ok((
+            200,
+            PinnedUpdate {
+                warnings: vec![warning],
+                ..Default::default()
+            },
+        ));
+    }
+    let answer = match update_to_pin(call.cli(), &workspace, repo, &allowed) {
+        Ok((image, warnings)) => PinnedUpdate {
+            image: Some(image),
+            warnings,
+            left_alone: None,
+        },
+        Err(error) => {
+            eprintln!(
+                "adm lifecycle: workspace {} is not moved to the image {repo} names: {error:#}",
+                workspace.id
+            );
+            PinnedUpdate {
+                left_alone: Some(format!("{error:#}")),
+                ..Default::default()
+            }
+        }
+    };
+    Ok((200, answer))
+}
+
+/// The build `repo` names, unless it is older than the one that runs, or which
+/// is older can't be told: a workspace may not work on an older runtime.
+fn update_to_pin(
+    cli: &crate::Cli,
+    workspace: &Workspace,
+    repo: &str,
+    allowed: &str,
+) -> Result<(String, Vec<String>)> {
+    let pin = read_pin(repo, allowed)
+        .with_context(|| format!("{repo} names its agents' image in {FILE}"))?;
+    let named = pinned_build(&pin);
+    ensure!(
+        !matches!(named, Ok(None)),
+        "the image {repo} names in {FILE} is not in its registry, or the package isn't visible to the cluster"
+    );
+    let named = named.map(Option::unwrap);
+    let digest = split_image(&pin).2.unwrap_or_default();
+    let running = running_digest(cli, workspace)?;
+    if running.as_deref() != Some(digest) {
+        let is_newer = || -> Result<bool> {
+            let named = named
+                .as_ref()
+                .map_err(|error| anyhow::anyhow!("{error:#}"))?;
+            let running = running.context("the build it runs is unknown")?;
+            let running = pinned_build(&format!("{allowed}@{running}"))?
+                .context("the build it runs is no longer in its registry")?;
+            newer(named, &running)
+        };
+        let is_newer = is_newer().with_context(|| {
+            format!("whether the image {repo} names in {FILE} is newer than the one it runs can't be told")
+        })?;
+        ensure!(
+            is_newer,
+            "the image {repo} names in {FILE} is older than the one it runs"
+        );
+    }
+    Ok((pin, age_warning(repo, named).into_iter().collect()))
+}
+
+/// Whether `named` is newer than `running`: by the ADM releases they are built
+/// on, then by when they were built.
+fn newer(named: &ImageBuild, running: &ImageBuild) -> Result<bool> {
+    if named.adm_release.is_none() || named.adm_release != running.adm_release {
+        let (named, running) = (release_date(named)?.1, release_date(running)?.1);
+        if named != running {
+            return Ok(named > running);
+        }
+    }
+    let built = |build: &ImageBuild| {
+        let created = build.created.as_deref()?;
+        // Docker adds fractions of a second.
+        let seconds = created.strip_suffix('Z')?.split('.').next()?;
+        crate::pod_wait::unix_seconds(&format!("{seconds}Z"))
+    };
+    let (named, running) = built(named)
+        .zip(built(running))
+        .context("an image doesn't say when it was built")?;
+    ensure!(named != running, "both were built at the same time");
+    Ok(named > running)
+}
+
+/// The ADM release an image is built on, and when that was made.
+fn release_date(build: &ImageBuild) -> Result<(String, u64)> {
+    let release = build
+        .adm_release
+        .clone()
+        .context("the image doesn't say which ADM release it is built on")?;
+    let made_at = crate::published_releases::made_at(&release)?
+        .with_context(|| format!("{release} is not a published ADM release"))?;
+    let made_at = crate::pod_wait::unix_seconds(&made_at)
+        .context("GitHub's date of the release is not a time")?;
+    Ok((release, made_at))
+}
+
 /// An image brings the agent runtime of the ADM release it is built on, so its
 /// age is that release's.
 fn age_warning(repo: &str, build: Result<ImageBuild>) -> Option<String> {
     let released = || -> Result<(String, u64)> {
-        let release = build?
-            .adm_release
-            .context("the image doesn't say which ADM release it is built on")?;
-        let made_at = crate::published_releases::made_at(&release)?
-            .with_context(|| format!("{release} is not a published ADM release"))?;
-        let made_at = crate::pod_wait::unix_seconds(&made_at)
-            .context("GitHub's date of the release is not a time")?;
+        let (release, made_at) = release_date(&build?)?;
         Ok((release, now().saturating_sub(made_at) / 86_400))
     };
     match released() {

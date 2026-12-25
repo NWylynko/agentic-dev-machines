@@ -5497,7 +5497,11 @@ impl FakeRegistry {
 
     /// Publishes a build with `labels` as `tags` of `path`; returns its digest.
     fn publish(&self, path: &str, tags: &[&str], labels: Value) -> String {
-        let config = json!({"config":{"Labels":labels}}).to_string();
+        self.publish_config(path, tags, &json!({"config":{"Labels":labels}}))
+    }
+
+    fn publish_config(&self, path: &str, tags: &[&str], config: &Value) -> String {
+        let config = config.to_string();
         let manifest = json!({"config":{"digest":sha256_digest(&config)}}).to_string();
         let index = json!({"manifests":[
             {"digest":"sha256:attestation","platform":{"os":"unknown","architecture":"unknown"}},
