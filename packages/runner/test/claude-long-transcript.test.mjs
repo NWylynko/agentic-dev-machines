@@ -4,6 +4,7 @@
 // Node flags and heap, and the real Claude work on a made-up one that long.
 import "./host-environment.ts";
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import {
   appendFile,
   open,
@@ -15,6 +16,7 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
+import { promisify } from "node:util";
 import { noClaude, startClaudeBot, until } from "./claude-bot.mjs";
 
 const MiB = 1024 * 1024;
@@ -193,6 +195,35 @@ test(
     ]);
     await truncate(transcript, before);
     assert.equal((await history("last=1")).nextAfter, whole);
+
+    // A command that runs on in the background is no part of the turn
+    // (ADM-298), so the wait looks at the transcript while it runs.
+    const fifo = join(bot.state, "release-fifo");
+    await promisify(execFile)("mkfifo", [fifo]);
+    const command = `cat ${fifo}`;
+    const call = JSON.stringify({ command, run_in_background: true });
+    const started = await inLittleMemory("a wait that leaves a command", () =>
+      say(`go\nSAY:STARTING\nCALL:Bash ${call}`, { waitMs: 30_000 }),
+    );
+    assert.equal(started.turn.status, "completed", JSON.stringify(started));
+    assert.equal(started.turn.seq, whole + 2);
+    assert.match(started.turn.reply, /^ECHO: /);
+    const beside = await inLittleMemory("a wait beside a command", () =>
+      say("meanwhile", { waitMs: 30_000 }),
+    );
+    assert.deepEqual(beside.turn, {
+      status: "completed",
+      seq: whole + 4,
+      reply: "ECHO: meanwhile",
+    });
+    const { waitsFor } = await inLittleMemory("what it waits for", () =>
+      bot.runtimeStatus(),
+    );
+    assert.equal(waitsFor.kind, "command");
+    assert.equal(waitsFor.commands.length, 1);
+    assert.ok(waitsFor.commands[0].startsWith(command.slice(0, 40)));
+    await writeFile(fifo, "done\n");
+    await bot.turnWritten("<task-notification>");
 
     await say("ASK");
     const waiting = await inLittleMemory("a waiting question", () =>
