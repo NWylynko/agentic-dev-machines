@@ -33,6 +33,9 @@ const image = new URL("../../../image/", import.meta.url).pathname;
 /** A bot whose Claude the test starts again, and holds before its first word. */
 async function botWithSlowClaude(t, id) {
   const bot = await botWithTerminal(t, id);
+  t.after(() => {
+    if (!t.passed) console.log("The runner's log:", bot.logs());
+  });
   const directory = await mkdtemp(join(tmpdir(), "adm-slow-claude-"));
   const held = join(directory, "held");
   const claude = (
@@ -142,7 +145,7 @@ test(
       "Claude reads the last report",
       40000,
     );
-    await bot.idle();
+    await bot.turnWritten(agent.marked("PR #13 is ready."));
     assert.equal(
       await bot.timesRead(agent.marked("PR #12 is ready.")),
       1,

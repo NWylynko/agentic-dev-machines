@@ -200,7 +200,7 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
     mode: 0o600,
   });
   const kubeconfig = join(root, "kubeconfig");
-  closers.push(await serveLease(kubeconfig));
+  closers.push(await serveLease(kubeconfig, kubectl));
   const runner = await startRunnerStub();
   closers.push(runner.close);
   await writeFile(join(root, "runner-url"), runner.url);
