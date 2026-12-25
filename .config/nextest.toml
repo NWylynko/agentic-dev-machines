@@ -4,9 +4,5 @@
 api-server = { max-threads = 3 }
 
 [[profile.default.overrides]]
-filter = "binary(kubernetes) | binary(helm_chart)"
-test-group = "api-server"
-
-[[profile.default.overrides]]
-filter = "binary(helm_install)"
+filter = "binary(kubernetes) | binary(helm_chart) | binary(helm_install)"
 test-group = "api-server"

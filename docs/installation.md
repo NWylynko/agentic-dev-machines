@@ -95,7 +95,7 @@ If `adm list` reports `Connection refused`, run `adm setup` or inspect `kubectl 
 
 ## When Helm installed ADM
 
-An installation belongs to `adm` or to Helm, never to both: what `adm` applies over Helm's objects makes the next `helm upgrade` fail. (ADM's Helm chart isn't published yet.) `adm` knows Helm's by the annotation `adm.dev/installed-by: helm` on the Deployment `adm-lifecycle`, which the chart sets, also when Argo CD applies it. There:
+An installation belongs to `adm` or to Helm, never to both: what `adm` applies over Helm's objects makes the next `helm upgrade` fail. ([ADM's Helm chart](../deploy/helm/README.md) isn't published yet.) `adm` knows Helm's by the annotation `adm.dev/installed-by: helm` on the Deployment `adm-lifecycle`, which the chart sets, also when Argo CD applies it. There:
 
 | Command | What it does |
 | --- | --- |

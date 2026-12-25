@@ -4,7 +4,7 @@
 
 The chart installs ADM's control plane, for people who keep their cluster in Git. It needs Helm 4. Without Helm, `adm setup` does the same and the steps below too.
 
-**Use either Helm or `adm setup` for an installation, never both.** On one that Helm made, don't run `adm setup`, `adm update` or `adm external-mcp url`: they overwrite what Helm installed, and the next `helm upgrade` then fails. Don't move an installation from one to the other.
+**Use either Helm or `adm setup` for an installation, never both.** On one that Helm made, `adm setup` and `adm external-mcp url URL` change nothing, and `adm update` installs only the client of the release that the cluster runs ([When Helm installed ADM](https://github.com/NWylynko/agentic-dev-machines/blob/main/docs/installation.md#when-helm-installed-adm)). **An `adm` from before that check overwrites what Helm installed,** and the next `helm upgrade` then fails, so use the client of the chart's own release. Don't move an installation from one to the other.
 
 ## Before you install
 
