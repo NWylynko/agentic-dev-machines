@@ -2,6 +2,8 @@
 mod agent_states;
 #[path = "lifecycle/contract.rs"]
 mod contract;
+#[path = "lifecycle/dev_images.rs"]
+mod dev_images;
 #[path = "lifecycle/server.rs"]
 mod server;
 mod support;

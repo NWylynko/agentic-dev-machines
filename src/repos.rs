@@ -40,6 +40,18 @@ pub enum ReposAction {
         #[arg(long)]
         json: bool,
     },
+    /// Let a registered repository choose its agents' image: adm create --repo starts them from
+    /// the build its .dev-image names, if that is in IMAGE_REPOSITORY.
+    DevImage {
+        /// OWNER/REPO
+        repository: String,
+        /// The image repository, without a tag: ghcr.io/OWNER/my-project-dev
+        #[arg(required_unless_present = "clear")]
+        image_repository: Option<String>,
+        /// Take the permission back; new agents start from the default image again.
+        #[arg(long, conflicts_with = "image_repository")]
+        clear: bool,
+    },
     /// Unregister a repository; refused while a workspace uses it.
     Remove {
         /// OWNER/REPO
@@ -66,6 +78,27 @@ pub fn run(cli: &Cli, action: &ReposAction) -> Result<()> {
             Ok(())
         }
         ReposAction::List { json } => list_repositories(cli, *json),
+        ReposAction::DevImage {
+            repository,
+            image_repository,
+            ..
+        } => {
+            let path = format!("/v1/repos/dev-image/{repository}");
+            let allowed = match image_repository {
+                Some(image) => {
+                    cli.request_lifecycle("PUT", &path, Some(&json!({"imageRepository":image})))?
+                }
+                None => cli.request_lifecycle("DELETE", &path, None)?,
+            };
+            let repo = allowed["repo"].as_str().unwrap_or(repository);
+            match allowed["imageRepository"].as_str() {
+                Some(image) => println!(
+                    "New agents for {repo} start from the build of {image} that its .dev-image names"
+                ),
+                None => println!("New agents for {repo} start from the default image"),
+            }
+            Ok(())
+        }
         ReposAction::Remove { repository } => {
             let removed =
                 cli.request_lifecycle("DELETE", &format!("/v1/repos/registry/{repository}"), None)?;
@@ -147,14 +180,18 @@ fn list_repositories(cli: &Cli, as_json: bool) -> Result<()> {
             .map(crate::longhorn_storage::human_bytes)
             .unwrap_or_else(|| "size unknown".to_owned());
         println!(
-            "{}  {size}  branch {}  used by: {}",
+            "{}  {size}  branch {}  used by: {}{}",
             repository["repo"].as_str().unwrap_or("?"),
             repository["branch"].as_str().unwrap_or("?"),
             if users.is_empty() {
                 "-".to_owned()
             } else {
                 users.join(", ")
-            }
+            },
+            repository["devImage"]
+                .as_str()
+                .map(|image| format!("  .dev-image from: {image}"))
+                .unwrap_or_default()
         );
     }
     println!("{}", status_text(&github));
