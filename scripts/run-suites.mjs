@@ -7,7 +7,7 @@
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { builtSuites, clusterSuites } from "./ci.mjs";
+import { builtSuites, jobSuites } from "./ci.mjs";
 import { useDejavu } from "./ci-plan.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -24,9 +24,9 @@ if (useDejavu && spawnSync("sh", ["-c", "command -v dejavu"]).status !== 0)
   console.error("The dejavu command isn't installed, so every test runs, and nothing is recorded.");
 
 for (const name of names) {
-  // The cluster suites never run in the image that .dev-image names, not even in
-  // CI. A suite has this option always or never, or its results would mix (ADM-303).
-  const outside = clusterSuites.includes(name) ? ["--outside-dev-image"] : [];
+  // A job's suites never run in the image that .dev-image names, not even in CI.
+  // A suite has this option always or never, or its results would mix (ADM-303).
+  const outside = jobSuites.includes(name) ? ["--outside-dev-image"] : [];
   console.log(`\n==> suite ${name}`);
   // Outside a workflow nothing says that the image here is this commit's (ADM-304).
   const asks = useDejavu && (!builtSuites.includes(name) || process.env.GITHUB_ACTIONS === "true");

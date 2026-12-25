@@ -244,17 +244,17 @@ test("in another image than .dev-image names, npm run ci runs every test and tel
   assert.deepEqual(sameBuild.ran, ["step"], sameBuild.output);
 });
 
-test("exactly the cluster suites say that they never run in the image, every time", async (t) => {
+test("exactly the suites of the jobs outside the image say so, every time", async (t) => {
   const { project, run } = await startProject(t);
   await writeFile(join(project, "dejavu.json"), await read("dejavu.json"));
   await writeFile(join(project, "scripts/dejavu"), '#!/bin/sh\necho "asked: $*"\n');
   for (const options of [[], ["--no-skip"], ["--rerun"]]) {
-    const { status, output } = await run(["node", "scripts/run-suites.mjs", ...options, ...Object.keys(suites)], { path: pathWithoutDejavu });
+    const { status, output } = await run(["node", "scripts/run-suites.mjs", ...options, ...Object.keys(suites)], { path: pathWithoutDejavu, env: { GITHUB_ACTIONS: "true" } });
     assert.equal(status, 0, output);
     const asked = [...output.matchAll(/^asked: run --suite (\S+) (.*?)-- /gm)];
     assert.deepEqual(asked.map(([, name]) => name), Object.keys(suites));
     const outside = asked.filter(([, , given]) => given.split(" ").includes("--outside-dev-image")).map(([, name]) => name);
-    assert.deepEqual(outside.sort(), [...clusterSuites].sort());
+    assert.deepEqual(outside.sort(), [...jobSuites].sort());
   }
 });
 
