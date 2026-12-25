@@ -15587,7 +15587,20 @@ fn an_agent_whose_files_are_on_the_dead_node_keeps_its_slot_and_waits_for_it() {
     let (status, _) = fixture.cli_ok(&["status", tied["name"].as_str().unwrap()]);
     assert!(status.contains(waits), "{status}");
     fs::remove_file(fixture.file("scratch-provisioner")).unwrap();
-    assert_ne!(activity(tied)["error"], waits);
+    let as_it_was = activity(tied);
+    assert_ne!(as_it_was["error"], waits);
+    fs::write(fixture.file("scratch-provisioner"), "rancher.io/local-path").unwrap();
+    // A failed read leaves the list as it was.
+    for trouble in ["nodes-unreadable", "volumes-unreadable"] {
+        fs::write(fixture.file(trouble), "").unwrap();
+        assert_eq!(activity(tied), as_it_was, "{trouble}");
+        fs::remove_file(fixture.file(trouble)).unwrap();
+        assert_eq!(activity(tied)["error"], waits);
+    }
+    // So does a node that is up.
+    fixture.nodes(&[]);
+    assert_eq!(activity(tied), as_it_was);
+    fs::remove_file(fixture.file("scratch-provisioner")).unwrap();
     fs::write(&address, answers).unwrap();
 
     fixture.nodes(&[]);
