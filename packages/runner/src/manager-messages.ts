@@ -24,6 +24,8 @@ export type AgentMessageAuthorization = {
   agent?: { id?: unknown; name?: unknown };
   /** Another bot speaks (ADM-185). */
   bot?: { id?: unknown };
+  /** Before a prompt: an earlier one the agent refused (ADM-322). */
+  refusedPrompt?: number;
 };
 
 /**

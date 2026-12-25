@@ -416,6 +416,7 @@ impl CreateIntent {
             waiting_prompts: 0,
             created_at: crate::workspaces::now(),
             last_error: None,
+            refused_prompt: None,
         })
     }
 }
@@ -928,10 +929,21 @@ fn run_operation(cli: &crate::Cli, operation_id: &str) -> bool {
     let superseded_by = if cli.check_lifecycle_fence().is_ok()
         && let Ok(mut store) = cli.store()
     {
-        store
-            .record_operation_failure(operation_id, &format!("{error:#}"))
-            .ok()
-            .flatten()
+        if error.is::<crate::refused_prompt::StartedButRefused>() {
+            // The workspace didn't fail: it keeps the refusal itself (ADM-322).
+            let _ = store.update_lifecycle_operation(
+                operation_id,
+                "failed",
+                "failed",
+                Some(&format!("{error:#}")),
+            );
+            None
+        } else {
+            store
+                .record_operation_failure(operation_id, &format!("{error:#}"))
+                .ok()
+                .flatten()
+        }
     } else {
         None
     };

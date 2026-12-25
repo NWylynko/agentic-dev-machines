@@ -589,6 +589,10 @@ pub(crate) struct Authorized {
     agent: Option<Speaker>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bot: Option<Speaker>,
+    /// Before a prompt: the refused one on record, which the runner names when
+    /// its agent has taken this one (ADM-322).
+    #[serde(rename = "refusedPrompt", skip_serializing_if = "Option::is_none")]
+    refused_prompt: Option<i64>,
 }
 
 /// Who a message to a bot comes from: an agent (TASK-140) or a bot (ADM-185).
@@ -606,6 +610,7 @@ impl Authorized {
             stopping: None,
             agent: None,
             bot: None,
+            refused_prompt: None,
         }
     }
 
@@ -666,6 +671,10 @@ fn authorize_action(call: &Call) -> Answer<Authorized> {
         200,
         Authorized {
             stopping: Some(stopping),
+            refused_prompt: target
+                .refused_prompt
+                .filter(|_| action == "prompt")
+                .map(|refused| refused.id),
             ..Authorized::call()
         },
     ))

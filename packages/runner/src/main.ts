@@ -440,6 +440,28 @@ async function lifecycleRuntimeCall(
     );
   return value;
 }
+/**
+ * Clears the refused prompt the lifecycle has on record, now that the agent
+ * took a later one (ADM-322). The prompt never waits for this or fails with
+ * it: a report that is lost is made up for by the next prompt's.
+ */
+function reportPromptTaken(
+  id: string,
+  authorization: AgentMessageAuthorization | undefined,
+) {
+  const refusedPrompt = authorization?.refusedPrompt;
+  if (refusedPrompt === undefined || !runtimeLease) return;
+  const { holder, fencingToken } = runtimeLease;
+  lifecycleRuntimeCall(id, "prompt-taken", {
+    holder,
+    fencingToken,
+    refusedPrompt,
+  }).catch((error) =>
+    process.stderr.write(
+      `${JSON.stringify({ level: "error", event: "prompt_taken_report_failed", workspace: id, error: (error as Error).message })}\n`,
+    ),
+  );
+}
 function runtimeAction(method: string, pathname: string): string {
   const endpoint = pathname.match(/^\/v1\/workspaces\/[^/]+(?:\/(.*))?$/)?.[1];
   if (endpoint && /^(resources|trust|extensions|tools)(\/|$)/.test(endpoint))
@@ -1392,6 +1414,7 @@ const runner: Runner = {
   eventsKeepaliveMs,
   assertActive,
   serialized,
+  reportPromptTaken,
 };
 const registryRoutes = workspaceRoutes();
 registryRoutes.get(

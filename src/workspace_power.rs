@@ -1265,7 +1265,11 @@ pub fn start_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
         }
     };
     if let Some(refusal) = cli.store()?.take_refused_prompt(&operation_id)? {
-        bail!("{} is running, but refused the prompt: {refusal}", w.name);
+        return Err(crate::refused_prompt::StartedButRefused(format!(
+            "{} is running, but refused the prompt: {refusal}",
+            w.name
+        ))
+        .into());
     }
     Ok(w)
 }
@@ -1370,14 +1374,16 @@ fn deliver_waiting_prompts(cli: &Cli, w: &Workspace, operation_id: &str) -> Resu
             "deliver a waiting prompt to {}: {status} {reason}",
             w.name
         );
-        cli.store()?.step(&w.id, operation_id, |connection, _| {
+        cli.store()?.step(&w.id, operation_id, |connection, w| {
             if status < 300 {
+                w.refused_prompt = None;
                 connection.execute("DELETE FROM waiting_prompts WHERE seq=?1", [seq])?;
             } else {
                 connection.execute(
                     "UPDATE waiting_prompts SET refused=?2 WHERE seq=?1",
                     params![seq, reason],
                 )?;
+                w.refused_prompt = Some(crate::refused_prompt::RefusedPrompt { id: seq, reason });
             }
             Ok(())
         })?;

@@ -164,6 +164,7 @@ export function inputRoutes(runner: Runner) {
         return { admitted, before, clearedSession };
       },
     );
+    runner.reportPromptTaken(id, c.get("authorization"));
     if (waitMs === undefined) return reply(c, 202, admitted);
     return reply(c, 200, {
       ...admitted,
@@ -301,6 +302,7 @@ export function inputRoutes(runner: Runner) {
           : await workspace.input(content, requestId, whenBusy);
       return { admitted, after };
     });
+    runner.reportPromptTaken(id, c.get("authorization"));
     if (waitMs === undefined) return reply(c, 202, admitted);
     // Outside `serialized`: waiting must not hold up other requests.
     return reply(c, 200, {
