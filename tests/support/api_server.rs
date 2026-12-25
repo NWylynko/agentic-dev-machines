@@ -2,22 +2,18 @@
 //! `etcd`, both from the `adm-dev` image, ready in about 3 s. Nothing else of a
 //! cluster runs, so Pods are never scheduled and a test writes their status.
 
-use super::without_host_adm_environment;
+use super::{reserve_port, without_host_adm_environment};
 use std::{
     fs::{self, File},
     io::ErrorKind,
-    net::{Ipv4Addr, SocketAddr, TcpListener},
-    os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
-        unix::process::CommandExt,
-    },
+    os::{fd::OwnedFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 
-const TOKEN: &str = "synthetic-api-server-token";
+pub const TOKEN: &str = "synthetic-api-server-token";
 
 /// Killed when the test lets go of it, passed or failed, and by the kernel
 /// when the test itself is killed.
@@ -32,7 +28,7 @@ impl Drop for Program {
 
 pub struct ApiServer {
     // In this order: the API server goes before its etcd.
-    _server: Program,
+    server: Option<Program>,
     _etcd: Program,
     port: u16,
     /// Keeps `port` for this server from one start to the next.
@@ -68,9 +64,9 @@ impl ApiServer {
                 .args(["--advertise-client-urls", "http://127.0.0.1:1"]),
             &path.join("etcd.log"),
         );
-        let (port, reserved) = reserve_port();
+        let (port, reserved) = reserve_port(libc::SO_REUSEPORT);
         let server = Self {
-            _server: spawn_server(path, port),
+            server: Some(spawn_server(path, port)),
             _etcd: etcd,
             port,
             _reserved: reserved,
@@ -79,6 +75,38 @@ impl ApiServer {
         server.write_kubeconfig();
         server.wait_until_ready();
         server
+    }
+
+    /// Every connection is refused until `start_again`; `etcd` keeps the objects.
+    pub fn stop(&mut self) {
+        self.server = None;
+    }
+
+    pub fn start_again(&mut self) {
+        self.server = Some(spawn_server(self.folder.path(), self.port));
+        self.wait_until_ready();
+    }
+
+    /// Connections are taken and nothing is answered, until `resume`.
+    pub fn hang(&self) {
+        self.signal(libc::SIGSTOP);
+    }
+
+    pub fn resume(&self) {
+        self.signal(libc::SIGCONT);
+    }
+
+    fn signal(&self, signal: i32) {
+        let server = self.server.as_ref().expect("a running API server");
+        assert_eq!(unsafe { libc::kill(server.0.id() as i32, signal) }, 0);
+    }
+
+    pub fn url(&self) -> String {
+        format!("https://127.0.0.1:{}", self.port)
+    }
+
+    pub fn certificate(&self) -> PathBuf {
+        self.folder.path().join("certificates/apiserver.crt")
     }
 
     pub fn kubeconfig(&self) -> PathBuf {
@@ -93,10 +121,9 @@ impl ApiServer {
     }
 
     fn write_kubeconfig(&self) {
-        let certificate = self.folder.path().join("certificates/apiserver.crt");
         let config = serde_json::json!({
             "apiVersion":"v1","kind":"Config","current-context":"test",
-            "clusters":[{"name":"test","cluster":{"server":format!("https://127.0.0.1:{}", self.port),"certificate-authority":certificate}}],
+            "clusters":[{"name":"test","cluster":{"server":self.url(),"certificate-authority":self.certificate()}}],
             "users":[{"name":"test","user":{"token":TOKEN}}],
             "contexts":[{"name":"test","context":{"cluster":"test","user":"test"}}],
         });
@@ -196,35 +223,4 @@ fn spawn_server(folder: &Path, port: u16) -> Program {
             .arg(&key),
         &folder.join("apiserver.log"),
     )
-}
-
-/// A port that stays this test's: bound but never listened on, so no other
-/// process gets it (ADM-187) and every connection goes to the API server.
-fn reserve_port() -> (u16, OwnedFd) {
-    unsafe {
-        let descriptor = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
-        assert!(descriptor >= 0, "{}", std::io::Error::last_os_error());
-        let socket = OwnedFd::from_raw_fd(descriptor);
-        let on: libc::c_int = 1;
-        let shared = libc::setsockopt(
-            socket.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_REUSEPORT,
-            (&raw const on).cast(),
-            size_of_val(&on) as libc::socklen_t,
-        );
-        assert_eq!(shared, 0, "{}", std::io::Error::last_os_error());
-        let mut address: libc::sockaddr_in = std::mem::zeroed();
-        address.sin_family = libc::AF_INET as libc::sa_family_t;
-        address.sin_addr.s_addr = u32::from(Ipv4Addr::LOCALHOST).to_be();
-        let size = size_of_val(&address) as libc::socklen_t;
-        let bound = libc::bind(socket.as_raw_fd(), (&raw const address).cast(), size);
-        assert_eq!(bound, 0, "{}", std::io::Error::last_os_error());
-        // Only asks for the address: the socket doesn't listen.
-        let listener = TcpListener::from(socket);
-        let SocketAddr::V4(address) = listener.local_addr().unwrap() else {
-            unreachable!("an IPv4 socket")
-        };
-        (address.port(), listener.into())
-    }
 }

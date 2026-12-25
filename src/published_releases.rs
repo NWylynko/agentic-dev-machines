@@ -2,8 +2,8 @@
 //! lifecycle keeps GitHub's list of published ADM releases and compares each
 //! workspace's release with it, so a list never waits for GitHub.
 //!
-//! Every green `main` build publishes a `sha-<commit>` release, and only those
-//! are counted: a commit whose build was never published is none, and a `v*`
+//! Every green release run publishes a `sha-<commit>` release, and only those are
+//! counted: a merge pushes images with such a tag too, but is none, and a `v*`
 //! release is one of them under a second name. They are ordered by commit time,
 //! because a slow build can be published after a later commit's.
 
@@ -27,6 +27,8 @@ const RELEASES_PATH: &str = "/repos/NWylynko/agentic-dev-machines/releases";
 /// GitHub's largest page. A workspace further back shows "100+ behind".
 const PAGE: usize = 100;
 const REFRESH: Duration = Duration::from_secs(5 * 60);
+/// While a create waits for the answer.
+const ONE_RELEASE_LIMIT: Duration = Duration::from_secs(5);
 /// A workspace on a release not looked up yet is looked up soon, but a GitHub
 /// that fails isn't asked at every list.
 const SOONEST: Duration = Duration::from_secs(5);
@@ -173,19 +175,62 @@ pub fn spawn_watcher(cli: Cli) {
     });
 }
 
-fn refresh(cli: &Cli) -> Result<()> {
-    let client = Client::builder()
+fn client(timeout: Duration) -> Result<Client> {
+    Ok(Client::builder()
         .user_agent("adm-lifecycle")
-        .timeout(Duration::from_secs(30))
-        .build()?;
+        .timeout(timeout)
+        .build()?)
+}
+
+fn get(client: &Client, path: &str) -> RequestBuilder {
     let base =
         std::env::var("ADM_GITHUB_API_URL").unwrap_or_else(|_| "https://api.github.com".to_owned());
-    let get = |path: &str| -> RequestBuilder {
-        client
-            .get(format!("{base}{RELEASES_PATH}{path}"))
-            .header(header::ACCEPT, "application/vnd.github+json")
-    };
-    let mut request = get(&format!("?per_page={PAGE}"));
+    client
+        .get(format!("{base}{RELEASES_PATH}{path}"))
+        .header(header::ACCEPT, "application/vnd.github+json")
+}
+
+/// When the published release `tag` was made, from GitHub; none when there is
+/// no such release.
+fn look_up(client: &Client, tag: &str) -> Result<Option<String>> {
+    // An image tag has no character that means something in a URL.
+    let response = get(client, &format!("/tags/{tag}"))
+        .send()
+        .with_context(|| format!("ask GitHub for release {tag}"))?;
+    let status = response.status();
+    if status == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    ensure!(
+        status.is_success(),
+        "GitHub answered {status} for release {tag}"
+    );
+    let release: Release = response.json().context("decode an ADM release")?;
+    Ok(release.is_live().then_some(release.created_at))
+}
+
+/// When the published release `tag` was made, as RFC 3339 in UTC. `tag` comes
+/// from an image, so it is checked before it goes into a URL.
+pub fn made_at(tag: &str) -> Result<Option<String>> {
+    ensure!(
+        !tag.starts_with('.')
+            && tag
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)),
+        "the image's ADM release is not a release's name"
+    );
+    if let Some(known) = releases().as_ref().and_then(|releases| {
+        let made_at = releases.made_at(tag)?;
+        Some(made_at.map(str::to_owned))
+    }) {
+        return Ok(known);
+    }
+    look_up(&client(ONE_RELEASE_LIMIT)?, tag)
+}
+
+fn refresh(cli: &Cli) -> Result<()> {
+    let client = client(Duration::from_secs(30))?;
+    let mut request = get(&client, &format!("?per_page={PAGE}"));
     // Unchanged is a short answer: the page is megabytes long.
     if let Some(etag) = releases().as_ref().and_then(|r| r.etag.clone()) {
         request = request.header(header::IF_NONE_MATCH, etag);
@@ -224,21 +269,7 @@ fn refresh(cli: &Cli) -> Result<()> {
         {
             continue;
         }
-        // An image tag has no character that means something in a URL.
-        let response = get(&format!("/tags/{tag}"))
-            .send()
-            .with_context(|| format!("ask GitHub for release {tag}"))?;
-        let status = response.status();
-        let made_at = if status == StatusCode::NOT_FOUND {
-            None
-        } else {
-            ensure!(
-                status.is_success(),
-                "GitHub answered {status} for release {tag}"
-            );
-            let release: Release = response.json().context("decode an ADM release")?;
-            release.is_live().then_some(release.created_at)
-        };
+        let made_at = look_up(&client, tag)?;
         if let Some(releases) = releases().as_mut() {
             releases.others.insert(tag.to_owned(), made_at);
         }

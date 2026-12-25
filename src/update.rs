@@ -460,15 +460,17 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
         "adm: update: controller image {old_image} -> {target_image} (release {target_version})"
     );
     setup_connection::preflight(cli)?;
-    let mut connected = cli.clone_for_lifecycle();
-    let maintenance_connection = if cli.lifecycle_forward {
+    let connect = || -> Result<(Cli, Option<setup_connection::Connection>)> {
+        let mut connected = cli.clone_for_lifecycle();
+        if !cli.lifecycle_forward {
+            return Ok((connected, None));
+        }
         let connection = setup_connection::connect(cli)
             .context("connect to lifecycle service before controller maintenance")?;
         connected.lifecycle_url = connection.url.clone();
-        Some(connection)
-    } else {
-        None
+        Ok((connected, Some(connection)))
     };
+    let (connected, connection) = connect()?;
     // An older client's `adm update` reaches this release only here, after
     // installing it, so this check is what guards the cluster on the update
     // that brings it.
@@ -487,6 +489,14 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
             anyhow::bail!("{error:#}\nThe cluster was not changed. {way_back}");
         }
     };
+    // Before the window opens, so that a slow pull takes nothing from it.
+    if let Err(error) = crate::controller_rollout::pull_first(cli, &target_image) {
+        let way_back = put_back_the_clusters_client(&old, "use ADM until then")?;
+        anyhow::bail!("{error:#} {way_back}");
+    }
+    // The pull may have outlasted the first connection.
+    drop(connection);
+    let (connected, maintenance_connection) = connect()?;
     let maintenance_id = open_update_maintenance_id(cli)?;
     let extension = connected.request_lifecycle(
         "POST",
@@ -591,8 +601,13 @@ fn update_controller_during_maintenance(
     storage_class: &str,
     target_version: &str,
 ) -> Result<(Cli, Option<setup_connection::Connection>)> {
-    setup_control_plane::install(cli, target_image, storage_class)
-        .context("apply the selected release controller and shared provider-auth service")?;
+    setup_control_plane::install(
+        cli,
+        target_image,
+        storage_class,
+        &crate::storage_classes::Storage::AsInstalled,
+    )
+    .context("apply the selected release controller and shared provider-auth service")?;
     let observed = controller_images(cli)?;
     ensure!(
         observed.iter().all(|image| image == target_image),

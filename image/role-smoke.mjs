@@ -358,18 +358,21 @@ const smokeCachesGoToScratch = async () => {
   await execute("docker", ["volume", "create", volume]);
   try {
     // TASK-176: so is the node's shared cache folder, which the kubelet creates as root (only its top folders).
-    const { stdout } = await execute("docker", ["run", "--rm", "--network", "none", "--user", "0", "--mount", `type=volume,src=${volume},dst=/var/lib/adm-scratch,volume-nocopy`, "--mount", `type=volume,src=${volume}-node,dst=/var/lib/adm-node-cache,volume-nocopy`, "--entrypoint", "/bin/sh", image, "-ec", "test $(stat -c %u /var/lib/adm-scratch) = 0 && test $(stat -c %u /var/lib/adm-node-cache) = 0 && /usr/local/bin/adm-init-workspace repositories >/dev/null && stat -c '%n %u:%g' /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-scratch/ignored /var/lib/adm-scratch/node-cache /var/lib/adm-node-cache /var/lib/adm-node-cache/go-build /var/lib/adm-node-cache/cargo/registry"]);
-    const expected = ["/var/lib/adm-scratch", "/var/lib/adm-scratch/cache", "/var/lib/adm-scratch/ignored", "/var/lib/adm-scratch/node-cache", "/var/lib/adm-node-cache", "/var/lib/adm-node-cache/go-build", "/var/lib/adm-node-cache/cargo/registry"].map((path) => `${path} 1000:1000\n`).join("");
+    const { stdout } = await execute("docker", ["run", "--rm", "--network", "none", "--user", "0", "--mount", `type=volume,src=${volume},dst=/var/lib/adm-scratch,volume-nocopy`, "--mount", `type=volume,src=${volume}-node,dst=/var/lib/adm-node-cache,volume-nocopy`, "--entrypoint", "/bin/sh", image, "-ec", "test $(stat -c %u /var/lib/adm-scratch) = 0 && test $(stat -c %u /var/lib/adm-node-cache) = 0 && /usr/local/bin/adm-init-workspace repositories >/dev/null && stat -c '%n %u:%g' /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-scratch/ignored /var/lib/adm-scratch/node-cache /var/lib/adm-node-cache /var/lib/adm-node-cache/go-build /var/lib/adm-node-cache/cargo/registry /var/lib/adm-node-cache/pnpm"]);
+    const expected = ["/var/lib/adm-scratch", "/var/lib/adm-scratch/cache", "/var/lib/adm-scratch/ignored", "/var/lib/adm-scratch/node-cache", "/var/lib/adm-node-cache", "/var/lib/adm-node-cache/go-build", "/var/lib/adm-node-cache/cargo/registry", "/var/lib/adm-node-cache/pnpm"].map((path) => `${path} 1000:1000\n`).join("");
     if (stdout !== expected) throw new Error(`scratch after adm-init-workspace:\n${stdout}expected:\n${expected}`);
   } finally {
     await execute("docker", ["volume", "rm", "-f", volume, `${volume}-node`]).catch(() => {});
   }
   // pnpm must not guess: on a different filesystem from the project it puts .pnpm-store at that
   // filesystem's root (an agent's /workspace/.pnpm-store on homelab, 2026-12-04).
-  // pnpm 11 reads pnpm_config_store_dir; pnpm 8-10 read ~/.config/pnpm/rc. npm must stay quiet:
+  // pnpm 11 and later read pnpm_config_*; pnpm 8-10 read ~/.config/pnpm/rc. npm must stay quiet:
   // npm_config_store_dir or store-dir in an npmrc made npm warn on every command (homelab, 2026-12-04).
-  for (const version of ["9.15.0", "10.12.1", ""])
-    await user(`cd /tmp && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm${version && "@" + version} store path | grep -q "^/var/lib/adm-scratch/cache/pnpm-store"`);
+  // ADM-106: the store is the node's, and packages are copied out of it, never linked.
+  for (const version of ["9.15.0", "10.12.1", "11.29.1", ""]) {
+    const pnpm = `COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm${version && "@" + version}`;
+    await user(`cd /tmp && ${pnpm} store path | grep -q "^/var/lib/adm-node-cache/pnpm/" && test "$(${pnpm} config get package-import-method)" = copy`);
+  }
   const { stderr } = await execute("docker", ["run", "--rm", "--user", "1000:1000", "--entrypoint", "/bin/sh", image, "-ec", "npm config get cache"]);
   if (stderr.includes("warn")) throw new Error(`npm warns about the image's configuration:\n${stderr}`);
 };
@@ -386,6 +389,8 @@ const smokeCiTools = async () => {
     "cargo fmt --version >/dev/null && cargo clippy --version >/dev/null",
     'go=$(sed -n "s/^go //p" packages/repositories/go.mod) && go version | grep -qF "go$go " && test "$(cd packages/repositories && go env GOVERSION)" = "go$go"',
     "kubectl version --client | grep -q 'Client Version: v1\\.36\\.'",
+    // There is no ARM build (ADM-318).
+    'test "$(uname -m)" != x86_64 || test "$(dejavu version)" = "$(sed -n "s/^# Copied from .* (dejavu \\(.*\\))\\.$/\\1/p" scripts/dejavu)"',
   ].join("\n")], { maxBuffer: 1024 * 1024 });
 };
 
@@ -412,7 +417,7 @@ if (role === "adm-dev") {
   await smokeCiTools();
   await smokeDevToolchainsBuildOnTheVolume();
   await smokeKubernetesApiStarts();
-  await smokeAgentShellEnvironment("/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:");
+  await smokeAgentShellEnvironment("/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:/opt/dejavu/bin:");
 } else if (role === "adm-repositories") {
   await smokeImageShipsMtab();
   await run(["test -x /usr/local/bin/adm-repositories", "test -x /usr/local/bin/artifact-fs", "getent passwd 1000 >/dev/null", ...["sudo", "node", "chromium", "gh"].map(absent)].join(" && "));

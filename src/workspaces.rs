@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::Path,
-    process::Stdio,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    process::{Child, Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -105,7 +107,8 @@ pub struct Workspace {
     pub repositories: bool,
     /// The shared repository bases volume this workspace mounts read-only
     /// (TASK-113). Set by the lifecycle when it creates a coding workspace
-    /// with the repositories sidecar; older workspaces have none.
+    /// with the repositories sidecar. Older workspaces have none, nor do those
+    /// created without Longhorn, which keep their own copy of a repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_bases: Option<RepositoryBasesVolume>,
     #[serde(default)]
@@ -220,9 +223,14 @@ pub fn repository_bases_volume_name(w: &Workspace) -> String {
     format!("{}-repository-bases", w.namespace)
 }
 
-/// Looks up the CSI volume of the lifecycle's shared bases claim. A coding
-/// workspace with the sidecar cannot start without it.
-fn resolve_repository_bases(cli: &Cli) -> Result<RepositoryBasesVolume> {
+/// Looks up the CSI volume of the lifecycle's shared bases claim. `None` when
+/// workspaces can't share it (ADM-295): without Longhorn, or when the claim
+/// was made before Longhorn was added. Each then clones its own copy.
+/// Otherwise a coding workspace with the sidecar cannot start without it.
+fn resolve_repository_bases(cli: &Cli) -> Result<Option<RepositoryBasesVolume>> {
+    if crate::longhorn_storage::runs_without_longhorn(cli) {
+        return Ok(None);
+    }
     let namespace =
         std::env::var("ADM_LIFECYCLE_NAMESPACE").unwrap_or_else(|_| "adm-system".to_owned());
     let claim: Value = serde_json::from_slice(&kubectl(
@@ -238,19 +246,28 @@ fn resolve_repository_bases(cli: &Cli) -> Result<RepositoryBasesVolume> {
         ],
         None,
     )?)?;
+    if claim["spec"]["accessModes"]
+        .as_array()
+        .is_some_and(|modes| !modes.contains(&json!("ReadWriteMany")))
+    {
+        return Ok(None);
+    }
     let volume = claim["spec"]["volumeName"].as_str().filter(|_| claim["status"]["phase"] == "Bound").with_context(|| format!("the shared repository bases volume (PersistentVolumeClaim adm-repository-bases in {namespace}) is not bound; it needs a ReadWriteMany StorageClass, see deploy/storage.md"))?;
     let volume: Value =
         serde_json::from_slice(&kubectl(cli, &["get", "pv", volume, "-o", "json"], None)?)?;
-    Ok(RepositoryBasesVolume {
-        driver: volume["spec"]["csi"]["driver"]
-            .as_str()
-            .context("the repository bases volume is not a CSI volume")?
-            .to_owned(),
+    let driver = volume["spec"]["csi"]["driver"]
+        .as_str()
+        .context("the repository bases volume is not a CSI volume")?;
+    if driver != crate::longhorn_storage::LONGHORN_PROVISIONER {
+        return Ok(None);
+    }
+    Ok(Some(RepositoryBasesVolume {
+        driver: driver.to_owned(),
         volume_handle: volume["spec"]["csi"]["volumeHandle"]
             .as_str()
             .context("the repository bases volume has no CSI volume handle")?
             .to_owned(),
-    })
+    }))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -751,6 +768,31 @@ pub(crate) fn insert_operation(
     Ok(())
 }
 
+pub(crate) fn store_exists(path: &Path) -> bool {
+    path.join("workspaces.sqlite").exists()
+}
+
+/// The highest fencing token a lifecycle has opened this store with; 0 for a
+/// store that isn't there yet.
+pub(crate) fn stored_fencing_token(path: &Path) -> Result<u64> {
+    if !store_exists(path) {
+        return Ok(0);
+    }
+    let connection = Connection::open(path.join("workspaces.sqlite"))?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    if !connection.table_exists(None, "lifecycle_owner")? {
+        return Ok(0);
+    }
+    let token = connection
+        .query_row(
+            "SELECT fencing_token FROM lifecycle_owner WHERE singleton=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    Ok(token.unwrap_or(0) as u64)
+}
+
 pub(crate) fn ensure_store_fence(connection: &Connection, fencing_token: u64) -> Result<()> {
     let latest: i64 = connection.query_row(
         "SELECT fencing_token FROM lifecycle_owner WHERE singleton=1",
@@ -822,6 +864,7 @@ impl WorkspaceStore {
         connection.execute_batch(crate::external_mcp::EXTERNAL_MCP_TABLES)?;
         connection.execute_batch(crate::settings::SETTINGS_TABLES)?;
         connection.execute_batch(crate::templates::TEMPLATE_TABLES)?;
+        connection.execute_batch(crate::dev_images::DEV_IMAGE_TABLES)?;
         connection.execute_batch(crate::workspace_power::POWER_TABLES)?;
         connection.execute_batch(crate::bot_messages::BOT_MESSAGE_TABLES)?;
         connection.execute_batch(crate::agent_states::AGENT_STATE_TABLES)?;
@@ -2151,11 +2194,48 @@ impl WorkspaceStore {
 }
 
 pub fn kubectl(cli: &Cli, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
-    kubectl_with_timeout(cli, args, input, false)
+    kubectl_with_timeout(cli, args, input, false, None)
 }
 
 pub fn kubectl_bounded(cli: &Cli, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
-    kubectl_with_timeout(cli, args, input, true)
+    kubectl_with_timeout(cli, args, input, true, None)
+}
+
+/// How long `adm list` waits for one kubectl. `--request-timeout` limits a
+/// request to the API and not the process, which a busy node can hold up for
+/// longer (ADM-315).
+const LIST_READ_LIMIT: Duration = Duration::from_secs(5);
+
+/// `kubectl_bounded` for what a list of workspaces reads: ended after
+/// `LIST_READ_LIMIT`.
+pub fn kubectl_for_list(cli: &Cli, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+    kubectl_with_timeout(cli, args, input, true, Some(LIST_READ_LIMIT))
+}
+
+/// The output of a child with piped stdout and stderr, or None when it was
+/// still running after `limit` and has been killed.
+fn output_within(mut child: Child, limit: Duration) -> Result<Option<Output>> {
+    fn read(mut pipe: impl Read, _open: mpsc::Sender<()>) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+    let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    // Nothing is ever sent: the channel closes when both pipes have ended.
+    let (open, ended) = mpsc::channel();
+    let also_open = open.clone();
+    let stdout = thread::spawn(move || read(stdout, open));
+    let stderr = thread::spawn(move || read(stderr, also_open));
+    if ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+        child.kill()?;
+        child.wait()?;
+        return Ok(None);
+    }
+    Ok(Some(Output {
+        status: child.wait()?,
+        stdout: stdout.join().expect("read kubectl's stdout")?,
+        stderr: stderr.join().expect("read kubectl's stderr")?,
+    }))
 }
 
 fn kubectl_with_timeout(
@@ -2163,6 +2243,7 @@ fn kubectl_with_timeout(
     args: &[&str],
     input: Option<&[u8]>,
     bounded: bool,
+    limit: Option<Duration>,
 ) -> Result<Vec<u8>> {
     cli.check_lifecycle_fence()?;
     let mut command = cli.kubectl_command()?;
@@ -2186,7 +2267,6 @@ fn kubectl_with_timeout(
     if let Some(input) = input {
         child.stdin.take().unwrap().write_all(input)?;
     }
-    let output = child.wait_with_output()?;
     let display_args = args
         .iter()
         .map(|argument| {
@@ -2198,6 +2278,15 @@ fn kubectl_with_timeout(
         })
         .collect::<Vec<_>>()
         .join(" ");
+    let output = match limit {
+        None => child.wait_with_output()?,
+        Some(limit) => output_within(child, limit)?.with_context(|| {
+            format!(
+                "kubectl {display_args}: gave no answer within {} s",
+                limit.as_secs()
+            )
+        })?,
+    };
     ensure!(
         output.status.success(),
         "kubectl {}: {}",
@@ -2543,6 +2632,8 @@ pub(crate) fn manifest(
         env.push(json!({"name":"DOCKER_HOST","value":DOCKER_SOCKET}));
         // Testcontainers otherwise looks for published ports on localhost.
         env.push(json!({"name":"TESTCONTAINERS_HOST_OVERRIDE","value":"docker"}));
+        // The project's scripts/dejavu compares this with the repo's .dev-image.
+        env.push(json!({"name":"DEV_IMAGE","value":w.image}));
     }
     for reference in &w.credential_env {
         dev["env"].as_array_mut().unwrap().push(json!({"name":reference.name,"valueFrom":{"secretKeyRef":{"name":reference.secret_name,"key":reference.key}}}));
@@ -2880,19 +2971,21 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
                 .context("portable storage class unavailable; create StorageClass adm-replicated as described in deploy/storage.md, or pass --storage-class")?,
             )?;
             ensure!(
-                allow_node_local_storage || storage["provisioner"] != "rancher.io/local-path",
+                allow_node_local_storage
+                    || storage["provisioner"] != "rancher.io/local-path"
+                    || crate::storage_classes::node_local_accepted(&storage),
                 "node-local storage cannot recover on another node; select replicated storage or explicitly acknowledge --allow-node-local-storage"
             );
             Ok(())
         })?;
         if w.repositories && w.repository_bases.is_none() {
-            w.repository_bases = Some(lifecycle_stage(
+            w.repository_bases = lifecycle_stage(
                 cli,
                 "create",
                 &w.name,
                 "finding the shared repository bases",
                 || resolve_repository_bases(cli),
-            )?);
+            )?;
             if resuming {
                 store.save(&w)?;
             }
@@ -2915,16 +3008,18 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
     // Every work volume needs a Longhorn copy on as many nodes as it has
     // replicas, and Longhorn refuses new volumes on a node above 85% used,
     // so say so now instead of after a 180 s readiness timeout (TASK-87).
-    lifecycle_stage(cli, "create", &w.name, "checking node disk", || {
-        let names: std::collections::HashMap<String, String> = store
-            .list(false)?
-            .into_iter()
-            .map(|workspace| (workspace.namespace, workspace.name))
-            .collect();
-        crate::longhorn_storage::ensure_room_for_workspace(cli, |namespace| {
-            names.get(namespace).cloned()
-        })
-    })?;
+    if !crate::longhorn_storage::runs_without_longhorn(cli) {
+        lifecycle_stage(cli, "create", &w.name, "checking node disk", || {
+            let names: std::collections::HashMap<String, String> = store
+                .list(false)?
+                .into_iter()
+                .map(|workspace| (workspace.namespace, workspace.name))
+                .collect();
+            crate::longhorn_storage::ensure_room_for_workspace(cli, |namespace| {
+                names.get(namespace).cloned()
+            })
+        })?;
+    }
     if !resuming {
         store.insert(&w)?;
     }

@@ -213,6 +213,12 @@ test("lifecycle Pod probes are kubelet HTTP checks and provider-auth cannot take
   // /health opens the database, which takes longer than the default 1 s on a replicated volume.
   assert.equal(lifecycleContainer.readinessProbe.timeoutSeconds, 5);
   assert.equal(lifecycleContainer.livenessProbe.timeoutSeconds, 5);
+  // A new lifecycle answers nothing until the Lease of a crashed one ran out
+  // (ADM-168): 15 s, or twice that if it finds the Lease gone halfway.
+  const { httpGet, timeoutSeconds, periodSeconds, failureThreshold } = lifecycleContainer.startupProbe;
+  assert.deepEqual(httpGet, lifecycleContainer.readinessProbe.httpGet);
+  assert.equal(timeoutSeconds, 5);
+  assert.ok(periodSeconds * failureThreshold >= 45);
   assert.ok(
     authority.ports.some(
       (port) => port.name === "auth-liveness" && port.containerPort === 7435,
@@ -378,10 +384,10 @@ test("adm-node-cache runs the node cache's LRU sweep on every node, with no API 
   assert.deepEqual(container.volumeMounts, [
     { name: "node-cache", mountPath: "/var/lib/adm-node-cache" },
   ]);
-  // The cap is one value, 30Gi by default.
+  // The cap is one value, 20Gi by default (ADM-106).
   assert.deepEqual(
     container.env.find((entry) => entry.name === "ADM_NODE_CACHE_CAP"),
-    { name: "ADM_NODE_CACHE_CAP", value: "30Gi" },
+    { name: "ADM_NODE_CACHE_CAP", value: "20Gi" },
   );
   // Cache files are the workspace user's: the sweep runs as that user, with
   // no capabilities, and never as root.

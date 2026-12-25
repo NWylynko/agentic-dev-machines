@@ -3,7 +3,7 @@
 //! images each coding workspace's Docker has unpacked on its scratch disk.
 //! Each workspace keeps its own unpacked copy; the cache only saves the
 //! download. Runs from the client with the operator's kubectl.
-use crate::longhorn_storage::human_bytes;
+use crate::longhorn_storage::{NEEDS_LONGHORN, human_bytes, runs_without_longhorn};
 use crate::{Cli, workspaces};
 use anyhow::{Context, Result};
 use clap::Subcommand;
@@ -183,7 +183,12 @@ fn cache_repositories(cli: &Cli) -> Result<Vec<String>> {
 
 pub fn list_images(cli: &Cli) -> Result<Value> {
     let repositories = cache_repositories(cli).context("read the image cache")?;
-    let disk = crate::storage_report::image_cache_disk(cli)?;
+    let without_longhorn = runs_without_longhorn(cli);
+    let disk = if without_longhorn {
+        None
+    } else {
+        crate::storage_report::image_cache_disk(cli)?
+    };
     let mut images: BTreeMap<String, (u64, Vec<Value>)> = BTreeMap::new();
     let mut errors = Vec::new();
     for workspace in coding_workspaces(cli)? {
@@ -228,7 +233,7 @@ pub fn list_images(cli: &Cli) -> Result<Value> {
             .cmp(&a["bytes"].as_u64())
             .then_with(|| a["image"].as_str().cmp(&b["image"].as_str()))
     });
-    Ok(json!({
+    let mut listed = json!({
         "cache": {
             "bytes": disk.as_ref().map(|(bytes, _)| *bytes),
             "nodes": disk.map(|(_, nodes)| nodes).unwrap_or_default(),
@@ -236,7 +241,11 @@ pub fn list_images(cli: &Cli) -> Result<Value> {
         },
         "images": rows,
         "errors": errors,
-    }))
+    });
+    if without_longhorn {
+        listed["cache"]["diskUnavailable"] = json!(NEEDS_LONGHORN);
+    }
+    Ok(listed)
 }
 
 fn print_images(listed: &Value) {
@@ -247,17 +256,24 @@ fn print_images(listed: &Value) {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
+    let place = if cache["diskUnavailable"].is_string() {
+        "size unknown without Longhorn".to_owned()
+    } else {
+        format!(
+            "{} on {}",
+            cache["bytes"]
+                .as_u64()
+                .map(human_bytes)
+                .unwrap_or_else(|| "size unknown".to_owned()),
+            if nodes.is_empty() {
+                "no node yet".to_owned()
+            } else {
+                nodes.join(", ")
+            }
+        )
+    };
     println!(
-        "Image cache: {} on {}, {} repositories (adm images prune empties it)",
-        cache["bytes"]
-            .as_u64()
-            .map(human_bytes)
-            .unwrap_or_else(|| "size unknown".to_owned()),
-        if nodes.is_empty() {
-            "no node yet".to_owned()
-        } else {
-            nodes.join(", ")
-        },
+        "Image cache: {place}, {} repositories (adm images prune empties it)",
         cache["repositories"].as_array().map_or(0, Vec::len),
     );
     println!(
@@ -305,7 +321,12 @@ fn print_images(listed: &Value) {
 /// starts empty. While no cache Pod is ready, Docker itself pulls straight
 /// from Docker Hub (its mirror handling, not ours).
 fn empty_image_cache(cli: &Cli) -> Result<Value> {
-    let before = crate::storage_report::image_cache_disk(cli)?.map(|(bytes, _)| bytes);
+    let without_longhorn = runs_without_longhorn(cli);
+    let before = if without_longhorn {
+        None
+    } else {
+        crate::storage_report::image_cache_disk(cli)?.map(|(bytes, _)| bytes)
+    };
     workspaces::kubectl(
         cli,
         &[
@@ -320,6 +341,11 @@ fn empty_image_cache(cli: &Cli) -> Result<Value> {
         None,
     )
     .context("replace the image cache's Pod")?;
+    if without_longhorn {
+        return Ok(
+            json!({"freedBytes":null,"diskUnavailable":NEEDS_LONGHORN,"message":"Emptied the image cache. It refills as workspaces pull."}),
+        );
+    }
     let freed = before.unwrap_or(0);
     Ok(
         json!({"freedBytes":freed,"message":format!("Emptied the image cache: freed {}. It refills as workspaces pull.", human_bytes(freed))}),

@@ -251,6 +251,16 @@ spec:
           resources:
             requests:
               cpu: 100m
+          # Nothing answers while the lifecycle waits for the Lease of one that
+          # crashed, up to 15 s (ADM-168). Until the first answer the Pod is
+          # not ready, and the livenessProbe doesn't run.
+          startupProbe:
+            httpGet:
+              path: /health
+              port: http
+            timeoutSeconds: 5
+            periodSeconds: 1
+            failureThreshold: 60
           readinessProbe:
             httpGet:
               path: /health
@@ -520,13 +530,13 @@ spec:
           args: ["node-cache-serve", "--root", "/var/lib/adm-node-cache"]
           env:
             - name: ADM_NODE_CACHE_CAP
-              value: 30Gi
+              value: 20Gi
           resources:
             requests:
               cpu: 10m
               memory: 16Mi
             limits:
-              memory: 256Mi
+              memory: 1Gi
           securityContext:
             runAsUser: 1000
             runAsGroup: 1000

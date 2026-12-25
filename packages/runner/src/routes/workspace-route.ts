@@ -1,3 +1,4 @@
+import type { ServerResponse } from "node:http";
 import type { Context, MiddlewareHandler } from "hono";
 import type { HttpBindings } from "@hono/node-server";
 import {
@@ -20,6 +21,8 @@ export type Runner = {
   workspaces: ReadonlyMap<string, Workspace>;
   /** Throws unless this runner still holds the workspace, which still exists. */
   assertActive(id: string, signal?: AbortSignal): Promise<void>;
+  /** How often an open stream says that it is still there. */
+  eventsKeepaliveMs: number;
   /** Runs one change at a time. */
   serialized<T>(operation: () => Promise<T>): Promise<T>;
 };
@@ -29,11 +32,17 @@ export type RunnerVariables = {
   signal: AbortSignal;
   authorization: AgentMessageAuthorization | undefined;
 };
-type WorkspaceVariables = RunnerVariables & { workspace: Workspace };
-type WorkspaceContext = Context<{
+type WorkspaceVariables = RunnerVariables & {
+  /** Set by `workspaceId`. */
+  id: string;
+  /** Set by `activeWorkspace` and `presentWorkspace`. */
+  workspace: Workspace;
+};
+type WorkspaceEnvironment = {
   Bindings: HttpBindings;
   Variables: WorkspaceVariables;
-}>;
+};
+type WorkspaceContext = Context<WorkspaceEnvironment>;
 
 /** Mounted at /v1/workspaces/:id, after authorization. */
 export const workspaceRoutes = () => createApp<WorkspaceVariables>();
@@ -100,6 +109,45 @@ export function refuseClaudeUnsupported(
     throw claudeAgentUnsupported(action);
 }
 
+/** For a route that has checks of its own after the ID (`id`). */
+export const workspaceId =
+  (runner: Runner): MiddlewareHandler<{ Variables: WorkspaceVariables }> =>
+  async (c, next) => {
+    c.set("id", agentWorkspaceId(c.req.path.split("/")[3]!, runner.configs));
+    await next();
+  };
+
+export function openedWorkspace(
+  runner: Runner,
+  id: string,
+  message = "Unknown workspace",
+) {
+  const workspace = runner.workspaces.get(id);
+  if (!workspace) throw new ApiError(404, "WORKSPACE_NOT_FOUND", message);
+  return workspace;
+}
+
+/**
+ * For a route that asks nothing of the lifecycle about an open workspace: a
+ * deleted one is open too.
+ */
+export const presentWorkspace =
+  (runner: Runner): MiddlewareHandler<{ Variables: WorkspaceVariables }> =>
+  async (c, next) => {
+    const id = agentWorkspaceId(c.req.path.split("/")[3]!, runner.configs);
+    if (!runner.workspaces.has(id))
+      await runner.assertActive(id, c.get("signal"));
+    c.set("workspace", openedWorkspace(runner, id));
+    await next();
+  };
+
+/**
+ * Node's own response, for a route that streams. It returns
+ * `RESPONSE_ALREADY_SENT`; an error it throws after that ends the stream.
+ */
+export const nodeResponse = (c: Context) =>
+  (c.env as HttpBindings).outgoing as ServerResponse;
+
 /**
  * For a route that needs its workspace open and still this runner's: every
  * check in the order that decides which error a request gets.
@@ -112,9 +160,25 @@ export const activeWorkspace =
     const workspace = runner.workspaces.get(id);
     refuseClaudeUnsupported(workspace, action.join("/"));
     await runner.assertActive(id, c.get("signal"));
-    if (!workspace)
-      throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
-    c.set("workspace", workspace);
+    c.set("workspace", openedWorkspace(runner, id));
+    await next();
+  };
+
+/**
+ * After `workspaceId`: a Claude agent's own answer, before the checks of a Pi
+ * agent's.
+ */
+export const claudeAnswer =
+  (
+    runner: Runner,
+    answer: (
+      c: WorkspaceContext,
+      claudeCode: NonNullable<Workspace["claudeCode"]>,
+    ) => Promise<Response>,
+  ): MiddlewareHandler<WorkspaceEnvironment> =>
+  async (c, next) => {
+    const claudeCode = runner.workspaces.get(c.get("id"))?.claudeCode;
+    if (claudeCode) return answer(c, claudeCode);
     await next();
   };
 
@@ -123,9 +187,10 @@ export const change = (
   runner: Runner,
   c: WorkspaceContext,
   operation: (workspace: Workspace) => Promise<unknown>,
+  status = 200,
 ) =>
   runner.serialized(async () => {
     const workspace = c.get("workspace");
     await runner.assertActive(workspace.config.id, c.get("signal"));
-    return reply(c, 200, await operation(workspace));
+    return reply(c, status, await operation(workspace));
   });

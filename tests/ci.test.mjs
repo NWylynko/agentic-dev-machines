@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
-import { cleanEnvironment, clusterSuites } from "../scripts/ci.mjs";
+import { cleanEnvironment, jobSuites } from "../scripts/ci.mjs";
 
 const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 const workflow = YAML.parse(await read(".github/workflows/build.yml"));
@@ -48,7 +48,7 @@ test("verify asks Déjà vu, then runs only npm run ci, as a workspace's user in
     assert.equal(step["continue-on-error"], undefined);
     assert.equal(step.if, step === ask ? "needs.plan.outputs.dejavu == 'true'" : undefined);
   }
-  assert.deepEqual(ask.with.suites.split(","), Object.keys(JSON.parse(dejavu).suites).filter((name) => !clusterSuites.includes(name)));
+  assert.deepEqual(ask.with.suites.split(","), Object.keys(JSON.parse(dejavu).suites).filter((name) => !jobSuites.includes(name)));
   // Pull requests run it on a public repository: read access and Déjà vu's login, no secrets.
   assert.deepEqual(verify.permissions, { contents: "read", "id-token": "write" });
   assert.doesNotMatch(JSON.stringify(verify), /secrets\.|github\.token/);
@@ -56,13 +56,13 @@ test("verify asks Déjà vu, then runs only npm run ci, as a workspace's user in
 
 // GitHub's `A && B || C` means the same in JavaScript.
 const evaluate = (text, github, dejavu) =>
-  text.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => new Function("github", "needs", `return ${expression}`)(github, { plan: { outputs: { dejavu } } }) ?? "");
+  text.replace(/\$\{\{(.*?)\}\}/g, (_, expression) => new Function("github", "needs", `return ${expression}`)(github, { plan: { outputs: { dejavu, commit: "" } } }) ?? "");
 
 test("with the switch on, a pull request tests the branch's own commit and may skip; every other run tests its own commit in full", async () => {
   const pull = { event_name: "pull_request", event: { pull_request: { head: { sha: "abc" } } } };
-  const others = ["push", "workflow_dispatch"].map((event_name) => ({ event_name, event: { pull_request: {} } }));
+  const others = ["push", "schedule", "workflow_dispatch"].map((event_name) => ({ event_name, event: { pull_request: {} } }));
   assert.equal(evaluate(checkout.with.ref, pull, "true"), "abc");
-  // Off, or no answer from plan: the merge with main, whose tree is the one that tested records.
+  // Off, or no answer from plan: the merge with main.
   for (const off of ["false", undefined]) assert.equal(evaluate(checkout.with.ref, pull, off), "", "checkout's default");
   assert.equal(evaluate(ci.run, pull).trim(), "npm run ci");
   for (const github of others) {
@@ -75,7 +75,11 @@ test("with the switch on, a pull request tests the branch's own commit and may s
   const tested = ["verify", "image", "binaries", "cluster"];
   for (const [name, job] of Object.entries(workflow.jobs))
     for (const step of job.steps)
-      if (step.uses?.startsWith("actions/checkout@")) assert.equal(step.with.ref, tested.includes(name) ? checkout.with.ref : undefined, name);
+      if (step.uses?.startsWith("actions/checkout@")) {
+        // A release run's commit is picked by plan (tests/ci-plan.test.mjs).
+        const picked = ["repositories", "release"].includes(name) ? "${{ needs.plan.outputs.commit }}" : undefined;
+        assert.equal(step.with.ref, tested.includes(name) ? checkout.with.ref : picked, name);
+      }
 });
 
 test("verify names the branch for Déjà vu, and hands on the tree only if npm run ci ran every test", async (t) => {
@@ -188,4 +192,21 @@ test("a shell the tests start from $SHELL under npm run ci has no INFISICAL_TOKE
   await writeFile(join(bin, "adm-infisical-token"), "#!/bin/sh\necho from-the-hook\n", { mode: 0o755 });
   const env = cleanEnvironment({ ...process.env, PATH: `${bin}:${process.env.PATH}`, SHELL: "/usr/bin/zsh" }, "/home/node", bin);
   assert.equal(execFileSync(env.SHELL, ["-c", 'printf %s "${INFISICAL_TOKEN-none}"'], { env, encoding: "utf8" }), "none");
+});
+
+// ADM-168: what has moved to kube-rs stays there. The CLI keeps kubectl.
+test("the lifecycle's Lease and the failover sweep use kube-rs, not kubectl", async () => {
+  for (const file of ["src/cluster.rs", "src/lease.rs", "src/failover.rs"]) {
+    const code = (await read(file)).replace(/^\s*\/\/.*$/gm, "");
+    assert.doesNotMatch(code, /kubectl/, file);
+  }
+});
+
+test("what the lifecycle reads for a request uses kube-rs, not kubectl", async () => {
+  const runs = /\bkubectl(_bounded|_for_list)?\(/g;
+  for (const file of ["src/claude_login.rs", "src/manager_messages.rs"]) {
+    assert.doesNotMatch(await read(file), runs, file);
+  }
+  // The one left is the CLI's, for the operator's token.
+  assert.equal((await read("src/lifecycle.rs")).match(runs)?.length, 1);
 });

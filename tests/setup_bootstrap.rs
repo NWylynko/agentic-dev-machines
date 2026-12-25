@@ -123,6 +123,8 @@ elif args[:3]==['apply','-f','-']:
   classes_path.write_text(json.dumps(classes))
  elif value['kind']=='List': (root/'applied.json').write_text(json.dumps(value))
  print('configured')
+elif args[:2]==['get','csidriver']:
+ print('Error from server (NotFound): csidrivers.storage.k8s.io \"driver.longhorn.io\" not found',file=sys.stderr);sys.exit(1)
 elif 'get' in args and 'configmap' in args and 'longhorn-default-setting' in args:
  cm=root/'longhorn-default-setting.json'
  if not cm.exists(): print('Error from server (NotFound): namespaces \"longhorn-system\" not found',file=sys.stderr);sys.exit(1)
@@ -151,7 +153,8 @@ elif args[:6]==['-n','adm-system','create','secret','generic','adm-lifecycle-tok
 elif args[:3]==['get','deployment','adm-lifecycle'] and '--ignore-not-found' in args:
  pass  # a fresh cluster: no installed lifecycle, so no old default model to move (TASK-255)
 elif args[:3]==['get','pvc','adm-repository-bases']:
- print(json.dumps({'status':{'phase':'Pending' if (root/'bases-pending').exists() else 'Bound'}}))
+ claim=json.loads((root/'bases-claim.json').read_text()) if (root/'bases-claim.json').exists() else {}
+ print(json.dumps({**claim,'status':{'phase':'Pending' if (root/'bases-pending').exists() else 'Bound'}}))
 elif args[:2]==['get','events']:
  print(json.dumps({'items':[{'message':'failed to provision volume: access mode ReadWriteMany is not supported'}]}))
 elif args[:5]==['-n','adm-system','rollout','status','deployment/adm-lifecycle']:
@@ -603,6 +606,26 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
         "{error}"
     );
     fs::remove_file(root.path().join("bases-pending")).unwrap();
+    // A claim's access modes can't change, so setup applies the ones it has:
+    // a claim from before Longhorn was added stays the lifecycle's (ADM-295).
+    for mode in ["ReadWriteMany", "ReadWriteOnce"] {
+        fs::write(
+            root.path().join("bases-claim.json"),
+            json!({"spec":{"accessModes":[mode]}}).to_string(),
+        )
+        .unwrap();
+        assert!(!invoke(root.path(), &arguments, "\n\n\n\n").status.success());
+        let applied: Value =
+            serde_json::from_slice(&fs::read(root.path().join("applied.json")).unwrap()).unwrap();
+        let claim = applied["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["metadata"]["name"] == "adm-repository-bases")
+            .unwrap();
+        assert_eq!(claim["spec"]["accessModes"], json!([mode]));
+    }
+    fs::remove_file(root.path().join("bases-claim.json")).unwrap();
     assert_eq!(
         fs::read_to_string(root.path().join("controller-token")).unwrap(),
         token
@@ -633,8 +656,7 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     let error = String::from_utf8_lossy(&output.stderr);
     assert!(
         error.contains("Missing: Longhorn: ")
-            && error.contains("ADM requires Longhorn")
-            && error.contains("longhorn-default-setting")
+            && error.contains("Nothing was changed.")
             && error.contains("deploy/storage.md"),
         "{error}"
     );

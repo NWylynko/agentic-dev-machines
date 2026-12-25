@@ -141,6 +141,20 @@ RUN set -eux; arch="${TARGETARCH:-amd64}"; case "$arch" in \
     echo "$sha  /tmp/infisical.tar.gz" | sha256sum --check; \
     tar -xzf /tmp/infisical.tar.gz -C /usr/local/bin --no-same-owner infisical; infisical --version
 
+# Déjà vu's command, only in adm-dev, so that the tests an agent passed are left out in CI (ADM-318).
+# The release that scripts/dejavu names (tests/dejavu.test.mjs). It has no ARM build: there the
+# folder is empty, and scripts/dejavu runs every test.
+FROM debian:bookworm-slim AS dejavu-build
+ARG TARGETARCH
+ARG DEJAVU_VERSION=0.3.0
+ARG DEJAVU_SHA256_AMD64=746072a0d88a9e45ab024add324b6fe20d67c47d5542d3f82c4ccac29faf4e23
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN set -eux; mkdir -p /opt/dejavu/bin; \
+    if [ "${TARGETARCH:-amd64}" != amd64 ]; then echo "no dejavu build for ${TARGETARCH}"; exit 0; fi; \
+    curl -fsSLo /opt/dejavu/bin/dejavu "https://github.com/NWylynko/deja-vu/releases/download/v${DEJAVU_VERSION}/dejavu-linux-x64"; \
+    echo "$DEJAVU_SHA256_AMD64  /opt/dejavu/bin/dejavu" | sha256sum --check; \
+    chmod 0755 /opt/dejavu/bin/dejavu; test "$(/opt/dejavu/bin/dejavu version)" = "$DEJAVU_VERSION"
+
 FROM debian:bookworm-slim AS workspace-tools
 ARG NODE_VERSION
 ARG OH_MY_ZSH_REVISION=4d4cfc287e9d887b81242c0e431b5f49f9cec5c1
@@ -169,14 +183,17 @@ RUN ln -sfn /workspace/.adm/catalog /repos \
 # TASK-87: caches go on the Pod's scratch disk (/var/lib/adm-scratch, one Longhorn copy on the
 # Pod's node, deleted with the Pod); installed tools (fnm's Node versions, ~/.local) stay on the
 # replicated work volume. The directory is in the image too, so tools work without the mount.
-# TASK-176: the content-addressed language caches (Go build and modules, npm; Cargo's registry
+# TASK-176: the content-addressed language caches (Go build and modules, npm, pnpm; Cargo's registry
 # through adm-node-cache-links) go in /var/lib/adm-node-cache instead: one host folder per node,
 # shared by the coding workspaces there and kept under a cap by the adm-node-cache DaemonSet.
 # A bot's is its own scratch disk. Set here, not on the Pod, so a project image's own ENV wins.
-# pnpm 11 reads pnpm_config_store_dir (below); pnpm 8-10 only this rc, seeded into a new workspace's
-# ~. Not npm_config_store_dir or an npmrc: npm warns about store-dir on every command.
+# ADM-106: pnpm copies out of its shared store and never links, so that an edit in node_modules stays
+# in its workspace. pnpm 11 and later read pnpm_config_* (below); pnpm 8-10 only this rc, seeded into a
+# new workspace's ~. Not npm_config_store_dir or an npmrc: npm warns about store-dir on every command.
+# Without a global virtual store, or pnpm 11 and later install `pnpm add -g` and `pnpm dlx` tools in the
+# shared store itself.
 RUN install -d -o 1000 -g 1000 -m 0755 /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-node-cache /home/node/.config /home/node/.config/pnpm \
- && printf 'store-dir=/var/lib/adm-scratch/cache/pnpm-store\n' > /home/node/.config/pnpm/rc \
+ && printf 'store-dir=/var/lib/adm-node-cache/pnpm\npackage-import-method=copy\n' > /home/node/.config/pnpm/rc \
  && chown 1000:1000 /home/node/.config/pnpm/rc
 # TASK-205/206: agent shells (Pi's bash tool, Claude's Bash, `adm exec`, `adm shell -- CMD`) are
 # non-interactive and get only this environment. Installers read an exported SHELL; tools installed
@@ -193,7 +210,9 @@ ENV SHELL=/usr/bin/zsh \
     npm_config_cache=/var/lib/adm-node-cache/npm \
     GOCACHE=/var/lib/adm-node-cache/go-build \
     GOMODCACHE=/var/lib/adm-node-cache/go-mod \
-    pnpm_config_store_dir=/var/lib/adm-scratch/cache/pnpm-store \
+    pnpm_config_store_dir=/var/lib/adm-node-cache/pnpm \
+    pnpm_config_package_import_method=copy \
+    pnpm_config_enable_global_virtual_store=false \
     COREPACK_HOME=/var/lib/adm-scratch/cache/corepack \
     LANG=C.UTF-8
 WORKDIR /
@@ -225,7 +244,7 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-ins
  && rm -rf /var/lib/apt/lists/*
 
 FROM workspace-files AS agent-files
-COPY --chmod=755 image/adm-claude image/adm-claude-mcp image/adm-claude-credentials image/adm-claude-agents-file image/adm-claude-notes /usr/local/bin/
+COPY --chmod=755 image/adm-claude image/adm-claude-mcp image/adm-claude-credentials image/adm-claude-agents-file image/adm-claude-notes image/adm-claude-status-line /usr/local/bin/
 
 FROM agent-tools AS adm-bot
 COPY --link --from=runtime-modules /src/node_modules /opt/adm/node_modules
@@ -296,12 +315,15 @@ COPY --link --from=rust-toolchain /usr/local/cargo/bin /usr/local/cargo/bin
 COPY --link --from=go-toolchain /usr/local/go /usr/local/go
 COPY --link --from=kubectl-build /usr/local/bin/kubectl /usr/local/bin/kubectl
 COPY --link --from=kube-apiserver-build /usr/local/bin/kube-apiserver /usr/local/bin/etcd /usr/local/bin/
+# In a folder of its own: build.yml's verify gives the folder of `dejavu` to node, and the tests
+# take that folder off PATH to run without it.
+COPY --link --from=dejavu-build /opt/dejavu /opt/dejavu
 # `cargo install`/`go install` binaries on the work volume.
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/var/lib/adm-scratch/cache/cargo \
     CARGO_INSTALL_ROOT=/workspace/.adm/cargo \
     GOPATH=/workspace/.adm/go \
-    PATH=/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:$PATH
+    PATH=/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:/opt/dejavu/bin:$PATH
 RUN cargo --version && cargo fmt --version && cargo clippy --version && go version && kubectl version --client
 
 FROM dev-tools AS adm-dev
@@ -319,6 +341,17 @@ RUN chown root:root /usr/local/bin/adm-repositories /usr/local/bin/artifact-fs /
 # (containerd does not create it) and a passwd entry for the mounting user.
 RUN ln -s /proc/self/mounts /etc/mtab \
  && groupadd --gid 1000 node && useradd --uid 1000 --gid 1000 --no-create-home --shell /usr/sbin/nologin node
+
+# Not a role, and never published: the /repos file system tests, on what the sidecar ships
+# (CI's job `repositories`, ADM-288). Run it privileged, as UID 1000, with the number of runs.
+FROM adm-repositories AS repositories-test
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+COPY --from=go-build --chown=1000:1000 /go/pkg/mod /go/pkg/mod
+ENV PATH=/usr/local/go/bin:$PATH GOPATH=/go GOCACHE=/tmp/go-build HOME=/tmp
+COPY packages/repositories/ /src/packages/repositories/
+COPY image/adm-artifact-fs /src/image/adm-artifact-fs
+USER 1000:1000
+ENTRYPOINT ["/src/packages/repositories/test.sh", "--every-test"]
 
 FROM node:${NODE_VERSION}-bookworm AS adm-control
 COPY --from=adm-build /src/target/release/adm /usr/local/bin/adm

@@ -1,0 +1,43 @@
+# Gives a failed release run of build.yml one more try: its failed jobs run
+# again, once, on the same commit (ADM-305). A second failure releases nothing,
+# and the next window starts from main's newest commit.
+# GitHub starts this for every run of Build that ends, a pull request's too, and
+# reads it from main only. The job checks out nothing, and takes only the run's
+# number from it. tests/publish.test.mjs goes through the condition.
+name: Rerun a failed release
+
+on:
+  workflow_run:
+    workflows: [Build]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    # A release run is a scheduled one, or a manual one that build.yml's run-name
+    # calls "Urgent release: REASON", also one whose reason plan refused: it only
+    # refuses it again. The last line: starting this job again gives
+    # the release no third try.
+    if: >-
+      github.event.workflow_run.path == '.github/workflows/build.yml' &&
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      github.event.workflow_run.head_branch == 'main' &&
+      (github.event.workflow_run.event == 'schedule' ||
+      (github.event.workflow_run.event == 'workflow_dispatch' && startsWith(github.event.workflow_run.display_title, 'Urgent release: '))) &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.run_attempt == 1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Run the failed jobs again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          gh api --method POST "repos/$REPO/actions/runs/$RUN_ID/rerun-failed-jobs"
+          echo "The failed jobs of $GITHUB_SERVER_URL/$REPO/actions/runs/$RUN_ID run once more." >> "$GITHUB_STEP_SUMMARY"

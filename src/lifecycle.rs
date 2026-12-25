@@ -1,8 +1,18 @@
 //! Durable lifecycle operation receipts shared by CLI, bots, and Herdr.
 
+use crate::cluster::{KubernetesApiUnavailable, LIST_READ_LIMIT, READ_LIMIT, ask};
 use crate::token_digest::TokenDigest;
 use crate::workspaces::{Workspace, WorkspaceStore};
 use anyhow::{Context, Result, ensure};
+use k8s_openapi::api::{
+    authentication::v1::{TokenReview, TokenReviewSpec},
+    core::v1::Pod,
+};
+use kube::{
+    Api, ResourceExt,
+    api::{DynamicObject, ListParams, PostParams},
+    core::{ApiResource, GroupVersionKind},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -15,15 +25,17 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Bound on collecting every runtime's activity for one directory read. Healthy
-/// reads take ~0.25 s live, so one hung runtime delays a list by at most this.
-const RUNTIME_STATUS_TIMEOUT: Duration = Duration::from_secs(1);
+/// Bound on collecting every runtime's activity for one directory read, connecting
+/// included. Healthy reads take ~0.25 s live, so one hung runtime delays a list by at
+/// most this. On a node without spare CPU a runtime can need over a second (ADM-323).
+const RUNTIME_STATUS_TIMEOUT: Duration = Duration::from_secs(3);
+/// A list that takes longer logs where the time went.
+const SLOW_LIST: Duration = Duration::from_secs(1);
 const MAX_RUNTIME_STATUS_BYTES: u64 = 64 * 1024;
 pub(crate) const MAX_UPDATE_MAINTENANCE_SECONDS: u64 = 300;
 const UPDATE_MAINTENANCE_ACK_TIMEOUT: Duration = Duration::from_secs(25);
 static RUNTIME_MAINTENANCE_SIGNAL: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
-const POD_METRICS: &str =
-    "/apis/metrics.k8s.io/v1beta1/pods?labelSelector=app.kubernetes.io%2Fmanaged-by%3Dadm";
+pub(crate) const WORKSPACE_PODS: &str = "app.kubernetes.io/managed-by=adm";
 pub const INSTALLATION_GUIDE: &str = "https://github.com/NWylynko/agentic-dev-machines/blob/main/docs/installation.md#in-cluster-lifecycle-owner";
 
 pub fn setup_guidance(cli: &crate::Cli) -> String {
@@ -164,6 +176,10 @@ pub struct CreateIntent {
     /// The template admission fills this create from (`src/templates.rs`, ADM-84).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// Where admission took the image from, when the create named none and its
+    /// repository did (`src/dev_images.rs`, ADM-303); refused from a caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_from: Option<String>,
     /// The template's hidden MCP tools, as CONNECTOR:TOOL; refused from a caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_tools: Vec<String>,
@@ -216,6 +232,7 @@ impl CreateIntent {
             admitted_connectors: None,
             created_by_bot: None,
             template: workspace.template.clone(),
+            image_from: None,
             hidden_tools: workspace.hidden_tools.clone(),
             ticket: workspace.ticket.clone(),
             skip_queue: workspace.skip_queue,
@@ -1138,19 +1155,6 @@ fn request_with_token_timeout(
     Ok(value)
 }
 
-/// The lifecycle could not ask Kubernetes to review a runtime token. Runners treat
-/// this 503 as lifecycle unavailability and wait, rather than as a fence rejection.
-#[derive(Debug)]
-struct KubernetesApiUnavailable(String);
-
-impl std::fmt::Display for KubernetesApiUnavailable {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for KubernetesApiUnavailable {}
-
 pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Result<()> {
     if !workspaces
         .iter()
@@ -1158,19 +1162,30 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
     {
         return Ok(());
     }
+    let started = Instant::now();
     // Real bytes on disk per workspace (work + scratch, per copy) from
     // Longhorn, and the CPU and memory in use from metrics-server, read
     // alongside the Pods and runtimes (TASK-87, TASK-114, ADM-265).
-    let (result, disk, usage) = thread::scope(|scope| {
-        let disk = scope.spawn(|| crate::longhorn_storage::namespace_disk_use_bounded(cli));
-        let usage = scope.spawn(|| namespace_usage(cli));
-        let result = enrich_pods_and_runtimes(cli, workspaces);
-        (result, disk.join(), usage.join())
+    let (reads, disk, without_longhorn, usage) = thread::scope(|scope| {
+        let without_longhorn =
+            scope.spawn(|| timed(|| crate::longhorn_storage::runs_without_longhorn_bounded(cli)));
+        let disk =
+            scope.spawn(|| timed(|| crate::longhorn_storage::namespace_disk_use_bounded(cli)));
+        let usage = scope.spawn(|| timed(|| namespace_usage(cli)));
+        let reads = enrich_pods_and_runtimes(cli, workspaces);
+        (reads, disk.join(), without_longhorn.join(), usage.join())
     });
-    let disk = disk.unwrap_or_else(|_| Err(anyhow::anyhow!("Longhorn disk read panicked")));
-    let usage = usage.unwrap_or_else(|_| Err(anyhow::anyhow!("metrics read panicked")));
+    let (disk, disk_took) = disk.unwrap_or_else(|_| {
+        let error = anyhow::anyhow!("Longhorn disk read panicked");
+        (Err(error), Duration::ZERO)
+    });
+    let (without_longhorn, class_took) = without_longhorn.unwrap_or((false, Duration::ZERO));
+    let (usage, usage_took) = usage.unwrap_or_else(|_| {
+        let error = anyhow::anyhow!("metrics read panicked");
+        (Err(error), Duration::ZERO)
+    });
     // A queued agent has no Pod yet: its activity is its place in line.
-    crate::agent_queue::show_places_in_line(cli, workspaces);
+    let ((), queue_took) = timed(|| crate::agent_queue::show_places_in_line(cli, workspaces));
     crate::workspace_power::show_power_phases(cli, workspaces)?;
     // What a running create, update or destroy is doing (ADM-221).
     let operations = cli.store()?.running_operations()?;
@@ -1185,6 +1200,10 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
             status["operation"] = serde_json::json!({"kind":kind,"stage":stage});
         }
         match &disk {
+            _ if without_longhorn => {
+                status["diskUnavailable"] =
+                    serde_json::json!(crate::longhorn_storage::NEEDS_LONGHORN);
+            }
             Ok(totals) => {
                 status["diskBytes"] = serde_json::json!(
                     totals
@@ -1207,25 +1226,64 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
         }
     }
     crate::published_releases::show_versions(workspaces);
-    result
+    let took = started.elapsed();
+    if took > SLOW_LIST {
+        let count = workspaces.iter().filter(|w| w.phase != "deleted").count();
+        let runtimes = match (reads.asked, reads.unanswered.len()) {
+            (0, _) => "no runtime was asked".to_owned(),
+            (asked, 0) => format!("all {asked} runtimes answered"),
+            (asked, silent) => format!(
+                "{silent} of {asked} runtimes gave no answer: {}",
+                reads.unanswered.join(", ")
+            ),
+        };
+        eprintln!(
+            "adm lifecycle: slow list: {:.1} s for {count} workspaces: Pods {:.1} s, then runtimes {:.1} s, then queue {:.1} s; meanwhile disks {:.1} s, metrics {:.1} s, storage class {:.1} s; {runtimes}",
+            took.as_secs_f64(),
+            reads.pods_took.as_secs_f64(),
+            reads.runtimes_took.as_secs_f64(),
+            queue_took.as_secs_f64(),
+            disk_took.as_secs_f64(),
+            usage_took.as_secs_f64(),
+            class_took.as_secs_f64(),
+        );
+    }
+    Ok(())
+}
+
+fn timed<T>(read: impl FnOnce() -> T) -> (T, Duration) {
+    let started = Instant::now();
+    let value = read();
+    (value, started.elapsed())
+}
+
+/// What a list's Pods and runtimes took, for the line a slow list logs.
+struct PodAndRuntimeReads {
+    pods_took: Duration,
+    runtimes_took: Duration,
+    /// How many runtimes were asked for their status.
+    asked: usize,
+    /// The names of those that didn't answer.
+    unanswered: Vec<String>,
 }
 
 /// CPU cores and memory bytes each workspace uses now, from metrics-server:
 /// all its Pods and containers, so its Docker engine and `/repos` count too.
 fn namespace_usage(cli: &crate::Cli) -> Result<HashMap<String, (f64, f64)>> {
-    let metrics: Value = serde_json::from_slice(&crate::workspaces::kubectl_bounded(
-        cli,
-        &["get", "--raw", POD_METRICS],
-        None,
-    )?)
-    .context("decode Pod metrics")?;
+    let kind = GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", "PodMetrics");
+    let metrics = ask(cli, LIST_READ_LIMIT, "read Pod metrics", async |client| {
+        let kind = ApiResource::from_gvk_with_plural(&kind, "pods");
+        Api::<DynamicObject>::all_with(client, &kind)
+            .list(&ListParams::default().labels(WORKSPACE_PODS))
+            .await
+    })?;
     let mut totals: HashMap<String, (f64, f64)> = HashMap::new();
-    for pod in metrics["items"].as_array().into_iter().flatten() {
-        let Some(namespace) = pod["metadata"]["namespace"].as_str() else {
+    for pod in metrics {
+        let Some(namespace) = pod.namespace() else {
             continue;
         };
-        let total = totals.entry(namespace.to_owned()).or_default();
-        for container in pod["containers"].as_array().into_iter().flatten() {
+        let total = totals.entry(namespace).or_default();
+        for container in pod.data["containers"].as_array().into_iter().flatten() {
             total.0 += crate::workspace_size::quantity(&container["usage"]["cpu"]);
             total.1 += crate::workspace_size::quantity(&container["usage"]["memory"]);
         }
@@ -1233,22 +1291,15 @@ fn namespace_usage(cli: &crate::Cli) -> Result<HashMap<String, (f64, f64)>> {
     Ok(totals)
 }
 
-fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Result<()> {
-    let deadline = Instant::now() + RUNTIME_STATUS_TIMEOUT;
-    let pods = crate::workspaces::kubectl_bounded(
-        cli,
-        &[
-            "get",
-            "pods",
-            "--all-namespaces",
-            "-l",
-            "app.kubernetes.io/managed-by=adm",
-            "-o",
-            "json",
-        ],
-        None,
-    )
-    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).context("decode workspace Pod list"));
+fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> PodAndRuntimeReads {
+    let started = Instant::now();
+    let pods = crate::cluster::pods(cli, LIST_READ_LIMIT, None, WORKSPACE_PODS);
+    let mut reads = PodAndRuntimeReads {
+        pods_took: started.elapsed(),
+        runtimes_took: Duration::ZERO,
+        asked: 0,
+        unanswered: Vec::new(),
+    };
     match pods {
         Ok(pods) => {
             let mut requests = Vec::new();
@@ -1257,24 +1308,15 @@ fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> R
                 .enumerate()
                 .filter(|(_, workspace)| workspace.phase != "deleted")
             {
-                let matches = pods["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|pod| {
-                        pod["metadata"]["namespace"] == workspace.namespace
-                            && pod["metadata"]["labels"]["adm.dev/workspace-id"] == workspace.id
-                            && pod["metadata"]["labels"]["app.kubernetes.io/managed-by"] == "adm"
-                    })
+                let matches = pods
+                    .iter()
+                    .filter(|pod| is_pod_of(pod, workspace))
                     .collect::<Vec<_>>();
                 if matches.len() == 1 {
-                    let mut status = pod_runtime_status(matches[0]);
+                    let mut status = pod_runtime_status(&serde_json::json!(matches[0]));
                     status["activity"] = serde_json::json!({"status":"unavailable","error":"runtime status has not been queried"});
                     status["selectedModel"] = Value::Null;
-                    match matches[0]["status"]["podIP"]
-                        .as_str()
-                        .and_then(|ip| ip.parse::<IpAddr>().ok())
-                    {
+                    match pod_ip(matches[0]) {
                         Some(ip) => requests.push(RuntimeStatusTarget {
                             index,
                             workspace_id: workspace.id.clone(),
@@ -1295,32 +1337,47 @@ fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> R
                     );
                 }
             }
-            collect_runtime_status(cli, workspaces, requests, deadline);
+            // The runtimes' own time: a slow Pod list uses none of it (ADM-315).
+            let asked_at = Instant::now();
+            reads.asked = requests.len();
+            reads.unanswered = collect_runtime_status(
+                cli,
+                workspaces,
+                requests,
+                asked_at + RUNTIME_STATUS_TIMEOUT,
+            );
+            reads.runtimes_took = asked_at.elapsed();
         }
         Err(error) => {
+            let cause = format!("Kubernetes did not list the workspace Pods, so no agent was asked for its status: {error:#}").chars().take(2000).collect::<String>();
             for workspace in workspaces
                 .iter_mut()
                 .filter(|workspace| workspace.phase != "deleted")
             {
                 workspace.runtime_status = Some(
-                    serde_json::json!({"error":format!("runtime status unavailable: {error:#}"),"activity":{"status":"unavailable","error":format!("workspace Pod list unavailable: {error:#}").chars().take(2000).collect::<String>()},"selectedModel":null}),
+                    serde_json::json!({"error":cause,"activity":{"status":"unavailable","error":cause},"selectedModel":null}),
                 );
             }
         }
     }
-    Ok(())
+    reads
 }
 
+/// A runtime whose status a list couldn't read.
+struct UnreadRuntime {
+    /// It answered, but not with a status.
+    answered: bool,
+    cause: String,
+}
+
+/// Fills in each runtime's status. Returns the names of those that didn't answer.
 fn collect_runtime_status(
     cli: &crate::Cli,
     workspaces: &mut [Workspace],
     requests: Vec<RuntimeStatusTarget>,
     deadline: Instant,
-) {
-    let client = match reqwest::blocking::Client::builder()
-        .connect_timeout(Duration::from_secs(1))
-        .build()
-    {
+) -> Vec<String> {
+    let client = match reqwest::blocking::Client::builder().build() {
         Ok(client) => client,
         Err(_) => {
             mark_runtime_status_unavailable(
@@ -1328,9 +1385,13 @@ fn collect_runtime_status(
                 &requests,
                 "runtime status HTTP client is unavailable",
             );
-            return;
+            return requests
+                .iter()
+                .map(|target| workspaces[target.index].name.clone())
+                .collect();
         }
     };
+    let mut unanswered = Vec::new();
     // Every runtime is read at once so a list costs one runtime round trip.
     let (sender, receiver) = mpsc::channel();
     thread::scope(|scope| {
@@ -1346,7 +1407,13 @@ fn collect_runtime_status(
                 if remaining.is_zero() {
                     let _ = sender.send((
                         target.index,
-                        Err("runtime status collection exceeded its 1-second deadline".to_owned()),
+                        Err(UnreadRuntime {
+                            answered: false,
+                            cause: format!(
+                                "runtime status collection exceeded its {}-second deadline",
+                                RUNTIME_STATUS_TIMEOUT.as_secs()
+                            ),
+                        }),
                     ));
                     return;
                 }
@@ -1354,17 +1421,22 @@ fn collect_runtime_status(
                     "http://{host}:{}/v1/workspaces/{}/runtime-status",
                     cli.runtime_status_port, target.workspace_id
                 );
+                let not_a_status = |cause| UnreadRuntime {
+                    answered: true,
+                    cause,
+                };
                 let result = client
                     .get(endpoint)
                     .timeout(remaining)
                     .send()
                     // `{:#}` keeps the source chain (timeout, refused, DNS, ...);
                     // reqwest's own message only says "error sending request".
-                    .map_err(|error| {
-                        format!(
+                    .map_err(|error| UnreadRuntime {
+                        answered: false,
+                        cause: format!(
                             "runtime status request failed: {:#}",
                             anyhow::Error::new(error)
-                        )
+                        ),
                     })
                     .and_then(|response| {
                         let status = response.status();
@@ -1383,23 +1455,29 @@ fn collect_runtime_status(
                                     Some(format!(": {code}: {message}"))
                                 })
                                 .unwrap_or_default();
-                            return Err(format!("runtime status returned HTTP {status}{reported}"));
+                            return Err(not_a_status(format!(
+                                "runtime status returned HTTP {status}{reported}"
+                            )));
                         }
                         let mut body = Vec::new();
                         response
                             .take(MAX_RUNTIME_STATUS_BYTES + 1)
                             .read_to_end(&mut body)
-                            .map_err(|error| {
-                                format!(
+                            .map_err(|error| UnreadRuntime {
+                                answered: false,
+                                cause: format!(
                                     "read runtime status response failed: {:#}",
                                     anyhow::Error::new(error)
-                                )
+                                ),
                             })?;
                         if body.len() as u64 > MAX_RUNTIME_STATUS_BYTES {
-                            return Err("runtime status response exceeded 64 KiB".to_owned());
+                            return Err(not_a_status(
+                                "runtime status response exceeded 64 KiB".to_owned(),
+                            ));
                         }
-                        serde_json::from_slice::<Value>(&body)
-                            .map_err(|_| "runtime status response is invalid JSON".to_owned())
+                        serde_json::from_slice::<Value>(&body).map_err(|_| {
+                            not_a_status("runtime status response is invalid JSON".to_owned())
+                        })
                     });
                 let _ = sender.send((target.index, result));
             });
@@ -1427,6 +1505,14 @@ fn collect_runtime_status(
                             .get("connectors")
                             .cloned()
                             .unwrap_or_else(|| Value::Array(Vec::new()));
+                        // The Claude limits (ADM-320). Wrong numbers are only
+                        // left out: they say nothing about the agent.
+                        if let Some(usage) = report
+                            .get("claudeUsage")
+                            .and_then(crate::claude_usage::checked)
+                        {
+                            status["claudeUsage"] = usage;
+                        }
                         if let Some(browser) = report.get("browser") {
                             status["browser"] = browser.clone();
                         }
@@ -1458,10 +1544,17 @@ fn collect_runtime_status(
                     &mut workspaces[index],
                     "runtime returned an invalid status report",
                 ),
-                Err(error) => set_runtime_activity_unavailable(&mut workspaces[index], &error),
+                Err(unread) => {
+                    if !unread.answered {
+                        unanswered.push(workspaces[index].name.clone());
+                    }
+                    set_runtime_activity_unavailable(&mut workspaces[index], &unread.cause);
+                }
             }
         }
     });
+    unanswered.sort();
+    unanswered
 }
 
 fn valid_agents_file_report(agents_file: &Value) -> bool {
@@ -1707,6 +1800,16 @@ fn set_runtime_activity_unavailable(workspace: &mut Workspace, cause: &str) {
     }
 }
 
+/// Whether it is the Pod its agent runs in, and not its Docker engine's.
+pub(crate) fn is_pod_of(pod: &Pod, workspace: &Workspace) -> bool {
+    pod.metadata.namespace.as_ref() == Some(&workspace.namespace)
+        && pod.labels().get("adm.dev/workspace-id") == Some(&workspace.id)
+}
+
+pub(crate) fn pod_ip(pod: &Pod) -> Option<IpAddr> {
+    pod.status.as_ref()?.pod_ip.as_ref()?.parse().ok()
+}
+
 fn pod_runtime_status(pod: &Value) -> Value {
     let statuses = pod["status"]["containerStatuses"]
         .as_array()
@@ -1721,7 +1824,7 @@ fn pod_runtime_status(pod: &Value) -> Value {
             .or_else(|| status["state"]["terminated"]["reason"].as_str())
     });
     let failed = pod["status"]["phase"] == "Failed";
-    serde_json::json!({
+    let mut status = serde_json::json!({
         "podName":pod["metadata"]["name"],
         "podIP":pod["status"]["podIP"],
         "nodeName":pod["spec"]["nodeName"],
@@ -1729,7 +1832,11 @@ fn pod_runtime_status(pod: &Value) -> Value {
         "ready":ready,
         "containerReason":container_reason,
         "error":if failed { pod["status"]["message"].as_str().or(pod["status"]["reason"].as_str()) } else { None },
-    })
+    });
+    if let Some(restart) = crate::last_restart::of_pod(pod) {
+        status["lastRestart"] = restart;
+    }
+    status
 }
 
 /// TASK-91: a workspace whose lease holder Pod no longer exists has moved
@@ -1770,26 +1877,14 @@ fn revoke_lease_if_holder_pod_gone(
     reason: &str,
 ) -> Result<bool> {
     let workspace = store.find(workspace_id)?;
-    let pods: Value = serde_json::from_slice(&crate::workspaces::kubectl(
+    let holder_pod_exists = crate::cluster::pods(
         cli,
-        &[
-            "get",
-            "pods",
-            "-n",
-            &workspace.namespace,
-            "-l",
-            &format!("adm.dev/workspace-id={workspace_id}"),
-            "-o",
-            "json",
-        ],
-        None,
-    )?)
-    .context("decode workspace Pod list")?;
-    let holder_pod_exists = pods["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|pod| pod["metadata"]["uid"] == holder);
+        READ_LIMIT,
+        Some(&workspace.namespace),
+        &format!("adm.dev/workspace-id={workspace_id}"),
+    )?
+    .iter()
+    .any(|pod| pod.metadata.uid.as_deref() == Some(holder));
     if holder_pod_exists {
         return Ok(false);
     }
@@ -1911,46 +2006,36 @@ fn review_runtime_token(cli: &crate::Cli, authorization: &str) -> Result<Runtime
     if let Some(identity) = cached_runtime_identity(&token_digest) {
         return Ok(identity);
     }
-    let review_request = serde_json::json!({
-        "apiVersion":"authentication.k8s.io/v1",
-        "kind":"TokenReview",
-        "spec":{"token":token,"audiences":["adm-lifecycle"]}
-    });
-    let response = crate::workspaces::kubectl(
-        cli,
-        &[
-            "create",
-            "--raw",
-            "/apis/authentication.k8s.io/v1/tokenreviews",
-            "-f",
-            "-",
-        ],
-        Some(&serde_json::to_vec(&review_request)?),
-    )
-    .map_err(|error| {
-        anyhow::Error::new(KubernetesApiUnavailable(format!(
-            "TokenReview failed: {error:#}"
-        )))
+    let request = TokenReview {
+        spec: TokenReviewSpec {
+            token: token.to_owned(),
+            audiences: Some(vec!["adm-lifecycle".to_owned()]),
+        },
+        ..Default::default()
+    };
+    let review = ask(cli, READ_LIMIT, "TokenReview failed", async |client| {
+        Api::all(client)
+            .create(&PostParams::default(), &request)
+            .await
     })?;
-    let review: Value = serde_json::from_slice(&response)?;
+    let status = review.status.unwrap_or_default();
     ensure!(
-        review["status"]["authenticated"] == true,
+        status.authenticated == Some(true),
         "runtime caller is not authorized for workspace"
     );
     ensure!(
-        review["status"]["audiences"]
-            .as_array()
+        status
+            .audiences
             .is_some_and(|audiences| audiences.iter().any(|audience| audience == "adm-lifecycle")),
         "runtime token has the wrong audience"
     );
-    let username = review["status"]["user"]["username"]
-        .as_str()
-        .context("runtime identity is missing")?
-        .to_owned();
-    let pod_uid = review["status"]["user"]["extra"]["authentication.kubernetes.io/pod-uid"][0]
-        .as_str()
-        .context("runtime ServiceAccount token is not bound to a Pod")?
-        .to_owned();
+    let user = status.user.unwrap_or_default();
+    let username = user.username.context("runtime identity is missing")?;
+    let pod_uid = user
+        .extra
+        .and_then(|mut extra| extra.remove("authentication.kubernetes.io/pod-uid"))
+        .and_then(|uids| uids.into_iter().next())
+        .context("runtime ServiceAccount token is not bound to a Pod")?;
     ensure!(
         uuid::Uuid::parse_str(&pod_uid).is_ok(),
         "runtime ServiceAccount token is not bound to a Pod"
@@ -2056,32 +2141,11 @@ pub(crate) fn authorize_runtime_caller(
     // A token's Pod and the workspace owning its namespace never change, so one
     // lookup per reviewed token is enough (TASK-96).
     if !identity.owner_pod_confirmed {
-        let pods = crate::workspaces::kubectl(
-            cli,
-            &[
-                "get",
-                "pods",
-                "-n",
-                &source.namespace,
-                "-l",
-                "app.kubernetes.io/managed-by=adm",
-                "-o",
-                "json",
-            ],
-            None,
-        )?;
-        let pods: Value = serde_json::from_slice(&pods).context("decode runtime owner Pod list")?;
-        let live_owner_pods = pods["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|pod| {
-                pod["metadata"]["namespace"] == source.namespace
-                    && pod["metadata"]["uid"] == pod_uid.as_str()
-                    && pod["metadata"]["labels"]["adm.dev/workspace-id"] == source.id
-                    && pod["metadata"]["labels"]["app.kubernetes.io/managed-by"] == "adm"
-            })
-            .count();
+        let live_owner_pods =
+            crate::cluster::pods(cli, READ_LIMIT, Some(&source.namespace), WORKSPACE_PODS)?
+                .iter()
+                .filter(|pod| is_pod_of(pod, &source) && pod.metadata.uid.as_ref() == Some(pod_uid))
+                .count();
         ensure!(
             live_owner_pods == 1,
             "runtime caller is not authorized for workspace"

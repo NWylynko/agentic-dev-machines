@@ -30,7 +30,7 @@ fi
 # (TASK-176), created by the kubelet as root. Only the top folders, never the
 # whole cache: it is shared and can hold tens of GiB.
 if [ -d /var/lib/adm-node-cache ]; then
-  for dir in /var/lib/adm-node-cache /var/lib/adm-node-cache/go-build /var/lib/adm-node-cache/go-mod /var/lib/adm-node-cache/npm /var/lib/adm-node-cache/cargo /var/lib/adm-node-cache/cargo/registry /var/lib/adm-node-cache/cargo/git; do
+  for dir in /var/lib/adm-node-cache /var/lib/adm-node-cache/go-build /var/lib/adm-node-cache/go-mod /var/lib/adm-node-cache/npm /var/lib/adm-node-cache/pnpm /var/lib/adm-node-cache/cargo /var/lib/adm-node-cache/cargo/registry /var/lib/adm-node-cache/cargo/git; do
     mkdir -p "$dir"
     chown 1000:1000 "$dir"
   done

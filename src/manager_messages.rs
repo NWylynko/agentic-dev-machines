@@ -8,7 +8,9 @@
 //! `/v1/workspaces/MANAGER/agent-messages` (coding Pods cannot reach bot Pods).
 //! The coding Pod's token never leaves the lifecycle: the bot runner gets a
 //! one-delivery bearer instead, which it presents to `runtime/authorize` with
-//! action `message` to learn which agent is speaking.
+//! action `message` to learn which agent is speaking. Its answer is passed on:
+//! `waiting` when it keeps the text for a Claude that is starting (ADM-260,
+//! packages/runner/src/kept-messages.ts), as this file answers for a stopped bot.
 //!
 //! A bot adopts an agent whose manager bot was deleted (TASK-161,
 //! `adopt_agent`): `POST /v1/workspaces/AGENT/runtime/adopt` with the bot's
@@ -21,6 +23,8 @@
 //! `bot_messages.rs` has what is different.
 
 use crate::{
+    cluster::READ_LIMIT,
+    lifecycle::{WORKSPACE_PODS, is_pod_of, pod_ip},
     lifecycle_http::{Answer, Call, Refusal},
     lifecycle_routes::{Authorized, Speaker},
     token_digest::TokenDigest,
@@ -319,27 +323,10 @@ fn hand_over(
 
 /// The address of a workspace's one Pod.
 pub(crate) fn workspace_pod_ip(cli: &crate::Cli, workspace: &Workspace) -> Result<IpAddr> {
-    let pods: Value = serde_json::from_slice(&crate::workspaces::kubectl(
-        cli,
-        &[
-            "get",
-            "pods",
-            "-n",
-            &workspace.namespace,
-            "-l",
-            "app.kubernetes.io/managed-by=adm",
-            "-o",
-            "json",
-        ],
-        None,
-    )?)
-    .context("decode workspace Pod list")?;
-    let ips = pods["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|pod| pod["metadata"]["labels"]["adm.dev/workspace-id"] == workspace.id.as_str())
-        .filter_map(|pod| pod["status"]["podIP"].as_str()?.parse::<IpAddr>().ok())
+    let ips = crate::cluster::pods(cli, READ_LIMIT, Some(&workspace.namespace), WORKSPACE_PODS)?
+        .iter()
+        .filter(|pod| is_pod_of(pod, workspace))
+        .filter_map(pod_ip)
         .collect::<Vec<_>>();
     match ips.as_slice() {
         [ip] => Ok(*ip),

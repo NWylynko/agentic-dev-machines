@@ -6,10 +6,14 @@ mod auto_name;
 mod bot_messages;
 mod claude_agents;
 mod claude_login;
+mod claude_usage;
 mod client_release;
+mod cluster;
 mod cluster_requirements;
 mod connectors;
+mod controller_rollout;
 mod create_dialogue;
+mod dev_images;
 mod diagnostics;
 mod external_mcp;
 mod failover;
@@ -18,6 +22,7 @@ mod image_builds;
 mod images;
 mod infisical;
 mod installation_defaults;
+mod last_restart;
 mod lease;
 mod lifecycle;
 mod lifecycle_http;
@@ -44,6 +49,7 @@ mod setup;
 mod setup_connection;
 mod setup_control_plane;
 mod shell_sessions;
+mod storage_classes;
 mod storage_report;
 mod system_log;
 mod templates;
@@ -407,6 +413,14 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Show how much of the Claude 5-hour and 7-day limits is used, and when they reset.
+    ///
+    /// The newest numbers any running Claude Code agent or bot got, with their age.
+    Usage {
+        /// Print the numbers as JSON; one that isn't known is null.
+        #[arg(long)]
+        json: bool,
+    },
     /// The cluster image cache and the images in each workspace's Docker.
     Images {
         #[command(subcommand)]
@@ -425,7 +439,7 @@ pub enum Action {
         follow: bool,
     },
     /// Configure workspace defaults and optionally install the cluster controller.
-    Setup,
+    Setup(storage_classes::StorageOptions),
     /// Connect this client to an already-installed cluster without changing it.
     Connect,
     /// Update the managed CLI and the cluster's controller; workspaces keep their images.
@@ -1238,6 +1252,7 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 12] {
         match workspace["runtime_status"]["diskBytes"].as_u64() {
             _ if phase == "deleted" => "—".to_owned(),
             Some(bytes) => longhorn_storage::gib(bytes),
+            None if workspace["runtime_status"]["diskUnavailable"].is_string() => "—".to_owned(),
             None => "unknown".to_owned(),
         },
         workspace["workspace_image"]
@@ -1475,6 +1490,9 @@ fn print_status(status: &Value) {
     {
         println!("In progress: {kind}, {stage}");
     }
+    if let Some(line) = last_restart::status_line(&status["workspace"]) {
+        println!("{line}");
+    }
     for line in agent_queue::status_lines(&status["workspace"], &status["activity"]) {
         println!("{line}");
     }
@@ -1629,9 +1647,15 @@ fn print_summary_errors(status: &Value) {
         workspace["name"].as_str().unwrap_or("unknown"),
         workspace["id"].as_str().unwrap_or("unknown")
     );
+    // The Pod wasn't read, so nothing is known about the agent either (ADM-315).
+    let unread = activity["status"] == "unavailable"
+        && activity["error"].is_string()
+        && activity["error"] == workspace["runtime_status"]["error"];
     if workspace["phase"] != "deleted" {
         if let Some(error) = workspace["runtime_status"]["error"].as_str() {
-            if workspace["runtime_status"]["podPhase"] == "Failed" {
+            if unread {
+                println!("State unknown for {identity}: {error}");
+            } else if workspace["runtime_status"]["podPhase"] == "Failed" {
                 println!("Runtime failure for {identity}: {error}");
             } else {
                 println!("Runtime unavailable for {identity}: {error}");
@@ -1642,13 +1666,13 @@ fn print_summary_errors(status: &Value) {
             println!("Runtime unavailable for {identity}: workspace Pod is missing");
         }
     }
-    if let Some(error) = activity["error"].as_str() {
+    if let Some(error) = activity["error"].as_str().filter(|_| !unread) {
         match activity["status"].as_str() {
             Some("unavailable") => println!("Agent unavailable for {identity}: {error}"),
             Some("error") => println!("Agent failure for {identity}: {error}"),
             _ => println!("Agent error for {identity}: {error}"),
         }
-    } else if activity["status"] == "unavailable" {
+    } else if activity["status"] == "unavailable" && !unread {
         println!("Agent unavailable for {identity}: workspace runtime did not report a cause");
     }
     if let Some(agents_file) = workspace["runtime_status"].get("agentsFile") {
@@ -1927,6 +1951,9 @@ fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Wo
         })),
     )?;
     print_warnings(&receipt);
+    if let Some(image) = receipt["image"].as_str() {
+        eprintln!("adm: image {image}");
+    }
     let operation_id = receipt["operationId"]
         .as_str()
         .context("lifecycle receipt omitted operationId")?;
@@ -2655,13 +2682,14 @@ fn run(cli: &Cli) -> Result<()> {
         Action::Storage { json } => storage_report::run_storage(cli, *json),
         Action::Nodes { json } => node_report::run(cli, *json),
         Action::Timeline { names, since, json } => agent_states::run(cli, names, *since, *json),
+        Action::Usage { json } => claude_usage::run(cli, *json),
         Action::Images { command } => images::run_images(cli, command),
         Action::SystemLog {
             service,
             since,
             follow,
         } => system_log::run(cli, service.as_deref(), since, *follow),
-        Action::Setup => setup::run(cli),
+        Action::Setup(options) => setup::run(cli, options),
         Action::Connect => setup::connect(cli),
         Action::Update {
             version,
@@ -3214,7 +3242,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
         || !matches!(
             cli.command,
             Action::Completions { .. }
-                | Action::Setup
+                | Action::Setup(_)
                 | Action::Update { .. }
                 | Action::UpdateServices { .. }
                 | Action::LifecycleServe { .. }

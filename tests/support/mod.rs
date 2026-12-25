@@ -7,7 +7,11 @@
 #![allow(dead_code)]
 
 #[cfg(target_os = "linux")]
+pub mod api_proxy;
+#[cfg(target_os = "linux")]
 pub mod api_server;
+pub mod kubectl_api;
+pub mod lease_stub;
 
 use std::{
     fs,
@@ -18,6 +22,43 @@ use std::{
     process::{Command, Output},
     thread::JoinHandle,
 };
+#[cfg(target_os = "linux")]
+use std::{
+    net::Ipv4Addr,
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+};
+
+/// A port that stays this test's: bound but never listened on, so the system
+/// gives it to no other server (ADM-187), and every connection goes to the one
+/// that the test starts on it. `shared_by` is the option which that server
+/// binds with too: `SO_REUSEADDR` for Rust's `TcpListener`.
+#[cfg(target_os = "linux")]
+pub fn reserve_port(shared_by: libc::c_int) -> (u16, OwnedFd) {
+    unsafe {
+        let descriptor = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        assert!(descriptor >= 0, "{}", std::io::Error::last_os_error());
+        let socket = OwnedFd::from_raw_fd(descriptor);
+        let on: libc::c_int = 1;
+        let shared = libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            shared_by,
+            (&raw const on).cast(),
+            size_of_val(&on) as libc::socklen_t,
+        );
+        assert_eq!(shared, 0, "{}", std::io::Error::last_os_error());
+        let mut address: libc::sockaddr_in = std::mem::zeroed();
+        address.sin_family = libc::AF_INET as libc::sa_family_t;
+        address.sin_addr.s_addr = u32::from(Ipv4Addr::LOCALHOST).to_be();
+        let size = size_of_val(&address) as libc::socklen_t;
+        let bound = libc::bind(socket.as_raw_fd(), (&raw const address).cast(), size);
+        assert_eq!(bound, 0, "{}", std::io::Error::last_os_error());
+        // Only asks for the address: the socket doesn't listen.
+        let listener = TcpListener::from(socket);
+        let port = listener.local_addr().unwrap().port();
+        (port, listener.into())
+    }
+}
 
 /// A `kubectl` in `folder` for a command that needs nothing from the cluster
 /// but its own addresses, as `adm manifest` does (ADM-161).
@@ -144,4 +185,54 @@ impl<T: Send + 'static> FakeHttpServer<T> {
         }
         join_fake_server("fake HTTP server", self.server, output)
     }
+}
+
+/// A cluster with no GitHub login. Every test lifecycle asks it for image pull
+/// credentials unless the test names its own authority in `service-env.json`.
+pub fn logged_out_authority_url() -> &'static str {
+    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URL.get_or_init(|| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        serve_github_login(listener, None);
+        url
+    })
+}
+
+/// The shared authority's GitHub login route: `login`, or logged out.
+pub fn serve_github_login(listener: TcpListener, login: Option<serde_json::Value>) {
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => request.extend_from_slice(&chunk[..count]),
+                }
+            }
+            let (status, body) = if request.starts_with(b"GET /v1/connectors ") {
+                // No MCP connectors: every create reads the default ones (ADM-218).
+                ("200 OK", "[]".to_owned())
+            } else if !request.starts_with(b"GET /v1/runtime/repos/token ") {
+                (
+                    "404 Not Found",
+                    r#"{"error":{"code":"NOT_FOUND"}}"#.to_owned(),
+                )
+            } else if let Some(login) = &login {
+                ("200 OK", login.to_string())
+            } else {
+                (
+                    "409 Conflict",
+                    r#"{"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"not logged in"}}"#
+                        .to_owned(),
+                )
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
 }
