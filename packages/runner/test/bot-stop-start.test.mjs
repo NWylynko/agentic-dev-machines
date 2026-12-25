@@ -334,6 +334,9 @@ test(
     running(c.agent);
     assert.deepEqual(await c.prompts(), ["Before."]);
     await c.call("promptAgent", { agentId, message: "After." });
-    assert.deepEqual(await c.prompts(), ["Before.", "After."]);
+    // It joins the history when the turn of "Before." ends, if that still runs.
+    let prompts = await c.prompts();
+    while (prompts.length < 2) prompts = await c.prompts();
+    assert.deepEqual(prompts, ["Before.", "After."]);
   },
 );
