@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { serveLease } from "../../../tests/support/lease-stub.mjs";
+import { unusedFixedPort } from "../../runner/test/fixed-port.mjs";
 
 // The CLI under test: CI's `cargo test` builds it before `npm test`.
 export const admBinary =
@@ -38,16 +39,6 @@ function capture(child) {
   child.stdout?.on("data", (chunk) => (output.stdout += chunk));
   child.stderr?.on("data", (chunk) => (output.stderr += chunk));
   return output;
-}
-
-async function freePort() {
-  const server = createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const { port } = server.address();
-  server.close();
-  await once(server, "close");
-  return port;
 }
 
 /**
@@ -345,7 +336,7 @@ export async function startCluster(
 
   /** The first replica; its own address is the public URL Claude knows. */
   const startServers = async (count = 1) => {
-    const port = await freePort();
+    const port = await unusedFixedPort();
     const publicUrl = `http://127.0.0.1:${port}/mcp`;
     const replicas = [];
     for (let index = 0; index < count; index++)

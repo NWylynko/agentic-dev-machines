@@ -335,22 +335,9 @@ fn fake_servers_survive_connections_that_close_without_a_request() {
     }
 }
 
-/// Where a test's lifecycle will be, also after a restart. The port is held
-/// until the test's process ends: a server that got it in between, such as a
-/// Lease stub, would answer in the lifecycle's place (ADM-319).
-#[cfg(target_os = "linux")]
+/// Where a test's lifecycle will be, also after a restart.
 fn lifecycle_url() -> (String, u16) {
-    let (port, held) = support::reserve_port(libc::SO_REUSEADDR);
-    std::mem::forget(held);
-    (format!("http://127.0.0.1:{port}"), port)
-}
-
-/// macOS lets no server on a port that is held, so there another one can still
-/// get it.
-#[cfg(not(target_os = "linux"))]
-fn lifecycle_url() -> (String, u16) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let port = support::held_port();
     (format!("http://127.0.0.1:{port}"), port)
 }
 
@@ -756,6 +743,12 @@ elif args[:2] == ['get','pods']:
         print('Unable to connect to the server: net/http: TLS handshake timeout',file=sys.stderr); sys.exit(1)
     # ADM-315: how many seconds a list of every workspace's Pods takes.
     if '--all-namespaces' in args and (root/'slow-pod-list').exists(): time.sleep(float((root/'slow-pod-list').read_text()))
+    # ADM-317: a list of every workspace's Pods that fails, with this on stderr.
+    if '--all-namespaces' in args and (root/'failing-pod-list').exists(): sys.exit((root/'failing-pod-list').read_text())
+    # ADM-324: the same for the list of one workspace's Pods.
+    one=args[args.index('-n')+1] if '-n' in args else ''
+    if (root/('slow-pod-list-'+one)).exists(): time.sleep(float((root/('slow-pod-list-'+one)).read_text()))
+    if (root/('failing-pod-list-'+one)).exists(): sys.exit((root/('failing-pod-list-'+one)).read_text())
     count_path=root/'pod-list-requests'
     with locked():
         count=int(count_path.read_text()) if count_path.exists() else 0
@@ -14731,6 +14724,120 @@ fn a_bots_message_wakes_a_stopped_bot() {
     );
 }
 
+/// ADM-324: without the runner's address a forced stop goes on without ending the
+/// agent's work, so it waits longer for Kubernetes than any other request does.
+#[test]
+fn a_forced_stop_still_reaches_its_agent_when_kubernetes_is_slow() {
+    let fixture = start_power_fixture();
+    let agent = fixture.ready_workspace(workspace_spec("slow-to-find"));
+    let (id, namespace) = (
+        agent["id"].as_str().unwrap(),
+        agent["namespace"].as_str().unwrap(),
+    );
+    // Over the 10 s that a request from a workspace may take.
+    let slow = fixture.file(&format!("slow-pod-list-{namespace}"));
+    fs::write(&slow, "11").unwrap();
+    let stop = fixture.admitted("stop", id, json!({"force":true}));
+    let asked = Instant::now();
+    while fixture.lines("drains").is_empty() && asked.elapsed() < Duration::from_secs(25) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::remove_file(&slow).unwrap();
+    fixture.operation_reaches(&stop, "completed");
+    assert_eq!(
+        fixture.lines("drains").first(),
+        Some(&format!("{id} force")),
+        "the stop asked the agent to end its work"
+    );
+}
+
+/// ADM-324: a report or message whose receiver's Pods Kubernetes didn't list says
+/// so. The receiver may be running, and the sender must not take it for gone.
+#[test]
+fn a_message_whose_pod_list_failed_says_so_and_not_that_the_receiver_is_gone() {
+    let fixture = start_power_fixture();
+    fs::write(fixture.file("expected-namespace"), "adm-none").unwrap();
+    let (boss, other) = (fixture.bot("boss"), fixture.bot("other"));
+    let agent = fixture.ready_workspace(workspace_spec("reporter"));
+    let boss_id = boss["id"].as_str().unwrap();
+    fixture
+        .database()
+        .execute(
+            "UPDATE workspaces SET spec=json_set(spec,'$.manager',?2) WHERE id=?1",
+            [agent["id"].as_str().unwrap(), boss_id],
+        )
+        .unwrap();
+    let senders = [
+        (fixture.leased_pod_token(&agent), "manager bot"),
+        (fixture.leased_pod_token(&other), "bot"),
+    ];
+    // Each sender's request IDs are its own; the runner admits one once.
+    let send = |token: &str, id: &str| {
+        fixture.message_bot(token, boss_id, &format!("{id}."), &format!("{id}-{token}"))
+    };
+    let counted = || -> i64 {
+        fixture
+            .database()
+            .query_row("SELECT COUNT(*) FROM bot_messages", [], |row| row.get(0))
+            .unwrap()
+    };
+    for (token, _) in &senders {
+        assert_eq!(send(token, "first").0, 202);
+    }
+    let not_listed = |called: &str| {
+        json!({"error":{"code":"WORKSPACE_UNAVAILABLE","message":format!(
+            "Kubernetes did not list the workspace Pods, so this message was not delivered to {called} boss ({boss_id}), which may be running. If an earlier try got no answer, that one may still have arrived."
+        )}})
+    };
+
+    let namespace = boss["namespace"].as_str().unwrap();
+    let failing = fixture.file(&format!("failing-pod-list-{namespace}"));
+    let raw = "Unable to connect to the server: dial tcp 10.0.0.9:6443: i/o timeout";
+    fs::write(&failing, raw).unwrap();
+    for (token, called) in &senders {
+        assert_eq!(send(token, "second"), (410, not_listed(called)));
+    }
+    assert!(
+        fixture
+            .lines("service.log")
+            .iter()
+            .any(|line| line.contains("boss") && line.contains(raw)),
+        "the lifecycle's log has Kubernetes' own error"
+    );
+    fs::remove_file(&failing).unwrap();
+
+    // Far longer than the list may take: it only comes back if ADM gives up on it.
+    let slow = fixture.file(&format!("slow-pod-list-{namespace}"));
+    fs::write(&slow, "600").unwrap();
+    assert_eq!(
+        send(&senders[0].0, "second"),
+        (410, not_listed(senders[0].1))
+    );
+    fs::remove_file(&slow).unwrap();
+    assert_eq!(fixture.lines("turns").len(), 2, "no failed one arrived");
+    assert_eq!(counted(), 1, "nor does one count for the pair's limit");
+
+    // The same request goes through once the list works again.
+    for (token, _) in &senders {
+        assert_eq!(send(token, "second").0, 202);
+    }
+    assert_eq!(fixture.lines("turns").len(), 4);
+
+    // A Pod that is listed and isn't there is told as before.
+    fs::remove_file(fixture.file("runtime-ip")).unwrap();
+    for (token, called) in &senders {
+        assert_eq!(
+            send(token, "third"),
+            (
+                410,
+                json!({"error":{"code":"WORKSPACE_UNAVAILABLE","message":format!(
+                    "{called} boss ({boss_id}) is not running: its workspace Pod is missing or has no IP"
+                )}})
+            )
+        );
+    }
+}
+
 /// `adm update` passes a stopped workspace by; `adm update-workspace` records
 /// its new images without a Pod, and the next start runs them.
 #[test]
@@ -15129,6 +15236,68 @@ fn a_pod_list_that_hangs_ends_and_is_named_as_the_cause() {
         .rfind(|line| line.contains("slow list"))
         .unwrap();
     assert!(line.contains(", storage class 5."), "{line}");
+}
+
+/// ADM-317: what needs the Pod names a failed Pod list as the reason, and calls a
+/// repeat safe only where it is. Another bot learns that much and no more.
+#[test]
+fn a_failed_pod_list_is_the_reason_that_commands_and_bots_give() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
+    let agent = fixture.ready_workspace(workspace_spec("unread"));
+    let boss = fixture.bot("boss");
+    let other = fixture.bot("other");
+    let token = fixture.leased_pod_token(&boss);
+    let bots = || {
+        let (status, bots) = fixture.with_token(&token, "GET", "/v1/runtime/bots", &Value::Null);
+        assert_eq!(status, 200, "{bots}");
+        bots[0].clone()
+    };
+    let entry =
+        |status: &str| json!({"id":other["id"],"name":"other","harness":"pi","status":status});
+
+    // A bot's own error stays its own: it can quote what is on its screen.
+    let own =
+        json!({"activity":{"status":"error","error":"other's own screen"},"selectedModel":null});
+    let report = format!("runtime-status-{}.json", other["id"].as_str().unwrap());
+    fs::write(fixture.file(&report), own.to_string()).unwrap();
+    wait_for(|| (bots() == entry("error")).then_some(()));
+
+    let raw = "Unable to connect to the server: dial tcp 10.0.0.9:6443: i/o timeout";
+    fs::write(fixture.file("failing-pod-list"), raw).unwrap();
+    let mut unread = entry("unavailable");
+    unread["error"] = json!(
+        "Kubernetes did not list the workspace Pods, so this bot was not asked for its status and may be working. Listing the bots again is safe."
+    );
+    assert_eq!(bots(), unread, "ADM's own words, without Kubernetes'");
+
+    // What the bot tools go by (bot-management.ts): an error and no Pod phase.
+    let (_, agents) = fixture.with_token(&token, "GET", "/v1/runtime/workspaces", &Value::Null);
+    let status = &agents[0]["runtime_status"];
+    assert_eq!(agents[0]["id"], agent["id"], "{agents}");
+    assert!(status["error"].as_str().unwrap().contains(raw), "{status}");
+    assert!(status["podPhase"].is_null(), "{status}");
+
+    for (arguments, advice) in [
+        (&["unread"][..], "Trying again is safe."),
+        (&["history", "unread"], "Trying again is safe."),
+        (
+            &["prompt", "unread", "Fix it."],
+            "This request was not sent to it. If an earlier one may have arrived, check adm history unread before you run the command again.",
+        ),
+    ] {
+        let output = run_released_adm(&fixture, "v9.9.9", fixture.port, arguments);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{arguments:?}");
+        assert!(
+            stderr.contains("could not reach unread: Kubernetes did not list the workspace Pods"),
+            "{arguments:?}: {stderr}"
+        );
+        assert!(
+            stderr.trim_end().ends_with(advice),
+            "{arguments:?}: {stderr}"
+        );
+        assert!(!stderr.contains("no ready Pod"), "{arguments:?}: {stderr}");
+    }
 }
 
 // --- ADM-250: agent slots follow the live nodes ----------------------------------

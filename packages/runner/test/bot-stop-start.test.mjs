@@ -289,3 +289,61 @@ test(
     );
   },
 );
+
+/** What the lifecycle reports of every agent when it couldn't list the Pods (ADM-315). */
+const POD_LIST_FAILED =
+  "Kubernetes did not list the workspace Pods, so no agent was asked for its status: kubectl get pods: gave no answer within 5 s";
+
+test(
+  "a failed Pod list is named as the reason an agent wasn't reached, and only a harmless repeat is called safe (ADM-317)",
+  { timeout: 60_000 },
+  async (t) => {
+    const c = await botWithAgent(t);
+    const agentId = "alpha";
+    await c.call("promptAgent", { agentId, message: "Before." });
+    c.agent.runtime_status = {
+      error: POD_LIST_FAILED,
+      activity: { status: "unavailable", error: POD_LIST_FAILED },
+      selectedModel: null,
+    };
+    const refusals = {};
+    for (const [tool, args] of [
+      ["monitorAgent", {}],
+      ["abortAgent", {}],
+      ["promptAgent", { message: "After." }],
+      ["saveAgentGoal", { goal: { description: "Ship it" } }],
+      ["saveAgentLoop", { loop: { prompt: "again", intervalMs: 60_000 } }],
+    ]) {
+      const { error } = await c.call(tool, { agentId, ...args });
+      assert.ok(error?.includes(POD_LIST_FAILED), `${tool}: ${error}`);
+      assert.match(error, /albatross/, tool);
+      assert.doesNotMatch(error, /no routable Pod IP/, tool);
+      refusals[tool] = error;
+    }
+    for (const tool of ["monitorAgent", "abortAgent"])
+      assert.match(refusals[tool], /Trying again is safe\.$/);
+    // A second call is a new request to the agent, which can't tell it from the first.
+    for (const tool of ["promptAgent", "saveAgentGoal", "saveAgentLoop"])
+      assert.match(
+        refusals[tool],
+        /This try sent it nothing\. .*If an earlier try may have arrived, look with monitorAgent first/,
+      );
+
+    // An agent whose Pod really is missing is still told apart.
+    c.agent.runtime_status = {
+      podPhase: "Missing",
+      ready: false,
+      activity: { status: "unavailable", error: "workspace Pod is missing" },
+    };
+    const missing = await c.call("monitorAgent", { agentId });
+    assert.match(missing.error, /no routable Pod IP/);
+
+    running(c.agent);
+    assert.deepEqual(await c.prompts(), ["Before."]);
+    await c.call("promptAgent", { agentId, message: "After." });
+    // It joins the history when the turn of "Before." ends, if that still runs.
+    let prompts = await c.prompts();
+    while (prompts.length < 2) prompts = await c.prompts();
+    assert.deepEqual(prompts, ["Before.", "After."]);
+  },
+);

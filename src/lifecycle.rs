@@ -518,6 +518,9 @@ pub(crate) fn wait_for_runtime_maintenance(
     }
 }
 
+/// How the error of a workspace starts whose Pod nobody read.
+pub(crate) const PODS_NOT_LISTED: &str = "Kubernetes did not list the workspace Pods";
+
 #[derive(Clone)]
 struct RuntimeStatusTarget {
     index: usize,
@@ -1418,7 +1421,11 @@ fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> P
             reads.runtimes_took = asked_at.elapsed();
         }
         Err(error) => {
-            let cause = format!("Kubernetes did not list the workspace Pods, so no agent was asked for its status: {error:#}").chars().take(2000).collect::<String>();
+            let cause =
+                format!("{PODS_NOT_LISTED}, so no agent was asked for its status: {error:#}")
+                    .chars()
+                    .take(2000)
+                    .collect::<String>();
             for workspace in workspaces
                 .iter_mut()
                 .filter(|workspace| workspace.phase != "deleted")

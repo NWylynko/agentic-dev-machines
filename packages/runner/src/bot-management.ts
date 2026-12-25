@@ -18,6 +18,9 @@ export type RuntimeWorkspace = {
   waiting_prompts?: number;
   runtime_status?: {
     podIP?: string;
+    podPhase?: string;
+    /** Without a podPhase: why nobody read its Pod (ADM-315). */
+    error?: string;
     ready?: boolean;
     /** How long it has been idle, or why it doesn't count as idle. */
     idle?: { forSeconds: number; blockedBy?: string[] };
@@ -136,6 +139,9 @@ export type BotAgentManagement = {
   ): Promise<unknown>;
 };
 
+/** Actions that the agent would do twice when a tool is called twice. */
+const NEW_REQUEST_EACH_CALL = new Set(["prompt", "goal", "loop"]);
+
 export function botAgentManagementFromEnvironment(config: {
   lifecycleUrl?: string;
   tokenFile?: string;
@@ -234,7 +240,16 @@ export function botAgentManagementFromEnvironment(config: {
         typeof entry === "object" &&
         (entry as RuntimeWorkspace).id === id,
     );
-    const podIP = workspace?.runtime_status?.podIP;
+    const { podIP, podPhase, error } = workspace?.runtime_status ?? {};
+    // Its Pod wasn't read, so it isn't known to be gone (ADM-317).
+    if (error && !podPhase)
+      throw new Error(
+        `Could not reach coding agent ${workspace!.name} (${id}): ${error}. ${
+          NEW_REQUEST_EACH_CALL.has(action)
+            ? "This try sent it nothing. The agent takes another call as a new request. If an earlier try may have arrived, look with monitorAgent first; otherwise trying again is safe."
+            : "Trying again is safe."
+        }`,
+      );
     if (!podIP)
       throw new Error(`Coding workspace ${id} has no routable Pod IP`);
     const host = podIP.includes(":") ? `[${podIP}]` : podIP;

@@ -60,6 +60,25 @@ pub fn reserve_port(shared_by: libc::c_int) -> (u16, OwnedFd) {
     }
 }
 
+/// A port on 127.0.0.1 that refuses every connection until a Rust server which
+/// names it listens there, also after a restart. It is held until the test's
+/// process ends: a server that got it in between, such as a Lease stub, would
+/// answer in the other's place (ADM-319, ADM-321).
+#[cfg(target_os = "linux")]
+pub fn held_port() -> u16 {
+    let (port, held) = reserve_port(libc::SO_REUSEADDR);
+    std::mem::forget(held);
+    port
+}
+
+/// macOS lets no server on a port that is held, so there another one can still
+/// get it.
+#[cfg(not(target_os = "linux"))]
+pub fn held_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+}
+
 /// The addresses of a test's cluster, unless it has a `cluster-network.json`.
 pub const CLUSTER_ADDRESSES: &str = include_str!("cluster-addresses.json");
 
