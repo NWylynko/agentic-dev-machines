@@ -35,7 +35,11 @@ pub fn ask_missing(cli: &Cli, options: &mut workspaces::CreateOptions) -> Result
         options.model = ask_model(cli, &harness)?;
     }
     if !given("image") {
-        options.image = ask_image(cli, &options.role, &options.image)?;
+        let own = own_image(cli, options.selected_repo())?;
+        if let Some(image) = ask_image(cli, &options.role, &options.image, own.as_deref())? {
+            options.image = image;
+            options.given.push("image".to_owned());
+        }
     }
     Ok(())
 }
@@ -167,9 +171,36 @@ fn ask_model(cli: &Cli, harness: &str) -> Result<Option<String>> {
     }
 }
 
-fn ask_image(cli: &Cli, role: &str, default: &str) -> Result<String> {
-    let recent = recent_images(&cli.workspaces(true)?, role, default, workspaces::now());
-    let mut choices = vec![format!("{default} (release image, default)")];
+/// The image repository `repo` may name its agents' image in (ADM-303).
+fn own_image(cli: &Cli, repo: Option<&String>) -> Result<Option<String>> {
+    let Some(repo) = repo else {
+        return Ok(None);
+    };
+    let registry = cli.request_lifecycle("GET", "/v1/repos/registry", None)?;
+    Ok(registry["repositories"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|entry| {
+            entry["repo"]
+                .as_str()
+                .is_some_and(|name| name.eq_ignore_ascii_case(repo))
+        })
+        .find_map(|entry| entry["devImage"].as_str().map(str::to_owned)))
+}
+
+/// None for the default, which admission fills in: the image the repository
+/// names (`own`), or the release's.
+fn ask_image(cli: &Cli, role: &str, release: &str, own: Option<&str>) -> Result<Option<String>> {
+    let recent = recent_images(&cli.workspaces(true)?, role, release, workspaces::now());
+    let mut choices = match own {
+        Some(own) => vec![
+            format!("{own}, the build the repository's .dev-image names (default)"),
+            format!("{release} (release image)"),
+        ],
+        None => vec![format!("{release} (release image, default)")],
+    };
+    let first_recent = choices.len();
     choices.extend(
         recent
             .iter()
@@ -177,18 +208,21 @@ fn ask_image(cli: &Cli, role: &str, default: &str) -> Result<String> {
     );
     choices.push("another: type an image".to_owned());
     let picked = pick("Image?", &choices)?;
-    Ok(if picked == 0 {
-        default.to_owned()
-    } else if let Some(image) = recent.get(picked - 1) {
-        image.image.clone()
-    } else {
-        loop {
-            let image = ask("Image name? ")?;
-            if !image.is_empty() {
-                break image;
-            }
+    if picked == 0 {
+        return Ok(None);
+    }
+    if picked < first_recent {
+        return Ok(Some(release.to_owned()));
+    }
+    if let Some(image) = recent.get(picked - first_recent) {
+        return Ok(Some(image.image.clone()));
+    }
+    loop {
+        let image = ask("Image name? ")?;
+        if !image.is_empty() {
+            return Ok(Some(image));
         }
-    })
+    }
 }
 
 #[derive(Debug, PartialEq)]

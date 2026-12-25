@@ -91,6 +91,12 @@ const server = createServer(async (request, response) => {
     response.end(JSON.stringify({ repo: body.repo, ref: "main" }));
     return;
   }
+  // And its question whether the repository names an image (ADM-303).
+  if (path === "/v1/repos/dev-image") {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ missing: true }));
+    return;
+  }
   if (path === "/v1/connectors") {
     response.writeHead(200, { "content-type": "application/json" });
     response.end("[]");
