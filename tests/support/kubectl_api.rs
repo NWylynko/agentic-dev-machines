@@ -1,20 +1,20 @@
-//! The Kubernetes API for `adm failover-serve` in a test whose cluster is a
-//! fake kubectl (ADM-168): the lifecycle under test still runs that kubectl, so
-//! the sweep has to see and change the same objects. Each request becomes the
-//! kubectl command that does the same. The sweep itself is tested on a real API
-//! server, in `tests/kubernetes.rs`.
+//! The Kubernetes API in a test whose cluster is a fake kubectl (ADM-168).
+//! ADM still runs that kubectl for what hasn't moved to kube-rs, so what has
+//! must see and change the same objects. Each request becomes the kubectl
+//! command that does the same. What has moved is tested on a real API server,
+//! in `tests/kubernetes.rs`.
 
 use super::lease_stub::{self, Request};
 use serde_json::{Value, json};
 use std::{
     io::Write,
-    net::{TcpListener, TcpStream},
+    net::TcpListener,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     thread,
 };
 
-/// Serves `folder`'s kubectl until the test's process ends; the kubeconfig that
+/// For `adm failover-serve`: serves `folder`'s kubectl until the test's process ends; the kubeconfig that
 /// leads to it. `environment` is for each kubectl.
 pub fn serve(folder: &Path, environment: &[(&'static str, &'static str)]) -> PathBuf {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -25,13 +25,24 @@ pub fn serve(folder: &Path, environment: &[(&'static str, &'static str)]) -> Pat
     thread::spawn(move || {
         for connection in listener.incoming().flatten() {
             let (folder, environment) = (folder.clone(), environment.clone());
-            thread::spawn(move || answer(connection, &folder, &environment));
+            thread::spawn(move || {
+                let request = lease_stub::read_request(&connection)?;
+                let (code, document) = answer(&request, &folder, &environment);
+                lease_stub::respond(connection, code, &document)
+            });
         }
     });
     kubeconfig
 }
 
 fn command(request: &Request) -> Vec<String> {
+    let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    if request.path.contains("/tokenreviews") {
+        return words("create --raw /apis/authentication.k8s.io/v1/tokenreviews -f -");
+    }
+    if request.path.starts_with("/apis/metrics.k8s.io/") {
+        return vec!["get".into(), "--raw".into(), request.path.clone()];
+    }
     let (path, query) = request.path.split_once('?').unwrap_or((&request.path, ""));
     let selector = query
         .split('&')
@@ -54,12 +65,13 @@ fn command(request: &Request) -> Vec<String> {
         _ if name.is_some() => plural.trim_end_matches('s').into(),
         _ => plural.into(),
     };
-    let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
     let place = namespace.map_or(vec![], |namespace| words(&format!("-n {namespace}")));
     match (request.method.as_str(), name) {
         ("GET", None) => {
             let mut command = words(&format!("get {kind}"));
-            if ["pods", "workloads"].contains(&plural) {
+            if namespace.is_some() {
+                command.extend(place);
+            } else if ["pods", "workloads"].contains(&plural) {
                 command.push("--all-namespaces".into());
             }
             if let Some(selector) = selector {
@@ -135,24 +147,24 @@ fn document(request: &Request, command: &[String], output: Output) -> (u16, Valu
     (200, document)
 }
 
-fn answer(
-    mut connection: TcpStream,
+pub fn answer(
+    request: &Request,
     folder: &Path,
     environment: &[(&'static str, &'static str)],
-) -> Option<()> {
-    let request = lease_stub::read_request(&connection)?;
-    let command = command(&request);
-    let output = Command::new(folder.join("kubectl"))
-        .args(&command)
-        .envs(environment.iter().copied())
-        .output()
+) -> (u16, Value) {
+    let arguments = command(request);
+    let mut kubectl = Command::new(folder.join("kubectl"));
+    kubectl.args(&arguments).envs(environment.iter().copied());
+    // One that a test holds up for good must not outlive it.
+    #[cfg(target_os = "linux")]
+    super::api_server::ends_with_test(&mut kubectl);
+    let mut child = kubectl
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap();
-    let (code, document) = document(&request, &command, output);
-    let document = document.to_string();
-    write!(
-        connection,
-        "HTTP/1.1 {code} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{document}",
-        document.len()
-    )
-    .ok()
+    // Most commands read none of it, and may be gone already.
+    let _ = child.stdin.take().unwrap().write_all(&request.body);
+    document(request, &arguments, child.wait_with_output().unwrap())
 }

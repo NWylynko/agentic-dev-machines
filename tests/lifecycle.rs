@@ -2,6 +2,8 @@
 mod agent_states;
 #[path = "lifecycle/contract.rs"]
 mod contract;
+#[path = "lifecycle/dev_images.rs"]
+mod dev_images;
 #[path = "lifecycle/refused_prompt.rs"]
 mod refused_prompt;
 #[path = "lifecycle/server.rs"]
@@ -138,57 +140,6 @@ fn give_up_on_requests(port: u16) {
     half.write_all(b"GET /v1/workspaces/half").unwrap();
 }
 
-/// A cluster with no GitHub login. Every test lifecycle asks it for image pull
-/// credentials unless the test names its own authority in `service-env.json`.
-fn logged_out_authority_url() -> &'static str {
-    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    URL.get_or_init(|| {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        serve_github_login(listener, None);
-        url
-    })
-}
-
-/// The shared authority's GitHub login route: `login`, or logged out.
-fn serve_github_login(listener: TcpListener, login: Option<Value>) {
-    use std::io::{Read, Write};
-    thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => request.extend_from_slice(&chunk[..count]),
-                }
-            }
-            let (status, body) = if request.starts_with(b"GET /v1/connectors ") {
-                // No MCP connectors: every create reads the default ones (ADM-218).
-                ("200 OK", "[]".to_owned())
-            } else if !request.starts_with(b"GET /v1/runtime/repos/token ") {
-                (
-                    "404 Not Found",
-                    r#"{"error":{"code":"NOT_FOUND"}}"#.to_owned(),
-                )
-            } else if let Some(login) = &login {
-                ("200 OK", login.to_string())
-            } else {
-                (
-                    "409 Conflict",
-                    r#"{"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"not logged in"}}"#
-                        .to_owned(),
-                )
-            };
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-}
-
 fn start_service(root: &Path, port: u16) -> ServiceProcess {
     use std::os::unix::process::CommandExt;
     let status_port =
@@ -211,7 +162,7 @@ fn start_service(root: &Path, port: u16) -> ServiceProcess {
         adm_command()
             .process_group(0)
             .envs(installed.then_some(("ADM_GITHUB_API_URL", "http://127.0.0.1:9")))
-            .env("ADM_PROVIDER_AUTH_URL", logged_out_authority_url())
+            .env("ADM_PROVIDER_AUTH_URL", support::logged_out_authority_url())
             .envs(env)
             .args(["--state-dir"])
             .arg(root.join("state"))
@@ -799,6 +750,8 @@ elif args[:2] == ['get','volumes.longhorn.io']:
     volumes=root/'longhorn-volumes.json'
     print(volumes.read_text() if volumes.exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','pods']:
+    if '-n' in args and (root/'pods-unreadable').exists():
+        print('Unable to connect to the server: net/http: TLS handshake timeout',file=sys.stderr); sys.exit(1)
     # ADM-315: how many seconds a list of every workspace's Pods takes.
     if '--all-namespaces' in args and (root/'slow-pod-list').exists(): time.sleep(float((root/'slow-pod-list').read_text()))
     count_path=root/'pod-list-requests'
@@ -2768,7 +2721,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             assert!(!request.contains("synthetic-lifecycle-token"));
         }
         // The authority is back, logged out of GitHub, for the image update.
-        serve_github_login(TcpListener::bind(authority_address).unwrap(), None);
+        support::serve_github_login(TcpListener::bind(authority_address).unwrap(), None);
     }
     let maintenance_id = "c3d48a23-23e6-44ba-98e7-1cd0c1d94d2f";
     let maintenance: Value = request_with_token(
@@ -5531,7 +5484,7 @@ impl FakeRegistry {
     fn fixture(&self) -> MaintenanceFixture {
         let authority = TcpListener::bind("127.0.0.1:0").unwrap();
         let authority_url = format!("http://{}", authority.local_addr().unwrap());
-        serve_github_login(
+        support::serve_github_login(
             authority,
             Some(json!({"account":"octo","token":SYNTHETIC_GITHUB_TOKEN})),
         );
@@ -7362,6 +7315,20 @@ fn a_moved_workspace_claims_its_lease_at_once_and_the_old_holder_is_revoked() {
     )
     .unwrap();
     assert_eq!(refused.status(), 403, "{}", refused.text().unwrap());
+    // Kubernetes can't say whose Pod is whose. The runners wait that out: until
+    // ADM-168 they got a 400, as for a request that is wrong.
+    fs::write(root.path().join("pods-unreadable"), "").unwrap();
+    for (path, body, token) in [
+        (&*lease_path, json!({"holder":new_pod}), &new_token),
+        ("/v1/runtime/connectors/catalog", json!({}), &old_token),
+    ] {
+        let unknown = request_with_token(&url, "POST", path, Some(&body), Some(token)).unwrap();
+        let status = unknown.status();
+        let answer: Value = unknown.json().unwrap();
+        assert_eq!(status, 503, "{path}: {answer}");
+        assert_eq!(answer["error"]["code"], "KUBERNETES_API_UNAVAILABLE");
+    }
+    fs::remove_file(root.path().join("pods-unreadable")).unwrap();
     // The old Pod is force deleted; its replacement is the only Pod left.
     fs::write(root.path().join("expected-pod-uid"), new_pod).unwrap();
     let claimed = request_with_token(
@@ -13175,6 +13142,37 @@ fn an_agent_idle_past_the_limit_is_stopped_and_a_prompt_brings_it_back() {
     assert!(started.get("idle_stop").is_none(), "{started}");
 }
 
+/// ADM-299: a Claude that is still coming up is `starting`, in the tables and
+/// in `--json`, with no idle time and nothing said to be wrong with it.
+#[test]
+fn an_agent_whose_claude_comes_up_shows_as_starting() {
+    let fixture = start_power_fixture();
+    for role in ["coding", "bot"] {
+        let name = format!("new-{role}");
+        let mut spec = workspace_spec(&name);
+        spec["role"] = role.into();
+        let workspace = fixture.ready_workspace(spec);
+        let id = workspace["id"].as_str().unwrap();
+        fs::write(fixture.file(&format!("activity-{id}")), "starting").unwrap();
+        fs::write(fixture.file(&format!("idle-{id}")), r#"{"forSeconds":3}"#).unwrap();
+        fs::write(fixture.file(&format!("worked-{id}")), "3").unwrap();
+        // A runner on a busy machine can miss the 1 s it has to answer.
+        let shows = |command: &[&str], text: &str| {
+            wait_for(|| Some(fixture.cli_ok(command).0).filter(|out| out.contains(text)))
+        };
+        for command in [&["list"][..], &["status", &name]] {
+            let shown = shows(command, " starting ");
+            for wrong in ["idle", "Idle", "Agent unavailable"] {
+                assert!(!shown.contains(wrong), "{wrong}: {shown}");
+            }
+        }
+        let listed: Value = serde_json::from_str(&shows(&["list", "--json"], "starting")).unwrap();
+        let listed = listed.as_array().unwrap();
+        let entry = listed.iter().find(|entry| entry["id"] == id).unwrap();
+        assert_eq!(entry["activity"], json!({"status":"starting"}));
+    }
+}
+
 /// ADM-263: `adm list` shows how long a bot has been idle, in one unit, and a
 /// bot is never stopped for it.
 #[test]
@@ -15111,7 +15109,7 @@ fn a_pod_list_that_hangs_ends_and_is_named_as_the_cause() {
         shown.contains("Kubernetes did not list the workspace Pods"),
         "{shown}"
     );
-    assert!(shown.contains("gave no answer within 5 s"), "{shown}");
+    assert!(shown.contains("didn't answer within 5s"), "{shown}");
     assert!(!shown.contains("Agent unavailable"), "{shown}");
 
     // The read that asks whether ADM runs without Longhorn is given up on too, and

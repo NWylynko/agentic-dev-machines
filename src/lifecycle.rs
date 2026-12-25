@@ -1,8 +1,18 @@
 //! Durable lifecycle operation receipts shared by CLI, bots, and Herdr.
 
+use crate::cluster::{KubernetesApiUnavailable, LIST_READ_LIMIT, READ_LIMIT, ask};
 use crate::token_digest::TokenDigest;
 use crate::workspaces::{Workspace, WorkspaceStore};
 use anyhow::{Context, Result, ensure};
+use k8s_openapi::api::{
+    authentication::v1::{TokenReview, TokenReviewSpec},
+    core::v1::Pod,
+};
+use kube::{
+    Api, ResourceExt,
+    api::{DynamicObject, ListParams, PostParams},
+    core::{ApiResource, GroupVersionKind},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -25,8 +35,7 @@ const MAX_RUNTIME_STATUS_BYTES: u64 = 64 * 1024;
 pub(crate) const MAX_UPDATE_MAINTENANCE_SECONDS: u64 = 300;
 const UPDATE_MAINTENANCE_ACK_TIMEOUT: Duration = Duration::from_secs(25);
 static RUNTIME_MAINTENANCE_SIGNAL: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
-const POD_METRICS: &str =
-    "/apis/metrics.k8s.io/v1beta1/pods?labelSelector=app.kubernetes.io%2Fmanaged-by%3Dadm";
+pub(crate) const WORKSPACE_PODS: &str = "app.kubernetes.io/managed-by=adm";
 pub const INSTALLATION_GUIDE: &str = "https://github.com/NWylynko/agentic-dev-machines/blob/main/docs/installation.md#in-cluster-lifecycle-owner";
 
 pub fn setup_guidance(cli: &crate::Cli) -> String {
@@ -167,6 +176,10 @@ pub struct CreateIntent {
     /// The template admission fills this create from (`src/templates.rs`, ADM-84).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
+    /// Where admission took the image from, when the create named none and its
+    /// repository did (`src/dev_images.rs`, ADM-303); refused from a caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_from: Option<String>,
     /// The template's hidden MCP tools, as CONNECTOR:TOOL; refused from a caller.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_tools: Vec<String>,
@@ -219,6 +232,7 @@ impl CreateIntent {
             admitted_connectors: None,
             created_by_bot: None,
             template: workspace.template.clone(),
+            image_from: None,
             hidden_tools: workspace.hidden_tools.clone(),
             ticket: workspace.ticket.clone(),
             skip_queue: workspace.skip_queue,
@@ -1153,19 +1167,6 @@ fn request_with_token_timeout(
     Ok(value)
 }
 
-/// The lifecycle could not ask Kubernetes to review a runtime token. Runners treat
-/// this 503 as lifecycle unavailability and wait, rather than as a fence rejection.
-#[derive(Debug)]
-struct KubernetesApiUnavailable(String);
-
-impl std::fmt::Display for KubernetesApiUnavailable {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for KubernetesApiUnavailable {}
-
 pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspace]) -> Result<()> {
     if !workspaces
         .iter()
@@ -1281,19 +1282,20 @@ struct PodAndRuntimeReads {
 /// CPU cores and memory bytes each workspace uses now, from metrics-server:
 /// all its Pods and containers, so its Docker engine and `/repos` count too.
 fn namespace_usage(cli: &crate::Cli) -> Result<HashMap<String, (f64, f64)>> {
-    let metrics: Value = serde_json::from_slice(&crate::workspaces::kubectl_for_list(
-        cli,
-        &["get", "--raw", POD_METRICS],
-        None,
-    )?)
-    .context("decode Pod metrics")?;
+    let kind = GroupVersionKind::gvk("metrics.k8s.io", "v1beta1", "PodMetrics");
+    let metrics = ask(cli, LIST_READ_LIMIT, "read Pod metrics", async |client| {
+        let kind = ApiResource::from_gvk_with_plural(&kind, "pods");
+        Api::<DynamicObject>::all_with(client, &kind)
+            .list(&ListParams::default().labels(WORKSPACE_PODS))
+            .await
+    })?;
     let mut totals: HashMap<String, (f64, f64)> = HashMap::new();
-    for pod in metrics["items"].as_array().into_iter().flatten() {
-        let Some(namespace) = pod["metadata"]["namespace"].as_str() else {
+    for pod in metrics {
+        let Some(namespace) = pod.namespace() else {
             continue;
         };
-        let total = totals.entry(namespace.to_owned()).or_default();
-        for container in pod["containers"].as_array().into_iter().flatten() {
+        let total = totals.entry(namespace).or_default();
+        for container in pod.data["containers"].as_array().into_iter().flatten() {
             total.0 += crate::workspace_size::quantity(&container["usage"]["cpu"]);
             total.1 += crate::workspace_size::quantity(&container["usage"]["memory"]);
         }
@@ -1303,20 +1305,7 @@ fn namespace_usage(cli: &crate::Cli) -> Result<HashMap<String, (f64, f64)>> {
 
 fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> PodAndRuntimeReads {
     let started = Instant::now();
-    let pods = crate::workspaces::kubectl_for_list(
-        cli,
-        &[
-            "get",
-            "pods",
-            "--all-namespaces",
-            "-l",
-            "app.kubernetes.io/managed-by=adm",
-            "-o",
-            "json",
-        ],
-        None,
-    )
-    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).context("decode workspace Pod list"));
+    let pods = crate::cluster::pods(cli, LIST_READ_LIMIT, None, WORKSPACE_PODS);
     let mut reads = PodAndRuntimeReads {
         pods_took: started.elapsed(),
         runtimes_took: Duration::ZERO,
@@ -1331,24 +1320,15 @@ fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> P
                 .enumerate()
                 .filter(|(_, workspace)| workspace.phase != "deleted")
             {
-                let matches = pods["items"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter(|pod| {
-                        pod["metadata"]["namespace"] == workspace.namespace
-                            && pod["metadata"]["labels"]["adm.dev/workspace-id"] == workspace.id
-                            && pod["metadata"]["labels"]["app.kubernetes.io/managed-by"] == "adm"
-                    })
+                let matches = pods
+                    .iter()
+                    .filter(|pod| is_pod_of(pod, workspace))
                     .collect::<Vec<_>>();
                 if matches.len() == 1 {
-                    let mut status = pod_runtime_status(matches[0]);
+                    let mut status = pod_runtime_status(&serde_json::json!(matches[0]));
                     status["activity"] = serde_json::json!({"status":"unavailable","error":"runtime status has not been queried"});
                     status["selectedModel"] = Value::Null;
-                    match matches[0]["status"]["podIP"]
-                        .as_str()
-                        .and_then(|ip| ip.parse::<IpAddr>().ok())
-                    {
+                    match pod_ip(matches[0]) {
                         Some(ip) => requests.push(RuntimeStatusTarget {
                             index,
                             workspace_id: workspace.id.clone(),
@@ -1709,6 +1689,8 @@ fn valid_runtime_status_report(report: &Value) -> bool {
             "idle",
             "unavailable",
             "waiting",
+            // Claude Code is coming up (ADM-299).
+            "starting",
             // A workspace with no agent (harness none, TASK-268).
             "none",
         ]
@@ -1832,6 +1814,16 @@ fn set_runtime_activity_unavailable(workspace: &mut Workspace, cause: &str) {
     }
 }
 
+/// Whether it is the Pod its agent runs in, and not its Docker engine's.
+pub(crate) fn is_pod_of(pod: &Pod, workspace: &Workspace) -> bool {
+    pod.metadata.namespace.as_ref() == Some(&workspace.namespace)
+        && pod.labels().get("adm.dev/workspace-id") == Some(&workspace.id)
+}
+
+pub(crate) fn pod_ip(pod: &Pod) -> Option<IpAddr> {
+    pod.status.as_ref()?.pod_ip.as_ref()?.parse().ok()
+}
+
 fn pod_runtime_status(pod: &Value) -> Value {
     let statuses = pod["status"]["containerStatuses"]
         .as_array()
@@ -1899,26 +1891,14 @@ fn revoke_lease_if_holder_pod_gone(
     reason: &str,
 ) -> Result<bool> {
     let workspace = store.find(workspace_id)?;
-    let pods: Value = serde_json::from_slice(&crate::workspaces::kubectl(
+    let holder_pod_exists = crate::cluster::pods(
         cli,
-        &[
-            "get",
-            "pods",
-            "-n",
-            &workspace.namespace,
-            "-l",
-            &format!("adm.dev/workspace-id={workspace_id}"),
-            "-o",
-            "json",
-        ],
-        None,
-    )?)
-    .context("decode workspace Pod list")?;
-    let holder_pod_exists = pods["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .any(|pod| pod["metadata"]["uid"] == holder);
+        READ_LIMIT,
+        Some(&workspace.namespace),
+        &format!("adm.dev/workspace-id={workspace_id}"),
+    )?
+    .iter()
+    .any(|pod| pod.metadata.uid.as_deref() == Some(holder));
     if holder_pod_exists {
         return Ok(false);
     }
@@ -2040,46 +2020,36 @@ fn review_runtime_token(cli: &crate::Cli, authorization: &str) -> Result<Runtime
     if let Some(identity) = cached_runtime_identity(&token_digest) {
         return Ok(identity);
     }
-    let review_request = serde_json::json!({
-        "apiVersion":"authentication.k8s.io/v1",
-        "kind":"TokenReview",
-        "spec":{"token":token,"audiences":["adm-lifecycle"]}
-    });
-    let response = crate::workspaces::kubectl(
-        cli,
-        &[
-            "create",
-            "--raw",
-            "/apis/authentication.k8s.io/v1/tokenreviews",
-            "-f",
-            "-",
-        ],
-        Some(&serde_json::to_vec(&review_request)?),
-    )
-    .map_err(|error| {
-        anyhow::Error::new(KubernetesApiUnavailable(format!(
-            "TokenReview failed: {error:#}"
-        )))
+    let request = TokenReview {
+        spec: TokenReviewSpec {
+            token: token.to_owned(),
+            audiences: Some(vec!["adm-lifecycle".to_owned()]),
+        },
+        ..Default::default()
+    };
+    let review = ask(cli, READ_LIMIT, "TokenReview failed", async |client| {
+        Api::all(client)
+            .create(&PostParams::default(), &request)
+            .await
     })?;
-    let review: Value = serde_json::from_slice(&response)?;
+    let status = review.status.unwrap_or_default();
     ensure!(
-        review["status"]["authenticated"] == true,
+        status.authenticated == Some(true),
         "runtime caller is not authorized for workspace"
     );
     ensure!(
-        review["status"]["audiences"]
-            .as_array()
+        status
+            .audiences
             .is_some_and(|audiences| audiences.iter().any(|audience| audience == "adm-lifecycle")),
         "runtime token has the wrong audience"
     );
-    let username = review["status"]["user"]["username"]
-        .as_str()
-        .context("runtime identity is missing")?
-        .to_owned();
-    let pod_uid = review["status"]["user"]["extra"]["authentication.kubernetes.io/pod-uid"][0]
-        .as_str()
-        .context("runtime ServiceAccount token is not bound to a Pod")?
-        .to_owned();
+    let user = status.user.unwrap_or_default();
+    let username = user.username.context("runtime identity is missing")?;
+    let pod_uid = user
+        .extra
+        .and_then(|mut extra| extra.remove("authentication.kubernetes.io/pod-uid"))
+        .and_then(|uids| uids.into_iter().next())
+        .context("runtime ServiceAccount token is not bound to a Pod")?;
     ensure!(
         uuid::Uuid::parse_str(&pod_uid).is_ok(),
         "runtime ServiceAccount token is not bound to a Pod"
@@ -2185,32 +2155,11 @@ pub(crate) fn authorize_runtime_caller(
     // A token's Pod and the workspace owning its namespace never change, so one
     // lookup per reviewed token is enough (TASK-96).
     if !identity.owner_pod_confirmed {
-        let pods = crate::workspaces::kubectl(
-            cli,
-            &[
-                "get",
-                "pods",
-                "-n",
-                &source.namespace,
-                "-l",
-                "app.kubernetes.io/managed-by=adm",
-                "-o",
-                "json",
-            ],
-            None,
-        )?;
-        let pods: Value = serde_json::from_slice(&pods).context("decode runtime owner Pod list")?;
-        let live_owner_pods = pods["items"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|pod| {
-                pod["metadata"]["namespace"] == source.namespace
-                    && pod["metadata"]["uid"] == pod_uid.as_str()
-                    && pod["metadata"]["labels"]["adm.dev/workspace-id"] == source.id
-                    && pod["metadata"]["labels"]["app.kubernetes.io/managed-by"] == "adm"
-            })
-            .count();
+        let live_owner_pods =
+            crate::cluster::pods(cli, READ_LIMIT, Some(&source.namespace), WORKSPACE_PODS)?
+                .iter()
+                .filter(|pod| is_pod_of(pod, &source) && pod.metadata.uid.as_ref() == Some(pod_uid))
+                .count();
         ensure!(
             live_owner_pods == 1,
             "runtime caller is not authorized for workspace"

@@ -481,20 +481,27 @@ pub fn describe_duration(seconds: u64) -> String {
     }
 }
 
-/// The runner's idle report, unless a turn runs or waits for an answer. The
-/// status needn't be `idle`: a Pi agent with no model (`needs_model`) or a
-/// failed turn (`error`) does nothing either, and is stopped just the same.
+/// The runner's idle report, unless a turn runs or waits for an answer, or
+/// Claude is still coming up (ADM-299). The status needn't be `idle`: a Pi
+/// agent with no model (`needs_model`) or a failed turn (`error`) does nothing
+/// either, and is stopped just the same.
 fn idle_report<'a>(workspace: &'a Value, activity: &Value) -> Option<&'a Value> {
-    (!matches!(activity["status"].as_str()?, "running" | "waiting"))
-        .then(|| workspace["runtime_status"].get("idle"))
-        .flatten()
+    (!matches!(
+        activity["status"].as_str()?,
+        "running" | "waiting" | "starting"
+    ))
+    .then(|| workspace["runtime_status"].get("idle"))
+    .flatten()
 }
 
 /// How long ago the agent last worked (ADM-263). A runner from before says
 /// only for how long a coding agent has counted as idle, which starts again
 /// while something such as an open shell keeps it from being stopped.
 pub fn worked_seconds_ago(workspace: &Value, activity: &Value) -> Option<u64> {
-    if matches!(activity["status"].as_str()?, "running" | "waiting") {
+    if matches!(
+        activity["status"].as_str()?,
+        "running" | "waiting" | "starting"
+    ) {
         return None;
     }
     workspace["runtime_status"]["idleSeconds"]

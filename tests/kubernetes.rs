@@ -32,6 +32,8 @@ fn wait_for<T>(what: &str, mut read: impl FnMut() -> Option<T>) -> T {
     }
 }
 
+const TOKEN: &str = "synthetic-lifecycle-token";
+
 /// `adm lifecycle-serve`, killed when the test ends.
 struct Lifecycle {
     child: Child,
@@ -41,7 +43,7 @@ struct Lifecycle {
 impl Lifecycle {
     /// Its state is in `folder`, so the next one there has the same database.
     fn start(folder: &Path, kubeconfig: &Path) -> Self {
-        fs::write(folder.join("token"), "synthetic-lifecycle-token").unwrap();
+        fs::write(folder.join("token"), TOKEN).unwrap();
         let log = (1..)
             .map(|number| folder.join(format!("lifecycle-{number}.log")))
             .find(|log| !log.exists())
@@ -54,8 +56,7 @@ impl Lifecycle {
             .arg("--lifecycle-token-file")
             .arg(folder.join("token"))
             .args(["lifecycle-serve", "--host", "127.0.0.1", "--port", "0"])
-            // provider-auth isn't running.
-            .env("ADM_PROVIDER_AUTH_URL", "http://127.0.0.1:9")
+            .env("ADM_PROVIDER_AUTH_URL", support::logged_out_authority_url())
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap())
             .spawn()
@@ -70,20 +71,27 @@ impl Lifecycle {
     /// What `/health` answers, once the lifecycle listens. 503 is a lifecycle
     /// that takes no more work because it may not be the owner.
     fn health(&self) -> u16 {
+        self.ask("GET", "/health", TOKEN, Value::Null).0
+    }
+
+    fn ask(&self, method: &str, path: &str, token: &str, body: Value) -> (u16, Value) {
         let address = wait_for("the lifecycle to listen", || {
             let log = self.log();
             let (_, rest) = log.split_once("adm lifecycle ready on ")?;
             rest.split_once('\n').map(|(address, _)| address.to_owned())
         });
-        reqwest::blocking::Client::builder()
+        let request = reqwest::blocking::Client::builder()
             .no_proxy()
             .build()
             .unwrap()
-            .get(format!("http://{address}/health"))
-            .send()
-            .unwrap()
-            .status()
-            .as_u16()
+            .request(method.parse().unwrap(), format!("http://{address}{path}"))
+            .bearer_auth(token);
+        let request = match body {
+            Value::Null => request,
+            body => request.json(&body),
+        };
+        let answer = request.send().unwrap();
+        (answer.status().as_u16(), answer.json().unwrap_or_default())
     }
 
     /// Returns once it says that it waits for the Lease of another one.
@@ -381,6 +389,115 @@ fn a_stop_while_no_write_is_answered_leaves_the_lease_to_run_out() {
         asked.elapsed()
     );
     assert_eq!(lease(&api).unwrap(), held);
+}
+
+// --- What the lifecycle asks for a request -----------------------------------------
+
+/// A Pod of this workspace, and a token only that Pod has.
+fn runtime(api: &ApiServer, namespace: &str, id: &str, pod_name: &str) -> (String, String) {
+    let mut runtime = pod(namespace, pod_name, "node-a", workspace_labels(id));
+    runtime["spec"]["serviceAccountName"] = "adm-runtime".into();
+    create_all(api, &[runtime]);
+    let uid = read(api, &["pod", pod_name, "-n", namespace])["metadata"]["uid"].clone();
+    let uid = uid.as_str().unwrap().to_owned();
+    let token = api
+        .kubectl()
+        .args(["create", "token", "adm-runtime", "-n", namespace])
+        .args(["--audience", "adm-lifecycle", "--bound-object-kind", "Pod"])
+        .args(["--bound-object-name", pod_name, "--bound-object-uid", &uid])
+        .output()
+        .unwrap();
+    assert!(token.status.success(), "{token:?}");
+    let token = String::from_utf8(token.stdout).unwrap().trim().to_owned();
+    (uid, token)
+}
+
+/// A runtime shows who it is with its Pod's token, which Kubernetes checks,
+/// and a second Pod gets the lease only once the first is gone. While the API
+/// server is away the answer is 503, which a runner waits out.
+#[test]
+fn a_runtime_is_known_by_its_pods_token_and_an_api_outage_is_no_refusal() {
+    let (mut api, folder) = cluster();
+    let class = |name: &str| {
+        json!({"apiVersion":"storage.k8s.io/v1","kind":"StorageClass","metadata":{"name":name},
+            "provisioner":"registry.test/disk"})
+    };
+    let mut machine = node("node-a", "True", 86_400);
+    machine["spec"] = json!({"podCIDR":"10.42.0.0/24","podCIDRs":["10.42.0.0/24"]});
+    create_all(
+        &api,
+        &[machine, class("adm-scratch"), class("test-storage")],
+    );
+    let lifecycle = Lifecycle::start(folder.path(), &api.kubeconfig());
+    let (status, created) = lifecycle.ask(
+        "POST",
+        "/v1/operations",
+        TOKEN,
+        json!({"operationId":"7c0e8f1a-94b3-4d27-8a55-1f6b3c9d2e40","kind":"create","spec":{
+            "name":"real","role":"coding","image":"registry.test/image","storage_class":"test-storage",
+            "storage_size":"1Gi","cpu":"1","memory":"1Gi","agent_enabled":true,"repositories":false,
+            "catalog":{"repositories":[]},"repository":null,"cwd":"/repos","model":null,"herdr_space":null}}),
+    );
+    assert_eq!(status, 202, "{created}");
+    let id = created["workspaceId"].as_str().unwrap();
+    let list = || lifecycle.ask("GET", "/v1/workspaces", TOKEN, Value::Null).1;
+    let namespace = wait_for("the workspace", || {
+        Some(list()[0]["namespace"].as_str()?.to_owned())
+    });
+    wait_for("its Pods' account", || {
+        let account = ["get", "serviceaccount", "adm-runtime", "-n", &namespace];
+        let found = api.kubectl().args(account).output().unwrap();
+        found.status.success().then_some(())
+    });
+    let claim = |(uid, token): &(String, String)| {
+        let path = format!("/v1/workspaces/{id}/runtime/lease");
+        lifecycle.ask("POST", &path, token, json!({"holder":uid}))
+    };
+
+    let old = runtime(&api, &namespace, id, "old");
+    let (status, lease) = claim(&old);
+    assert_eq!(status, 200, "{lease}");
+    let shown = &list()[0]["runtime_status"];
+    assert_eq!(shown["podName"], "old", "{shown}");
+    assert_eq!(shown["nodeName"], "node-a", "{shown}");
+    // This cluster has no metrics-server, and the list says so.
+    let error = shown["usageError"].as_str().unwrap();
+    assert!(error.contains("read Pod metrics"), "{error}");
+
+    let (status, refused) = lifecycle.ask(
+        "POST",
+        &format!("/v1/workspaces/{id}/runtime/lease"),
+        "no-token-of-this-cluster",
+        json!({"holder":old.0}),
+    );
+    assert_eq!(status, 403, "{refused}");
+    let new = runtime(&api, &namespace, id, "new");
+    let (status, refused) = claim(&new);
+    assert_eq!(status, 403, "{refused}");
+    kubectl(
+        &api,
+        &[
+            "delete",
+            "pod",
+            "old",
+            "-n",
+            &namespace,
+            "--force",
+            "--grace-period=0",
+        ],
+    );
+
+    // Away for less than the lifecycle's own Lease lasts.
+    api.stop();
+    let (status, unknown) = claim(&new);
+    api.start_again();
+    assert_eq!(status, 503, "{unknown}");
+    assert_eq!(unknown["error"]["code"], "KUBERNETES_API_UNAVAILABLE");
+
+    let (status, lease) = claim(&new);
+    assert_eq!(status, 200, "{lease}");
+    let (status, revoked) = claim(&old);
+    assert_eq!(status, 403, "{revoked}");
 }
 
 // --- adm-failover ----------------------------------------------------------------

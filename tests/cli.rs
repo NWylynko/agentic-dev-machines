@@ -733,6 +733,8 @@ elif args[:2] == ['get','replicas.longhorn.io']:
     print(replicas.read_text() if replicas.exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','--raw'] and args[2].startswith('/apis/metrics.k8s.io/v1beta1/pods?'):
     metrics=pathlib.Path(__file__).parent / 'pod-metrics.json'
+    if (pathlib.Path(__file__).parent / 'no-metrics-server').exists():
+        print('Error from server (NotFound): the server could not find the requested resource',file=sys.stderr); sys.exit(1)
     print(metrics.read_text() if metrics.exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','--raw'] and args[2].endswith('/proxy/stats/summary'):
     images=pathlib.Path(__file__).parent / 'node-images.json'
@@ -3597,11 +3599,11 @@ fn list_and_status_show_what_a_workspace_is_and_uses() {
         ["1.4", "1.8Gi", "1.5Gi", "latest", "node-a", "—"]
     );
     // Without metrics-server there are dashes and the reason, and still a list.
-    fs::write(root.path().join("pod-metrics.json"), "no metrics").unwrap();
+    fs::write(root.path().join("no-metrics-server"), "").unwrap();
     let blind = assert_ok_text(adm(root.path(), &["list"]));
     assert_eq!(table(&blind)[1][4..7], ["—", "—", "1.5Gi"], "{blind}");
     assert!(
-        blind.contains("CPU and RAM are unavailable: decode Pod metrics"),
+        blind.contains("CPU and RAM are unavailable: read Pod metrics"),
         "{blind}"
     );
     let listed = assert_ok(adm(root.path(), &["list", "--json"]));
@@ -6714,6 +6716,7 @@ fn coding_workspaces_share_the_node_cache_folder_and_bots_never_get_it() {
         "GOMODCACHE",
         "CARGO_HOME",
         "npm_config_cache",
+        "pnpm_config_store_dir",
         "XDG_CACHE_HOME",
     ] {
         assert!(
@@ -6772,6 +6775,7 @@ fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
             "GOCACHE": "/workspace/.adm/go-build-cache",
             "GOMODCACHE": "/var/lib/adm-node-cache/go-mod",
             "npm_config_cache": "/var/lib/adm-node-cache/npm",
+            "pnpm_config_store_dir": "/var/lib/adm-node-cache/pnpm",
             "CARGO_HOME": cargo_home,
         })
         .to_string(),
@@ -6784,6 +6788,7 @@ fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
             {"name":"GOCACHE","path":"/workspace/.adm/go-build-cache","placement":"replicated"},
             {"name":"GOMODCACHE","path":"/var/lib/adm-node-cache/go-mod","placement":"shared"},
             {"name":"npm cache","path":"/var/lib/adm-node-cache/npm","placement":"shared"},
+            {"name":"pnpm store","path":"/var/lib/adm-node-cache/pnpm","placement":"shared"},
             {"name":"Cargo registry","path":cargo_home.join("registry"),"placement":"local"},
         ])
     );
@@ -6824,6 +6829,7 @@ fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
             "GOCACHE": "/var/lib/adm-node-cache/go-build",
             "GOMODCACHE": "/var/lib/adm-node-cache/go-mod",
             "npm_config_cache": "/var/lib/adm-node-cache/npm",
+            "pnpm_config_store_dir": "/var/lib/adm-node-cache/pnpm",
             "CARGO_HOME": "",
         })
         .to_string(),
@@ -6902,9 +6908,26 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
     // D: an npm content blob, used three days ago.
     let blob = write("npm/_cacache/content-v2/sha512/ab/cd/abcdef", mib);
     age(&blob, days_ago(3));
+    // D2 (ADM-106): in pnpm's store, a package file, and a package that pnpm installed in the
+    // store itself, which goes whole although one of its files is newer than the other.
+    let pnpm_file = write("pnpm/v11/files/ab/cdef", mib);
+    age(&pnpm_file, days_ago(7));
+    let linked = cache.join("pnpm/v11/links/@/tool/1.0.0/0123abcd");
+    let linked_package = "pnpm/v11/links/@/tool/1.0.0/0123abcd/node_modules/tool";
+    let older = write(&format!("{linked_package}/index.js"), mib);
+    let newer = write(&format!("{linked_package}/package.json"), 10);
+    age(&linked, days_ago(20));
+    age(&older, days_ago(20));
+    age(&newer, days_ago(6));
     // E: a Go build output used just now.
     let fresh = write("go-build/ef/ef01-d", mib);
-    // Never evicted: Go's trim stamp and Cargo's package cache lock.
+    // Never evicted: Go's trim stamp, Cargo's package cache lock and pnpm's index, which another
+    // workspace may have open.
+    let pnpm_index = ["index.db", "index.db-wal", "index.db-shm"].map(|name| {
+        let path = write(&format!("pnpm/v11/{name}"), 10);
+        age(&path, days_ago(30));
+        path
+    });
     let trim = write("go-build/trim.txt", 10);
     age(&trim, days_ago(30));
     let lock = write("cargo/.package-cache", 0);
@@ -6938,7 +6961,7 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
     let output = sweep(&(5 * mib / 2).to_string());
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{log}");
-    assert!(log.contains("evicted 3 entries"), "{log}");
+    assert!(log.contains("evicted 5 entries"), "{log}");
     let download = cache.join("go-mod/cache/download/example.com/old/@v");
     for gone in [
         download.join("v1.0.0.zip"),
@@ -6946,6 +6969,8 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
         download.join("v1.0.0.mod"),
         module.clone(),
         krate.clone(),
+        pnpm_file,
+        linked,
     ] {
         assert!(
             !gone.exists(),
@@ -6971,6 +6996,9 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
     assert!(fresh.exists(), "{log}");
     assert!(log.contains("over the cap"), "{log}");
     assert!(log.contains("used within the last 24h"), "{log}");
+    for kept in pnpm_index {
+        assert!(kept.exists(), "{} should be kept: {log}", kept.display());
+    }
 }
 
 #[test]
@@ -8588,6 +8616,43 @@ fn interactive_create_asks_only_for_what_flags_left_out_and_offers_recent_images
         fs::read_to_string(root.path().join("attach-invocations.jsonl")).is_ok(),
         "then it attaches, as before"
     );
+
+    // ADM-303: a repository that may name its own image is offered that first,
+    // so taking the release image is a choice.
+    assert_ok_text(adm(
+        root.path(),
+        &["repos", "dev-image", "owner/project", "ghcr.io/me/dev"],
+    ));
+    let (status, screen) = dialogue_cli(
+        root.path(),
+        &project,
+        json!([["Model?", "faux/faux-1\r"], ["Image?", "2\r"]]),
+        &[
+            "create",
+            "released",
+            "--harness",
+            "pi",
+            "--repo",
+            "owner/project",
+        ],
+    );
+    assert!(status.success(), "{screen}");
+    assert!(
+        screen.contains("1. ghcr.io/me/dev, the build the repository's .dev-image names (default)"),
+        "{screen}"
+    );
+    let released = listed_workspace(root.path(), "released");
+    assert!(
+        screen.contains(&format!(
+            "2. {} (release image)",
+            released["image"].as_str().unwrap()
+        )),
+        "{released}: {screen}"
+    );
+    assert_ok_text(adm(
+        root.path(),
+        &["repos", "dev-image", "owner/project", "--clear"],
+    ));
 
     // Flags answer their questions. A Claude agent is asked for a Claude
     // model, offered default-model-claude (TASK-255).

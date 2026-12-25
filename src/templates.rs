@@ -728,13 +728,20 @@ pub fn prepare_create(cli: &Cli, options: &mut CreateOptions) -> Result<()> {
     Ok(())
 }
 
-/// The spec `adm create --template` sends: without what nobody typed, which
-/// admission fills in.
+/// The spec `adm create` sends: without what nobody typed and admission fills
+/// in, from the template (ADM-84) or, for the image, the repository.
 pub fn leave_out(options: &CreateOptions, spec: &CreateIntent) -> Result<Value> {
     let mut spec = serde_json::to_value(spec)?;
+    let given = |id: &str| options.given.iter().any(|given| given == id);
+    let fields = spec.as_object_mut().expect("a struct");
+    // The repository may name the image (ADM-303); this one is for when it doesn't.
+    if options.role == "coding" && options.selected_repo().is_some() && !given("image") {
+        let default = fields.remove("image").expect("a create has an image");
+        if !options.from_template.iter().any(|key| key == "image") {
+            fields.insert(crate::dev_images::DEFAULT_IMAGE.into(), default);
+        }
+    }
     if options.template.is_some() {
-        let given = |id: &str| options.given.iter().any(|given| given == id);
-        let fields = spec.as_object_mut().expect("a struct");
         for key in ["role", "cpu", "memory"] {
             if !given(key) {
                 fields.remove(key);

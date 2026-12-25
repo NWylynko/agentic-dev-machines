@@ -131,9 +131,12 @@ fn health(call: &Call) -> Answer<Health> {
 pub(crate) struct Admitted {
     #[serde(flatten)]
     receipt: OperationReceipt,
-    /// About the size asked for (TASK-310).
+    /// About the size asked for (TASK-310) and the repository's image (ADM-303).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+    /// The image the create's repository named, and where (ADM-303).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<String>,
 }
 
 /// What admission fills in on a create, for either caller, before it is read
@@ -148,11 +151,13 @@ struct Prepared {
 fn prepare_operation(call: &Call, store: &WorkspaceStore) -> Result<Prepared> {
     let mut request: Value = call.body()?;
     crate::templates::apply(store, &mut request)?;
+    let mut warnings = crate::dev_images::apply(store, &mut request)?;
     let filled = fill_create(call.cli(), store, &mut request);
     let FilledCreate {
         default_harness,
-        warnings,
+        warnings: about_size,
     } = crate::templates::explain(request["spec"]["template"].as_str(), filled)?;
+    warnings.extend(about_size);
     Ok(Prepared {
         request,
         default_harness,
@@ -195,7 +200,21 @@ fn admit_and_wake(
     if receipt.status != "completed" {
         call.wake(&receipt.operation_id);
     }
-    Ok((202, Admitted { receipt, warnings }))
+    let image = match request {
+        OperationRequest::Create { spec, .. } => spec
+            .image_from
+            .as_ref()
+            .map(|from| format!("{} (from {from})", spec.image)),
+        _ => None,
+    };
+    Ok((
+        202,
+        Admitted {
+            receipt,
+            warnings,
+            image,
+        },
+    ))
 }
 
 fn admit_operation(call: &Call) -> Answer<Admitted> {

@@ -78,6 +78,7 @@ pub(crate) fn serve(listener: std::net::TcpListener, api: Api) -> Result<()> {
             .merge(crate::agent_states::routes())
             .merge(crate::refused_prompt::routes())
             .merge(crate::templates::routes())
+            .merge(crate::dev_images::routes())
             .merge(crate::repo_registry::routes())
             .merge(crate::update_check::routes())
             .merge(crate::workspace_egress::routes())

@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs, promisify } from "node:util";
 import { build } from "esbuild";
 import YAML from "yaml";
+import { buildChart } from "./build-chart.mjs";
 
 const execute = promisify(execFile);
 const project = fileURLToPath(new URL("../", import.meta.url));
@@ -32,7 +33,7 @@ if (
 const platform = `${platformName}-${process.arch === "x64" ? "amd64" : "arm64"}`;
 const { values } = parseArgs({
   options: Object.fromEntries(
-    ["version", "control-image", "repositories-image", "workspace-image", "code-image", "bot-image", "adm", "repositories", "output"].map((name) => [
+    ["version", "control-image", "repositories-image", "workspace-image", "code-image", "bot-image", "adm", "repositories", "output", "chart"].map((name) => [
       name,
       { type: "string" },
     ]),
@@ -144,6 +145,16 @@ try {
     ["CODE_IMAGE", "code-image"],
     ["BOT_IMAGE", "bot-image"],
   ]) await writeFile(join(staging, filename), values[option] + "\n");
+  // Beside the release, never in its archive or its assets: the chart isn't
+  // published yet (ADM-313).
+  if (values.chart)
+    await buildChart({
+      version: values.version,
+      images: Object.fromEntries(
+        ["control", "repositories", "workspace", "code", "bot"].map((role) => [role, values[`${role}-image`]]),
+      ),
+      output: resolve(values.chart),
+    });
   await mkdir(output, { recursive: true });
   const archive = `adm-${platform}.tar.gz`;
   await execute("tar", ["-czf", join(output, archive), "-C", staging, "."]);
