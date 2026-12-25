@@ -1,0 +1,78 @@
+#!/usr/bin/env node
+// The `adm` commands adm-acp.mjs runs, against cluster.mjs instead of a
+// cluster. Same arguments, JSON and exit codes as the real CLI.
+import { spawn } from "node:child_process";
+import { request } from "node:http";
+import { parseArgs } from "node:util";
+
+const url = process.env.ADM_STAND_IN_URL ?? "http://127.0.0.1:7499";
+const end = process.argv.indexOf("--");
+const own = process.argv.slice(2, end === -1 ? undefined : end);
+const { values, positionals } = parseArgs({
+  args: own,
+  allowPositionals: true,
+  options: {
+    "operation-id": { type: "string" },
+    harness: { type: "string" },
+    repo: { type: "string" },
+    prompt: { type: "string" },
+    after: { type: "string", default: "0" },
+    timeout: { type: "string" },
+    "no-attach": { type: "boolean" },
+    wait: { type: "boolean" },
+    json: { type: "boolean" },
+  },
+});
+const [command, name, message] = positionals;
+
+// Not fetch: it gives up on an answer after five minutes, and --wait doesn't.
+const ask = (body) =>
+  new Promise((resolve, reject) => {
+    const call = request(url, { method: "POST" }, async (response) => {
+      let text = "";
+      for await (const chunk of response) text += chunk;
+      resolve({ ok: response.statusCode < 300, body: JSON.parse(text) });
+    });
+    call.on("error", reject);
+    call.end(JSON.stringify({ command, name, ...body }));
+  });
+const fail = (text) => {
+  console.error(`Error: ${text}`);
+  process.exit(1);
+};
+
+const bodies = {
+  create: {
+    operationId: values["operation-id"],
+    repo: values.repo,
+    prompt: values.prompt,
+  },
+  list: {},
+  status: {},
+  destroy: {},
+  exec: {},
+  history: { path: `/history?after=${values.after}`, method: "GET" },
+  abort: { path: "/abort", method: "POST", body: {} },
+  prompt: {
+    path: "/input",
+    method: "POST",
+    body: {
+      message,
+      ...(values.wait ? { waitMs: parseInt(values.timeout) * 3600_000 } : {}),
+    },
+  },
+};
+if (!bodies[command]) fail(`the stand-in has no adm ${command}`);
+const answer = await ask(bodies[command]);
+if (!answer.ok) fail(answer.body.error?.message);
+if (command === "exec") {
+  const [program, ...args] = process.argv.slice(end + 1);
+  const child = spawn(program, args, { stdio: "inherit", ...answer.body });
+  for (const signal of ["SIGTERM", "SIGINT"])
+    process.on(signal, () => child.kill(signal));
+  child.on("exit", (code) => process.exit(code ?? 1));
+} else {
+  console.log(JSON.stringify(answer.body, null, 2));
+  const turn = answer.body.turn?.status;
+  if (turn && turn !== "completed") fail(`${name}'s turn is ${turn}`);
+}
