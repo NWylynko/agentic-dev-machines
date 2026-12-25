@@ -22,6 +22,17 @@ function command(request) {
   const [path, query] = request.url.split("?");
   if (path.endsWith("/tokenreviews")) return ["create", "--raw", path, "-f", "-"];
   if (path.startsWith("/apis/metrics.k8s.io/")) return ["get", "--raw", request.url];
+  const longhorn =
+    /^\/apis\/longhorn.io\/v1beta2\/namespaces\/([^/]+)\/(\w+)$/.exec(path);
+  if (longhorn)
+    return `get ${longhorn[2]}.longhorn.io -n ${longhorn[1]} -o json`.split(
+      " ",
+    );
+  const storageClass = /^\/apis\/storage.k8s.io\/v1\/storageclasses\/(.+)$/.exec(
+    path,
+  );
+  if (storageClass)
+    return ["get", "storageclass", storageClass[1], "-o", "json"];
   const pods = /^\/api\/v1\/(?:namespaces\/([^/]+)\/)?pods$/.exec(path);
   if (request.method !== "GET" || !pods)
     throw new Error(`no kubectl command for ${request.method} ${request.url}`);

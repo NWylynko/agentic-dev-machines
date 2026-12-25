@@ -720,6 +720,8 @@ elif args[:2] == ['get', 'storageclass']:
     if (pathlib.Path(__file__).parent / 'missing-storage').exists():
         print('Error from server (NotFound): storageclass adm-replicated not found',file=sys.stderr);sys.exit(1)
     print(json.dumps({'provisioner':'driver.longhorn.io','metadata':{'name':args[2]}}))
+elif args[:2] == ['get','networkpolicies']:
+    print('{"items":[]}')
 elif args[:2] == ['get','nodes.longhorn.io']:
     # Three nodes with room: create checks Longhorn's 85% line first (TASK-87).
     nodes=pathlib.Path(__file__).parent / 'longhorn-nodes.json'
