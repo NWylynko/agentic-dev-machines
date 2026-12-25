@@ -58,6 +58,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/v1/repos/registry", ""),
     ("POST", "/v1/repos/registry", "{}"),
     ("DELETE", "/v1/repos/registry/example/app", ""),
+    ("PUT", "/v1/repos/dev-image/example/app", "{}"),
+    ("DELETE", "/v1/repos/dev-image/example/app", ""),
     ("POST", "/v1/external-mcp/clients", "{}"),
     ("GET", "/v1/external-mcp/clients/{nowhere}", ""),
     ("POST", "/v1/external-mcp/approvals", "{}"),
@@ -892,6 +894,13 @@ fn the_api_answers_every_caller_as_recorded() {
         r#"{"repo":"example/app"}"#,
     ] {
         api.ask("operator", "POST", "/v1/repos/registry", body);
+    }
+    for body in [
+        "not JSON",
+        r#"{"imageRepository":"ghcr.io/example/app-dev:latest"}"#,
+        r#"{"imageRepository":"ghcr.io/example/app-dev"}"#,
+    ] {
+        api.ask("operator", "PUT", "/v1/repos/dev-image/example/app", body);
     }
 
     api.section("External MCP");

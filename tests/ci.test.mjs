@@ -195,8 +195,8 @@ test("a shell the tests start from $SHELL under npm run ci has no INFISICAL_TOKE
 });
 
 // ADM-168: what has moved to kube-rs stays there. The CLI keeps kubectl.
-test("the lifecycle's Lease is read and written through kube-rs, not kubectl", async () => {
-  for (const file of ["src/cluster.rs", "src/lease.rs"]) {
+test("the lifecycle's Lease and the failover sweep use kube-rs, not kubectl", async () => {
+  for (const file of ["src/cluster.rs", "src/lease.rs", "src/failover.rs"]) {
     const code = (await read(file)).replace(/^\s*\/\/.*$/gm, "");
     assert.doesNotMatch(code, /kubectl/, file);
   }
