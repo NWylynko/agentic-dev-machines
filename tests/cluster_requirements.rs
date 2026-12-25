@@ -23,6 +23,7 @@ answer() {
   cat "$1"
 }
 case "$*" in
+  "get deployment adm-lifecycle "*" --ignore-not-found "*) ;; # nobody has installed ADM
   "get nodes -o json") answer nodes ;;
   "get pods -A -o json") answer pods ;;
   "get nodes,servicecidrs"*) answer network ;;

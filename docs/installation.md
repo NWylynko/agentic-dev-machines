@@ -93,6 +93,22 @@ An explicit `--lifecycle-token-file` or `ADM_LIFECYCLE_TOKEN_FILE` overrides the
 
 If `adm list` reports `Connection refused`, run `adm setup` or inspect `kubectl -n adm-system get deployment,pods,service,pvc`. For Pods that are not ready, inspect `kubectl -n adm-system describe pod` and `kubectl -n adm-system logs deployment/adm-lifecycle`. A 401 response means the selected client credential does not match the running controller.
 
+## When Helm installed ADM
+
+An installation belongs to `adm` or to Helm, never to both: what `adm` applies over Helm's objects makes the next `helm upgrade` fail. ([ADM's Helm chart](../deploy/helm/README.md) isn't published yet.) `adm` knows Helm's by the annotation `adm.dev/installed-by: helm` on the Deployment `adm-lifecycle`, which the chart sets, also when Argo CD applies it. There:
+
+| Command | What it does |
+| --- | --- |
+| `adm connect` | Connects this computer, as on any installation |
+| `adm setup` | Changes nothing and points to `adm connect` |
+| `adm update` | Installs the client of the release that the cluster runs, not the newest one. The cluster is upgraded with Helm; run `adm update` on each client after that |
+| `adm external-mcp url URL` | Changes nothing and names the chart's value, `externalMcp.url`. Without a URL it shows the current one |
+| `adm doctor` | Says that Helm installed ADM, and which release |
+
+If `adm` can't read the annotation, these commands stop and change nothing. All others work as usual: they ask the lifecycle service, or change only workspaces.
+
+**A client from before this check (ADM-312) doesn't know about Helm,** and its `adm setup` and `adm external-mcp url` overwrite what Helm installed. Use the client of the release that the chart installs. An older client's `adm update` is safe: it first installs the newest client, which then does what the table says.
+
 ## Update or pin a version
 
 Rerun the install command to get the latest release. ADM is released from `main` up to four times a day, after a full test run ([Release runs](operations.md#release-runs)). Each release is named `sha-<commit>` and has matching `adm-control`, `adm-repositories`, `adm-workspace`, `adm-code`, and `adm-bot` images. An image with a `sha-` tag that isn't on the Releases page was built but not fully tested. Optional `v*` tags publish pinned versions without changing the installer's default release.

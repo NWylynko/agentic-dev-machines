@@ -182,7 +182,7 @@ gh workflow run build.yml --ref main -f release-reason="agents can't start since
 
 Each release's notes start with **What's new**: the change notes (`changes/<id>.md`, format in `changes/README.md`) added since the previous release tag, grouped into New, Fixed, Changed and Removed. Internal notes are left out, and a release with none says "No user-facing changes." Because a release covers everything since the previous tag, docs-only merges, empty windows and red ones in between are included. The full changelog of every release, newest first, is attached to each release as `CHANGELOG.md` (CI never commits it). Releases from before change notes existed are not in it. Render either locally with `node scripts/release-notes.mjs --tag NAME [--all]`. A pull request that touches `src/`, `packages/`, `image/`, `deploy/` or `install.sh` fails the `change-note` check until it adds a note.
 
-The client and the cluster must run the same release, because the client picks a new workspace's images. Once the cluster is updated, every other client gets ``this is adm sha-X, but the cluster runs sha-Y; run `adm update` ``. `adm update` always gets through. Clients from before this check send no release and get the same message.
+The client and the cluster must run the same release, because the client picks a new workspace's images. Once the cluster is updated, every other client gets ``this is adm sha-X, but the cluster runs sha-Y; run `adm update` ``. `adm update` always gets through. Clients from before this check send no release and get the same message. When [Helm installed ADM](installation.md#when-helm-installed-adm), `adm update` installs the client of the cluster's release and leaves the cluster alone.
 
 Before `adm update`, or `adm setup` on an installed cluster, stops the running controller, every node that could take the new one downloads its image. The command says what it waits for. If a node can't get the image, or not within 10 minutes, the command names the node and the reason and ends, and the running controller stays. Nodes that are down, cordoned or tainted don't count. The download is done by a temporary DaemonSet, `adm-system/adm-control-image`. A second one, `adm-control-image-previous`, keeps the running controller's image on the nodes until the end, in case it is needed again; if that image can't be downloaded any more, the command warns and goes on. The command removes both. If one is still there, a command was cut off: the next `adm setup` or `adm update` removes it, or you can with `kubectl -n adm-system delete daemonset adm-control-image adm-control-image-previous`.
 
@@ -780,6 +780,8 @@ Claude on any device (the iOS app, claude.ai, Desktop, Claude Code) can drive th
 adm external-mcp url https://adm.example.com/mcp
 # Point the tunnel (e.g. Cloudflare Tunnel) at http://adm-external-mcp.adm-system.svc.cluster.local:8080
 ```
+
+When [Helm installed ADM](installation.md#when-helm-installed-adm), set the chart's value `externalMcp.url` instead.
 
 Then in Claude: Settings → Connectors → Add custom connector, with that URL and no client ID or secret. Claude opens a sign-in page that shows a one-time code such as `K7QD-M2XP` and the host it will return to. On a machine where you run `adm`:
 

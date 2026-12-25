@@ -241,6 +241,10 @@ pub fn run(cli: &Cli, options: &crate::storage_classes::StorageOptions) -> Resul
                 *path = std::env::current_dir()?.join(&*path);
             }
             crate::setup_connection::preflight(&connection)?;
+            crate::helm_install::refuse_if_helm_owns(
+                &connection,
+                "To use it from this computer, run adm connect; to change it, change the chart's values",
+            )?;
             let mut storage_class = config
                 .storage_class
                 .clone()
