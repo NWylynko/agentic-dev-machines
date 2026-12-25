@@ -23,6 +23,8 @@
 //! `bot_messages.rs` has what is different.
 
 use crate::{
+    cluster::READ_LIMIT,
+    lifecycle::{WORKSPACE_PODS, is_pod_of, pod_ip},
     lifecycle_http::{Answer, Call, Refusal},
     lifecycle_routes::{Authorized, Speaker},
     token_digest::TokenDigest,
@@ -321,27 +323,10 @@ fn hand_over(
 
 /// The address of a workspace's one Pod.
 pub(crate) fn workspace_pod_ip(cli: &crate::Cli, workspace: &Workspace) -> Result<IpAddr> {
-    let pods: Value = serde_json::from_slice(&crate::workspaces::kubectl(
-        cli,
-        &[
-            "get",
-            "pods",
-            "-n",
-            &workspace.namespace,
-            "-l",
-            "app.kubernetes.io/managed-by=adm",
-            "-o",
-            "json",
-        ],
-        None,
-    )?)
-    .context("decode workspace Pod list")?;
-    let ips = pods["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|pod| pod["metadata"]["labels"]["adm.dev/workspace-id"] == workspace.id.as_str())
-        .filter_map(|pod| pod["status"]["podIP"].as_str()?.parse::<IpAddr>().ok())
+    let ips = crate::cluster::pods(cli, READ_LIMIT, Some(&workspace.namespace), WORKSPACE_PODS)?
+        .iter()
+        .filter(|pod| is_pod_of(pod, workspace))
+        .filter_map(pod_ip)
         .collect::<Vec<_>>();
     match ips.as_slice() {
         [ip] => Ok(*ip),
