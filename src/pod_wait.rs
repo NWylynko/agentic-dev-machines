@@ -22,7 +22,7 @@ const SLICE: Duration = Duration::from_secs(5);
 const FAILURES: u64 = 3;
 
 #[derive(Debug, PartialEq)]
-enum Pod {
+pub(crate) enum Pod {
     /// Not ready yet; what it is doing.
     Waiting(String),
     /// It can't get ready; why.
@@ -248,7 +248,7 @@ fn go_seconds(mut text: &str) -> Option<f64> {
     Some(seconds)
 }
 
-/// The Kubernetes API's times: UTC, in whole seconds.
+/// The Kubernetes API's times, and GitHub's: UTC, in whole seconds.
 pub(crate) fn unix_seconds(time: &str) -> Option<u64> {
     let numbers: Vec<i32> = time
         .strip_suffix('Z')?
@@ -355,6 +355,12 @@ fn state(objects: &[Value], workspace_id: &str) -> Pod {
             waiting("creating its Pod")
         };
     };
+    pod_state(objects, pod)
+}
+
+/// What `pod` is doing, from its status and its events among `objects`.
+pub(crate) fn pod_state(objects: &[Value], pod: &Value) -> Pod {
+    let waiting = |doing: &str| Pod::Waiting(doing.to_owned());
     let events = events_of(objects, pod);
     let messages = |reason: &str| {
         events

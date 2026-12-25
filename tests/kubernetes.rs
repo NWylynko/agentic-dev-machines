@@ -5,13 +5,14 @@
 
 mod support;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Child, ExitStatus, Stdio},
+    process::{Child, ExitStatus, Output, Stdio},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use support::{
     adm_command,
@@ -380,4 +381,443 @@ fn a_stop_while_no_write_is_answered_leaves_the_lease_to_run_out() {
         asked.elapsed()
     );
     assert_eq!(lease(&api).unwrap(), held);
+}
+
+// --- adm-failover ----------------------------------------------------------------
+
+/// An API server with what `adm setup` gives `adm-failover`: its account and
+/// that account's rights, from the manifest.
+fn failover_cluster() -> (ApiServer, tempfile::TempDir) {
+    let (api, folder) = cluster();
+    let manifest = include_str!("../deploy/lifecycle/control-plane.yaml");
+    let rights: Vec<&str> = manifest
+        .split("\n---\n")
+        .filter(|document| {
+            document.contains("\nkind: ClusterRole")
+                && document.contains("\n  name: adm-failover\n")
+        })
+        .collect();
+    assert_eq!(rights.len(), 2, "its ClusterRole and the binding");
+    create(&api, &rights.join("\n---\n"));
+    let mut config: Value = serde_json::from_slice(&fs::read(api.kubeconfig()).unwrap()).unwrap();
+    config["users"][0]["user"]["as"] = "system:serviceaccount:adm-system:adm-failover".into();
+    fs::write(folder.path().join("failover"), config.to_string()).unwrap();
+    (api, folder)
+}
+
+fn create(api: &ApiServer, objects: &str) {
+    let mut child = api
+        .kubectl()
+        .args(["create", "-f", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    input.write_all(objects.as_bytes()).unwrap();
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{error}");
+}
+
+fn create_all(api: &ApiServer, items: &[Value]) {
+    let list = json!({"apiVersion":"v1","kind":"List","items":items});
+    create(api, &list.to_string());
+}
+
+fn read(api: &ApiServer, what: &[&str]) -> Value {
+    let output = api
+        .kubectl()
+        .arg("get")
+        .args(what)
+        .args(["-o", "json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// As `namespace/name`, sorted.
+fn names(api: &ApiServer, what: &[&str]) -> Vec<String> {
+    read(api, what)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            let metadata = &item["metadata"];
+            let name = metadata["name"].as_str().unwrap();
+            match metadata["namespace"].as_str() {
+                Some(namespace) => format!("{namespace}/{name}"),
+                None => name.to_owned(),
+            }
+        })
+        .collect()
+}
+
+fn start_sweep(kubeconfig: &Path) -> Child {
+    ends_with_test(&mut adm_command())
+        .arg("--kubeconfig")
+        .arg(kubeconfig)
+        // It must not need one.
+        .args(["--kubectl", "/nonexistent/kubectl"])
+        .args(["--lifecycle-namespace", "adm-system"])
+        .args(["failover-serve", "--once"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+/// Its log.
+#[track_caller]
+fn swept(sweep: Child) -> String {
+    let Output { status, stderr, .. } = sweep.wait_with_output().unwrap();
+    let log = String::from_utf8(stderr).unwrap();
+    assert!(status.success(), "{log}");
+    log
+}
+
+/// A node in that Ready status for so many seconds.
+fn node(name: &str, ready: &str, seconds: u64) -> Value {
+    let since =
+        SystemTime::now().duration_since(UNIX_EPOCH).unwrap() - Duration::from_secs(seconds);
+    let since = std::process::Command::new("date")
+        .args(["-u", "+%Y-%m-%dT%H:%M:%SZ", "-d"])
+        .arg(format!("@{}", since.as_secs()))
+        .output()
+        .unwrap();
+    let since = String::from_utf8(since.stdout).unwrap();
+    json!({"apiVersion":"v1","kind":"Node","metadata":{"name":name},"status":{"conditions":[
+        {"type":"Ready","status":ready,"lastTransitionTime":since.trim()}]}})
+}
+
+/// A namespace, with the account Pods in it run as.
+fn namespace(name: &str, labels: Value) -> [Value; 2] {
+    [
+        json!({"apiVersion":"v1","kind":"Namespace","metadata":{"name":name,"labels":labels}}),
+        service_account(name),
+    ]
+}
+
+fn service_account(namespace: &str) -> Value {
+    json!({"apiVersion":"v1","kind":"ServiceAccount","metadata":{"name":"default","namespace":namespace}})
+}
+
+fn pod(namespace: &str, name: &str, node: &str, labels: Value) -> Value {
+    json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name,"namespace":namespace,"labels":labels},
+        "spec":{"nodeName":node,"containers":[{"name":"main","image":"registry.test/image"}]}})
+}
+
+fn volume(name: &str, namespace: &str) -> Value {
+    json!({"apiVersion":"v1","kind":"PersistentVolume","metadata":{"name":name},"spec":{
+        "capacity":{"storage":"1Gi"},"accessModes":["ReadWriteOnce"],"hostPath":{"path":"/nonexistent"},
+        "claimRef":{"namespace":namespace,"name":"work"}}})
+}
+
+fn attachment(name: &str, volume: &str, node: &str) -> Value {
+    json!({"apiVersion":"storage.k8s.io/v1","kind":"VolumeAttachment","metadata":{"name":name},
+        "spec":{"attacher":"driver.longhorn.io","nodeName":node,"source":{"persistentVolumeName":volume}}})
+}
+
+fn workspace_labels(id: &str) -> Value {
+    json!({"app.kubernetes.io/managed-by":"adm","adm.dev/workspace-id":id})
+}
+
+fn engine_labels(id: &str) -> Value {
+    json!({"app.kubernetes.io/managed-by":"adm","adm.dev/docker-engine-of":id})
+}
+
+/// TASK-91 scope 2: the stateless `adm-failover` sweep moves ADM workspace
+/// Pods and the lifecycle Pod off a node NotReady for over 180 s and releases
+/// only their VolumeAttachments there, so their RWO volumes attach elsewhere.
+/// Two replicas sweep without a lock, so two concurrent sweeps must converge.
+/// The cluster has no Kueue.
+#[test]
+fn failover_moves_adm_pods_and_the_lifecycle_off_a_dead_node_and_releases_only_their_volumes() {
+    let (api, folder) = failover_cluster();
+    let mut objects = vec![
+        // Down for four minutes: past the three-minute move threshold.
+        node("dead-node", "Unknown", 240),
+        // Down for one minute: not moved yet.
+        node("flapping-node", "Unknown", 60),
+        node("healthy-node", "True", 86_400),
+        service_account("adm-system"),
+    ];
+    // Stopped (ADM-68) has no Pods, so nothing to move, but the dead node may
+    // still hold its volume, which its next start needs.
+    for id in ["dead", "flapping", "healthy", "stopped"] {
+        let labels = workspace_labels(&format!("ws-{id}"));
+        objects.extend(namespace(&format!("adm-ws-{id}"), labels));
+    }
+    objects.extend(namespace("other-app", json!({})));
+    objects.extend([
+        pod(
+            "adm-system",
+            "adm-lifecycle-1",
+            "dead-node",
+            json!({"app.kubernetes.io/name":"adm-lifecycle"}),
+        ),
+        pod(
+            "adm-system",
+            "adm-failover-1",
+            "dead-node",
+            json!({"app.kubernetes.io/name":"adm-failover"}),
+        ),
+        pod(
+            "adm-ws-dead",
+            "workspace-1",
+            "dead-node",
+            workspace_labels("ws-dead"),
+        ),
+        pod(
+            "adm-ws-dead",
+            "docker-1",
+            "dead-node",
+            engine_labels("ws-dead"),
+        ),
+        pod(
+            "adm-ws-healthy",
+            "docker-3",
+            "healthy-node",
+            engine_labels("ws-healthy"),
+        ),
+        pod(
+            "adm-ws-flapping",
+            "workspace-2",
+            "flapping-node",
+            workspace_labels("ws-flapping"),
+        ),
+        pod(
+            "adm-ws-healthy",
+            "workspace-3",
+            "healthy-node",
+            workspace_labels("ws-healthy"),
+        ),
+        pod(
+            "other-app",
+            "database-0",
+            "dead-node",
+            json!({"app":"database"}),
+        ),
+        volume("pv-lifecycle", "adm-system"),
+        volume("pv-dead", "adm-ws-dead"),
+        volume("pv-flapping", "adm-ws-flapping"),
+        volume("pv-healthy", "adm-ws-healthy"),
+        volume("pv-stopped", "adm-ws-stopped"),
+        volume("pv-database", "other-app"),
+        attachment("csi-lifecycle", "pv-lifecycle", "dead-node"),
+        attachment("csi-dead", "pv-dead", "dead-node"),
+        attachment("csi-flapping", "pv-flapping", "flapping-node"),
+        attachment("csi-healthy", "pv-healthy", "healthy-node"),
+        attachment("csi-stopped", "pv-stopped", "dead-node"),
+        attachment("csi-database", "pv-database", "dead-node"),
+    ]);
+    create_all(&api, &objects);
+
+    let kubeconfig = folder.path().join("failover");
+    let sweeps = [start_sweep(&kubeconfig), start_sweep(&kubeconfig)];
+    let logs = sweeps.map(swept).concat();
+    let pods = || names(&api, &["pods", "--all-namespaces"]);
+    let attachments = || names(&api, &["volumeattachments"]);
+    let left = (pods(), attachments());
+    assert_eq!(
+        left.0,
+        [
+            "adm-system/adm-failover-1",
+            "adm-ws-flapping/workspace-2",
+            "adm-ws-healthy/docker-3",
+            "adm-ws-healthy/workspace-3",
+            "other-app/database-0",
+        ],
+        "{logs}"
+    );
+    assert_eq!(
+        left.1,
+        ["csi-database", "csi-flapping", "csi-healthy"],
+        "{logs}"
+    );
+    assert!(!logs.contains("failed"), "{logs}");
+    assert!(!logs.contains("agent slots"), "{logs}");
+    // Every action names the workspace (or adm-lifecycle), node, PV and how
+    // long the node has been NotReady.
+    for action in [
+        "adm failover: node dead-node NotReady for 24",
+        "force deleting Pod adm-ws-dead/workspace-1 of workspace ws-dead",
+        "force deleting Pod adm-ws-dead/docker-1 of docker engine of workspace ws-dead",
+        "force deleting Pod adm-system/adm-lifecycle-1 of adm-lifecycle",
+        "deleting VolumeAttachment csi-dead of PV pv-dead (workspace ws-dead)",
+        "deleting VolumeAttachment csi-lifecycle of PV pv-lifecycle (adm-lifecycle)",
+    ] {
+        assert!(logs.contains(action), "no {action:?} in {logs}");
+    }
+    // One more changes nothing.
+    let again = swept(start_sweep(&kubeconfig));
+    assert!(!again.contains("deleting"), "{again}");
+    assert_eq!((pods(), attachments()), left);
+}
+
+/// A replica is cut off just as it deletes something. By the time its request
+/// arrives, the same name is something else, which has to stay.
+#[test]
+fn a_late_delete_of_failover_leaves_what_has_taken_the_name_since() {
+    let (api, _folder) = cluster();
+    let mut objects = vec![
+        node("dead-node", "Unknown", 240),
+        node("healthy-node", "True", 86_400),
+        volume("pv-1", "adm-ws-1"),
+    ];
+    objects.extend(namespace("adm-ws-1", workspace_labels("ws-1")));
+    create_all(&api, &objects);
+    let on = |node: &str| {
+        [
+            (
+                vec!["pod", "workspace-0", "-n", "adm-ws-1"],
+                pod("adm-ws-1", "workspace-0", node, workspace_labels("ws-1")),
+            ),
+            (
+                vec!["volumeattachment", "csi-1"],
+                attachment("csi-1", "pv-1", node),
+            ),
+        ]
+    };
+    for ((name, old), (_, new)) in on("dead-node").into_iter().zip(on("healthy-node")) {
+        create_all(&api, &[old]);
+        let proxy = ApiProxy::start(&api);
+        proxy.set(Fault::HoldAll);
+        let sweep = start_sweep(&proxy.kubeconfig);
+        wait_for("the delete", || (proxy.held() == 1).then_some(()));
+        kubectl(
+            &api,
+            &[&["delete", "--force", "--grace-period=0"], &name[..]].concat(),
+        );
+        create_all(&api, &[new]);
+        let replacement = read(&api, &name);
+        assert_eq!(proxy.deliver(), [409]);
+        let log = swept(sweep);
+        assert!(!log.contains("failed"), "{log}");
+        assert_eq!(
+            read(&api, &name)["metadata"]["uid"],
+            replacement["metadata"]["uid"]
+        );
+    }
+}
+
+/// Kueue's kinds, as far as ADM uses them.
+fn kueue_kinds() -> [Value; 2] {
+    [("Cohort", "Cluster"), ("Workload", "Namespaced")].map(|(kind, scope)| {
+        let singular = kind.to_lowercase();
+        json!({"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+            "metadata":{"name":format!("{singular}s.kueue.x-k8s.io"),
+                "annotations":{"api-approved.kubernetes.io":"unapproved, for a test"}},
+            "spec":{"group":"kueue.x-k8s.io","scope":scope,
+                "names":{"kind":kind,"plural":format!("{singular}s"),"singular":singular},
+                "versions":[{"name":"v1beta2","served":true,"storage":true,"schema":{"openAPIV3Schema":
+                    {"type":"object","x-kubernetes-preserve-unknown-fields":true}}}]}})
+    })
+}
+
+/// ADM-250 on real objects: the slots follow the live nodes, the dead node's
+/// agent that holds one is scaled to 0 and marked before its Pod goes, and a
+/// replica that was cut off can't put back the number it worked out before.
+#[test]
+fn failover_lowers_the_slots_and_holds_a_dead_nodes_agent_on_a_real_api_server() {
+    let (api, folder) = failover_cluster();
+    create_all(&api, &kueue_kinds());
+    for kind in ["cohorts", "workloads"] {
+        let definition = format!("crd/{kind}.kueue.x-k8s.io");
+        kubectl(
+            &api,
+            &[
+                "wait",
+                "--for=condition=Established",
+                &definition,
+                "--timeout=30s",
+            ],
+        );
+    }
+    let labels = workspace_labels("ws-1");
+    let mut objects = vec![
+        json!({"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"Cohort","metadata":{"name":"adm-coding-agents",
+            "annotations":{"adm.dev/slots-per-node":"3","adm.dev/slot-resource":"claude-slots"}},"spec":{}}),
+        node("node-a", "True", 86_400),
+        node("node-b", "True", 86_400),
+        node("node-c", "Unknown", 240),
+    ];
+    objects.extend(namespace("adm-ws-1", labels.clone()));
+    objects.extend([
+        json!({"apiVersion":"kueue.x-k8s.io/v1beta2","kind":"Workload",
+            "metadata":{"name":"agent","namespace":"adm-ws-1","labels":labels},
+            "status":{"conditions":[{"type":"Admitted","status":"True"}]}}),
+        json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"workspace","namespace":"adm-ws-1","labels":labels},
+            "spec":{"replicas":1,"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},
+                "spec":{"containers":[{"name":"dev","image":"registry.test/image"}]}}}}),
+        pod("adm-ws-1", "workspace-1", "node-c", labels.clone()),
+    ]);
+    create_all(&api, &objects);
+    let cohort = || read(&api, &["cohorts.kueue.x-k8s.io", "adm-coding-agents"]);
+    let slots = |cohort: &Value| {
+        cohort["spec"]["resourceGroups"][0]["flavors"][0]["resources"][0]["nominalQuota"].clone()
+    };
+
+    // Cut off with 6 slots worked out; meanwhile somebody else writes.
+    let proxy = ApiProxy::start(&api);
+    proxy.set(Fault::HoldAll);
+    let stale = start_sweep(&proxy.kubeconfig);
+    wait_for("the write of the slots", || {
+        (proxy.held() == 1).then_some(())
+    });
+    kubectl(
+        &api,
+        &[
+            "annotate",
+            "cohorts.kueue.x-k8s.io",
+            "adm-coding-agents",
+            "test=1",
+        ],
+    );
+    assert_eq!(proxy.deliver(), [409]);
+    let log = swept(stale);
+    assert!(log.contains("agent slots not updated"), "{log}");
+    assert_eq!(slots(&cohort()), Value::Null);
+    let deployment = || read(&api, &["deployment", "workspace", "-n", "adm-ws-1"]);
+    assert_eq!(deployment()["spec"]["replicas"], 1, "{log}");
+    assert_eq!(names(&api, &["pods", "-n", "adm-ws-1"]).len(), 1, "{log}");
+
+    let kubeconfig = folder.path().join("failover");
+    let log = swept(start_sweep(&kubeconfig));
+    assert!(
+        log.contains("6 agent slots, 3 for each of 2 live nodes"),
+        "{log}"
+    );
+    assert_eq!(slots(&cohort()), "6");
+    let held = deployment();
+    assert_eq!(held["spec"]["replicas"], 0, "{log}");
+    assert_eq!(held["metadata"]["labels"]["adm.dev/node-lost"], "true");
+    assert_eq!(
+        held["metadata"]["annotations"]["adm.dev/lost-node"],
+        "node-c"
+    );
+    assert_eq!(names(&api, &["pods", "-n", "adm-ws-1"]), [] as [&str; 0]);
+
+    // Nothing changed since: nothing is written.
+    let before = cohort();
+    swept(start_sweep(&kubeconfig));
+    assert_eq!(cohort(), before);
+}
+
+/// The API server hangs: the sweep gives up, instead of standing still for as
+/// long as the connection lasts.
+#[test]
+fn a_sweep_ends_when_the_api_server_answers_nothing() {
+    let (api, folder) = failover_cluster();
+    api.hang();
+    let started = Instant::now();
+    let mut sweep = start_sweep(&folder.path().join("failover"));
+    let status = wait_for("the sweep to give up", || sweep.try_wait().unwrap());
+    assert!(!status.success());
+    assert!(started.elapsed() >= Duration::from_secs(10));
+    api.resume();
+    swept(start_sweep(&folder.path().join("failover")));
 }

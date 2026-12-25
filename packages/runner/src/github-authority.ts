@@ -17,6 +17,9 @@ import { jsonBodyReader } from "./http-body.ts";
 const LOGIN_TIMEOUT_MS = 15 * 60_000;
 /** `adm status` waits for this answer, so an unreachable GitHub must not hold it. */
 const STATUS_TIMEOUT_MS = 5_000;
+/** `adm create` waits for this and then for the image's registry. */
+const DEV_IMAGE_TIMEOUT_MS = 8_000;
+const DEV_IMAGE_MAX_BYTES = 1024;
 const NOT_LOGGED_IN =
   "GitHub is not connected to this installation: run adm repos login github";
 
@@ -339,6 +342,42 @@ export async function createGithubAuthority({
     return { repo: details.full_name, ref: branch };
   }
 
+  // The one line in OWNER/REPO's .dev-image on its default branch (ADM-303),
+  // for the lifecycle, which checks it. A failure is an answer that never
+  // quotes the file: whoever can push there writes it.
+  async function readDevImage(repo: unknown) {
+    if (typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo))
+      throw new GithubError(400, "INVALID_REQUEST", "repo must be OWNER/REPO");
+    const api = process.env.ADM_GITHUB_API_URL ?? "https://api.github.com";
+    try {
+      const found = await fetch(`${api}/repos/${repo}/contents/.dev-image`, {
+        headers: {
+          accept: "application/vnd.github.raw+json",
+          "user-agent": "adm-lifecycle",
+          ...(stored ? { authorization: `Bearer ${stored.token}` } : {}),
+        },
+        signal: AbortSignal.timeout(DEV_IMAGE_TIMEOUT_MS),
+      });
+      if (!found.ok) {
+        await found.body?.cancel();
+        return found.status === 404 ? { missing: true } : { error: `GitHub answered ${found.status}` };
+      }
+      const chunks: Uint8Array[] = [];
+      let bytes = 0;
+      for await (const chunk of found.body ?? []) {
+        bytes += chunk.length;
+        if (bytes > DEV_IMAGE_MAX_BYTES)
+          return { error: `the file is larger than ${DEV_IMAGE_MAX_BYTES} bytes` };
+        chunks.push(chunk);
+      }
+      return { text: Buffer.concat(chunks).toString("utf8") };
+    } catch (error) {
+      const cause = error instanceof Error ? error.message : String(error);
+      log("warn", "github_dev_image_unreadable", { repo, cause });
+      return { error: `could not ask GitHub: ${cause}` };
+    }
+  }
+
   // Creates OWNER/REPO as an empty private repository with the cluster login,
   // on the logged-in account or on an organization (TASK-117).
   async function createRepository(repo: unknown) {
@@ -405,6 +444,10 @@ export async function createGithubAuthority({
   routes.post("/v1/repos/check", async (c) => {
     const value = await body(c.env.incoming);
     return answer(c, 200, await checkRepository(value.repo, value.ref));
+  });
+  routes.post("/v1/repos/dev-image", async (c) => {
+    const value = await body(c.env.incoming);
+    return answer(c, 200, await readDevImage(value.repo));
   });
   routes.post("/v1/repos/login", async (c) => {
     const value = await body(c.env.incoming);

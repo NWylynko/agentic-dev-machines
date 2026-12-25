@@ -558,6 +558,20 @@ test("Linux release binaries ask for no glibc newer than ADM supports, weak vers
   assert.ok((await readFile("docs/installation.md", "utf8")).includes(`glibc ${oldestGlibc} or newer`));
 });
 
+// ADM-311: until adm leaves an installation made by Helm alone (ADM-312), one could
+// meet an adm setup that overwrites it. ADM-313 publishes the chart and changes this.
+test("the Helm chart is built with every release and published nowhere", async () => {
+  const chart = '--chart "$RUNNER_TEMP/adm-chart" \\';
+  assert.ok(workflow.jobs.binaries.steps.some(({ run }) => run?.includes(chart)));
+  // Not in dist, the folder that the job uploads.
+  const folder = new URL("../.github/workflows/", import.meta.url);
+  const mentions = [];
+  for (const file of await readdir(folder))
+    for (const line of (await readFile(new URL(file, folder), "utf8")).split("\n"))
+      if (/chart|helm/i.test(line) && !line.trim().startsWith("#")) mentions.push(line.trim());
+  assert.deepEqual(mentions, [chart]);
+});
+
 test("the release job reads the whole history and writes notes from scripts/release-notes.mjs", () => {
   const steps = workflow.jobs.release.steps;
   const checkout = steps.find((entry) => entry.uses?.startsWith("actions/checkout@"));

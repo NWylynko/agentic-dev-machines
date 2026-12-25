@@ -618,7 +618,7 @@ export function botExtension(
             str({
               minLength: 1,
               description:
-                "Coding image. Omit it to run the cluster release's coding image.",
+                "Coding image. Leave it out: the agent then starts from the image its repository names in .dev-image, the one its CI uses, if an operator allowed that, else from the cluster release's coding image. Name one only for a reason.",
             }),
           ),
           storageClass: opt(
