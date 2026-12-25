@@ -50,9 +50,12 @@ const lifecycle: Lifecycle = async (method, path, body, options = {}) => {
       signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
     });
   } catch (error) {
+    // fetch says only "fetch failed"; its cause's code says how. The cause's
+    // message has the address, which Claude must not see.
+    const { message, cause } = error as Error & { cause?: { code?: string } };
     throw new HttpError(
       503,
-      `the ADM lifecycle is unreachable: ${(error as Error).message}`,
+      `the ADM lifecycle is unreachable: ${message}${cause?.code ? ` (${cause.code})` : ""}`,
     );
   }
   const text = await response.text();
