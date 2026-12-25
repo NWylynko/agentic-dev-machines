@@ -1,5 +1,5 @@
 use crate::{
-    Cli,
+    Cli, helm_install,
     image_builds::{ImageBuild, latest_build, split_image},
     lifecycle, setup, setup_connection, setup_control_plane,
     update_check::{UpdateCheck, check_update},
@@ -51,6 +51,9 @@ pub fn run(
     operation_id: Option<&str>,
 ) -> Result<()> {
     refuse_workspace_selection(workspaces, operation_id)?;
+    if let Some(helm) = helm_install::owned_by_helm(cli).context("Nothing was changed")? {
+        return helm_install::update_only_the_client(cli, &helm, version, base_url);
+    }
     // Before the installer, so a blocked update leaves the client matching
     // the cluster and `adm destroy` still works.
     let blocking = {
@@ -71,6 +74,44 @@ pub fn run(
         blocked_update_message(&blocking)
     );
     let old_client = env!("CARGO_PKG_VERSION");
+    let (managed_command, target_version) = install_client(version, base_url)?;
+    let mut command = Command::new(&managed_command);
+    command.env_remove("ADM_PROJECT_DIR");
+    if let Some(path) = &cli.state_dir {
+        command.args(["--state-dir", &path.to_string_lossy()]);
+    }
+    command.args(["--kubectl", &cli.kubectl]);
+    if let Some(kubeconfig) = &cli.kubeconfig {
+        command.args(["--kubeconfig", kubeconfig]);
+    }
+    command.args(["--lifecycle-namespace", &cli.lifecycle_namespace]);
+    if cli.lifecycle_url_explicit {
+        command.args(["--lifecycle-url", &cli.lifecycle_url]);
+    }
+    if let Some(token_file) = &cli.lifecycle_token_file {
+        command.args(["--lifecycle-token-file", &token_file.to_string_lossy()]);
+    }
+    command.arg("__update-services");
+    let status = command
+        .status()
+        .context("invoke the newly activated managed ADM release")?;
+    let mut retry = String::from("adm update");
+    retry.push_str(&format!(" --version {target_version}"));
+    if let Some(base_url) = base_url {
+        retry.push_str(&format!(" --base-url {base_url}"));
+    }
+    ensure!(
+        status.success(),
+        "ADM client updated from {old_client}, but the controller update failed; retry the same update with `{retry}`"
+    );
+    Ok(())
+}
+
+/// Installs the client `version`, or the latest; its command and its release.
+pub(crate) fn install_client(
+    version: Option<&str>,
+    base_url: Option<&str>,
+) -> Result<(PathBuf, String)> {
     let mut installer = Command::new("sh");
     installer.args(["-s", "--", "--no-setup"]);
     if let Some(version) = version {
@@ -105,36 +146,7 @@ pub fn run(
         managed_command.display()
     );
     let target_version = installed_version(&managed_command)?;
-    let mut command = Command::new(&managed_command);
-    command.env_remove("ADM_PROJECT_DIR");
-    if let Some(path) = &cli.state_dir {
-        command.args(["--state-dir", &path.to_string_lossy()]);
-    }
-    command.args(["--kubectl", &cli.kubectl]);
-    if let Some(kubeconfig) = &cli.kubeconfig {
-        command.args(["--kubeconfig", kubeconfig]);
-    }
-    command.args(["--lifecycle-namespace", &cli.lifecycle_namespace]);
-    if cli.lifecycle_url_explicit {
-        command.args(["--lifecycle-url", &cli.lifecycle_url]);
-    }
-    if let Some(token_file) = &cli.lifecycle_token_file {
-        command.args(["--lifecycle-token-file", &token_file.to_string_lossy()]);
-    }
-    command.arg("__update-services");
-    let status = command
-        .status()
-        .context("invoke the newly activated managed ADM release")?;
-    let mut retry = String::from("adm update");
-    retry.push_str(&format!(" --version {target_version}"));
-    if let Some(base_url) = base_url {
-        retry.push_str(&format!(" --base-url {base_url}"));
-    }
-    ensure!(
-        status.success(),
-        "ADM client updated from {old_client}, but the controller update failed; retry the same update with `{retry}`"
-    );
-    Ok(())
+    Ok((managed_command, target_version))
 }
 
 /// One harness per workspace (TASK-255): the workspaces `adm update` must not
@@ -426,13 +438,18 @@ fn select_ready_workspaces(cli: &Cli, requested: &[String]) -> Result<Vec<worksp
     Ok(selected)
 }
 
-fn installed_version(managed_command: &std::path::Path) -> Result<String> {
-    let executable = std::fs::canonicalize(managed_command)
-        .context("resolve managed ADM executable after installation")?;
-    let release = executable
+/// The release directory of an installed command.
+pub(crate) fn installed_release_dir(managed_command: &std::path::Path) -> Result<PathBuf> {
+    std::fs::canonicalize(managed_command)
+        .context("resolve managed ADM executable after installation")?
         .parent()
         .and_then(std::path::Path::parent)
-        .context("managed ADM executable is not inside a release directory")?;
+        .map(PathBuf::from)
+        .context("managed ADM executable is not inside a release directory")
+}
+
+fn installed_version(managed_command: &std::path::Path) -> Result<String> {
+    let release = installed_release_dir(managed_command)?;
     let version = std::fs::read_to_string(release.join("VERSION"))
         .context("read the newly installed release version")?;
     let version = version.trim();
@@ -445,6 +462,11 @@ fn installed_version(managed_command: &std::path::Path) -> Result<String> {
 
 pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str>) -> Result<()> {
     validate_selection(selected, operation_id)?;
+    // An older client's `adm update` never asked, and has installed this
+    // release already.
+    if let Some(helm) = helm_install::owned_by_helm(cli).context("The cluster was not changed")? {
+        return helm_install::update_only_the_client(cli, &helm, None, None);
+    }
     let target_version = packaged_value(cli, "VERSION")?;
     let target_image = packaged_value(cli, "CONTROL_IMAGE")?;
     ensure!(
@@ -877,7 +899,7 @@ fn cancel_update_maintenance(cli: &Cli, maintenance_id: &str, expires_at: u64) {
 /// release's repository follows the update; an image from any other repository
 /// is the user's own choice and is kept. Before TASK-110 every role ran one image
 /// whose repository is the parent of the per-role ones, so it follows too.
-fn advance_saved_release_images(cli: &Cli) -> Result<()> {
+pub(crate) fn advance_saved_release_images(cli: &Cli) -> Result<()> {
     let mut config = setup::read_config()?;
     for (saved, filename) in [
         (&mut config.image, "CODE_IMAGE"),

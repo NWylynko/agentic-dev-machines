@@ -13133,6 +13133,37 @@ fn an_agent_idle_past_the_limit_is_stopped_and_a_prompt_brings_it_back() {
     assert!(started.get("idle_stop").is_none(), "{started}");
 }
 
+/// ADM-299: a Claude that is still coming up is `starting`, in the tables and
+/// in `--json`, with no idle time and nothing said to be wrong with it.
+#[test]
+fn an_agent_whose_claude_comes_up_shows_as_starting() {
+    let fixture = start_power_fixture();
+    for role in ["coding", "bot"] {
+        let name = format!("new-{role}");
+        let mut spec = workspace_spec(&name);
+        spec["role"] = role.into();
+        let workspace = fixture.ready_workspace(spec);
+        let id = workspace["id"].as_str().unwrap();
+        fs::write(fixture.file(&format!("activity-{id}")), "starting").unwrap();
+        fs::write(fixture.file(&format!("idle-{id}")), r#"{"forSeconds":3}"#).unwrap();
+        fs::write(fixture.file(&format!("worked-{id}")), "3").unwrap();
+        // A runner on a busy machine can miss the 1 s it has to answer.
+        let shows = |command: &[&str], text: &str| {
+            wait_for(|| Some(fixture.cli_ok(command).0).filter(|out| out.contains(text)))
+        };
+        for command in [&["list"][..], &["status", &name]] {
+            let shown = shows(command, " starting ");
+            for wrong in ["idle", "Idle", "Agent unavailable"] {
+                assert!(!shown.contains(wrong), "{wrong}: {shown}");
+            }
+        }
+        let listed: Value = serde_json::from_str(&shows(&["list", "--json"], "starting")).unwrap();
+        let listed = listed.as_array().unwrap();
+        let entry = listed.iter().find(|entry| entry["id"] == id).unwrap();
+        assert_eq!(entry["activity"], json!({"status":"starting"}));
+    }
+}
+
 /// ADM-263: `adm list` shows how long a bot has been idle, in one unit, and a
 /// bot is never stopped for it.
 #[test]
