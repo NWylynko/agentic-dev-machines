@@ -4,6 +4,7 @@ import { once } from "node:events";
 import {
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -61,11 +62,19 @@ test(
         helper,
         "--output",
         output,
+        "--chart",
+        join(directory, "chart"),
       ],
       { maxBuffer: 1024 * 1024 },
     );
     const archive = basename(built.trim().split("\n").at(-1));
     await execute("sha256sum", ["--check", "SHA256SUMS"], { cwd: output });
+    // The Helm chart is of this release, and in none of its files (ADM-311).
+    const chart = YAML.parse(await readFile(join(directory, "chart/Chart.yaml"), "utf8"));
+    assert.deepEqual([chart.version, chart.appVersion], ["9.8.7", "v9.8.7"]);
+    assert.doesNotMatch((await readdir(output)).join("\n"), /chart/i);
+    const { stdout: packed } = await execute("tar", ["-tzf", join(output, archive), "--exclude=./node_modules"], { maxBuffer: 16 * 1024 * 1024 });
+    assert.doesNotMatch(packed, /Chart\.yaml|deploy\/helm/);
     const unrelated = join(directory, "outside-checkout");
     await mkdir(unrelated);
     const hostTools = join(directory, "host-tools");
@@ -277,6 +286,7 @@ case "$*" in
   *"get secret adm-lifecycle-token"*) exit 0 ;;
   *"apply -f -"*) manifest=$(cat); case "$manifest" in *'"StorageClass"'*) exit 0 ;; esac; printf '%s' "$manifest" > ${JSON.stringify(applied)}.manifest; printf 'image=${targetControlImage}\\n' > ${JSON.stringify(applied)} ;;
   *"rollout status deployment/adm-lifecycle"*) exit 0 ;;
+  *"delete daemonset adm-control-image"*) ;;
   *"create secret generic adm-lifecycle-token"*) cat >/dev/null ;;
   *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
 esac

@@ -1,6 +1,5 @@
-//! Stands between a lifecycle and its real API server, and loses or delays the
-//! writes of the lifecycle's Lease a test names (ADM-168). Plain HTTP on the
-//! lifecycle's side.
+//! Stands between an `adm` service and its real API server, and loses or delays
+//! the writes a test names (ADM-168). Plain HTTP on ADM's side.
 
 use super::{api_server::ApiServer, lease_stub};
 use std::{
@@ -115,7 +114,7 @@ fn pass_on(
     let mut answers = true;
     let mut waited = false;
     let mut overtaken = false;
-    if request.method == "PUT" && request.path.contains("/leases/adm-lifecycle-owner") {
+    if request.method != "GET" {
         let mut state = lock(shared);
         match state.fault {
             Fault::None => {}
@@ -155,7 +154,7 @@ fn pass_on(
             format!("{server}{}", request.path),
         )
         .bearer_auth(super::api_server::TOKEN)
-        .header("content-type", "application/json")
+        .header("content-type", request.content_type)
         .header("accept", request.accept)
         .body(request.body)
         .send()

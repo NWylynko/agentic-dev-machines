@@ -964,6 +964,17 @@ elif args[:2] == ['create','-f']:
 # workspace gets ready: each wait ends at its --timeout, without the time passing.
 elif (args[0] == 'wait' or args[:2] == ['rollout','status']) and 'deployment/workspace' in args and (root/'slow-pod.json').exists():
     print('error: timed out waiting for the condition',file=sys.stderr); sys.exit(1)
+# The nodes that pull the next controller image before an update stops the running one (ADM-308): each has it at once.
+elif args[:2] == ['delete','daemonset']: (root/'control-image-puller.json').unlink(missing_ok=True)
+elif args[:4] == ['create','-o','json','-f']:
+    puller=json.load(sys.stdin); puller['metadata']['uid']='control-image-puller'
+    put(root/'control-image-puller.json', json.dumps(puller)); print(json.dumps(puller))
+elif args[:2] == ['get','nodes,daemonsets,pods,events']:
+    puller=json.loads((root/'control-image-puller.json').read_text())
+    names=[term['matchFields'][0]['values'][0] for term in puller['spec']['template']['spec']['affinity']['nodeAffinity']['requiredDuringSchedulingIgnoredDuringExecution']['nodeSelectorTerms']]
+    nodes=[{'kind':'Node','metadata':{'name':name},'status':{'conditions':[{'type':'Ready','status':'True'}]}} for name in names]
+    pods=[{'kind':'Pod','metadata':{'name':'puller-'+name,'ownerReferences':[{'uid':'control-image-puller'}]},'spec':{'nodeName':name},'status':{'containerStatuses':[{'name':'image','state':{'running':{}}}]}} for name in names]
+    print(json.dumps({'kind':'List','items':nodes+[puller]+pods}))
 elif args[:2] == ['get','pods,events']:
     with locked(): workspace_id=load_state()[args[args.index('-n')+1]]['metadata']['labels']['adm.dev/workspace-id']
     shown=next((name for name in ('slow-pod.json','ready-pod.json') if (root/name).exists()),None)
@@ -4205,222 +4216,6 @@ fn kubernetes_time(unix: u64) -> String {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
-
-/// A kubectl for `adm failover-serve` (TASK-91): serves nodes, Pods,
-/// VolumeAttachments, PersistentVolumes and ADM namespaces from `cluster.json`
-/// and really removes what it deletes, under one flock, so concurrent sweeps
-/// race on the same state. Each delete that removed something is appended to
-/// `deleted`.
-const FAILOVER_KUBECTL: &str = r##"#!/usr/bin/env python3
-import fcntl, json, os, pathlib, sys
-root=pathlib.Path(__file__).parent
-args=[arg for arg in sys.argv[1:] if not arg.startswith('--request-timeout=')]
-with (root/'fixture.lock').open('a') as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    state=json.loads((root/'cluster.json').read_text())
-    with (root/'kubectl-invocations').open('a') as log: log.write(json.dumps(args)+'\n')
-    def listing(items): print(json.dumps({'kind':'List','items':items}))
-    def delete(kind, name, namespace=None):
-        before=len(state[kind])
-        state[kind]=[item for item in state[kind] if not (item['metadata']['name']==name and item['metadata'].get('namespace')==namespace)]
-        if len(state[kind])==before:
-            if '--ignore-not-found' not in args:
-                print('Error from server (NotFound): '+kind+' "'+name+'" not found',file=sys.stderr); sys.exit(1)
-            return
-        with (root/'deleted').open('a') as deleted: deleted.write(kind+' '+(namespace+'/' if namespace else '')+name+'\n')
-        scratch=root/('cluster.json.'+str(os.getpid()))
-        scratch.write_text(json.dumps(state)); os.replace(scratch, root/'cluster.json')
-    if args[:2]==['get','cohorts.kueue.x-k8s.io']:
-        # No Kueue: everything on the node moves at once, as ever (ADM-250).
-        print('error: the server doesn\'t have a resource type "cohorts"',file=sys.stderr); sys.exit(1)
-    elif args==['get','nodes','-o','json']: listing(state['nodes'])
-    elif args==['get','pods','--all-namespaces','-o','json']: listing(state['pods'])
-    elif args==['get','volumeattachments','-o','json']: listing(state['volumeattachments'])
-    elif args==['get','pv','-o','json']: listing(state['pvs'])
-    elif args==['get','namespaces','-l','app.kubernetes.io/managed-by=adm','-o','json']:
-        listing([item for item in state['namespaces'] if item['metadata'].get('labels',{}).get('app.kubernetes.io/managed-by')=='adm'])
-    elif args[:2]==['delete','pod'] and args[3]=='-n' and args[5:]==['--grace-period=0','--force','--wait=false','--ignore-not-found']:
-        delete('pods', args[2], args[4])
-    elif args[:2]==['delete','volumeattachment'] and args[3:]==['--wait=false','--ignore-not-found']:
-        delete('volumeattachments', args[2])
-    else:
-        print('unexpected kubectl command: '+repr(args),file=sys.stderr); sys.exit(1)
-"##;
-
-/// TASK-91 scope 2: the stateless `adm-failover` sweep moves ADM workspace
-/// Pods and the lifecycle Pod off a node NotReady for over 180 s and releases
-/// only their VolumeAttachments there, so their RWO volumes attach elsewhere.
-/// Two replicas sweep without a lock, so two concurrent sweeps must converge.
-#[test]
-fn failover_moves_adm_pods_and_the_lifecycle_off_a_dead_node_and_releases_only_their_volumes() {
-    let root = tempfile::tempdir().unwrap();
-    support::write_python_kubectl(&root.path().join("kubectl"), FAILOVER_KUBECTL);
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let node = |name: &str, status: &str, since: u64| {
-        json!({"metadata":{"name":name},"status":{"conditions":[
-            {"type":"Ready","status":status,"lastTransitionTime":kubernetes_time(since)}]}})
-    };
-    let pod = |namespace: &str, name: &str, node: &str, labels: Value| json!({"metadata":{"name":name,"namespace":namespace,"labels":labels},"spec":{"nodeName":node}});
-    let workspace_labels =
-        |id: &str| json!({"app.kubernetes.io/managed-by":"adm","adm.dev/workspace-id":id});
-    let attachment = |name: &str, pv: &str, node: &str| json!({"metadata":{"name":name},"spec":{"nodeName":node,"source":{"persistentVolumeName":pv}}});
-    let pv = |name: &str, namespace: &str, claim: &str| json!({"metadata":{"name":name},"spec":{"claimRef":{"namespace":namespace,"name":claim}}});
-    let namespace = |name: &str, labels: Value| json!({"metadata":{"name":name,"labels":labels}});
-    let cluster = json!({
-        "nodes": [
-            // Down for four minutes: past the three-minute move threshold.
-            node("dead-node", "Unknown", now - 240),
-            // Down for one minute: not moved yet.
-            node("flapping-node", "Unknown", now - 60),
-            node("healthy-node", "True", now - 86_400),
-        ],
-        "pods": [
-            pod("adm-system", "adm-lifecycle-7d9f-abcde", "dead-node",
-                json!({"app.kubernetes.io/name":"adm-lifecycle"})),
-            pod("adm-system", "adm-failover-5c4b-fghij", "dead-node",
-                json!({"app.kubernetes.io/name":"adm-failover"})),
-            pod("adm-ws-dead", "workspace-1", "dead-node", workspace_labels("ws-dead")),
-            pod("adm-ws-dead", "docker-1", "dead-node",
-                json!({"app.kubernetes.io/managed-by":"adm","adm.dev/docker-engine-of":"ws-dead"})),
-            pod("adm-ws-healthy", "docker-3", "healthy-node",
-                json!({"app.kubernetes.io/managed-by":"adm","adm.dev/docker-engine-of":"ws-healthy"})),
-            pod("adm-ws-flapping", "workspace-2", "flapping-node", workspace_labels("ws-flapping")),
-            pod("adm-ws-healthy", "workspace-3", "healthy-node", workspace_labels("ws-healthy")),
-            pod("other-app", "database-0", "dead-node", json!({"app":"database"})),
-        ],
-        "namespaces": [
-            namespace("adm-ws-dead", workspace_labels("ws-dead")),
-            namespace("adm-ws-flapping", workspace_labels("ws-flapping")),
-            namespace("adm-ws-healthy", workspace_labels("ws-healthy")),
-            // Stopped (ADM-68): no Pods, so nothing to move, but the dead
-            // node may still hold its volume, which its next start needs.
-            namespace("adm-ws-stopped", workspace_labels("ws-stopped")),
-            namespace("other-app", json!({})),
-        ],
-        "pvs": [
-            pv("pvc-lifecycle", "adm-system", "adm-lifecycle-state"),
-            pv("pvc-ws-dead", "adm-ws-dead", "work"),
-            pv("pvc-ws-flapping", "adm-ws-flapping", "work"),
-            pv("pvc-ws-healthy", "adm-ws-healthy", "work"),
-            pv("pvc-ws-stopped", "adm-ws-stopped", "work"),
-            pv("pvc-database", "other-app", "data"),
-        ],
-        "volumeattachments": [
-            attachment("csi-lifecycle", "pvc-lifecycle", "dead-node"),
-            attachment("csi-ws-dead", "pvc-ws-dead", "dead-node"),
-            attachment("csi-ws-flapping", "pvc-ws-flapping", "flapping-node"),
-            attachment("csi-ws-healthy", "pvc-ws-healthy", "healthy-node"),
-            attachment("csi-ws-stopped", "pvc-ws-stopped", "dead-node"),
-            attachment("csi-database", "pvc-database", "dead-node"),
-        ],
-    });
-    fs::write(root.path().join("cluster.json"), cluster.to_string()).unwrap();
-    let sweep = || {
-        adm_command()
-            .args(["--kubectl"])
-            .arg(root.path().join("kubectl"))
-            .args([
-                "--lifecycle-namespace",
-                "adm-system",
-                "failover-serve",
-                "--once",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
-    let (first, second) = (sweep(), sweep());
-    let (first, second) = (
-        first.wait_with_output().unwrap(),
-        second.wait_with_output().unwrap(),
-    );
-    let logs = format!(
-        "{}{}",
-        String::from_utf8_lossy(&first.stderr),
-        String::from_utf8_lossy(&second.stderr)
-    );
-    assert!(first.status.success(), "{logs}");
-    assert!(second.status.success(), "{logs}");
-    let mut deleted: Vec<String> = fs::read_to_string(root.path().join("deleted"))
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    deleted.sort();
-    assert_eq!(
-        deleted,
-        [
-            "pods adm-system/adm-lifecycle-7d9f-abcde",
-            "pods adm-ws-dead/docker-1",
-            "pods adm-ws-dead/workspace-1",
-            "volumeattachments csi-lifecycle",
-            "volumeattachments csi-ws-dead",
-            "volumeattachments csi-ws-stopped",
-        ],
-        "{logs}"
-    );
-    let remaining: Value =
-        serde_json::from_str(&fs::read_to_string(root.path().join("cluster.json")).unwrap())
-            .unwrap();
-    let names = |kind: &str| -> Vec<String> {
-        remaining[kind]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| item["metadata"]["name"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    assert_eq!(
-        names("volumeattachments"),
-        ["csi-ws-flapping", "csi-ws-healthy", "csi-database"]
-    );
-    // A second sweep after both finished changes nothing.
-    let again = sweep().wait_with_output().unwrap();
-    assert!(again.status.success());
-    assert_eq!(
-        fs::read_to_string(root.path().join("deleted"))
-            .unwrap()
-            .lines()
-            .count(),
-        6
-    );
-    // Every action names the workspace (or adm-lifecycle), node, PV and how
-    // long the node has been NotReady.
-    assert!(
-        logs.contains("adm failover: node dead-node NotReady for 24"),
-        "{logs}"
-    );
-    assert!(
-        logs.contains("force deleting Pod adm-ws-dead/workspace-1 of workspace ws-dead"),
-        "{logs}"
-    );
-    assert!(
-        logs.contains(
-            "force deleting Pod adm-ws-dead/docker-1 of docker engine of workspace ws-dead"
-        ),
-        "{logs}"
-    );
-    assert!(
-        logs.contains("force deleting Pod adm-system/adm-lifecycle-7d9f-abcde of adm-lifecycle"),
-        "{logs}"
-    );
-    assert!(
-        logs.contains(
-            "deleting VolumeAttachment csi-ws-dead of PV pvc-ws-dead (workspace ws-dead)"
-        ),
-        "{logs}"
-    );
-    assert!(
-        logs.contains(
-            "deleting VolumeAttachment csi-lifecycle of PV pvc-lifecycle (adm-lifecycle)"
-        ),
-        "{logs}"
-    );
 }
 
 /// The lifecycle keeps no failover loop of its own (TASK-91): recovery must not
@@ -15396,10 +15191,14 @@ impl MaintenanceFixture {
 
     /// One sweep of an `adm-failover` replica.
     fn sweep(&self) -> Command {
+        self.sweep_with(&[])
+    }
+
+    fn sweep_with(&self, environment: &[(&'static str, &'static str)]) -> Command {
         let mut command = adm_command();
         command
-            .arg("--kubectl")
-            .arg(self.file("kubectl"))
+            .arg("--kubeconfig")
+            .arg(support::kubectl_api::serve(self.root.path(), environment))
             .args([
                 "--lifecycle-namespace",
                 "adm-system",
@@ -15677,8 +15476,7 @@ fn failover_replicas_agree_on_the_slots_and_a_stale_one_writes_nothing() {
     // One replica sees node-c back and is cut off; node-c is gone again since.
     fixture.nodes(&[("node-c", "True", 20)]);
     let stale = fixture
-        .sweep()
-        .env("HOLD_AFTER_NODES_READ", "1")
+        .sweep_with(&[("HOLD_AFTER_NODES_READ", "1")])
         .spawn()
         .unwrap();
     wait_for(|| fixture.file("nodes-read").exists().then_some(()));

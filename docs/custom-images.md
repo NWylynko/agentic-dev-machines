@@ -47,13 +47,14 @@ Coding workspaces on the same node share one cache folder, `/var/lib/adm-node-ca
 | Go build cache | `GOCACHE=/var/lib/adm-node-cache/go-build` |
 | Go module cache | `GOMODCACHE=/var/lib/adm-node-cache/go-mod` |
 | npm cache | `npm_config_cache=/var/lib/adm-node-cache/npm` |
+| pnpm store | `pnpm_config_store_dir=/var/lib/adm-node-cache/pnpm`, `pnpm_config_package_import_method=copy` and `pnpm_config_enable_global_virtual_store=false`; for pnpm 8 to 10, `~/.config/pnpm/rc` |
 | Cargo registry and git checkouts | links in `CARGO_HOME` to `/var/lib/adm-node-cache/cargo/registry` and `cargo/git` |
 
 Cargo has no setting of its own for the registry, so the entrypoint makes those links when the container starts. It does this only when `CARGO_HOME` is unset (`~/.cargo`) or under `/var/lib/adm-scratch`, the Pod's own scratch disk. An existing `registry` folder is never replaced.
 
 What that means for your image:
 
-- **Don't set** `GOCACHE`, `GOMODCACHE` or `npm_config_cache`. If you already do, delete the line.
+- **Don't set** `GOCACHE`, `GOMODCACHE`, `npm_config_cache` or the `pnpm_config_` variables above. If you already do, delete the line.
 - **Set `CARGO_HOME` only under `/var/lib/adm-scratch`**, as `adm-dev` does (`CARGO_HOME=/var/lib/adm-scratch/cache/cargo`), or leave it unset. Set `CARGO_INSTALL_ROOT` so `cargo install` still lands on the volume.
 - **Don't write into `/var/lib/adm-node-cache` at build time.** The node's folder is mounted over it, so anything the image puts there is hidden. Run build-time installs with their own cache, e.g. `RUN --mount=type=cache,target=/root/.npm npm ci`.
 - Other caches (pip, Gradle, Maven) are not shared yet. Put them under `/var/lib/adm-scratch/cache`, the Pod's scratch disk, not on the volume.
@@ -67,10 +68,10 @@ Warning: GOCACHE is /workspace/.adm/go-build-cache, on the replicated work volum
 Check your image before pushing it:
 
 ```sh
-docker run --rm --user 1000:1000 --entrypoint sh "$IMAGE" -c 'echo "$GOCACHE $GOMODCACHE $npm_config_cache ${CARGO_HOME:-~/.cargo}"'
+docker run --rm --user 1000:1000 --entrypoint sh "$IMAGE" -c 'echo "$GOCACHE $GOMODCACHE $npm_config_cache $pnpm_config_store_dir ${CARGO_HOME:-~/.cargo}"'
 ```
 
-The folder is capped per node (30Gi by default) and least recently used entries are deleted first, so a cache entry can disappear. The tools download or rebuild it. Bots never get the folder. Workspaces on a node trust each other's build caches (see [operations](operations.md)).
+The folder is capped per node (20Gi by default) and least recently used entries are deleted first, so a cache entry can disappear. The tools download or rebuild it. Bots never get the folder. Workspaces on a node trust each other's build caches (see [operations](operations.md)).
 
 ### Leave the base alone
 
