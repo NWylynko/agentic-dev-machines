@@ -43,6 +43,10 @@ struct Lifecycle {
 impl Lifecycle {
     /// Its state is in `folder`, so the next one there has the same database.
     fn start(folder: &Path, kubeconfig: &Path) -> Self {
+        Self::start_with(folder, kubeconfig, &[])
+    }
+
+    fn start_with(folder: &Path, kubeconfig: &Path, environment: &[(&str, &str)]) -> Self {
         fs::write(folder.join("token"), TOKEN).unwrap();
         let log = (1..)
             .map(|number| folder.join(format!("lifecycle-{number}.log")))
@@ -57,6 +61,7 @@ impl Lifecycle {
             .arg(folder.join("token"))
             .args(["lifecycle-serve", "--host", "127.0.0.1", "--port", "0"])
             .env("ADM_PROVIDER_AUTH_URL", support::logged_out_authority_url())
+            .envs(environment.iter().copied())
             .stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap())
             .spawn()
@@ -542,6 +547,37 @@ fn a_machine_that_joins_is_closed_to_the_workspaces() {
     wait_for("the third machine to be closed", || {
         closed(&api).contains("203.0.113.3/32").then_some(())
     });
+}
+
+/// A connection can die without a word, and then its watch never ends. The
+/// lifecycle notices by the time, says so, and looks again.
+#[test]
+fn a_machine_that_joins_is_closed_also_when_the_watch_has_gone_silent() {
+    let (api, folder) = cluster();
+    let proxy = ApiProxy::start(&api);
+    let lifecycle = Lifecycle::start_with(
+        folder.path(),
+        &proxy.kubeconfig,
+        &[("ADM_WATCH_SECONDS", "8")],
+    );
+    let (_, namespace) = workspace(&api, &lifecycle);
+    let closed = |address: &str| {
+        let policy = ["networkpolicy", "workspace-isolation", "-n", &namespace];
+        let egress = read(&api, &policy)["spec"]["egress"].to_string();
+        egress.contains(address).then_some(())
+    };
+    create_all(&api, &[machine("node-b", "203.0.113.2", "10.42.1.0/24")]);
+    wait_for("the second machine to be closed", || {
+        closed("203.0.113.2/32")
+    });
+
+    proxy.silence_watches();
+    create_all(&api, &[machine("node-c", "203.0.113.3", "10.42.2.0/24")]);
+    wait_for("the third machine to be closed", || {
+        closed("203.0.113.3/32")
+    });
+    let log = lifecycle.log();
+    assert!(log.contains("its connection is dead"), "{log}");
 }
 
 // --- adm-failover ----------------------------------------------------------------

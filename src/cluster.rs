@@ -14,7 +14,10 @@ use kube::{
 };
 use serde::de::DeserializeOwned;
 use std::{fmt, future::Future, sync::Mutex, thread, time::Duration};
-use tokio::runtime::Handle;
+use tokio::{
+    runtime::Handle,
+    time::{Instant, timeout_at},
+};
 
 /// One thread's own, so what runs on it shares nothing with the rest.
 pub fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -114,8 +117,18 @@ pub fn pods(cli: &Cli, limit: Duration, namespace: Option<&str>, labels: &str) -
     Ok(list.items)
 }
 
+/// How long the API server keeps a watch open. A test sets a shorter time.
+pub fn watch_length() -> Duration {
+    let seconds = std::env::var("ADM_WATCH_SECONDS")
+        .ok()
+        .and_then(|seconds| seconds.parse().ok())
+        .unwrap_or(240);
+    Duration::from_secs(seconds)
+}
+
 /// Calls `changed` once it knows what there is, and then for each change, until
-/// the API server ends the watch, as it does after some minutes.
+/// the API server ends the watch after `watch_length`. An error when it didn't:
+/// a connection can die without a word, and then nothing says so but the time.
 pub fn follow<K>(
     cli: &Cli,
     objects: impl Fn(Client) -> Api<K>,
@@ -131,20 +144,27 @@ where
     })?;
     changed()?;
     let version = there.metadata.resource_version.unwrap_or_default();
-    let watch = WatchParams::default().labels(labels);
+    let length = watch_length();
+    let watch = WatchParams::default()
+        .labels(labels)
+        .timeout(length.as_secs() as u32);
+    let deadline = Instant::now() + length + READ_LIMIT;
     let events = ask(cli, READ_LIMIT, "watch them", async |client| {
         objects(client).watch_metadata(&watch, &version).await
     })?;
     let mut events = std::pin::pin!(events);
     let (runtime, _) = shared(cli)?;
-    while let Some(event) = runtime.block_on(events.next()) {
-        match event? {
-            WatchEvent::Bookmark(_) => {}
-            WatchEvent::Error(error) => bail!("{}", error.message),
-            _ => changed()?,
+    loop {
+        let event = runtime
+            .block_on(async { timeout_at(deadline, events.next()).await })
+            .context("the watch did not end in time, so its connection is dead")?;
+        match event.transpose()? {
+            None => return Ok(()),
+            Some(WatchEvent::Bookmark(_)) => {}
+            Some(WatchEvent::Error(error)) => bail!("{}", error.message),
+            Some(_) => changed()?,
         }
     }
-    Ok(())
 }
 
 /// Kueue's objects, which have no Rust types.

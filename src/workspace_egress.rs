@@ -26,7 +26,7 @@
 //! else changes their policy, so none loses that access by surprise.
 
 use crate::Cli;
-use crate::cluster::{READ_LIMIT, ask, follow};
+use crate::cluster::{READ_LIMIT, ask, follow, watch_length};
 use crate::lifecycle::WORKSPACE_PODS;
 use crate::lifecycle_http::{Answer, Api, Call, operator};
 use crate::workspaces::{Workspace, WorkspaceStore, isolation_policy, kubectl};
@@ -631,7 +631,7 @@ fn keep_following(
             }
             // The API server ends a watch after a while; one that keeps
             // ending at once is not restarted in a hot loop.
-            backoff = if started.elapsed() > Duration::from_secs(60) {
+            backoff = if started.elapsed() >= watch_length().min(Duration::from_secs(60)) {
                 Duration::from_secs(1)
             } else {
                 (backoff * 2).min(Duration::from_secs(60))
