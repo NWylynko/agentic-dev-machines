@@ -980,6 +980,63 @@ fn an_update_whose_controller_never_gets_ready_puts_the_previous_release_back() 
     assert!(cluster.pullers().is_empty());
 }
 
+/// A cluster can refuse one object of a release and take the others. What it
+/// took is put back too, whether or not the controller was replaced by then.
+#[test]
+fn a_release_that_the_cluster_refuses_partway_is_taken_back() {
+    let mut cluster = Cluster::start().without_longhorn();
+    let before = cluster.release();
+    let controller = Controller::start(&mut cluster, Runs::Works, Runs::NeverReady);
+    let kubeconfig = cluster.api.kubeconfig();
+    for refused in ["adm-lifecycle", "adm-failover"] {
+        let policy = json!({"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicy","metadata":{"name":"refuse"},"spec":{
+            "matchConstraints":{"resourceRules":[{"apiGroups":["apps"],"apiVersions":["v1"],"operations":["CREATE","UPDATE"],"resources":["deployments"]}]},
+            "validations":[{"expression":format!("object.metadata.name != '{refused}' || object.spec.template.spec.containers.all(c, c.image != '{NEW}')"),"message":format!("made-up refusal of {refused}")}]}});
+        let binding = json!({"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicyBinding","metadata":{"name":"refuse"},"spec":{"policyName":"refuse","validationActions":["Deny"]}});
+        for object in [&policy, &binding] {
+            done(kubectl(&kubeconfig, &["apply", "-f", "-"], Some(object)));
+        }
+        // The API server takes a moment to go by a new policy.
+        let mut try_new = cluster.get(&["deployment", refused]);
+        try_new["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resourceVersion");
+        try_new["spec"]["template"]["spec"]["containers"][0]["image"] = json!(NEW);
+        let refusal = format!("made-up refusal of {refused}");
+        wait_for("the refusal", || {
+            let tried = kubectl(
+                &kubeconfig,
+                &["replace", "--dry-run=server", "-f", "-"],
+                Some(&try_new),
+            );
+            String::from_utf8_lossy(&tried.stderr).contains(&refusal)
+        });
+
+        let kubelet = Kubelet::start(&cluster, Pulls::Work);
+        let told = cluster.adm(&["__update-services"]);
+        kubelet.stop();
+        assert_tells(
+            &told,
+            &[
+                &refusal,
+                "The previous release was put back, and its controller (registry.example/adm-control:old) is ready",
+                "released controller maintenance window",
+            ],
+        );
+        assert_eq!(cluster.release(), before, "{told}");
+        assert!(cluster.pullers().is_empty(), "{told}");
+        let replaced = refused != "adm-lifecycle";
+        assert_eq!(told.contains("stopping it"), replaced, "{told}");
+        // The new one may be stopped before its Pod starts.
+        assert_eq!(
+            controller.images().last().map(String::as_str),
+            replaced.then_some(OLD),
+            "{told}"
+        );
+    }
+}
+
 /// Once the new controller may have opened the database it stays: an older one
 /// would drop what it doesn't know. It is never left at 0 replicas.
 #[test]

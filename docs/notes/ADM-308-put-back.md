@@ -10,4 +10,6 @@
 - **A controller that keeps crashing** ends the wait early, as for a workspace's Pod, but only while the token is unchanged.
 - **Not put back:** a Deployment that is at 0 replicas already, one that `kubectl apply` didn't install, and one that the apply didn't change (then it wasn't the release).
 - **After a cut-off command,** `adm update` starts the controller that is there, the new one. Bringing the old release back by itself would need its objects stored somewhere, which was left out on purpose.
+- **When the cluster refuses part of the release** (an admission policy, say), what it took is put back too. The controller is stopped for that only if the apply had changed it.
+- **On a Helm installation (ADM-312) none of this runs,** starting a controller at 0 replicas included: `adm update` asks who owns the installation first.
 - **Still to verify live:** a volume that has to move to another node on the way back. CI's cluster has one node.
