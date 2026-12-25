@@ -733,6 +733,8 @@ elif args[:2] == ['get','replicas.longhorn.io']:
     print(replicas.read_text() if replicas.exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','--raw'] and args[2].startswith('/apis/metrics.k8s.io/v1beta1/pods?'):
     metrics=pathlib.Path(__file__).parent / 'pod-metrics.json'
+    if (pathlib.Path(__file__).parent / 'no-metrics-server').exists():
+        print('Error from server (NotFound): the server could not find the requested resource',file=sys.stderr); sys.exit(1)
     print(metrics.read_text() if metrics.exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','--raw'] and args[2].endswith('/proxy/stats/summary'):
     images=pathlib.Path(__file__).parent / 'node-images.json'
@@ -3597,11 +3599,11 @@ fn list_and_status_show_what_a_workspace_is_and_uses() {
         ["1.4", "1.8Gi", "1.5Gi", "latest", "node-a", "—"]
     );
     // Without metrics-server there are dashes and the reason, and still a list.
-    fs::write(root.path().join("pod-metrics.json"), "no metrics").unwrap();
+    fs::write(root.path().join("no-metrics-server"), "").unwrap();
     let blind = assert_ok_text(adm(root.path(), &["list"]));
     assert_eq!(table(&blind)[1][4..7], ["—", "—", "1.5Gi"], "{blind}");
     assert!(
-        blind.contains("CPU and RAM are unavailable: decode Pod metrics"),
+        blind.contains("CPU and RAM are unavailable: read Pod metrics"),
         "{blind}"
     );
     let listed = assert_ok(adm(root.path(), &["list", "--json"]));

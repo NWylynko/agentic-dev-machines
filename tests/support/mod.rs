@@ -186,3 +186,53 @@ impl<T: Send + 'static> FakeHttpServer<T> {
         join_fake_server("fake HTTP server", self.server, output)
     }
 }
+
+/// A cluster with no GitHub login. Every test lifecycle asks it for image pull
+/// credentials unless the test names its own authority in `service-env.json`.
+pub fn logged_out_authority_url() -> &'static str {
+    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    URL.get_or_init(|| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        serve_github_login(listener, None);
+        url
+    })
+}
+
+/// The shared authority's GitHub login route: `login`, or logged out.
+pub fn serve_github_login(listener: TcpListener, login: Option<serde_json::Value>) {
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = Vec::new();
+            let mut chunk = [0; 4096];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(count) => request.extend_from_slice(&chunk[..count]),
+                }
+            }
+            let (status, body) = if request.starts_with(b"GET /v1/connectors ") {
+                // No MCP connectors: every create reads the default ones (ADM-218).
+                ("200 OK", "[]".to_owned())
+            } else if !request.starts_with(b"GET /v1/runtime/repos/token ") {
+                (
+                    "404 Not Found",
+                    r#"{"error":{"code":"NOT_FOUND"}}"#.to_owned(),
+                )
+            } else if let Some(login) = &login {
+                ("200 OK", login.to_string())
+            } else {
+                (
+                    "409 Conflict",
+                    r#"{"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"not logged in"}}"#
+                        .to_owned(),
+                )
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+}
