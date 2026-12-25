@@ -1,5 +1,7 @@
 use crate::{
-    Cli, helm_install,
+    Cli,
+    dev_images::{PinnedUpdate, pinned_update},
+    helm_install,
     image_builds::{ImageBuild, latest_build, split_image},
     lifecycle, setup, setup_connection, setup_control_plane,
     update_check::{UpdateCheck, check_update},
@@ -54,6 +56,7 @@ pub fn run(
     if let Some(helm) = helm_install::owned_by_helm(cli).context("Nothing was changed")? {
         return helm_install::update_only_the_client(cli, &helm, version, base_url);
     }
+    crate::controller_rollout::start_if_stopped(cli)?;
     // Before the installer, so a blocked update leaves the client matching
     // the cluster and `adm destroy` still works.
     let blocking = {
@@ -291,7 +294,7 @@ pub fn update_workspaces(
     upgrade_selected(cli, &updates, &images, None)?;
     ensure!(
         left_alone.is_empty(),
-        "{} of {} selected workspaces were not updated, because the latest build of their custom image could not be looked up: {}",
+        "{} of {} selected workspaces were not updated, for the reasons above: {}",
         left_alone.len(),
         selected.len(),
         left_alone.join(", ")
@@ -307,6 +310,8 @@ struct RoleImageUpdate {
     /// readable name.
     from: String,
     to: String,
+    /// Named by the workspace's repository (ADM-303), so its digest matters.
+    from_repository: bool,
 }
 
 impl RoleImageUpdate {
@@ -316,6 +321,7 @@ impl RoleImageUpdate {
             image: image.to_owned(),
             from: workspace.image.clone(),
             to: image.to_owned(),
+            from_repository: false,
         }
     }
 }
@@ -324,14 +330,32 @@ impl RoleImageUpdate {
 /// a stock one, the `latest` build of its own image's repository for a custom
 /// one (ADM-215), looked up once per repository and pinned to its digest. A
 /// custom workspace whose latest build can't be looked up is left alone, never
-/// moved to stock; those are the second list.
+/// moved to stock; those are the second list. A workspace that runs a build of
+/// the image its repository names (ADM-303) moves to the one named there, and
+/// is left alone when that is older.
 fn pick_role_images(
     cli: &Cli,
     selected: &[workspaces::Workspace],
     images: &WorkspaceImages,
 ) -> Result<(Vec<RoleImageUpdate>, Vec<String>)> {
     let mut recorded = BTreeMap::<&str, Vec<&str>>::new();
+    let mut pinned = BTreeMap::new();
     for workspace in selected {
+        if workspace.repository.is_some() {
+            let found = pinned_update(cli, workspace).unwrap_or_else(|error| PinnedUpdate {
+                left_alone: Some(format!(
+                    "whether its repository names an image could not be checked: {error:#}"
+                )),
+                ..Default::default()
+            });
+            for warning in &found.warnings {
+                eprintln!("adm: update: warning: {warning}");
+            }
+            if found.image.is_some() || found.left_alone.is_some() {
+                pinned.insert(workspace.id.as_str(), found);
+                continue;
+            }
+        }
         if custom_role_image(workspace, images) {
             recorded
                 .entry(split_image(&workspace.image).0)
@@ -346,7 +370,25 @@ fn pick_role_images(
     let installed_release = packaged_value(cli, "VERSION")?;
     let mut updates = Vec::with_capacity(selected.len());
     let mut left_alone = Vec::new();
+    let mut leave_alone = |workspace: &workspaces::Workspace, reason: &str| {
+        let label = format!("{} ({})", workspace.name, workspace.id);
+        eprintln!(
+            "adm: update: left workspace {label} alone on {}: {reason}. To move it to a build you name, run `adm update-workspace {} --image IMAGE`",
+            workspace.image, workspace.name
+        );
+        left_alone.push(label);
+    };
     for workspace in selected {
+        if let Some(found) = pinned.get(workspace.id.as_str()) {
+            match &found.image {
+                Some(image) => updates.push(RoleImageUpdate {
+                    from_repository: true,
+                    ..RoleImageUpdate::new(workspace, image)
+                }),
+                None => leave_alone(workspace, found.left_alone.as_deref().unwrap_or_default()),
+            }
+            continue;
+        }
         if !custom_role_image(workspace, images) {
             updates.push(RoleImageUpdate::new(workspace, images.role(workspace)));
             continue;
@@ -356,11 +398,7 @@ fn pick_role_images(
         let found = match &builds[repository] {
             Ok(found) => found,
             Err(error) => {
-                eprintln!(
-                    "adm: update: left workspace {label} alone on {}: {error:#}. To move it to a build you name, run `adm update-workspace {} --image IMAGE`",
-                    workspace.image, workspace.name
-                );
-                left_alone.push(label);
+                leave_alone(workspace, &format!("{error:#}"));
                 continue;
             }
         };
@@ -512,10 +550,13 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
         }
     };
     // Before the window opens, so that a slow pull takes nothing from it.
-    if let Err(error) = crate::controller_rollout::pull_first(cli, &target_image) {
-        let way_back = put_back_the_clusters_client(&old, "use ADM until then")?;
-        anyhow::bail!("{error:#} {way_back}");
-    }
+    let images = match crate::controller_rollout::pull_first(cli, &target_image) {
+        Ok(images) => images,
+        Err(error) => {
+            let way_back = put_back_the_clusters_client(&old, "use ADM until then")?;
+            anyhow::bail!("{error:#} {way_back}");
+        }
+    };
     // The pull may have outlasted the first connection.
     drop(connection);
     let (connected, maintenance_connection) = connect()?;
@@ -559,9 +600,14 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
         Ok(updated) => updated,
         Err(error) => {
             cancel_update_maintenance(cli, &maintenance_id, maintenance_expires_at);
+            if error.is::<crate::controller_rollout::PutBack>() {
+                let way_back = put_back_the_clusters_client(&old, "use ADM until then")?;
+                anyhow::bail!("{error:#} {way_back}");
+            }
             return Err(error);
         }
     };
+    drop(images);
     crate::installation_defaults::move_defaults(&connected)?;
     crate::workspace_egress::finish_update(&connected, api_workspaces)?;
     crate::agent_slots::install(&connected)?;
@@ -1142,12 +1188,16 @@ fn announce_update(
     request: &mut lifecycle::OperationRequest,
 ) -> Result<bool> {
     let release_image = update.image == *images.role(workspace);
-    let found = check_update(cli, &serde_json::to_value(&*request)?, release_image).unwrap_or_else(
-        |error| UpdateCheck {
-            reason: format!("whether it is already current could not be checked: {error:#}"),
-            ..Default::default()
-        },
-    );
+    let found = check_update(
+        cli,
+        &serde_json::to_value(&*request)?,
+        release_image,
+        update.from_repository,
+    )
+    .unwrap_or_else(|error| UpdateCheck {
+        reason: format!("whether it is already current could not be checked: {error:#}"),
+        ..Default::default()
+    });
     let label = format!("Workspace {} ({})", workspace.name, workspace.id);
     let RoleImageUpdate { from, to, .. } = update;
     if found.current {

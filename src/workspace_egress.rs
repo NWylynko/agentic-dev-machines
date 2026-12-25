@@ -26,18 +26,25 @@
 //! else changes their policy, so none loses that access by surprise.
 
 use crate::Cli;
+use crate::cluster::{READ_LIMIT, ask, follow, watch_length};
+use crate::lifecycle::WORKSPACE_PODS;
 use crate::lifecycle_http::{Answer, Api, Call, operator};
 use crate::workspaces::{Workspace, WorkspaceStore, isolation_policy, kubectl};
 use anyhow::{Context, Result, bail, ensure};
 use axum::{Router, http::Method};
+use futures_util::future::try_join4;
+use k8s_openapi::api::{
+    core::v1::{Node, Service},
+    discovery::v1::EndpointSlice,
+    networking::v1::{NetworkPolicy, ServiceCIDR},
+};
+use kube::{Api as Cluster, Client, api::ListParams};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
     fmt,
-    io::{BufRead, BufReader},
     net::Ipv4Addr,
-    process::Stdio,
     sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard},
     thread,
     time::{Duration, Instant},
@@ -182,18 +189,54 @@ pub(crate) struct ClusterNetwork {
     nodes_without_pod_range: Vec<String>,
 }
 
+fn api_endpoints(client: Client) -> Cluster<EndpointSlice> {
+    Cluster::namespaced(client, "default")
+}
+
 const CLUSTER_NETWORK: &str =
     "nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services";
 
 impl ClusterNetwork {
     pub(crate) fn read(cli: &Cli) -> Result<Self> {
-        let objects = kubectl(
-            cli,
-            &["get", CLUSTER_NETWORK, "-n", "default", "-o", "json"],
-            None,
-        )
+        let objects = if cli.lifecycle_fence.is_some() {
+            Self::objects(cli)
+        } else {
+            kubectl(
+                cli,
+                &["get", CLUSTER_NETWORK, "-n", "default", "-o", "json"],
+                None,
+            )
+            .and_then(|objects| {
+                serde_json::from_slice(&objects).context("decode the cluster's addresses")
+            })
+        }
         .context("read the cluster's node, Pod and Service addresses, which workspaces must not reach (ServiceCIDR objects need Kubernetes 1.33 or newer)")?;
-        Self::parse(&serde_json::from_slice(&objects).context("decode the cluster's addresses")?)
+        Self::parse(&objects)
+    }
+
+    /// The same objects as `CLUSTER_NETWORK`.
+    fn objects(cli: &Cli) -> Result<Value> {
+        let all = ListParams::default();
+        let (nodes, ranges, endpoints, services) = ask(
+            cli,
+            READ_LIMIT,
+            "list the cluster's addresses",
+            async |client| {
+                try_join4(
+                    Cluster::<Node>::all(client.clone()).list(&all),
+                    Cluster::<ServiceCIDR>::all(client.clone()).list(&all),
+                    api_endpoints(client.clone()).list(&all),
+                    Cluster::<Service>::namespaced(client, "default").list(&all),
+                )
+                .await
+            },
+        )?;
+        let mut items = Vec::new();
+        items.extend(nodes.items.iter().map(|node| json!(node)));
+        items.extend(ranges.items.iter().map(|range| json!(range)));
+        items.extend(endpoints.items.iter().map(|slice| json!(slice)));
+        items.extend(services.items.iter().map(|service| json!(service)));
+        Ok(json!({ "items": items }))
     }
 
     fn parse(objects: &Value) -> Result<Self> {
@@ -513,22 +556,29 @@ fn policy_owners(cli: &Cli, existing: Existing) -> Result<Vec<Workspace>> {
 
 /// Every workspace ID with a network policy, and whether that is ADM-161's.
 fn policies_in_cluster(cli: &Cli) -> Result<Vec<(String, bool)>> {
-    let policies: Value = serde_json::from_slice(
-        &kubectl(
+    let policies: Value = if cli.lifecycle_fence.is_some() {
+        let ours = ListParams::default().labels(WORKSPACE_PODS);
+        ask(cli, READ_LIMIT, "list them", async |client| {
+            Cluster::<NetworkPolicy>::all(client).list(&ours).await
+        })
+        .map(|policies| json!({"items": policies.items}))
+    } else {
+        kubectl(
             cli,
             &[
                 "get",
                 "networkpolicies",
                 "-A",
                 "-l",
-                "app.kubernetes.io/managed-by=adm",
+                WORKSPACE_PODS,
                 "-o",
                 "json",
             ],
             None,
         )
-        .context("read the workspaces' network policies")?,
-    )?;
+        .and_then(|policies| Ok(serde_json::from_slice(&policies)?))
+    }
+    .context("read the workspaces' network policies")?;
     Ok(list(&policies["items"])
         .filter(|policy| policy["metadata"]["name"] == ISOLATION_POLICY)
         .filter_map(|policy| {
@@ -551,66 +601,44 @@ fn closes_private_ranges(policy: &Value) -> bool {
         })
 }
 
-/// Follows the cluster's nodes and the API's endpoints. Each watch lists what
+/// Follows the cluster's nodes and the API's endpoints. Each looks at what
 /// exists first, so a change made while the lifecycle was down is seen too.
 pub(crate) fn spawn_cluster_watchers(cli: &Cli) {
-    const NODES: &[&str] = &["get", "nodes", "--watch", "-o", "name"];
-    const API_ENDPOINTS: &[&str] = &[
-        "get",
-        "endpointslices.discovery.k8s.io",
-        "-n",
-        "default",
-        "-l",
-        "kubernetes.io/service-name=kubernetes",
-        "--watch",
-        "-o",
-        "name",
-    ];
-    for watch in [NODES, API_ENDPOINTS] {
-        let cli = cli.clone_for_lifecycle();
-        thread::spawn(move || {
-            let mut backoff = Duration::from_secs(1);
-            loop {
-                let started = Instant::now();
-                if let Err(error) = follow(&cli, watch) {
-                    eprintln!(
-                        "adm lifecycle: following the cluster's {} for the network policy failed: {error:#}",
-                        watch[1]
-                    );
-                }
-                // The API server ends a watch after a while; one that keeps
-                // ending at once is not restarted in a hot loop.
-                backoff = if started.elapsed() > Duration::from_secs(60) {
-                    Duration::from_secs(1)
-                } else {
-                    (backoff * 2).min(Duration::from_secs(60))
-                };
-                thread::sleep(backoff);
-            }
-        });
-    }
+    let changed = |cli: &Cli| apply(cli, &mut change(), Existing::Moved).map(|_| ());
+    keep_following(cli, "nodes", move |cli| {
+        follow(cli, Cluster::<Node>::all, "", || changed(cli))
+    });
+    keep_following(cli, "API endpoints", move |cli| {
+        let api = "kubernetes.io/service-name=kubernetes";
+        follow(cli, api_endpoints, api, || changed(cli))
+    });
 }
 
-fn follow(cli: &Cli, watch: &[&str]) -> Result<()> {
-    cli.check_lifecycle_fence()?;
-    let mut child = cli
-        .kubectl_command()?
-        .args(watch)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        // Its errors go to the lifecycle log.
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("start kubectl")?;
-    let mut changes = BufReader::new(child.stdout.take().expect("piped stdout")).lines();
-    let outcome = changes.try_for_each(|line| -> Result<()> {
-        line.context("read a change")?;
-        apply(cli, &mut change(), Existing::Moved)?;
-        Ok(())
+fn keep_following(
+    cli: &Cli,
+    what: &'static str,
+    follow: impl Fn(&Cli) -> Result<()> + Send + 'static,
+) {
+    let cli = cli.clone_for_lifecycle();
+    thread::spawn(move || {
+        let mut backoff = Duration::from_secs(1);
+        loop {
+            let started = Instant::now();
+            if let Err(error) = follow(&cli) {
+                eprintln!(
+                    "adm lifecycle: following the cluster's {what} for the network policy failed: {error:#}"
+                );
+            }
+            // The API server ends a watch after a while; one that keeps
+            // ending at once is not restarted in a hot loop.
+            backoff = if started.elapsed() >= watch_length().min(Duration::from_secs(60)) {
+                Duration::from_secs(1)
+            } else {
+                (backoff * 2).min(Duration::from_secs(60))
+            };
+            thread::sleep(backoff);
+        }
     });
-    let _ = child.kill();
-    let _ = child.wait();
-    outcome
 }
 
 /// Checks a value of `egress-allowed-cidrs` and returns the form it is stored in.

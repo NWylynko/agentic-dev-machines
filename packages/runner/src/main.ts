@@ -1,8 +1,4 @@
-import {
-  createServer,
-  type IncomingMessage,
-  type ServerResponse,
-} from "node:http";
+import { createServer, type IncomingMessage } from "node:http";
 import {
   chmod,
   lstat,
@@ -23,7 +19,6 @@ import { EventEmitter, once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
 import { Workspace } from "./workspace.ts";
-import { WorkspaceResources } from "./resources.ts";
 import { reportActivity } from "./activity.ts";
 import {
   failLifecycleAvailability,
@@ -48,15 +43,20 @@ import { ApiError, workspaceIdPattern, type WorkspaceConfig } from "./types.ts";
 import { bashRoutes } from "./routes/bash.ts";
 import { conversationRoutes } from "./routes/conversations.ts";
 import { inputRoutes } from "./routes/input.ts";
+import { resourceRoutes } from "./routes/resources.ts";
 import { scheduleRoutes } from "./routes/schedule.ts";
 import { settingsRoutes } from "./routes/settings.ts";
 import { lifecycleRoutes } from "./routes/lifecycle.ts";
 import { viewRoutes } from "./routes/view.ts";
 import {
-  agentWorkspaceId,
+  activeWorkspace,
   body,
-  refuseClaudeUnsupported,
+  claudeAnswer,
+  notImplemented,
+  presentWorkspace,
   reply,
+  workspaceId,
+  workspaceRoutes,
   type Runner,
   type RunnerVariables,
 } from "./routes/workspace-route.ts";
@@ -1154,7 +1154,10 @@ async function runtimeActivityReport(workspace: Workspace) {
   // A Claude Code agent's activity is Claude's, not Pi's (TASK-141).
   if (workspace.claudeCode) {
     const claude = await workspace.claudeCode.status();
+    const waitsFor = await workspace.claudeCode.waitsFor(claude);
     return {
+      // Beside `activity`, whose status scripts read (ADM-307).
+      ...(waitsFor ? { waitsFor } : {}),
       activity: {
         status: claude.status,
         ...(claude.error ? { error: claude.error.slice(0, 2000) } : {}),
@@ -1210,13 +1213,6 @@ async function runtimeActivityReport(workspace: Workspace) {
         }
       : {}),
   };
-}
-function json(response: ServerResponse, status: number, value: unknown) {
-  response.writeHead(status, {
-    "content-type": "application/json",
-    "cache-control": "no-store",
-  });
-  response.end(JSON.stringify(value));
 }
 let mutation = Promise.resolve();
 async function serialized<T>(operation: () => Promise<T>): Promise<T> {
@@ -1412,6 +1408,7 @@ app.get("/v1/workspaces", async (c) =>
 );
 
 const runner: Runner = {
+  stateDirectory,
   configs,
   workspaces,
   eventsKeepaliveMs,
@@ -1419,152 +1416,122 @@ const runner: Runner = {
   serialized,
   reportPromptTaken,
 };
-for (const routes of [
-  lifecycleRoutes,
-  bashRoutes,
-  viewRoutes,
-  inputRoutes,
-  conversationRoutes,
-  settingsRoutes,
-  scheduleRoutes,
-])
-  app.route("/v1/workspaces/:id", routes(runner));
+const registryRoutes = workspaceRoutes();
+registryRoutes.get(
+  "/",
+  workspaceId(runner),
+  // A Claude Code agent (TASK-141/142): Claude in tmux answers status.
+  claudeAnswer(runner, async (c, claudeCode) =>
+    reply(c, 200, {
+      id: c.get("id"),
+      name: claudeCode.config.name,
+      harness: "claude",
+      ...(await claudeCode.status()),
+      promptCache: await claudeCode.promptCache(),
+      // A Claude bot's own next check-in (TASK-225) and loops (ADM-202).
+      ...(claudeCode.config.role === "bot"
+        ? await workspaces
+            .get(c.get("id"))!
+            .schedule()
+            .then(({ loops, wakeup }) => ({ loops, wakeup }))
+        : {}),
+    }),
+  ),
+  activeWorkspace(runner),
+  async (c) => reply(c, 200, await c.get("workspace").status()),
+);
 
-app.all("*", async (c) => {
-  await workspaceRoute(
-    c.env.incoming,
-    c.env.outgoing as ServerResponse,
-    c.get("signal"),
-    c.get("authorization"),
-  );
-  return RESPONSE_ALREADY_SENT;
-});
-
-/** The routes not yet on hono (ADM-169). It writes its own answers. */
-async function workspaceRoute(
-  request: IncomingMessage,
-  response: ServerResponse,
-  requestSignal: AbortSignal,
-  authorization: AgentMessageAuthorization | undefined,
-) {
-  const url = new URL(request.url!, "http://127.0.0.1");
-  const match =
-    /^\/v1\/workspaces\/([^/]+)(?:\/(input|clear|agent-messages|agent-ready|drain|abort|events|entries|history|notes|goals|loops|wakeup|resume|retry|kubernetes-connection|model|models|branches|branch|tree|new|import|compact|reset|settings|queue\/clear|queue|tools|resources\/reload|resources|trust|extensions(?:\/.*)?|bash(?:\/[^/]+(?:\/events|\/abort)?)?))?$/.exec(
-      url.pathname,
-    );
-  if (!match) throw new ApiError(404, "NOT_FOUND", "Unknown endpoint");
-  const id = agentWorkspaceId(match[1]!, configs);
-  const action = match[2];
-  const extensionOperationRoute =
-    /^extensions\/commands\/([^/]+)\/(events|ui|cancel)$/.exec(action ?? "");
-  // A Claude Code agent (TASK-141/142): Claude in tmux answers status;
-  // routes that would run Pi refuse.
-  const claudeCode = workspaces.get(id)?.claudeCode;
-  if (action) refuseClaudeUnsupported(workspaces.get(id), action);
-  if (claudeCode) {
-    if (request.method === "GET" && !action)
-      return json(response, 200, {
-        id,
-        name: claudeCode.config.name,
-        harness: "claude",
-        ...(await claudeCode.status()),
-        promptCache: await claudeCode.promptCache(),
-        // A Claude bot's own next check-in (TASK-225) and loops (ADM-202).
-        ...(claudeCode.config.role === "bot"
-          ? await workspaces
-              .get(id)!
-              .schedule()
-              .then(({ loops, wakeup }) => ({ loops, wakeup }))
-          : {}),
-      });
-  }
-  if (request.method === "PUT" && !action) {
-    const config = validateConfig(id, await body(request));
-    return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      const previous = configs.get(id);
-      if (
-        previous &&
-        [
-          "role",
-          "environment",
-          "namespace",
-          "localRoot",
-          "kubeconfig",
-          "harness",
-        ].some(
-          (key) =>
-            previous[key as keyof WorkspaceConfig] !==
-            config[key as keyof WorkspaceConfig],
-        )
+registryRoutes.put("/", workspaceId(runner), async (c) => {
+  const id = c.get("id");
+  const config = validateConfig(id, await body(c.env.incoming));
+  return await serialized(async () => {
+    await assertActive(id, c.get("signal"));
+    const previous = configs.get(id);
+    if (
+      previous &&
+      [
+        "role",
+        "environment",
+        "namespace",
+        "localRoot",
+        "kubeconfig",
+        "harness",
+      ].some(
+        (key) =>
+          previous[key as keyof WorkspaceConfig] !==
+          config[key as keyof WorkspaceConfig],
       )
-        throw new ApiError(
-          409,
-          "IDENTITY_CONFLICT",
-          "Workspace role, environment, and Kubernetes connection cannot change",
-        );
-      if (!previous) {
-        const registration = {
-          ...config,
-          ...(config.role === "bot" ? { onboardingRequired: true } : {}),
-        };
-        configs.set(id, registration);
+    )
+      throw new ApiError(
+        409,
+        "IDENTITY_CONFLICT",
+        "Workspace role, environment, and Kubernetes connection cannot change",
+      );
+    if (!previous) {
+      const registration = {
+        ...config,
+        ...(config.role === "bot" ? { onboardingRequired: true } : {}),
+      };
+      configs.set(id, registration);
+      try {
+        await atomicJson(registryPath, [...configs.values()]);
+        await openWorkspace(registration, false, true);
+        await workspaces.get(id)!.activate();
+      } catch (error) {
+        const cleanupErrors: unknown[] = [];
+        try {
+          await workspaces.get(id)?.close(true);
+        } catch (cleanupError) {
+          cleanupErrors.push(cleanupError);
+        }
+        workspaces.delete(id);
+        configs.delete(id);
         try {
           await atomicJson(registryPath, [...configs.values()]);
-          await openWorkspace(registration, false, true);
-          await workspaces.get(id)!.activate();
-        } catch (error) {
-          const cleanupErrors: unknown[] = [];
-          try {
-            await workspaces.get(id)?.close(true);
-          } catch (cleanupError) {
-            cleanupErrors.push(cleanupError);
-          }
-          workspaces.delete(id);
-          configs.delete(id);
-          try {
-            await atomicJson(registryPath, [...configs.values()]);
-          } catch (cleanupError) {
-            cleanupErrors.push(cleanupError);
-          }
-          if (cleanupErrors.length)
-            throw new AggregateError(
-              [error, ...cleanupErrors],
-              "Workspace registration failed and rollback was incomplete",
-            );
-          throw error;
+        } catch (cleanupError) {
+          cleanupErrors.push(cleanupError);
         }
+        if (cleanupErrors.length)
+          throw new AggregateError(
+            [error, ...cleanupErrors],
+            "Workspace registration failed and rollback was incomplete",
+          );
+        throw error;
       }
-      return json(response, 200, await workspaces.get(id)!.status());
-    });
-  }
+    }
+    return reply(c, 200, await workspaces.get(id)!.status());
+  });
+});
+
+registryRoutes.delete("/", workspaceId(runner), async (c) => {
+  const id = c.get("id");
   const config = configs.get(id);
   if (!config) {
-    await assertActive(id, requestSignal);
+    await assertActive(id, c.get("signal"));
     throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
   }
-  if (request.method === "DELETE" && !action) {
-    return await serialized(async () => {
-      await atomicJson(join(stateDirectory, "tombstones", `${id}.json`), {
-        id,
-        deletedAt: Date.now(),
-      });
-      const current = workspaces.get(id);
-      if (current && !current.passive) {
-        await current.close(true);
-        workspaces.delete(id);
-        await openWorkspace(config, true);
-      }
-      json(response, 200, { id, status: "deleted" });
+  return await serialized(async () => {
+    await atomicJson(join(stateDirectory, "tombstones", `${id}.json`), {
+      id,
+      deletedAt: Date.now(),
     });
-  }
-  const workspace = workspaces.get(id);
-  if (!workspace) {
-    await assertActive(id, requestSignal);
-    throw new ApiError(404, "WORKSPACE_NOT_FOUND", "Unknown workspace");
-  }
-  if (request.method === "PUT" && action === "kubernetes-connection") {
-    const data = await body(request);
+    const current = workspaces.get(id);
+    if (current && !current.passive) {
+      await current.close(true);
+      workspaces.delete(id);
+      await openWorkspace(config, true);
+    }
+    return reply(c, 200, { id, status: "deleted" });
+  });
+});
+
+registryRoutes.put(
+  "/kubernetes-connection",
+  presentWorkspace(runner),
+  async (c) => {
+    const workspace = c.get("workspace");
+    const { id } = workspace.config;
+    const data = await body(c.env.incoming);
     if (typeof data.kubectl !== "string" || !/^[\w./@+-]+$/.test(data.kubectl))
       throw new ApiError(
         400,
@@ -1583,9 +1550,9 @@ async function workspaceRoute(
         "kubeconfig must be an absolute host-side path list without NUL bytes",
       );
     return await serialized(async () => {
-      await assertActive(id, requestSignal);
-      return json(
-        response,
+      await assertActive(id, c.get("signal"));
+      return reply(
+        c,
         200,
         await workspace.rebindKubernetesConnection(
           data.kubectl as string,
@@ -1600,207 +1567,29 @@ async function workspaceRoute(
         ),
       );
     });
-  }
-  await assertActive(id, requestSignal);
-  if (
-    action === "resources" ||
-    action === "resources/reload" ||
-    action === "trust" ||
-    action === "extensions" ||
-    action === "extensions/commands" ||
-    action === "extensions/shortcuts" ||
-    Boolean(extensionOperationRoute)
-  ) {
-    const resources =
-      workspace.resources ??
-      new WorkspaceResources(
-        workspace.config,
-        join(stateDirectory, "sessions", id),
-        () => assertActive(id, requestSignal),
-      );
-    if (request.method === "GET" && action === "resources")
-      return json(response, 200, await resources.get());
-    if (request.method === "GET" && action === "extensions") {
-      const snapshot = await resources.get();
-      return json(response, 200, {
-        extensions: snapshot.extensions,
-        diagnostics: snapshot.diagnostics,
-      });
-    }
-    if (request.method === "POST" && action === "extensions/commands") {
-      const data = await body(request);
-      if (
-        typeof data.name !== "string" ||
-        !/^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/.test(data.name) ||
-        (data.args !== undefined && typeof data.args !== "string") ||
-        (data.requestId !== undefined &&
-          (typeof data.requestId !== "string" ||
-            data.requestId.length < 1 ||
-            data.requestId.length > 128))
-      )
-        throw new ApiError(
-          400,
-          "INVALID_EXTENSION_COMMAND",
-          "name and optional string args are required",
-        );
-      return json(
-        response,
-        200,
-        await workspace.extensionCommand(
-          data.name,
-          (data.args as string | undefined) ?? "",
-          data.requestId as string | undefined,
-        ),
-      );
-    }
-    if (request.method === "POST" && action === "extensions/shortcuts") {
-      const data = await body(request);
-      const shortcut = data.name ?? data.shortcut;
-      if (
-        typeof shortcut !== "string" ||
-        shortcut.length > 512 ||
-        (data.requestId !== undefined &&
-          (typeof data.requestId !== "string" ||
-            data.requestId.length < 1 ||
-            data.requestId.length > 128))
-      )
-        throw new ApiError(
-          400,
-          "INVALID_EXTENSION_SHORTCUT",
-          "shortcut must be text",
-        );
-      return json(
-        response,
-        200,
-        await workspace.extensionShortcut(
-          shortcut,
-          data.requestId as string | undefined,
-        ),
-      );
-    }
-    if (extensionOperationRoute) {
-      const operation = await workspace.extensionOperation(
-        extensionOperationRoute[1]!,
-      );
-      if (
-        !operation &&
-        (await workspace.extensionRequestByOperation(
-          extensionOperationRoute[1]!,
-        ))
-      )
-        throw new ApiError(
-          410,
-          "EXTENSION_EVENT_HISTORY_EXPIRED",
-          "This operation receipt is retained, but its bounded event history has expired",
-        );
-      if (!operation)
-        throw new ApiError(
-          404,
-          "EXTENSION_OPERATION_NOT_FOUND",
-          "Unknown or completed extension operation",
-        );
-      if (request.method === "GET" && extensionOperationRoute[2] === "events") {
-        const after = Number(url.searchParams.get("after") ?? 0);
-        if (!Number.isSafeInteger(after) || after < 0)
-          throw new ApiError(
-            400,
-            "INVALID_CURSOR",
-            "after must be nonnegative",
-          );
-        if (after < operation.oldestSequence - 1)
-          throw new ApiError(
-            410,
-            "EXTENSION_EVENT_HISTORY_EXPIRED",
-            "The requested extension event cursor is no longer retained",
-          );
-        response.writeHead(200, {
-          "content-type": "text/event-stream",
-          "cache-control": "no-cache",
-          connection: "keep-alive",
-        });
-        response.flushHeaders();
-        let ended = false;
-        let lastSent = after;
-        const write = (event: { seq: number }) => {
-          if (!ended && event.seq > lastSent) {
-            lastSent = event.seq;
-            response.write(
-              `id: ${event.seq}\ndata: ${JSON.stringify(event)}\n\n`,
-            );
-          }
-        };
-        const close = () => {
-          if (ended) return;
-          ended = true;
-          operation.off("event", write);
-          operation.off("finish", finish);
-          response.end();
-        };
-        const finish = () => {
-          for (const event of operation.eventsAfter(after)) write(event);
-          close();
-        };
-        operation.on("event", write);
-        operation.once("finish", finish);
-        response.once("close", close);
-        if (operation.done) finish();
-        else for (const event of operation.eventsAfter(after)) write(event);
-        return;
-      }
-      if (request.method === "POST" && extensionOperationRoute[2] === "ui") {
-        const data = await body(request);
-        if (
-          typeof data.requestId !== "string" ||
-          !("result" in data) ||
-          !operation.respond(data.requestId, data.result)
-        )
-          throw new ApiError(
-            409,
-            "EXTENSION_UI_RESPONSE_REJECTED",
-            "Unknown request or invalid UI response",
-          );
-        return json(response, 200, { accepted: true });
-      }
-      if (
-        request.method === "POST" &&
-        extensionOperationRoute[2] === "cancel"
-      ) {
-        operation.cancel();
-        return json(response, 202, { cancelled: true });
-      }
-    }
-    if (request.method === "GET" && action === "trust")
-      return json(response, 200, resources.trust());
-    if (request.method === "PUT" && action === "trust") {
-      const data = await body(request);
-      if (typeof data.trusted !== "boolean" && !Array.isArray(data.updates))
-        throw new ApiError(
-          400,
-          "INVALID_TRUST",
-          "trusted must be a boolean or updates must contain project trust decisions",
-        );
-      return await serialized(async () => {
-        await assertActive(id, requestSignal);
-        await workspace.clearExtensionRegistry();
-        const snapshot = Array.isArray(data.updates)
-          ? await resources.setTrustUpdates(
-              data.updates as { path: string; decision: boolean | null }[],
-            )
-          : await resources.setTrust(data.trusted as boolean);
-        workspace.refreshExtensionRegistry();
-        return json(response, 200, snapshot);
-      });
-    }
-    if (request.method === "POST" && action === "resources/reload")
-      return await serialized(async () => {
-        await assertActive(id, requestSignal);
-        return json(response, 200, await workspace.reloadResources());
-      });
-  }
-  if (request.method === "GET" && !action)
-    return json(response, 200, await workspace.status());
-  throw new ApiError(404, "NOT_FOUND", "Endpoint is not implemented");
+  },
+);
+
+for (const routes of [
+  registryRoutes,
+  lifecycleRoutes(runner),
+  bashRoutes(runner),
+  viewRoutes(runner),
+  inputRoutes(runner),
+  conversationRoutes(runner),
+  settingsRoutes(runner),
+  scheduleRoutes(runner),
+  resourceRoutes(runner),
+]) {
+  // A known path that no route answered, so its method is another one.
+  for (const path of new Set(routes.routes.map((route) => route.path)))
+    routes.all(path, activeWorkspace(runner), notImplemented);
+  app.route("/v1/workspaces/:id", routes);
 }
+
+app.all("*", () => {
+  throw new ApiError(404, "NOT_FOUND", "Unknown endpoint");
+});
 
 const server = createServer(
   serveApp(app, (error, { outgoing }) => {

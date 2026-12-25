@@ -514,8 +514,10 @@ pub fn worked_seconds_ago(workspace: &Value, activity: &Value) -> Option<u64> {
         })
 }
 
-/// `adm status`'s ACTIVITY for an idle or stopped agent: "idle 1h 5m",
-/// "needs_model, idle 1h 5m", "stopped (idle)".
+/// `adm status`'s ACTIVITY for an agent with no turn going: "idle 1h 5m",
+/// "needs_model, idle 1h 5m", "stopped (idle)", and with a background command
+/// or its own question left "waiting 34m (command)", "waiting 5m (answer)"
+/// (ADM-307). A runner from before doesn't say the last two.
 pub fn describe_idle(workspace: &Value, activity: &Value) -> Option<String> {
     describe_idle_as(workspace, activity, describe_duration)
 }
@@ -530,6 +532,11 @@ pub fn describe_idle_as(
     if status == STOPPED {
         return (workspace["idle_stop"] == true).then(|| "stopped (idle)".into());
     }
+    let waits_for = &workspace["runtime_status"]["waitsFor"];
+    if let (Some(kind), Some(seconds)) = (waits_for["kind"].as_str(), waits_for["seconds"].as_u64())
+    {
+        return Some(format!("waiting {} ({kind})", describe(seconds)));
+    }
     let idle = format!(
         "idle {}",
         describe(worked_seconds_ago(workspace, activity)?)
@@ -539,6 +546,33 @@ pub fn describe_idle_as(
     } else {
         format!("{status}, {idle}")
     })
+}
+
+/// `adm status`: what an agent whose turn is over waits for (ADM-307). Its
+/// question has lines of its own when the runner could read it.
+fn waits_for_line(workspace: &Value) -> Option<String> {
+    let waits_for = &workspace["runtime_status"]["waitsFor"];
+    let time = describe_duration(waits_for["seconds"].as_u64()?);
+    if waits_for["kind"] == "answer" {
+        return workspace["runtime_status"]["activity"]
+            .get("pendingQuestions")
+            .is_none()
+            .then(|| format!("Waits for: an answer to its own question, for {time}"));
+    }
+    let commands: Vec<&str> = waits_for["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let named = if commands.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", commands.join("; "))
+    };
+    Some(format!(
+        "Waits for: a background command, its turn has been over for {time}{named}"
+    ))
 }
 
 /// `adm status`: since when the agent is idle and what happens next, or why
@@ -1429,7 +1463,10 @@ pub fn status_lines(workspace: &Value) -> Vec<String> {
                 )
             });
         }
-        Some("ready") => lines.extend(idle_line(workspace)),
+        Some("ready") => {
+            lines.extend(waits_for_line(workspace));
+            lines.extend(idle_line(workspace));
+        }
         _ => {}
     }
     if let Some(waiting @ 1..) = workspace["waiting_prompts"].as_u64() {

@@ -1179,10 +1179,12 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
     // Longhorn, and the CPU and memory in use from metrics-server, read
     // alongside the Pods and runtimes (TASK-87, TASK-114, ADM-265).
     let (reads, disk, without_longhorn, usage) = thread::scope(|scope| {
-        let without_longhorn =
-            scope.spawn(|| timed(|| crate::longhorn_storage::runs_without_longhorn_bounded(cli)));
-        let disk =
-            scope.spawn(|| timed(|| crate::longhorn_storage::namespace_disk_use_bounded(cli)));
+        let without_longhorn = scope.spawn(|| {
+            timed(|| crate::longhorn_storage::runs_without_longhorn_within(cli, LIST_READ_LIMIT))
+        });
+        let disk = scope.spawn(|| {
+            timed(|| crate::longhorn_storage::namespace_disk_use_within(cli, LIST_READ_LIMIT))
+        });
         let usage = scope.spawn(|| timed(|| namespace_usage(cli)));
         let reads = enrich_pods_and_runtimes(cli, workspaces);
         (reads, disk.join(), without_longhorn.join(), usage.join())
@@ -1285,14 +1287,18 @@ fn show_waits_for_nodes(cli: &crate::Cli, workspaces: &mut [Workspace]) {
     if silent.is_empty() {
         return;
     }
-    fn items<T: serde::de::DeserializeOwned>(cli: &crate::Cli, kind: &str) -> Result<Vec<T>> {
-        let list = crate::workspaces::kubectl_for_list(cli, &["get", kind, "-o", "json"], None)?;
-        let mut list: Value = serde_json::from_slice(&list)?;
-        Ok(serde_json::from_value(list["items"].take())?)
+    fn all<T>(cli: &crate::Cli, what: &str) -> Result<Vec<T>>
+    where
+        T: kube::Resource<DynamicType = ()> + Clone + std::fmt::Debug + serde::de::DeserializeOwned,
+    {
+        let list = ask(cli, LIST_READ_LIMIT, what, async |client| {
+            Api::<T>::all(client).list(&ListParams::default()).await
+        })?;
+        Ok(list.items)
     }
     let (nodes, volumes) = thread::scope(|scope| {
-        let nodes = scope.spawn(|| items::<Node>(cli, "nodes"));
-        let volumes = items::<PersistentVolume>(cli, "pv");
+        let nodes = scope.spawn(|| all::<Node>(cli, "list nodes"));
+        let volumes = all::<PersistentVolume>(cli, "list volumes");
         (nodes.join(), volumes)
     });
     let (Ok(Ok(nodes)), Ok(volumes)) = (nodes, volumes) else {
@@ -1597,6 +1603,10 @@ fn collect_runtime_status(
                         if let Some(seconds) = report.get("idleSeconds") {
                             status["idleSeconds"] = seconds.clone();
                         }
+                        // What it waits for with its turn over (ADM-307).
+                        if let Some(waits_for) = report.get("waitsFor") {
+                            status["waitsFor"] = waits_for.clone();
+                        }
                         // Claude Code runs here (the in-Pod marker, TASK-240).
                         if report["claudeCode"] == true {
                             status["claudeCode"] = Value::Bool(true);
@@ -1724,6 +1734,27 @@ fn valid_idle_report(idle: &Value) -> bool {
         })
 }
 
+/// What an agent with no turn going waits for (ADM-307, `waitsFor` in
+/// packages/runner/src/claude-agent.ts).
+fn valid_waits_for_report(waits_for: &Value) -> bool {
+    waits_for.as_object().is_some_and(|object| {
+        object
+            .keys()
+            .all(|key| ["kind", "seconds", "commands"].contains(&key.as_str()))
+    }) && ["command", "answer"].contains(&waits_for["kind"].as_str().unwrap_or(""))
+        && waits_for["seconds"].as_u64().is_some()
+        && waits_for.get("commands").is_none_or(|commands| {
+            commands.as_array().is_some_and(|commands| {
+                commands.len() <= 16
+                    && commands.iter().all(|command| {
+                        command
+                            .as_str()
+                            .is_some_and(|command| command.chars().count() <= 500)
+                    })
+            })
+        })
+}
+
 fn valid_runtime_status_report(report: &Value) -> bool {
     let activity = &report["activity"];
     let status = activity["status"].as_str();
@@ -1791,6 +1822,11 @@ fn valid_runtime_status_report(report: &Value) -> bool {
     if report
         .get("idleSeconds")
         .is_some_and(|seconds| seconds.as_u64().is_none())
+    {
+        return false;
+    }
+    if let Some(waits_for) = report.get("waitsFor")
+        && !valid_waits_for_report(waits_for)
     {
         return false;
     }

@@ -986,19 +986,10 @@ elif args[:2] == ['delete','namespace']:
         while not (root/'delete-release').exists(): time.sleep(.01)
     with locked():
         state=load_state(); state.pop(args[2],None); put(state_path, json.dumps(state))
-# The cluster's own addresses, which workspaces are kept from (ADM-161).
+# The cluster's own addresses, for `adm update`; the lifecycle asks the API for them (ADM-161).
 elif args[:2] == ['get','nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services']:
     network=root/'cluster-network.json'
-    print(network.read_text() if network.exists() else '{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}')
-# The lifecycle follows the nodes and the API's endpoints: each watch says a line when its own kind changed in `cluster-network.json`.
-elif args[:2] in (['get','nodes'],['get','endpointslices.discovery.k8s.io']) and '--watch' in args:
-    seen=None
-    while os.getppid() != 1:
-        network=root/'cluster-network.json'
-        kind='Node' if args[1]=='nodes' else 'EndpointSlice'
-        now=[item for item in json.loads(network.read_text())['items'] if item['kind']==kind] if network.exists() else []
-        if now != seen: print('changed',flush=True)
-        seen=now; time.sleep(.05)
+    print((network if network.exists() else root/'cluster-addresses.json').read_text())
 elif args[:2] == ['get','networkpolicies']:
     with locked(): live=load_live(); state=load_state()
     print(json.dumps({'kind':'List','items':[item for item in live.values() if item['kind']=='NetworkPolicy' and item['metadata']['namespace'] in state]}))
@@ -4191,11 +4182,9 @@ fn the_lifecycle_runs_no_node_failover_sweep() {
     let taken = lease();
     wait_for(|| (lease() != taken).then_some(()));
     assert!(
-        !kubectl_invocations(root.path()).iter().any(
-            |args| args.starts_with(&["get".to_owned(), "nodes".to_owned()])
-                // The network policy follows which nodes exist (ADM-161).
-                && args[2..] != ["--watch", "-o", "name"]
-        ),
+        !kubectl_invocations(root.path())
+            .iter()
+            .any(|args| args.starts_with(&["get".to_owned(), "nodes".to_owned()])),
         "{:#?}",
         kubectl_invocations(root.path())
     );
@@ -4625,19 +4614,21 @@ fn health_and_doctor_report_a_broken_database_instead_of_ok() {
     assert_eq!(healthy.json::<Value>().unwrap()["status"], "ok");
 
     let state = fixture.root.path().join("state");
-    for sidecar in ["workspaces.sqlite-wal", "workspaces.sqlite-shm"] {
-        if state.join(sidecar).exists() {
-            fs::remove_file(state.join(sidecar)).unwrap();
+    // Again if need be: a connection the lifecycle has open at that moment
+    // writes good pages back when it closes.
+    let broken = wait_for(|| {
+        for sidecar in ["workspaces.sqlite-wal", "workspaces.sqlite-shm"] {
+            let _ = fs::remove_file(state.join(sidecar));
         }
-    }
-    fs::write(
-        state.join("workspaces.sqlite"),
-        "this is not a sqlite database, and it is long enough to be read as a header. ".repeat(64),
-    )
-    .unwrap();
-
-    let broken = request(&fixture.url, "GET", "/health", None).unwrap();
-    assert_eq!(broken.status(), 503);
+        fs::write(
+            state.join("workspaces.sqlite"),
+            "this is not a sqlite database, and it is long enough to be read as a header. "
+                .repeat(64),
+        )
+        .unwrap();
+        let health = request(&fixture.url, "GET", "/health", None).unwrap();
+        (health.status() == 503).then_some(health)
+    });
     let body = broken.json::<Value>().unwrap();
     assert_eq!(body["status"], "unavailable");
     assert!(
@@ -5501,7 +5492,11 @@ impl FakeRegistry {
 
     /// Publishes a build with `labels` as `tags` of `path`; returns its digest.
     fn publish(&self, path: &str, tags: &[&str], labels: Value) -> String {
-        let config = json!({"config":{"Labels":labels}}).to_string();
+        self.publish_config(path, tags, &json!({"config":{"Labels":labels}}))
+    }
+
+    fn publish_config(&self, path: &str, tags: &[&str], config: &Value) -> String {
+        let config = config.to_string();
         let manifest = json!({"config":{"digest":sha256_digest(&config)}}).to_string();
         let index = json!({"manifests":[
             {"digest":"sha256:attestation","platform":{"os":"unknown","architecture":"unknown"}},
@@ -15594,7 +15589,20 @@ fn an_agent_whose_files_are_on_the_dead_node_keeps_its_slot_and_waits_for_it() {
     let (status, _) = fixture.cli_ok(&["status", tied["name"].as_str().unwrap()]);
     assert!(status.contains(waits), "{status}");
     fs::remove_file(fixture.file("scratch-provisioner")).unwrap();
-    assert_ne!(activity(tied)["error"], waits);
+    let as_it_was = activity(tied);
+    assert_ne!(as_it_was["error"], waits);
+    fs::write(fixture.file("scratch-provisioner"), "rancher.io/local-path").unwrap();
+    // A failed read leaves the list as it was.
+    for trouble in ["nodes-unreadable", "volumes-unreadable"] {
+        fs::write(fixture.file(trouble), "").unwrap();
+        assert_eq!(activity(tied), as_it_was, "{trouble}");
+        fs::remove_file(fixture.file(trouble)).unwrap();
+        assert_eq!(activity(tied)["error"], waits);
+    }
+    // So does a node that is up.
+    fixture.nodes(&[]);
+    assert_eq!(activity(tied), as_it_was);
+    fs::remove_file(fixture.file("scratch-provisioner")).unwrap();
     fs::write(&address, answers).unwrap();
 
     fixture.nodes(&[]);

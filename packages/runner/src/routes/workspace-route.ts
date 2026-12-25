@@ -8,6 +8,7 @@ import {
 import { answer, createApp } from "../http-app.ts";
 import { jsonBodyReader } from "../http-body.ts";
 import type { AgentMessageAuthorization } from "../manager-messages.ts";
+import type { WorkspaceResources } from "../resources.ts";
 import {
   ApiError,
   workspaceIdPattern,
@@ -17,6 +18,7 @@ import type { Workspace } from "../workspace.ts";
 
 /** What the runner's routes share (ADM-169). main.ts has the one instance. */
 export type Runner = {
+  stateDirectory: string;
   configs: ReadonlyMap<string, WorkspaceConfig>;
   workspaces: ReadonlyMap<string, Workspace>;
   /** Throws unless this runner still holds the workspace, which still exists. */
@@ -42,6 +44,9 @@ type WorkspaceVariables = RunnerVariables & {
   id: string;
   /** Set by `activeWorkspace` and `presentWorkspace`. */
   workspace: Workspace;
+  /** Both set by resources.ts, for its own routes. */
+  resources: WorkspaceResources;
+  operation: NonNullable<Awaited<ReturnType<Workspace["extensionOperation"]>>>;
 };
 type WorkspaceEnvironment = {
   Bindings: HttpBindings;
@@ -113,6 +118,11 @@ export function refuseClaudeUnsupported(
   if (claude && claudeAgentUnsupportedActions.has(action) && !botSchedule)
     throw claudeAgentUnsupported(action);
 }
+
+/** For a known path, with a method that it has no route for. */
+export const notImplemented = () => {
+  throw new ApiError(404, "NOT_FOUND", "Endpoint is not implemented");
+};
 
 /** For a route that has checks of its own after the ID (`id`). */
 export const workspaceId =

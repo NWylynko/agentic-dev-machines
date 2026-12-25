@@ -89,9 +89,86 @@ pub fn respond(mut connection: TcpStream, code: u16, document: &Value) -> Option
     .ok()
 }
 
+/// Which of the cluster's own addresses, which workspaces are kept from
+/// (ADM-161), the lifecycle asks for; and whether it follows them.
+fn cluster_address(request: &Request) -> Option<(&'static str, bool)> {
+    let (path, query) = request.path.split_once('?')?;
+    let kind = match path {
+        "/api/v1/nodes" => "Node",
+        "/apis/networking.k8s.io/v1/servicecidrs" => "ServiceCIDR",
+        "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices" => "EndpointSlice",
+        "/api/v1/namespaces/default/services" => "Service",
+        _ => return None,
+    };
+    Some((kind, query.contains("watch=true")))
+}
+
+/// Those in the test's `cluster-network.json`, and in a list also the nodes of
+/// its `nodes.json`. No fake kubectl, since every lifecycle asks for them and
+/// follows them all the time.
+fn cluster_addresses(
+    mut connection: TcpStream,
+    folder: &Path,
+    kind: &str,
+    watch: bool,
+) -> Option<()> {
+    let items = || {
+        let text = fs::read_to_string(folder.join("cluster-network.json"));
+        let text = text.as_deref().unwrap_or(super::CLUSTER_ADDRESSES);
+        let mut objects: Value = serde_json::from_str(text).unwrap();
+        let mut items = objects["items"].take();
+        let items = items.as_array_mut().unwrap();
+        items.retain(|item| item["kind"] == kind);
+        std::mem::take(items)
+    };
+    if !watch {
+        let mut items = items();
+        if kind == "Node" {
+            if folder.join("nodes-unreadable").exists() {
+                let failure = json!({"kind":"Status","apiVersion":"v1","status":"Failure","message":"injected node list failure","reason":"InternalError","code":500});
+                return respond(connection, 500, &failure);
+            }
+            // The nodes whose state the test's fake kubectl tells.
+            if let Ok(nodes) = fs::read(folder.join("nodes.json")) {
+                let mut nodes: Value = serde_json::from_slice(&nodes).unwrap();
+                items.append(nodes["items"].as_array_mut().unwrap());
+            }
+        }
+        let list = json!({"metadata":{"resourceVersion":"1"},"items":items});
+        return respond(connection, 200, &list);
+    }
+    // Ends with its connection, which `close` says it does. Real watches
+    // start at the list's version; here a change right between the two is
+    // seen because the first look is always news.
+    write!(
+        connection,
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n"
+    )
+    .ok()?;
+    connection
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .ok()?;
+    let mut seen = None;
+    loop {
+        let now = items();
+        if seen.as_ref() != Some(&now) {
+            let event = json!({"type":"MODIFIED","object":{"metadata":{"name":"changed"}}});
+            writeln!(connection, "{event}").ok()?;
+            seen = Some(now);
+        }
+        // The lifecycle that asked has ended.
+        if matches!(connection.read(&mut [0]), Ok(0)) {
+            return None;
+        }
+    }
+}
+
 fn answer(connection: TcpStream, folder: &Path) -> Option<()> {
     static LEASE: Mutex<()> = Mutex::new(());
     let request = read_request(&connection)?;
+    if let Some((kind, watch)) = cluster_address(&request) {
+        return cluster_addresses(connection, folder, kind, watch);
+    }
     if !request.path.contains("/leases") {
         let (code, document) = super::kubectl_api::answer(&request, folder, &[]);
         return respond(connection, code, &document);
