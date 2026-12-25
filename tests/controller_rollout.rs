@@ -134,11 +134,12 @@ impl Lifecycle {
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let log = fs::read_to_string(&path).unwrap();
-            if let Some((address, _)) = log
+            // Up to its newline: the line is written in pieces (ADM-331).
+            if let Some((port, _)) = log
                 .split_once("adm lifecycle ready on 127.0.0.1:")
                 .and_then(|(_, rest)| rest.split_once('\n'))
             {
-                fs::write(root.join("lifecycle-port"), address).unwrap();
+                fs::write(root.join("lifecycle-port"), port).unwrap();
                 return lifecycle;
             }
             assert!(Instant::now() < deadline, "{log}");

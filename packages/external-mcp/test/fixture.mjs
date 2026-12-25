@@ -161,7 +161,10 @@ async function startRunnerStub() {
  * The real lifecycle on a fake cluster. `t.after` cleanup is registered
  * before anything starts, so a failed start never leaves processes behind.
  */
-export async function startCluster(t, { lifecycleEnv = {} } = {}) {
+export async function startCluster(
+  t,
+  { lifecycleEnv = {}, lifecycleProgram = admBinary } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "adm-external-mcp-"));
   const processes = [];
   const closers = [];
@@ -205,7 +208,7 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
   closers.push(runner.close);
   await writeFile(join(root, "runner-url"), runner.url);
   const lifecycle = spawn(
-    admBinary,
+    lifecycleProgram,
     [
       "--state-dir",
       join(root, "lifecycle-state"),
@@ -242,7 +245,9 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
   const deadline = Date.now() + 15_000;
   let lifecycleUrl;
   while (!lifecycleUrl) {
-    const ready = /^adm lifecycle ready on (\S+)$/m.exec(lifecycleLog.stderr);
+    // Up to its newline: the line arrives in pieces, and half an address is
+    // one too, http://127 (ADM-331).
+    const ready = /^adm lifecycle ready on (\S+)\n/m.exec(lifecycleLog.stderr);
     if (ready) lifecycleUrl = `http://${ready[1]}`;
     else {
       assert.ok(
