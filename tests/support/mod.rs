@@ -60,11 +60,15 @@ pub fn reserve_port(shared_by: libc::c_int) -> (u16, OwnedFd) {
     }
 }
 
+/// The addresses of a test's cluster, unless it has a `cluster-network.json`.
+pub const CLUSTER_ADDRESSES: &str = include_str!("cluster-addresses.json");
+
 /// A `kubectl` in `folder` for a command that needs nothing from the cluster
 /// but its own addresses, as `adm manifest` does (ADM-161).
 pub fn cluster_addresses_kubectl(folder: &Path) -> PathBuf {
     let kubectl = folder.join("kubectl");
     fs::create_dir_all(folder).unwrap();
+    fs::write(folder.join("cluster-addresses.json"), CLUSTER_ADDRESSES).unwrap();
     fs::write(
         &kubectl,
         r#"#!/bin/sh
@@ -73,7 +77,7 @@ case "$*" in
   *" get nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services "*) ;;
   *) echo "this fixture has no cluster: kubectl $*" >&2; exit 1 ;;
 esac
-echo '{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}'
+cat "${0%/*}/cluster-addresses.json"
 "#,
     )
     .unwrap();
@@ -86,6 +90,11 @@ echo '{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"sp
 /// compiles the program it is given again on every start: for the lifecycle's
 /// fake that was a third of each call, and one create makes a dozen (ADM-291).
 pub fn write_python_kubectl(path: &Path, script: &str) {
+    fs::write(
+        path.with_file_name("cluster-addresses.json"),
+        CLUSTER_ADDRESSES,
+    )
+    .unwrap();
     fs::write(path.with_file_name("fake_kubectl.py"), script).unwrap();
     fs::write(path, "#!/usr/bin/env python3\nimport fake_kubectl\n").unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();

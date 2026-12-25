@@ -183,6 +183,7 @@ Then `adm create NAME --repo OWNER/REPO`, and a bot's `createAgent` for that rep
 - **If the image can't be had,** because GitHub doesn't answer, the file is missing or not one such line, or the build is gone, nothing is created and the reason is shown. ADM never takes another image instead.
 - **Its age:** from 10 days after the ADM release it is built on, or if that can't be told, create warns. It never refuses an image for its age.
 - **To move it,** change the line with a pull request.
+- **Existing agents:** `adm update-workspace NAME` moves an agent that was created with `--repo` and runs a build of that image to the one `.dev-image` names now, instead of to `latest`. It never goes back by itself: if the named image is older than the one that runs, or ADM can't tell, it leaves the agent alone and says why. The ADM release an image is built on counts first, then when it was built. To go back anyway, use `--image`. An agent on another image, the stock one included, keeps following its own.
 - `adm repos list` shows what is allowed. `adm repos dev-image OWNER/REPO --clear` takes it back, and so does `adm repos remove`.
 - Without `--repo`, or for a repository that isn't allowed one, create works as before. If such a repository has the file, create says that it isn't used.
 

@@ -123,6 +123,47 @@ const unreadable = (what: string) =>
 type TurnEnded = { entry?: string; stopped?: boolean };
 
 /**
+ * Background commands Claude started and never heard the end of, taken entry
+ * by entry like `CutOffFinder`: it holds only what is still open.
+ */
+class BackgroundCommands {
+  /** Commands whose call has no result yet. */
+  private readonly calls = new Map<string, string>();
+  private readonly running = new Map<string, string | undefined>();
+
+  add(entry: TranscriptEntry) {
+    if (entry.isSidechain) return;
+    const content = entry.message?.content;
+    const blocks = Array.isArray(content) ? content : [];
+    for (const { type, id, input } of blocks) {
+      const command = (input as { command?: unknown } | undefined)?.command;
+      if (type === "tool_use" && id && typeof command === "string")
+        this.calls.set(id, command);
+    }
+    const results = blocks.filter(({ type }) => type === "tool_result");
+    const id = entry.toolUseResult?.backgroundTaskId;
+    if (id) this.running.set(id, this.calls.get(results[0]?.tool_use_id ?? ""));
+    for (const { tool_use_id } of results) this.calls.delete(tool_use_id ?? "");
+    const note = userText(entry) ?? entry.attachment?.prompt ?? "";
+    if (typeof note === "string" && isNotification(note))
+      for (const [, ended] of note.matchAll(/<task-id>([^<]+)<\/task-id>/g))
+        this.running.delete(ended!);
+  }
+
+  /** In order. undefined: the call that started it was not among the entries. */
+  open() {
+    return [...this.running.values()];
+  }
+}
+
+/** The background commands still open after `entries`. */
+export function openBackgroundCommands(entries: TranscriptEntry[]) {
+  const commands = new BackgroundCommands();
+  for (const entry of entries) commands.add(entry);
+  return commands.open();
+}
+
+/**
  * What `claudeCutOff` needs of a conversation, taken entry by entry, because
  * a transcript is too long to hold (ADM-309).
  */
@@ -133,8 +174,7 @@ class CutOffFinder {
   private queued: string[] = [];
   /** An answer since the last turn's end that this release can't read. */
   private unreadable?: unknown;
-  /** Background commands Claude started and never heard the end of. */
-  private readonly background = new Set<string>();
+  private readonly background = new BackgroundCommands();
   /** The last prompt that was not ours, and our messages since. */
   private prompt?: string;
   private resumed = 0;
@@ -146,12 +186,7 @@ class CutOffFinder {
     }
     this.addToQueue(entry);
     if (entry.isSidechain) return;
-    const id = entry.toolUseResult?.backgroundTaskId;
-    if (id) this.background.add(id);
-    const note = userText(entry) ?? entry.attachment?.prompt ?? "";
-    if (typeof note === "string" && isNotification(note))
-      for (const [, ended] of note.matchAll(/<task-id>([^<]+)<\/task-id>/g))
-        this.background.delete(ended!);
+    this.background.add(entry);
     if (!inConversation(entry)) return;
     this.last = entry;
     const text = entry.type === "user" ? userText(entry) : undefined;
@@ -212,7 +247,7 @@ class CutOffFinder {
     if (marked && ended.stopped) return undefined;
     let during: ClaudeCutOff["during"];
     if (marked || endsTurn(last)) {
-      if (!this.background.size) return undefined;
+      if (!this.background.open().length) return undefined;
       during = "background";
     } else {
       during = usesTool(last, "AskUserQuestion")

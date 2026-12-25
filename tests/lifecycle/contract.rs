@@ -51,6 +51,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/workspace-egress/apply", ""),
     ("POST", "/v1/update-check", "{}"),
     ("POST", "/v1/image-builds/latest", "{}"),
+    ("POST", "/v1/dev-image-update", "{}"),
     ("POST", "/v1/runtime/maintenance/extend", "{}"),
     ("POST", "/v1/runtime/maintenance/await", "{}"),
     ("POST", "/v1/runtime/maintenance/complete", "{}"),

@@ -650,11 +650,7 @@ with open(pathlib.Path(__file__).parent / 'kubectl-all-calls', 'a') as calls: ca
 # A test may give nodes, the Pods on them and their metrics (ADM-173).
 # The cluster's own addresses, which workspaces are kept from (ADM-161).
 if args[:2] == ['get','nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services']:
-    print('{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}'); sys.exit(0)
-# The fixture's lifecycle follows them; nothing changes here.
-if args[0] == 'get' and '--watch' in args and args[1] in ('nodes','endpointslices.discovery.k8s.io'):
-    while os.getppid() != 1: __import__('time').sleep(.05)
-    sys.exit(0)
+    print((pathlib.Path(__file__).parent / 'cluster-addresses.json').read_text()); sys.exit(0)
 for resource, name in [('nodes','nodes.json'),('nodes.metrics.k8s.io','node-metrics.json'),('pods','node-pods.json')]:
     given = pathlib.Path(__file__).parent / name
     if args[:2] == ['get',resource] and given.exists() and (resource != 'pods' or '-A' in args):
@@ -3412,6 +3408,56 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
         ),
         "{waiting}"
     );
+    // ADM-307: a turn that is over while its background command runs on. The
+    // status scripts read stays `running`.
+    let runtime_status = root.path().join(format!(
+        "runtime-status-{}.json",
+        worker["id"].as_str().unwrap()
+    ));
+    let waits_for = json!({"kind":"command","seconds":2100,"commands":["gh pr checks 14 --watch"]});
+    fs::write(
+        &runtime_status,
+        json!({"activity":{"status":"running"},"waitsFor":waits_for}).to_string(),
+    )
+    .unwrap();
+    let status = assert_ok(adm(root.path(), &["status", "worker", "--json"]));
+    assert_eq!(status["agent"]["status"], "running", "{status}");
+    assert_eq!(status["agent"]["waitsFor"], waits_for, "{status}");
+    let listed = listed_workspace(root.path(), "worker");
+    assert_eq!(listed["activity"]["status"], "running", "{listed}");
+    assert_eq!(listed["runtime_status"]["waitsFor"], waits_for, "{listed}");
+    let status = assert_ok_text(adm(root.path(), &["status", "worker"]));
+    assert!(
+        status.contains("waiting 35m (command)")
+            && status.contains(
+                "Waits for: a background command, its turn has been over for 35m: gh pr checks 14 --watch\n"
+            ),
+        "{status}"
+    );
+    let table = assert_ok_text(adm(root.path(), &["list"]));
+    assert!(table.contains("  waiting 35m (command)  "), "{table}");
+    // Its Claude is restarted (ADM-299): starting, and it waits for nothing.
+    fs::write(
+        &runtime_status,
+        json!({"activity":{"status":"starting"},"idleSeconds":2100}).to_string(),
+    )
+    .unwrap();
+    let status = assert_ok(adm(root.path(), &["status", "worker", "--json"]));
+    assert_eq!(status["agent"]["status"], "starting", "{status}");
+    assert!(status["agent"]["waitsFor"].is_null(), "{status}");
+    let listed = listed_workspace(root.path(), "worker");
+    assert!(
+        listed["runtime_status"].get("waitsFor").is_none(),
+        "{listed}"
+    );
+    for command in [&["status", "worker"][..], &["list"]] {
+        let shown = assert_ok_text(adm(root.path(), command));
+        let row = shown.lines().find(|line| line.starts_with("worker"));
+        assert!(row.is_some_and(|row| row.contains(" starting ")), "{shown}");
+        for wrong in ["35m", "Waits for", "Agent unavailable for worker ("] {
+            assert!(!shown.contains(wrong), "{wrong}: {shown}");
+        }
+    }
     let unmanaged = assert_ok(adm(
         root.path(),
         &["create", "--json", "solo", "--no-repositories"],
