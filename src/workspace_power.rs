@@ -716,6 +716,11 @@ pub(crate) fn authorize_lifecycle_call(
     })
 }
 
+/// How long Kubernetes may take to say where a runner is. Far longer than a
+/// message waits: without an answer, `adm stop --force` goes on without the
+/// agent's work, and a start with a waiting prompt fails.
+const RUNNER_ADDRESS_LIMIT: Duration = Duration::from_secs(30);
+
 fn call_runner(
     cli: &Cli,
     w: &Workspace,
@@ -723,7 +728,7 @@ fn call_runner(
     body: &Value,
     timeout: Duration,
 ) -> Result<(u16, Value)> {
-    let ip = crate::manager_messages::workspace_pod_ip(cli, w)?;
+    let ip = crate::manager_messages::workspace_pod_ip(cli, w, RUNNER_ADDRESS_LIMIT)?;
     let call = LifecycleCall::to(w);
     let response = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(2))
@@ -901,7 +906,7 @@ fn drain_runner(
     force: bool,
     idle_seconds: Option<u64>,
 ) -> Result<()> {
-    let ip: IpAddr = crate::manager_messages::workspace_pod_ip(cli, w)?;
+    let ip: IpAddr = crate::manager_messages::workspace_pod_ip(cli, w, RUNNER_ADDRESS_LIMIT)?;
     let address = SocketAddr::new(ip, cli.runtime_status_port);
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
         .context("connect to its runner")?;

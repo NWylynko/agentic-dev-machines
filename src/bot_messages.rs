@@ -131,7 +131,7 @@ pub(crate) struct BotEntry {
     harness: String,
     status: String,
     /// Only that Kubernetes didn't list the Pods (ADM-317), in ADM's own words:
-    /// kubectl's can name cluster addresses, and a bot's own error stays its own.
+    /// Kubernetes' can name cluster addresses, and a bot's own error stays its own.
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
 }

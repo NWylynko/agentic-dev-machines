@@ -169,7 +169,7 @@ try {
   await writeFile(join(root, "package.json"), '{"type":"module"}');
   await mkdir(join(root, "remote-tmp"));
   await writeFile(wrongKubeconfig, "parent context");
-  stopLease = await serveLease(selectedKubeconfig);
+  stopLease = await serveLease(selectedKubeconfig, kube);
   await mkdir(mappedRepository, { recursive: true });
   await writeFile(join(mappedRepository, "README.md"), "selected repository\n");
   await writeFile(

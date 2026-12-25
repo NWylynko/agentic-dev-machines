@@ -23,7 +23,8 @@
 //! `bot_messages.rs` has what is different.
 
 use crate::{
-    lifecycle::PODS_NOT_LISTED,
+    cluster::{KubernetesApiUnavailable, LIST_READ_LIMIT},
+    lifecycle::{PODS_NOT_LISTED, WORKSPACE_PODS, is_pod_of, pod_ip},
     lifecycle_http::{Answer, Call, Refusal},
     lifecycle_routes::{Authorized, Speaker},
     token_digest::TokenDigest,
@@ -269,10 +270,13 @@ fn hand_over(
         ))
     };
     let asked_at = Instant::now();
-    let pods = workspace_pods(cli, receiver, crate::workspaces::kubectl_for_list).map_err(|error| {
-        // kubectl's own words can name cluster addresses: only for the log.
+    let ip = workspace_pod_ip(cli, receiver, LIST_READ_LIMIT).map_err(|error| {
+        if !error.is::<KubernetesApiUnavailable>() {
+            return not_running(format!("{error:#}"));
+        }
+        // Kubernetes' own error can name cluster addresses: only for the log.
         eprintln!(
-            "adm lifecycle: {speaker} {} ({}) message {request_id} not delivered to {called} {} ({}): its Pods were not listed: {error:#}",
+            "adm lifecycle: {speaker} {} ({}) message {request_id} not delivered to {called} {} ({}): {error:#}",
             sender.name, sender.id, receiver.name, receiver.id
         );
         Refusal::new(410, "WORKSPACE_UNAVAILABLE").because(format!(
@@ -280,7 +284,6 @@ fn hand_over(
             receiver.name, receiver.id
         ))
     })?;
-    let ip = one_pod_ip(&pods, receiver).map_err(|error| not_running(format!("{error:#}")))?;
     let host = match ip {
         IpAddr::V4(ip) => ip.to_string(),
         IpAddr::V6(ip) => format!("[{ip}]"),
@@ -338,43 +341,16 @@ fn hand_over(
     Ok((status, reply))
 }
 
-/// The address of a workspace's one Pod. The list has no time limit: a stop
-/// takes a failed one for a runner that can't be asked, and `adm stop --force`
-/// then goes on without waiting for the agent's work.
-pub(crate) fn workspace_pod_ip(cli: &crate::Cli, workspace: &Workspace) -> Result<IpAddr> {
-    let pods = workspace_pods(cli, workspace, crate::workspaces::kubectl)?;
-    one_pod_ip(&pods, workspace)
-}
-
-fn workspace_pods(
+/// The address of a workspace's one Pod, listed within `limit`.
+pub(crate) fn workspace_pod_ip(
     cli: &crate::Cli,
     workspace: &Workspace,
-    kubectl: impl Fn(&crate::Cli, &[&str], Option<&[u8]>) -> Result<Vec<u8>>,
-) -> Result<Value> {
-    serde_json::from_slice(&kubectl(
-        cli,
-        &[
-            "get",
-            "pods",
-            "-n",
-            &workspace.namespace,
-            "-l",
-            "app.kubernetes.io/managed-by=adm",
-            "-o",
-            "json",
-        ],
-        None,
-    )?)
-    .context("decode workspace Pod list")
-}
-
-fn one_pod_ip(pods: &Value, workspace: &Workspace) -> Result<IpAddr> {
-    let ips = pods["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|pod| pod["metadata"]["labels"]["adm.dev/workspace-id"] == workspace.id.as_str())
-        .filter_map(|pod| pod["status"]["podIP"].as_str()?.parse::<IpAddr>().ok())
+    limit: Duration,
+) -> Result<IpAddr> {
+    let ips = crate::cluster::pods(cli, limit, Some(&workspace.namespace), WORKSPACE_PODS)?
+        .iter()
+        .filter(|pod| is_pod_of(pod, workspace))
+        .filter_map(pod_ip)
         .collect::<Vec<_>>();
     match ips.as_slice() {
         [ip] => Ok(*ip),

@@ -5,9 +5,14 @@
 //! every Claude Code workspace's runner, all at once, to fetch its login again.
 //! Nothing here carries a token.
 
-use crate::lifecycle_http::{Answer, Api, Call, this_pod};
-use anyhow::{Context, Result};
+use crate::{
+    cluster::READ_LIMIT,
+    lifecycle::{WORKSPACE_PODS, pod_ip},
+    lifecycle_http::{Answer, Api, Call, this_pod},
+};
+use anyhow::Result;
 use axum::{Router, http::Method};
+use kube::ResourceExt;
 use serde::Serialize;
 use serde_json::Value;
 use std::{net::IpAddr, sync::Arc, thread, time::Duration};
@@ -46,35 +51,18 @@ fn push_claude_login(call: &Call) -> Answer<Pushed> {
         .into_iter()
         .filter(crate::is_claude)
         .collect();
-    let pods: Value = serde_json::from_slice(&crate::workspaces::kubectl_bounded(
-        cli,
-        &[
-            "get",
-            "pods",
-            "--all-namespaces",
-            "-l",
-            "app.kubernetes.io/managed-by=adm",
-            "-o",
-            "json",
-            // Nobody waits for the push, and one slow answer would lose it for
-            // every workspace: not kubectl_bounded's 1 s.
-            "--request-timeout=10s",
-        ],
-        None,
-    )?)
-    .context("decode workspace Pod list")?;
+    // Nobody waits for the push, and one slow answer would lose it for every
+    // workspace, so this isn't the shorter limit of a list.
+    let pods = crate::cluster::pods(cli, READ_LIMIT, None, WORKSPACE_PODS)?;
     // A workspace without a running Pod (a stopped one, ADM-68) fetches the
     // login when it starts, before Claude does; so does a Pod's successor.
-    let targets: Vec<(&str, &str, IpAddr)> = pods["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|pod| pod["metadata"]["deletionTimestamp"].is_null())
+    let targets: Vec<(&str, &str, IpAddr)> = pods
+        .iter()
+        .filter(|pod| pod.metadata.deletion_timestamp.is_none())
         .filter_map(|pod| {
-            let id = pod["metadata"]["labels"]["adm.dev/workspace-id"].as_str()?;
-            let workspace = workspaces.iter().find(|workspace| workspace.id == id)?;
-            let ip = pod["status"]["podIP"].as_str()?.parse().ok()?;
-            Some((workspace.name.as_str(), workspace.id.as_str(), ip))
+            let id = pod.labels().get("adm.dev/workspace-id")?;
+            let workspace = workspaces.iter().find(|workspace| workspace.id == *id)?;
+            Some((workspace.name.as_str(), workspace.id.as_str(), pod_ip(pod)?))
         })
         .collect();
     let client = reqwest::blocking::Client::builder()

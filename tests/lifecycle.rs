@@ -138,57 +138,6 @@ fn give_up_on_requests(port: u16) {
     half.write_all(b"GET /v1/workspaces/half").unwrap();
 }
 
-/// A cluster with no GitHub login. Every test lifecycle asks it for image pull
-/// credentials unless the test names its own authority in `service-env.json`.
-fn logged_out_authority_url() -> &'static str {
-    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    URL.get_or_init(|| {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        serve_github_login(listener, None);
-        url
-    })
-}
-
-/// The shared authority's GitHub login route: `login`, or logged out.
-fn serve_github_login(listener: TcpListener, login: Option<Value>) {
-    use std::io::{Read, Write};
-    thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => request.extend_from_slice(&chunk[..count]),
-                }
-            }
-            let (status, body) = if request.starts_with(b"GET /v1/connectors ") {
-                // No MCP connectors: every create reads the default ones (ADM-218).
-                ("200 OK", "[]".to_owned())
-            } else if !request.starts_with(b"GET /v1/runtime/repos/token ") {
-                (
-                    "404 Not Found",
-                    r#"{"error":{"code":"NOT_FOUND"}}"#.to_owned(),
-                )
-            } else if let Some(login) = &login {
-                ("200 OK", login.to_string())
-            } else {
-                (
-                    "409 Conflict",
-                    r#"{"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"not logged in"}}"#
-                        .to_owned(),
-                )
-            };
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-}
-
 fn start_service(root: &Path, port: u16) -> ServiceProcess {
     use std::os::unix::process::CommandExt;
     let status_port =
@@ -211,7 +160,7 @@ fn start_service(root: &Path, port: u16) -> ServiceProcess {
         adm_command()
             .process_group(0)
             .envs(installed.then_some(("ADM_GITHUB_API_URL", "http://127.0.0.1:9")))
-            .env("ADM_PROVIDER_AUTH_URL", logged_out_authority_url())
+            .env("ADM_PROVIDER_AUTH_URL", support::logged_out_authority_url())
             .envs(env)
             .args(["--state-dir"])
             .arg(root.join("state"))
@@ -786,6 +735,8 @@ elif args[:2] == ['get','volumes.longhorn.io']:
     volumes=root/'longhorn-volumes.json'
     print(volumes.read_text() if volumes.exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','pods']:
+    if '-n' in args and (root/'pods-unreadable').exists():
+        print('Unable to connect to the server: net/http: TLS handshake timeout',file=sys.stderr); sys.exit(1)
     # ADM-315: how many seconds a list of every workspace's Pods takes.
     if '--all-namespaces' in args and (root/'slow-pod-list').exists(): time.sleep(float((root/'slow-pod-list').read_text()))
     # ADM-317: a list of every workspace's Pods that fails, with this on stderr.
@@ -2761,7 +2712,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             assert!(!request.contains("synthetic-lifecycle-token"));
         }
         // The authority is back, logged out of GitHub, for the image update.
-        serve_github_login(TcpListener::bind(authority_address).unwrap(), None);
+        support::serve_github_login(TcpListener::bind(authority_address).unwrap(), None);
     }
     let maintenance_id = "c3d48a23-23e6-44ba-98e7-1cd0c1d94d2f";
     let maintenance: Value = request_with_token(
@@ -5524,7 +5475,7 @@ impl FakeRegistry {
     fn fixture(&self) -> MaintenanceFixture {
         let authority = TcpListener::bind("127.0.0.1:0").unwrap();
         let authority_url = format!("http://{}", authority.local_addr().unwrap());
-        serve_github_login(
+        support::serve_github_login(
             authority,
             Some(json!({"account":"octo","token":SYNTHETIC_GITHUB_TOKEN})),
         );
@@ -7355,6 +7306,20 @@ fn a_moved_workspace_claims_its_lease_at_once_and_the_old_holder_is_revoked() {
     )
     .unwrap();
     assert_eq!(refused.status(), 403, "{}", refused.text().unwrap());
+    // Kubernetes can't say whose Pod is whose. The runners wait that out: until
+    // ADM-168 they got a 400, as for a request that is wrong.
+    fs::write(root.path().join("pods-unreadable"), "").unwrap();
+    for (path, body, token) in [
+        (&*lease_path, json!({"holder":new_pod}), &new_token),
+        ("/v1/runtime/connectors/catalog", json!({}), &old_token),
+    ] {
+        let unknown = request_with_token(&url, "POST", path, Some(&body), Some(token)).unwrap();
+        let status = unknown.status();
+        let answer: Value = unknown.json().unwrap();
+        assert_eq!(status, 503, "{path}: {answer}");
+        assert_eq!(answer["error"]["code"], "KUBERNETES_API_UNAVAILABLE");
+    }
+    fs::remove_file(root.path().join("pods-unreadable")).unwrap();
     // The old Pod is force deleted; its replacement is the only Pod left.
     fs::write(root.path().join("expected-pod-uid"), new_pod).unwrap();
     let claimed = request_with_token(
@@ -14729,6 +14694,33 @@ fn a_bots_message_wakes_a_stopped_bot() {
     );
 }
 
+/// ADM-324: without the runner's address a forced stop goes on without ending the
+/// agent's work, so it waits longer for Kubernetes than any other request does.
+#[test]
+fn a_forced_stop_still_reaches_its_agent_when_kubernetes_is_slow() {
+    let fixture = start_power_fixture();
+    let agent = fixture.ready_workspace(workspace_spec("slow-to-find"));
+    let (id, namespace) = (
+        agent["id"].as_str().unwrap(),
+        agent["namespace"].as_str().unwrap(),
+    );
+    // Over the 10 s that a request from a workspace may take.
+    let slow = fixture.file(&format!("slow-pod-list-{namespace}"));
+    fs::write(&slow, "11").unwrap();
+    let stop = fixture.admitted("stop", id, json!({"force":true}));
+    let asked = Instant::now();
+    while fixture.lines("drains").is_empty() && asked.elapsed() < Duration::from_secs(25) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::remove_file(&slow).unwrap();
+    fixture.operation_reaches(&stop, "completed");
+    assert_eq!(
+        fixture.lines("drains").first(),
+        Some(&format!("{id} force")),
+        "the stop asked the agent to end its work"
+    );
+}
+
 /// ADM-324: a report or message whose receiver's Pods Kubernetes didn't list says
 /// so. The receiver may be running, and the sender must not take it for gone.
 #[test]
@@ -14780,11 +14772,11 @@ fn a_message_whose_pod_list_failed_says_so_and_not_that_the_receiver_is_gone() {
             .lines("service.log")
             .iter()
             .any(|line| line.contains("boss") && line.contains(raw)),
-        "the lifecycle's log has kubectl's own words"
+        "the lifecycle's log has Kubernetes' own error"
     );
     fs::remove_file(&failing).unwrap();
 
-    // Far longer than the list may take: it only comes back if kubectl is ended.
+    // Far longer than the list may take: it only comes back if ADM gives up on it.
     let slow = fixture.file(&format!("slow-pod-list-{namespace}"));
     fs::write(&slow, "600").unwrap();
     assert_eq!(
@@ -15191,7 +15183,7 @@ fn a_pod_list_that_hangs_ends_and_is_named_as_the_cause() {
         shown.contains("Kubernetes did not list the workspace Pods"),
         "{shown}"
     );
-    assert!(shown.contains("gave no answer within 5 s"), "{shown}");
+    assert!(shown.contains("didn't answer within 5s"), "{shown}");
     assert!(!shown.contains("Agent unavailable"), "{shown}");
 
     // The read that asks whether ADM runs without Longhorn is given up on too, and
@@ -15246,7 +15238,7 @@ fn a_failed_pod_list_is_the_reason_that_commands_and_bots_give() {
     unread["error"] = json!(
         "Kubernetes did not list the workspace Pods, so this bot was not asked for its status and may be working. Listing the bots again is safe."
     );
-    assert_eq!(bots(), unread, "ADM's own words, without kubectl's");
+    assert_eq!(bots(), unread, "ADM's own words, without Kubernetes'");
 
     // What the bot tools go by (bot-management.ts): an error and no Pod phase.
     let (_, agents) = fixture.with_token(&token, "GET", "/v1/runtime/workspaces", &Value::Null);
