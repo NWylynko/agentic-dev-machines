@@ -1187,6 +1187,9 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
         let error = anyhow::anyhow!("metrics read panicked");
         (Err(error), Duration::ZERO)
     });
+    if without_longhorn {
+        show_waits_for_nodes(cli, workspaces);
+    }
     // A queued agent has no Pod yet: its activity is its place in line.
     let ((), queue_took) = timed(|| crate::agent_queue::show_places_in_line(cli, workspaces));
     crate::workspace_power::show_power_phases(cli, workspaces)?;
@@ -1252,6 +1255,54 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
         );
     }
     Ok(())
+}
+
+/// Says which node holds the files of a workspace that doesn't answer, when
+/// that node is down (ADM-295). A read that fails leaves the list as it was.
+fn show_waits_for_nodes(cli: &crate::Cli, workspaces: &mut [Workspace]) {
+    use k8s_openapi::api::core::v1::{Node, PersistentVolume};
+    let mut silent: Vec<&mut Workspace> = workspaces
+        .iter_mut()
+        .filter(|w| !["deleted", "stopped", "queued"].contains(&w.phase.as_str()))
+        .filter(|w| {
+            w.runtime_status
+                .as_ref()
+                // With an error of its own, its Pod wasn't read, or failed.
+                .is_some_and(|status| {
+                    status["activity"]["status"] == "unavailable" && status["error"].is_null()
+                })
+        })
+        .collect();
+    if silent.is_empty() {
+        return;
+    }
+    fn items<T: serde::de::DeserializeOwned>(cli: &crate::Cli, kind: &str) -> Result<Vec<T>> {
+        let list = crate::workspaces::kubectl_for_list(cli, &["get", kind, "-o", "json"], None)?;
+        let mut list: Value = serde_json::from_slice(&list)?;
+        Ok(serde_json::from_value(list["items"].take())?)
+    }
+    let (nodes, volumes) = thread::scope(|scope| {
+        let nodes = scope.spawn(|| items::<Node>(cli, "nodes"));
+        let volumes = items::<PersistentVolume>(cli, "pv");
+        (nodes.join(), volumes)
+    });
+    let (Ok(Ok(nodes)), Ok(volumes)) = (nodes, volumes) else {
+        return;
+    };
+    let waiting = crate::node_files::waiting_for_nodes(&volumes, &nodes, |node| {
+        crate::failover::ready_condition(node).is_some_and(|ready| ready.status == "True")
+    });
+    for workspace in &mut silent {
+        if let Some(nodes) = waiting.get(&workspace.namespace)
+            && let Some(status) = &mut workspace.runtime_status
+        {
+            status["ready"] = Value::Bool(false);
+            status["activity"] = serde_json::json!({
+                "status":"unavailable",
+                "error":crate::node_files::explain(nodes),
+            });
+        }
+    }
 }
 
 fn timed<T>(read: impl FnOnce() -> T) -> (T, Duration) {
@@ -1541,6 +1592,10 @@ fn collect_runtime_status(
                         if let Some(seconds) = report.get("idleSeconds") {
                             status["idleSeconds"] = seconds.clone();
                         }
+                        // What it waits for with its turn over (ADM-307).
+                        if let Some(waits_for) = report.get("waitsFor") {
+                            status["waitsFor"] = waits_for.clone();
+                        }
                         // Claude Code runs here (the in-Pod marker, TASK-240).
                         if report["claudeCode"] == true {
                             status["claudeCode"] = Value::Bool(true);
@@ -1668,6 +1723,27 @@ fn valid_idle_report(idle: &Value) -> bool {
         })
 }
 
+/// What an agent with no turn going waits for (ADM-307, `waitsFor` in
+/// packages/runner/src/claude-agent.ts).
+fn valid_waits_for_report(waits_for: &Value) -> bool {
+    waits_for.as_object().is_some_and(|object| {
+        object
+            .keys()
+            .all(|key| ["kind", "seconds", "commands"].contains(&key.as_str()))
+    }) && ["command", "answer"].contains(&waits_for["kind"].as_str().unwrap_or(""))
+        && waits_for["seconds"].as_u64().is_some()
+        && waits_for.get("commands").is_none_or(|commands| {
+            commands.as_array().is_some_and(|commands| {
+                commands.len() <= 16
+                    && commands.iter().all(|command| {
+                        command
+                            .as_str()
+                            .is_some_and(|command| command.chars().count() <= 500)
+                    })
+            })
+        })
+}
+
 fn valid_runtime_status_report(report: &Value) -> bool {
     let activity = &report["activity"];
     let status = activity["status"].as_str();
@@ -1735,6 +1811,11 @@ fn valid_runtime_status_report(report: &Value) -> bool {
     if report
         .get("idleSeconds")
         .is_some_and(|seconds| seconds.as_u64().is_none())
+    {
+        return false;
+    }
+    if let Some(waits_for) = report.get("waitsFor")
+        && !valid_waits_for_report(waits_for)
     {
         return false;
     }

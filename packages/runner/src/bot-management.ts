@@ -24,6 +24,8 @@ export type RuntimeWorkspace = {
     ready?: boolean;
     /** How long it has been idle, or why it doesn't count as idle. */
     idle?: { forSeconds: number; blockedBy?: string[] };
+    /** What it waits for with its turn over (ADM-307). */
+    waitsFor?: { kind: string; seconds: number; commands?: string[] };
     activity?: {
       status?: string;
       error?: string;

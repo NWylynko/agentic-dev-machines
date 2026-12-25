@@ -399,3 +399,81 @@ fn a_bots_agent_and_adm_create_get_the_repositorys_image() {
         "ghcr.io/example/adm-code:v9.9.9"
     );
 }
+
+/// `adm update-workspace` moves a workspace that runs a build of the allowed
+/// image to the one its repository names, and never to an older one: that has
+/// an older agent runtime. `--image` is the way back.
+#[test]
+fn update_workspace_moves_to_the_repositorys_image_and_never_backwards() {
+    let cluster = Cluster::start();
+    cluster.allow();
+    let fixture = &cluster.fixture;
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let build = |release: &str, created: &str| {
+        let config = json!({"created":created,"config":{"Labels":{"dev.adm.release":release}}});
+        let digest = cluster
+            .registry
+            .publish_config("example/app-dev", &[], &config);
+        format!("{ALLOWED}@{digest}")
+    };
+    let names = |image: &str| cluster.github_says(json!({"text":image}));
+    let aged = build("sha-aged", "2026-12-24T10:00:00Z");
+    // Built earlier than the aged one: the release counts first.
+    let morning = build("sha-fresh", "2026-12-24T08:00:00.123456789Z");
+    let evening = build("sha-fresh", "2026-12-24T20:00:00.5Z");
+    let branch = build("sha-branch", "2026-12-24T23:00:00Z");
+    let undated = build("sha-fresh", "yesterday");
+    let on = |name: &str, image: &str| {
+        let mut spec = on_installed_release(spec(name));
+        spec["image"] = json!(image);
+        fixture.ready_workspace(spec)
+    };
+    let agent = on("agent", &aged);
+    let image_of = |workspace: &Value| fixture.workspace_images(&workspace["id"]).0;
+    let left_alone = |why: &str| {
+        let before = fixture.applied_deployment(&agent);
+        let output = run_released_adm(fixture, "v9.9.9", proxy, &["update-workspace", "agent"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(stderr.contains("left workspace agent"), "{stderr}");
+        assert!(stderr.contains(why), "{why}: {stderr}");
+        assert!(!stderr.contains("PRIVATE"), "{stderr}");
+        assert_eq!(fixture.applied_deployment(&agent), before, "{stderr}");
+    };
+
+    for newer in [&morning, &evening] {
+        names(newer);
+        fixture.update_workspace(proxy, &["agent"], &[&agent], &[&agent]);
+        assert_eq!(image_of(&agent), **newer);
+        fixture.update_workspace(proxy, &["agent"], &[&agent], &[]);
+    }
+    for older in [&morning, &aged] {
+        names(older);
+        left_alone("is older than the one it runs");
+    }
+    for unknown in [&branch, &undated] {
+        names(unknown);
+        left_alone("can't be told");
+    }
+    names("PRIVATE");
+    left_alone("is not one line");
+    fs::remove_file(&cluster.file).unwrap();
+    left_alone("could not be read from GitHub");
+    assert_eq!(image_of(&agent), evening);
+    fixture.update_workspace(proxy, &["agent", "--image", &aged], &[&agent], &[&agent]);
+    assert_eq!(image_of(&agent), aged);
+
+    // Recorded by a tag, DEV_IMAGE can't say which build it is: recorded anew.
+    names(&evening);
+    let tagged = on("tagged", &format!("{ALLOWED}:some-tag"));
+    fixture.set_running_build(&tagged, evening.split_once('@').unwrap().1);
+    fixture.update_workspace(proxy, &["tagged"], &[&tagged], &[&tagged]);
+    assert_eq!(image_of(&tagged), evening);
+    fixture.update_workspace(proxy, &["tagged"], &[&tagged], &[]);
+
+    // One on another image keeps following that, and is told.
+    let stock = on("stock", "ghcr.io/example/adm-code:v9.9.8");
+    let report = fixture.update_workspace(proxy, &["stock"], &[&stock], &[&stock]);
+    assert_eq!(image_of(&stock), "ghcr.io/example/adm-code:v9.9.9");
+    assert!(report.contains("keeps following its own image"), "{report}");
+}

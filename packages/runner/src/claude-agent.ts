@@ -29,7 +29,11 @@ import {
   firstMessageError,
   messageWithFileError,
 } from "./chat-clear.ts";
-import { type ClaudeRestart, claudeTurnEnded } from "./claude-resume.ts";
+import {
+  type ClaudeRestart,
+  claudeTurnEnded,
+  openBackgroundCommands,
+} from "./claude-resume.ts";
 import {
   ClaudeTranscript,
   historyEvent,
@@ -162,6 +166,16 @@ export type ClaudePendingQuestion = {
   question: string;
   multiSelect?: boolean;
   options: { label: string; description?: string }[];
+};
+
+/** What an agent with no turn going waits for (ADM-307), for `adm list`. */
+export type ClaudeWaitsFor = {
+  /** command: one it left running in the background; answer: to its question. */
+  kind: "command" | "answer";
+  /** Since Claude's newest answer, as `idleSeconds`. */
+  seconds: number;
+  /** The newest of the commands, cut short, when the transcript names them. */
+  commands?: string[];
 };
 
 /** Claude's state, same default as image/adm-claude: the workspace volume. */
@@ -524,6 +538,32 @@ export class ClaudeCodeSession {
         : {}),
       ...(record.status === "shell" ? { backgroundShell: true as const } : {}),
       sessionId: record.sessionId,
+    };
+  }
+
+  /** What a Claude in `status` waits for with its turn over (ADM-307). */
+  async waitsFor({
+    status,
+    backgroundShell,
+  }: ClaudeAgentStatus): Promise<ClaudeWaitsFor | undefined> {
+    if (status !== "waiting" && !backgroundShell) return undefined;
+    const pane = await this.pane();
+    const answeredAt = await this.lastWorkedAt();
+    if (!pane || answeredAt === undefined) return undefined;
+    const seconds = Math.max(0, Math.floor((Date.now() - answeredAt) / 1000));
+    if (status === "waiting") return { kind: "answer", seconds };
+    // Only this Claude's: an earlier one's commands ended with it.
+    const commands = openBackgroundCommands(
+      (await this.transcriptTail()).filter(
+        ({ timestamp }) => Date.parse(timestamp ?? "") >= pane.createdAt,
+      ),
+    ).filter((command) => command !== undefined);
+    return {
+      kind: "command",
+      seconds,
+      ...(commands.length
+        ? { commands: commands.slice(-5).map(shortReason) }
+        : {}),
     };
   }
 
@@ -1449,7 +1489,8 @@ export class ClaudeCodeSession {
    * has not (TASK-244). Claude often flips its session record to idle some
    * 85 ms before it writes the turn's last tool results and reply, so idle is
    * the end only once the newest message ends a turn: until then the newest
-   * reply is what Claude said before a tool (ADM-258). `sessionId`: the turn's
+   * reply is what Claude said before a tool (ADM-258). A background command
+   * that runs on is no part of the turn (ADM-298). `sessionId`: the turn's
    * own conversation, whichever one Claude is on by now (ADM-225).
    */
   private async turnOutcome(
@@ -1466,7 +1507,7 @@ export class ClaudeCodeSession {
       };
     if (status.status === "error")
       return { status: "failed", seq: before, error: status.error ?? "" };
-    if (status.status !== "idle") return undefined;
+    if (status.status !== "idle" && !status.backgroundShell) return undefined;
     const turn = await this.transcript(async ({ index, event, entries }) => {
       const last = index.events.at(-1);
       if (index.events.length <= before || !last || last.kind === "user")

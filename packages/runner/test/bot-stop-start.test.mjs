@@ -269,6 +269,13 @@ test(
     assert.equal((await listed()).status, "needs_model");
     c.agent.runtime_status.activity = { status: "running" };
     assert.equal((await listed()).idleSeconds, undefined);
+    assert.equal((await listed()).waitsFor, undefined);
+    // Its turn is over, and a background command runs on (ADM-307).
+    const waitsFor = { kind: "command", seconds: 2040, commands: ["ci"] };
+    c.agent.runtime_status.waitsFor = waitsFor;
+    assert.deepEqual((await listed()).waitsFor, waitsFor);
+    assert.equal((await listed()).status, "running");
+    delete c.agent.runtime_status.waitsFor;
     c.agent.runtime_status.activity = { status: "idle" };
     c.agent.runtime_status.idle = { forSeconds: 0, blockedBy: ["a server"] };
     assert.deepEqual((await listed()).notIdleBecause, ["a server"]);

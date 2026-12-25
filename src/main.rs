@@ -34,6 +34,7 @@ mod lost_agents;
 mod manager_messages;
 mod models;
 mod node_cache;
+mod node_files;
 mod node_report;
 mod pod_wait;
 mod port_forward;
@@ -1350,6 +1351,7 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
             "status": activity["status"],
             "error": activity["error"],
             "pendingQuestions": activity.get("pendingQuestions"),
+            "waitsFor": workspace.runtime_status.as_ref().and_then(|status| status.get("waitsFor")),
             "selectedModel": workspace.runtime_status.as_ref().and_then(|status| status.get("selectedModel")),
             "wakeup": workspace.runtime_status.as_ref().and_then(|status| status.get("wakeup")).filter(|wakeup| !wakeup.is_null()),
             "loops": workspace.runtime_status.as_ref().and_then(|status| status.get("loops")).filter(|loops| !loops.is_null()),
