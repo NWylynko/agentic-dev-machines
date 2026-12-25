@@ -1167,10 +1167,12 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
     // Longhorn, and the CPU and memory in use from metrics-server, read
     // alongside the Pods and runtimes (TASK-87, TASK-114, ADM-265).
     let (reads, disk, without_longhorn, usage) = thread::scope(|scope| {
-        let without_longhorn =
-            scope.spawn(|| timed(|| crate::longhorn_storage::runs_without_longhorn_bounded(cli)));
-        let disk =
-            scope.spawn(|| timed(|| crate::longhorn_storage::namespace_disk_use_bounded(cli)));
+        let without_longhorn = scope.spawn(|| {
+            timed(|| crate::longhorn_storage::runs_without_longhorn_within(cli, LIST_READ_LIMIT))
+        });
+        let disk = scope.spawn(|| {
+            timed(|| crate::longhorn_storage::namespace_disk_use_within(cli, LIST_READ_LIMIT))
+        });
         let usage = scope.spawn(|| timed(|| namespace_usage(cli)));
         let reads = enrich_pods_and_runtimes(cli, workspaces);
         (reads, disk.join(), without_longhorn.join(), usage.join())
