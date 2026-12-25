@@ -319,6 +319,27 @@ fn adm_changes_nothing_in_a_cluster_whose_adm_helm_installed() {
     assert_eq!(everything(), before);
 }
 
+/// `adm update` starts a controller that a cut-off command left at 0 replicas
+/// (ADM-308), but how many Helm's controller has is not its business.
+#[test]
+fn adm_leaves_a_helm_controller_that_is_scaled_to_0_alone() {
+    let cluster = Cluster::start();
+    cluster.kubectl(&["scale", "deployment/adm-lifecycle", "--replicas=0"]);
+    for command in ["update", "__update-services", "setup"] {
+        cluster.install_clients(&[NEWEST]);
+        let (_, said, calls) = cluster.adm(&[command]);
+        let replicas = cluster.kubectl(&[
+            "get",
+            "deployment/adm-lifecycle",
+            "-o",
+            "jsonpath={.spec.replicas}",
+        ]);
+        assert_eq!(replicas, "0", "{command}: {said}");
+        assert!(said.contains("Helm"), "{command}: {said}");
+        assert_eq!(calls, [ASKS_WHO_OWNS_IT], "{command}: {said}");
+    }
+}
+
 /// Not knowing is never a no. And without the mark every command goes on as
 /// before: what they change then is in tests/setup_storage.rs, lifecycle.rs and
 /// controller_rollout.rs.

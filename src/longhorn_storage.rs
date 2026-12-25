@@ -14,9 +14,20 @@
 //!
 //! Longhorn rewrites its settings from the `longhorn-default-setting`
 //! ConfigMap when it restarts, so each setting goes in both places.
-use crate::{Cli, workspaces};
+use crate::{
+    Cli,
+    cluster::{READ_LIMIT, ask},
+    workspaces,
+};
 use anyhow::{Context, Result, bail, ensure};
+use k8s_openapi::api::storage::v1::StorageClass;
+use kube::{
+    Api,
+    api::{DynamicObject, ListParams},
+    core::{ApiResource, GroupVersionKind},
+};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 pub const SCRATCH_STORAGE_CLASS: &str = "adm-scratch";
 pub const LONGHORN_PROVISIONER: &str = "driver.longhorn.io";
@@ -87,29 +98,68 @@ pub fn replicated_storage_class(nodes: usize) -> Value {
 /// provisioner. Any doubt counts as Longhorn, so that a class that is missing
 /// or can't be read never turns its disk protection off.
 pub fn runs_without_longhorn(cli: &Cli) -> bool {
-    runs_without_longhorn_with(cli, |cli, args, input| {
-        workspaces::kubectl(cli, &[args, &["--request-timeout=10s"]].concat(), input)
-    })
+    runs_without_longhorn_within(cli, READ_LIMIT)
 }
 
-/// For `adm list`: ended after 5 s, like its other kubectl reads.
-pub fn runs_without_longhorn_bounded(cli: &Cli) -> bool {
-    runs_without_longhorn_with(cli, workspaces::kubectl_for_list)
+/// `limit` is the lifecycle's; kubectl, in the CLI, has 10 s.
+pub fn runs_without_longhorn_within(cli: &Cli, limit: Duration) -> bool {
+    let provisioner = if cli.lifecycle_fence.is_some() {
+        ask(cli, limit, "read the scratch class", async |client| {
+            let classes: Api<StorageClass> = Api::all(client);
+            classes.get(SCRATCH_STORAGE_CLASS).await
+        })
+        .ok()
+        .map(|class| class.provisioner)
+        // What a class without one decodes to.
+        .filter(|provisioner| !provisioner.is_empty())
+    } else {
+        workspaces::kubectl(
+            cli,
+            &[
+                "get",
+                "storageclass",
+                SCRATCH_STORAGE_CLASS,
+                "-o",
+                "json",
+                "--request-timeout=10s",
+            ],
+            None,
+        )
+        .ok()
+        .and_then(|class| serde_json::from_slice::<Value>(&class).ok())
+        .and_then(|class| Some(class["provisioner"].as_str()?.to_owned()))
+    };
+    provisioner.is_some_and(|provisioner| provisioner != LONGHORN_PROVISIONER)
 }
 
-fn runs_without_longhorn_with(cli: &Cli, kubectl: Kubectl) -> bool {
-    kubectl(
+/// Longhorn's own objects of a kind, `Node` or `Volume`.
+fn longhorn_objects(cli: &Cli, limit: Duration, kind: &str) -> Result<Vec<Value>> {
+    let plural = format!("{}s", kind.to_lowercase());
+    if cli.lifecycle_fence.is_some() {
+        let kind = GroupVersionKind::gvk("longhorn.io", "v1beta2", kind);
+        let kind = ApiResource::from_gvk_with_plural(&kind, &plural);
+        let what = format!("list Longhorn {plural}");
+        let objects = ask(cli, limit, &what, async |client| {
+            Api::<DynamicObject>::namespaced_with(client, LONGHORN_NAMESPACE, &kind)
+                .list(&ListParams::default())
+                .await
+        })?;
+        return Ok(objects.items.iter().map(|object| json!(object)).collect());
+    }
+    let mut objects: Value = serde_json::from_slice(&workspaces::kubectl(
         cli,
-        &["get", "storageclass", SCRATCH_STORAGE_CLASS, "-o", "json"],
+        &[
+            "get",
+            &format!("{plural}.longhorn.io"),
+            "-n",
+            LONGHORN_NAMESPACE,
+            "-o",
+            "json",
+        ],
         None,
-    )
-    .ok()
-    .and_then(|class| serde_json::from_slice::<Value>(&class).ok())
-    .is_some_and(|class| {
-        class["provisioner"]
-            .as_str()
-            .is_some_and(|provisioner| provisioner != LONGHORN_PROVISIONER)
-    })
+    )?)
+    .with_context(|| format!("decode Longhorn {plural}"))?;
+    Ok(serde_json::from_value(objects["items"].take()).unwrap_or_default())
 }
 
 /// Whether an existing class already is what ADM applies. Parameters,
@@ -280,21 +330,8 @@ impl NodeDisk {
 }
 
 pub fn node_disks(cli: &Cli) -> Result<Vec<NodeDisk>> {
-    let nodes: Value = serde_json::from_slice(&workspaces::kubectl(
-        cli,
-        &[
-            "get",
-            "nodes.longhorn.io",
-            "-n",
-            LONGHORN_NAMESPACE,
-            "-o",
-            "json",
-        ],
-        None,
-    )?)
-    .context("decode Longhorn nodes")?;
     let mut disks = Vec::new();
-    for node in nodes["items"].as_array().into_iter().flatten() {
+    for node in longhorn_objects(cli, READ_LIMIT, "Node")? {
         let name = node["metadata"]["name"]
             .as_str()
             .unwrap_or_default()
@@ -320,32 +357,13 @@ pub fn node_disks(cli: &Cli) -> Result<Vec<NodeDisk>> {
 
 /// Real bytes each namespace's Longhorn volumes hold (per copy), largest first.
 pub fn namespace_disk_use(cli: &Cli) -> Result<Vec<(String, u64)>> {
-    namespace_disk_use_with(cli, workspaces::kubectl)
+    namespace_disk_use_within(cli, READ_LIMIT)
 }
 
-/// For `adm list`: ended after 5 s, like its other kubectl reads.
-pub fn namespace_disk_use_bounded(cli: &Cli) -> Result<Vec<(String, u64)>> {
-    namespace_disk_use_with(cli, workspaces::kubectl_for_list)
-}
-
-type Kubectl = fn(&Cli, &[&str], Option<&[u8]>) -> Result<Vec<u8>>;
-
-fn namespace_disk_use_with(cli: &Cli, kubectl: Kubectl) -> Result<Vec<(String, u64)>> {
-    let volumes: Value = serde_json::from_slice(&kubectl(
-        cli,
-        &[
-            "get",
-            "volumes.longhorn.io",
-            "-n",
-            LONGHORN_NAMESPACE,
-            "-o",
-            "json",
-        ],
-        None,
-    )?)
-    .context("decode Longhorn volumes")?;
+/// `limit` is the lifecycle's; kubectl, in the CLI, has none.
+pub fn namespace_disk_use_within(cli: &Cli, limit: Duration) -> Result<Vec<(String, u64)>> {
     let mut totals: std::collections::BTreeMap<String, u64> = Default::default();
-    for volume in volumes["items"].as_array().into_iter().flatten() {
+    for volume in longhorn_objects(cli, limit, "Volume")? {
         let claim = &volume["status"]["kubernetesStatus"];
         // The shared repository bases volume shows up under whichever
         // workspace last mounted it through its read-only claim; it belongs
@@ -368,23 +386,8 @@ fn namespace_disk_use_with(cli: &Cli, kubectl: Kubectl) -> Result<Vec<(String, u
 /// Why Longhorn could not place a namespace's volumes, from each volume's
 /// `Scheduled` condition, e.g. "precheck new replica failed: insufficient storage".
 pub fn unscheduled_volumes(cli: &Cli, namespace: &str) -> Result<Vec<String>> {
-    let volumes: Value = serde_json::from_slice(&workspaces::kubectl(
-        cli,
-        &[
-            "get",
-            "volumes.longhorn.io",
-            "-n",
-            LONGHORN_NAMESPACE,
-            "-o",
-            "json",
-        ],
-        None,
-    )?)
-    .context("decode Longhorn volumes")?;
-    Ok(volumes["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    Ok(longhorn_objects(cli, READ_LIMIT, "Volume")?
+        .iter()
         .filter(|volume| volume["status"]["kubernetesStatus"]["namespace"] == namespace)
         .filter_map(|volume| {
             let condition = volume["status"]["conditions"]

@@ -319,6 +319,82 @@ fn the_next_lifecycle_waits_for_the_lease_of_a_crashed_one_and_takes_over_when_i
     assert!(took < Duration::from_secs(20), "took over after {took:?}");
 }
 
+/// The state folder's files and what is in them.
+fn state(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = fs::read_dir(folder.join("state"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| (path.clone(), fs::read(&path).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// ADM-308: `adm update` puts the previous controller back when the Lease's
+/// token hasn't changed. That is safe only while a lifecycle writes nothing to
+/// the database before it has raised the token.
+#[test]
+fn a_lifecycle_without_the_lease_leaves_the_database_and_the_token_unchanged() {
+    let (api, folder) = cluster();
+    let mut first = Lifecycle::start(folder.path(), &api.kubeconfig());
+    let owned = taken(&api, "1");
+    assert_eq!(first.health(), 200);
+    first.terminate();
+    assert_eq!(first.end().code(), Some(0));
+    let before = state(folder.path());
+    assert!(
+        before
+            .iter()
+            .any(|(path, _)| path.ends_with("workspaces.sqlite"))
+    );
+
+    // Another one holds the Lease.
+    let hold = |holder: &str| {
+        let until = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        let patch = json!({"metadata":{"annotations":{"adm.dev/renew-unix":until.to_string()}},"spec":{"holderIdentity":holder}});
+        kubectl(
+            &api,
+            &[
+                "patch",
+                "lease",
+                "adm-lifecycle-owner",
+                "-n",
+                "adm-system",
+                "--type=merge",
+                "-p",
+                &patch.to_string(),
+            ],
+        );
+    };
+    hold("somebody-else");
+    let mut waits = Lifecycle::start(folder.path(), &api.kubeconfig());
+    waits.waiting();
+    thread::sleep(Duration::from_secs(2));
+    assert!(waits.child.try_wait().unwrap().is_none(), "it waits");
+    assert_eq!(state(folder.path()), before);
+    drop(waits);
+
+    // The Lease is free, and the write that would take it never arrives.
+    hold("");
+    let proxy = ApiProxy::start(&api);
+    proxy.set(Fault::HoldAll);
+    let mut refused = Lifecycle::start(folder.path(), &proxy.kubeconfig);
+    wait_for("it to ask for the Lease", || {
+        (proxy.held() > 0).then_some(())
+    });
+    assert!(!refused.end().success());
+    assert_eq!(state(folder.path()), before);
+    assert_eq!(fencing_token(&lease(&api).unwrap()), fencing_token(&owned));
+
+    // The next owner has a higher one.
+    let _next = Lifecycle::start(folder.path(), &api.kubeconfig());
+    taken(&api, "2");
+}
+
 /// The write is in the cluster, so the next try finds a newer Lease that is
 /// its own.
 #[test]
@@ -425,6 +501,13 @@ fn machine(name: &str, address: &str, pods: &str) -> Value {
     machine
 }
 
+fn workspace_operation(name: &str) -> Value {
+    json!({"operationId":"7c0e8f1a-94b3-4d27-8a55-1f6b3c9d2e40","kind":"create","spec":{
+        "name":name,"role":"coding","image":"registry.test/image","storage_class":"test-storage",
+        "storage_size":"1Gi","cpu":"1","memory":"1Gi","agent_enabled":true,"repositories":false,
+        "catalog":{"repositories":[]},"repository":null,"cwd":"/repos","model":null,"herdr_space":null}})
+}
+
 /// Creates one through the lifecycle, on a first machine `node-a`; its ID and
 /// namespace, once its objects are there. Nothing starts its Pods here.
 fn workspace(api: &ApiServer, lifecycle: &Lifecycle) -> (String, String) {
@@ -440,15 +523,8 @@ fn workspace(api: &ApiServer, lifecycle: &Lifecycle) -> (String, String) {
             class("test-storage"),
         ],
     );
-    let (status, created) = lifecycle.ask(
-        "POST",
-        "/v1/operations",
-        TOKEN,
-        json!({"operationId":"7c0e8f1a-94b3-4d27-8a55-1f6b3c9d2e40","kind":"create","spec":{
-            "name":"real","role":"coding","image":"registry.test/image","storage_class":"test-storage",
-            "storage_size":"1Gi","cpu":"1","memory":"1Gi","agent_enabled":true,"repositories":false,
-            "catalog":{"repositories":[]},"repository":null,"cwd":"/repos","model":null,"herdr_space":null}}),
-    );
+    let (status, created) =
+        lifecycle.ask("POST", "/v1/operations", TOKEN, workspace_operation("real"));
     assert_eq!(status, 202, "{created}");
     let id = created["workspaceId"].as_str().unwrap().to_owned();
     let list = || lifecycle.ask("GET", "/v1/workspaces", TOKEN, Value::Null).1;
@@ -578,6 +654,68 @@ fn a_machine_that_joins_is_closed_also_when_the_watch_has_gone_silent() {
     });
     let log = lifecycle.log();
     assert!(log.contains("its connection is dead"), "{log}");
+}
+
+/// A create is refused while Longhorn's machines are full, and a list has what
+/// Longhorn's volumes hold (TASK-87). Without Longhorn neither is asked.
+#[test]
+fn the_lifecycle_reads_disks_from_longhorn_only_with_longhorn() {
+    let (api, folder) = cluster();
+    let lifecycle = Lifecycle::start(folder.path(), &api.kubeconfig());
+    let (_, namespace) = workspace(&api, &lifecycle);
+    let list = || lifecycle.ask("GET", "/v1/workspaces", TOKEN, Value::Null).1;
+    let shown = list();
+    let status = &shown[0]["runtime_status"];
+    assert_eq!(status["diskUnavailable"], "needs Longhorn", "{status}");
+
+    create_all(
+        &api,
+        &["Node", "Volume"].map(|kind| custom_kind("longhorn.io", kind, "Namespaced")),
+    );
+    wait_for("Longhorn's kinds", || {
+        let kinds = ["get", "nodes.longhorn.io,volumes.longhorn.io", "-A"];
+        let known = api.kubectl().args(kinds).output().unwrap();
+        known.status.success().then_some(())
+    });
+    kubectl(&api, &["create", "namespace", "longhorn-system"]);
+    kubectl(&api, &["delete", "storageclass", "adm-scratch"]);
+    let longhorn = |kind: &str, name: &str, status: Value| {
+        json!({"apiVersion":"longhorn.io/v1beta2","kind":kind,
+            "metadata":{"name":name,"namespace":"longhorn-system"},"status":status})
+    };
+    create_all(
+        &api,
+        &[
+            json!({"apiVersion":"storage.k8s.io/v1","kind":"StorageClass",
+                "metadata":{"name":"adm-scratch"},"provisioner":"driver.longhorn.io"}),
+            longhorn(
+                "Node",
+                "node-a",
+                json!({"diskStatus":{"d":{"storageMaximum":100_u64 << 30,"storageAvailable":1_u64 << 30}}}),
+            ),
+            longhorn(
+                "Volume",
+                "pvc-1",
+                json!({"actualSize":3_u64 << 30,
+                    "kubernetesStatus":{"namespace":namespace,"pvcName":"work"}}),
+            ),
+        ],
+    );
+    let shown = list();
+    let status = &shown[0]["runtime_status"];
+    assert_eq!(status["diskBytes"], 3_u64 << 30, "{status}");
+    assert!(status["diskUnavailable"].is_null(), "{status}");
+
+    let mut second = workspace_operation("second");
+    second["operationId"] = "e2b7c1d4-5a60-4f38-9b1e-7d3a8c6f0215".into();
+    let (status, created) = lifecycle.ask("POST", "/v1/operations", TOKEN, second);
+    assert_eq!(status, 202, "{created}");
+    wait_for("the second workspace to be refused", || {
+        let refused = "no room for a new workspace: node-a is 99% used";
+        lifecycle.log().contains(refused).then_some(())
+    });
+    let log = lifecycle.log();
+    assert!(log.contains("Biggest workspaces: real 3.0Gi"), "{log}");
 }
 
 // --- adm-failover ----------------------------------------------------------------
@@ -952,16 +1090,19 @@ fn a_late_delete_of_failover_leaves_what_has_taken_the_name_since() {
 
 /// Kueue's kinds, as far as ADM uses them.
 fn kueue_kinds() -> [Value; 2] {
-    [("Cohort", "Cluster"), ("Workload", "Namespaced")].map(|(kind, scope)| {
-        let singular = kind.to_lowercase();
-        json!({"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
-            "metadata":{"name":format!("{singular}s.kueue.x-k8s.io"),
-                "annotations":{"api-approved.kubernetes.io":"unapproved, for a test"}},
-            "spec":{"group":"kueue.x-k8s.io","scope":scope,
-                "names":{"kind":kind,"plural":format!("{singular}s"),"singular":singular},
-                "versions":[{"name":"v1beta2","served":true,"storage":true,"schema":{"openAPIV3Schema":
-                    {"type":"object","x-kubernetes-preserve-unknown-fields":true}}}]}})
-    })
+    [("Cohort", "Cluster"), ("Workload", "Namespaced")]
+        .map(|(kind, scope)| custom_kind("kueue.x-k8s.io", kind, scope))
+}
+
+fn custom_kind(group: &str, kind: &str, scope: &str) -> Value {
+    let singular = kind.to_lowercase();
+    json!({"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+        "metadata":{"name":format!("{singular}s.{group}"),
+            "annotations":{"api-approved.kubernetes.io":"unapproved, for a test"}},
+        "spec":{"group":group,"scope":scope,
+            "names":{"kind":kind,"plural":format!("{singular}s"),"singular":singular},
+            "versions":[{"name":"v1beta2","served":true,"storage":true,"schema":{"openAPIV3Schema":
+                {"type":"object","x-kubernetes-preserve-unknown-fields":true}}}]}})
 }
 
 /// ADM-250 on real objects: the slots follow the live nodes, the dead node's

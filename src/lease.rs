@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const NAME: &str = "adm-lifecycle-owner";
+pub(crate) const NAME: &str = "adm-lifecycle-owner";
 const DURATION_SECONDS: u64 = 15;
 /// The owner stops acting this long before a competing lifecycle could treat its
 /// Lease as expired. It covers the whole-second `adm.dev/renew-unix` stamp and
@@ -28,7 +28,9 @@ const LEASE_FENCE_MARGIN: Duration = Duration::from_secs(3);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const RETRY: Duration = Duration::from_secs(1);
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
-const FENCING_TOKEN: &str = "adm.dev/fencing-token";
+/// Raised by each owner before it opens the database, so an unchanged one proves
+/// that no newer lifecycle has (ADM-308, `controller_rollout.rs`).
+pub(crate) const FENCING_TOKEN: &str = "adm.dev/fencing-token";
 const RENEWED: &str = "adm.dev/renew-unix";
 
 /// The lifecycle's Kubernetes Lease ownership, held in memory (TASK-96). Only the
