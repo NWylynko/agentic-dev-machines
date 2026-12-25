@@ -377,7 +377,21 @@ lab         ready     0.8  2.1Gi  1.0Gi  beta     jerry-1
             "idle"
         );
         for (changes, expected) in [
+            // A runner from before ADM-307 says neither how long nor for what.
             (json!({"activity":{"status":"waiting"}}), "waiting"),
+            (json!({"activity":{"status":"running"}}), "running"),
+            (
+                json!({"activity":{"status":"waiting"},"runtime_status":{"waitsFor":{"kind":"answer","seconds":300}}}),
+                "waiting 5m (answer)",
+            ),
+            (
+                json!({"runtime_status":{"waitsFor":{"kind":"command","seconds":2040}}}),
+                "waiting 34m (command)",
+            ),
+            (
+                json!({"runtime_status":{"ready":false,"waitsFor":{"kind":"command","seconds":2040}}}),
+                "not ready",
+            ),
             (
                 json!({"activity":{"status":"error"},"runtime_status":{"idleSeconds":60}}),
                 "error, idle 1m",

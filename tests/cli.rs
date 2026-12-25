@@ -3408,6 +3408,56 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
         ),
         "{waiting}"
     );
+    // ADM-307: a turn that is over while its background command runs on. The
+    // status scripts read stays `running`.
+    let runtime_status = root.path().join(format!(
+        "runtime-status-{}.json",
+        worker["id"].as_str().unwrap()
+    ));
+    let waits_for = json!({"kind":"command","seconds":2100,"commands":["gh pr checks 14 --watch"]});
+    fs::write(
+        &runtime_status,
+        json!({"activity":{"status":"running"},"waitsFor":waits_for}).to_string(),
+    )
+    .unwrap();
+    let status = assert_ok(adm(root.path(), &["status", "worker", "--json"]));
+    assert_eq!(status["agent"]["status"], "running", "{status}");
+    assert_eq!(status["agent"]["waitsFor"], waits_for, "{status}");
+    let listed = listed_workspace(root.path(), "worker");
+    assert_eq!(listed["activity"]["status"], "running", "{listed}");
+    assert_eq!(listed["runtime_status"]["waitsFor"], waits_for, "{listed}");
+    let status = assert_ok_text(adm(root.path(), &["status", "worker"]));
+    assert!(
+        status.contains("waiting 35m (command)")
+            && status.contains(
+                "Waits for: a background command, its turn has been over for 35m: gh pr checks 14 --watch\n"
+            ),
+        "{status}"
+    );
+    let table = assert_ok_text(adm(root.path(), &["list"]));
+    assert!(table.contains("  waiting 35m (command)  "), "{table}");
+    // Its Claude is restarted (ADM-299): starting, and it waits for nothing.
+    fs::write(
+        &runtime_status,
+        json!({"activity":{"status":"starting"},"idleSeconds":2100}).to_string(),
+    )
+    .unwrap();
+    let status = assert_ok(adm(root.path(), &["status", "worker", "--json"]));
+    assert_eq!(status["agent"]["status"], "starting", "{status}");
+    assert!(status["agent"]["waitsFor"].is_null(), "{status}");
+    let listed = listed_workspace(root.path(), "worker");
+    assert!(
+        listed["runtime_status"].get("waitsFor").is_none(),
+        "{listed}"
+    );
+    for command in [&["status", "worker"][..], &["list"]] {
+        let shown = assert_ok_text(adm(root.path(), command));
+        let row = shown.lines().find(|line| line.starts_with("worker"));
+        assert!(row.is_some_and(|row| row.contains(" starting ")), "{shown}");
+        for wrong in ["35m", "Waits for", "Agent unavailable for worker ("] {
+            assert!(!shown.contains(wrong), "{wrong}: {shown}");
+        }
+    }
     let unmanaged = assert_ok(adm(
         root.path(),
         &["create", "--json", "solo", "--no-repositories"],
