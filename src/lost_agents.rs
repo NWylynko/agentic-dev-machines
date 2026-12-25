@@ -19,11 +19,21 @@
 use crate::{
     Cli,
     agent_queue::{self, LOST_NODE_PRIORITY, QUEUED},
+    cluster::answered,
+    failover::REQUEST_TIMEOUT,
     lifecycle::OperationRequest,
     workspace_power::{self, STARTING, STOPPING},
     workspaces::{Workspace, WorkspaceStore, kubectl, lifecycle_stage},
 };
 use anyhow::{Context, Result, ensure};
+use k8s_openapi::api::{
+    apps::v1::Deployment,
+    core::v1::{Node, Pod},
+};
+use kube::{
+    Api, Client, ResourceExt,
+    api::{DynamicObject, ListParams, Patch, PatchParams},
+};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -60,28 +70,17 @@ pub fn ensure_not_leaving(cli: &Cli, workspace_id: &str) -> Result<()> {
 // --- adm-failover ---------------------------------------------------------------
 
 /// The namespaces of the agents that hold a slot.
-pub fn slot_holders(cli: &Cli) -> Result<HashSet<String>> {
-    let workloads: Value = serde_json::from_slice(&kubectl(
-        cli,
-        &[
-            "get",
-            "workloads.kueue.x-k8s.io",
-            "--all-namespaces",
-            "-l",
-            "app.kubernetes.io/managed-by=adm",
-            "-o",
-            "json",
-        ],
-        None,
-    )?)
-    .context("decode Kueue's Workloads")?;
-    Ok(workloads["items"]
-        .as_array()
-        .context("Kueue's Workload list has no items")?
-        .iter()
-        .filter(|workload| agent_queue::condition(workload, "Admitted") == Some(true))
-        .filter_map(|workload| workload["metadata"]["namespace"].as_str())
-        .map(str::to_owned)
+pub async fn slot_holders(client: &Client) -> Result<HashSet<String>> {
+    let workloads: Api<DynamicObject> =
+        Api::all_with(client.clone(), &crate::cluster::kueue("Workload"));
+    let ours = ListParams::default().labels("app.kubernetes.io/managed-by=adm");
+    let workloads = answered(REQUEST_TIMEOUT, workloads.list(&ours))
+        .await
+        .context("list Kueue's Workloads")?;
+    Ok(workloads
+        .into_iter()
+        .filter(|workload| agent_queue::condition(&workload.data, "Admitted") == Some(true))
+        .filter_map(|workload| workload.namespace())
         .collect())
 }
 
@@ -91,63 +90,51 @@ pub fn slot_holders(cli: &Cli) -> Result<HashSet<String>> {
 /// patch names the version of the Deployment that was read. So a replica that
 /// was cut off for a while can't stop an agent that already runs elsewhere:
 /// starting it changed its Deployment.
-pub fn give_up_node(cli: &Cli, pod: &Value, is_down: impl Fn(&Value) -> bool) -> Result<()> {
-    let namespace = pod["metadata"]["namespace"]
-        .as_str()
-        .context("Pod has no namespace")?;
-    let name = pod["metadata"]["name"]
-        .as_str()
-        .context("Pod has no name")?;
-    let node = pod["spec"]["nodeName"]
-        .as_str()
+pub async fn give_up_node(
+    client: &Client,
+    pod: &Pod,
+    is_down: impl Fn(&Node) -> bool,
+) -> Result<()> {
+    let namespace = pod.namespace().context("Pod has no namespace")?;
+    let name = pod.name_any();
+    let node = pod
+        .spec
+        .as_ref()
+        .and_then(|spec| spec.node_name.as_deref())
         .context("Pod has no node")?;
-    let get = |arguments: &[&str]| -> Result<Option<Value>> {
-        let mut command = vec!["get"];
-        command.extend(arguments);
-        command.extend(["--ignore-not-found", "-o", "json"]);
-        let bytes = kubectl(cli, &command, None)?;
-        if bytes.trim_ascii().is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(serde_json::from_slice(&bytes)?))
-    };
-    let Some(deployment) = get(&["deployment", "workspace", "-n", namespace])? else {
+    let deployments: Api<Deployment> = Api::namespaced(client.clone(), &namespace);
+    let pods: Api<Pod> = Api::namespaced(client.clone(), &namespace);
+    let nodes: Api<Node> = Api::all(client.clone());
+    let Some(deployment) = answered(REQUEST_TIMEOUT, deployments.get_opt("workspace")).await?
+    else {
         return Ok(()); // Its workspace is being destroyed.
     };
-    let Some(current) = get(&["pod", name, "-n", namespace])? else {
+    let Some(current) = answered(REQUEST_TIMEOUT, pods.get_opt(&name)).await? else {
         return Ok(()); // The other replica was faster.
     };
     ensure!(
-        current["metadata"]["uid"] == pod["metadata"]["uid"]
-            && get(&["node", node])?.is_none_or(|node| is_down(&node)),
+        current.uid() == pod.uid()
+            && answered(REQUEST_TIMEOUT, nodes.get_opt(node))
+                .await?
+                .is_none_or(|node| is_down(&node)),
         "node {node} is back, or Pod {namespace}/{name} was replaced"
     );
-    if deployment["spec"]["replicas"] == 0 {
+    if deployment.spec.as_ref().and_then(|spec| spec.replicas) == Some(0) {
         return Ok(()); // Given up already, or stopped.
     }
-    let patch = json!({
+    let patch = Patch::Merge(json!({
         "metadata":{
-            "resourceVersion":deployment["metadata"]["resourceVersion"],
+            "resourceVersion":deployment.resource_version(),
             "labels":{LOST_LABEL:"true"},
             "annotations":{LOST_NODE:node},
         },
         "spec":{"replicas":0},
-    });
-    kubectl(
-        cli,
-        &[
-            "patch",
-            "deployment",
-            "workspace",
-            "-n",
-            namespace,
-            "--type=merge",
-            "--request-timeout=10s",
-            "-p",
-            &patch.to_string(),
-        ],
-        None,
-    )?;
+    }));
+    answered(
+        REQUEST_TIMEOUT,
+        deployments.patch("workspace", &PatchParams::default(), &patch),
+    )
+    .await?;
     eprintln!(
         "adm failover: {namespace} lost its node {node}: scaled to 0, to wait for a slot at the front of the line"
     );

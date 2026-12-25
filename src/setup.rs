@@ -263,9 +263,11 @@ pub fn run(cli: &Cli, options: &crate::storage_classes::StorageOptions) -> Resul
             } else {
                 Storage::Longhorn
             };
+            let control_image = default_role_image(cli, "CONTROL_IMAGE")?;
+            crate::controller_rollout::pull_first(&connection, &control_image)?;
             crate::setup_control_plane::install(
                 &connection,
-                &default_role_image(cli, "CONTROL_IMAGE")?,
+                &control_image,
                 &storage_class,
                 &storage,
             )?;

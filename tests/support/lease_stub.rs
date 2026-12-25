@@ -45,6 +45,7 @@ pub struct Request {
     pub method: String,
     pub path: String,
     pub accept: String,
+    pub content_type: String,
     pub body: Vec<u8>,
 }
 
@@ -57,6 +58,7 @@ pub fn read_request(connection: &TcpStream) -> Option<Request> {
         method: words.next()?.to_owned(),
         path: words.next()?.to_owned(),
         accept: "*/*".into(),
+        content_type: "application/json".into(),
         body: Vec::new(),
     };
     loop {
@@ -68,6 +70,7 @@ pub fn read_request(connection: &TcpStream) -> Option<Request> {
         match name.to_ascii_lowercase().as_str() {
             "content-length" => request.body = vec![0; value.parse().ok()?],
             "accept" => request.accept = value.to_owned(),
+            "content-type" => request.content_type = value.to_owned(),
             _ => {}
         }
     }

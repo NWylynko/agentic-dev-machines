@@ -3,11 +3,13 @@
 //! their login plugins.
 
 use crate::Cli;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use kube::{
     Client, Config,
     config::{KubeConfigOptions, Kubeconfig},
+    core::{ApiResource, GroupVersionKind},
 };
+use std::{future::Future, time::Duration};
 
 /// One thread's own, so what runs on it shares nothing with the rest.
 pub fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -32,4 +34,21 @@ pub async fn client(cli: &Cli) -> Result<Client> {
     // Each caller knows how long it can wait and what may be sent twice.
     config.default_retry = false;
     Client::try_from(config).context("connect to Kubernetes")
+}
+
+/// A request that failed or wasn't answered in time. A write may have been
+/// applied all the same.
+pub async fn answered<T>(
+    limit: Duration,
+    request: impl Future<Output = kube::Result<T>>,
+) -> Result<T> {
+    match tokio::time::timeout(limit, request).await {
+        Ok(answer) => Ok(answer?),
+        Err(_) => bail!("the Kubernetes API didn't answer within {limit:?}"),
+    }
+}
+
+/// Kueue's objects, which have no Rust types.
+pub fn kueue(kind: &str) -> ApiResource {
+    ApiResource::from_gvk(&GroupVersionKind::gvk("kueue.x-k8s.io", "v1beta2", kind))
 }

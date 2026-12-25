@@ -1,4 +1,4 @@
-use crate::Cli;
+use crate::{Cli, cluster::answered};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use k8s_openapi::{
     api::coordination::v1::Lease,
@@ -7,7 +7,6 @@ use k8s_openapi::{
 };
 use kube::{Api, api::PostParams};
 use std::{
-    future::Future,
     os::unix::process::CommandExt,
     path::Path,
     process::Command,
@@ -115,15 +114,6 @@ fn stamped(mut lease: Lease, holder: &str, epoch: u64) -> Lease {
     spec.renew_time = Some(now.clone());
     spec.acquire_time.get_or_insert(now);
     lease
-}
-
-/// A request that failed or wasn't answered in time. A write may have been
-/// applied all the same.
-async fn answered<T>(limit: Duration, request: impl Future<Output = kube::Result<T>>) -> Result<T> {
-    match tokio::time::timeout(limit, request).await {
-        Ok(answer) => Ok(answer?),
-        Err(_) => bail!("the Kubernetes API didn't answer within {limit:?}"),
-    }
 }
 
 /// Why this process doesn't hold the Lease, or may not hold it.
