@@ -77,7 +77,7 @@ export class KeptMessages {
     try {
       while (this.count) {
         const { status } = await this.session.status();
-        if (status === "unavailable" || status === "error") return;
+        if (["starting", "unavailable", "error"].includes(status)) return;
         const { content, requestId } = this.messages[0]!;
         await this.admit(() => this.session.message(content, requestId)).catch(
           (error) => {
