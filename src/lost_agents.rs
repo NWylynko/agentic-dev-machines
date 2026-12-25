@@ -84,6 +84,16 @@ pub async fn slot_holders(client: &Client) -> Result<HashSet<String>> {
         .collect())
 }
 
+/// Whether the workspace is meant to have a Pod: not stopped, nor destroyed.
+pub async fn should_run(client: &Client, namespace: &str) -> Result<bool> {
+    let deployments: Api<Deployment> = Api::namespaced(client.clone(), namespace);
+    let deployment = answered(REQUEST_TIMEOUT, deployments.get_opt("workspace")).await?;
+    Ok(deployment.is_some_and(|deployment| {
+        deployment.metadata.deletion_timestamp.is_none()
+            && deployment.spec.and_then(|spec| spec.replicas) != Some(0)
+    }))
+}
+
 /// Scales the agent of `pod` to 0 and marks it lost, before its Pods go.
 ///
 /// The Deployment is read first, then the Pod and its node once more, and the
