@@ -620,7 +620,8 @@ elif args[:2] == ['get','node']:
 elif args[:2] == ['get','volumeattachments']:
     print(json.dumps({'items':[]}))
 elif args[:2] == ['get','pv'] and args[2]=='-o':
-    print(json.dumps({'items':[]}))
+    if (root/'volumes-unreadable').exists(): print('error: injected volume list failure',file=sys.stderr); sys.exit(1)
+    print((root/'volumes.json').read_text() if (root/'volumes.json').exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','namespaces']:
     with locked(): print(json.dumps({'items':list(load_state().values())}))
 # `adm update` reads and replaces the lifecycle control plane itself (adm-system). The applied image lands in
@@ -725,7 +726,8 @@ elif args[:2] == ['get','storageclass'] and '--ignore-not-found' in args:
 elif args[:3] == ['get','storageclass','adm-scratch']:
     # ADM-323: how many seconds the read of ADM's scratch class takes.
     if (root/'slow-scratch-class').exists(): time.sleep(float((root/'slow-scratch-class').read_text()))
-    print(json.dumps({'provisioner':'driver.longhorn.io','metadata':{'name':args[2]}}))
+    provisioner=(root/'scratch-provisioner').read_text() if (root/'scratch-provisioner').exists() else 'driver.longhorn.io'
+    print(json.dumps({'provisioner':provisioner,'metadata':{'name':args[2]}}))
 elif args[:2] == ['get','storageclass']:
     entered=root/'storage-entered'; entered.write_text('yes')
     while not (root/'storage-release').exists(): time.sleep(.01)
@@ -15169,7 +15171,7 @@ impl MaintenanceFixture {
                 .iter()
                 .find(|(changed, _, _)| *changed == name)
                 .map_or(("True", 86_400), |(_, status, seconds)| (*status, *seconds));
-            json!({"metadata":{"name":name},"status":{"conditions":[
+            json!({"metadata":{"name":name,"labels":{"kubernetes.io/hostname":name}},"status":{"conditions":[
                 {"type":"Ready","status":status,"lastTransitionTime":kubernetes_time(now - seconds)}]}})
         });
         let scratch = self.file("nodes.json.next");
@@ -15526,6 +15528,98 @@ fn kueue_trouble_holds_back_only_a_dead_nodes_coding_agents() {
     fixture.sweep_ok();
     fixture.phase_reaches(id_of(&agent), "ready"); // 6 slots, 1 agent
     assert_eq!(fixture.workloads(&agent)[0]["spec"]["priority"], 2_000_000);
+}
+
+/// ADM-295: files on a dead node's own disk can't go anywhere, so their agent
+/// keeps its Pod and its slot, and takes no slot from the live nodes. One on the
+/// same node whose files can move goes back in line, as ever.
+#[test]
+fn an_agent_whose_files_are_on_the_dead_node_keeps_its_slot_and_waits_for_it() {
+    let fixture = start_slots_fixture();
+    let agents = ["tied", "movable"].map(|name| {
+        let agent = fixture.ready_workspace(ticket_spec(name));
+        fixture.runs_on(&agent, "node-c");
+        agent
+    });
+    let [tied, movable] = &agents;
+    let volume = |workspace: &Value, source: Value| {
+        let mut spec = source;
+        spec["claimRef"] = json!({"namespace":workspace["namespace"],"name":"work"});
+        json!({"metadata":{"name":format!("pv-{}", id_of(workspace))},"spec":spec})
+    };
+    let affinity = json!({"required":{"nodeSelectorTerms":[{"matchExpressions":[
+        {"key":"kubernetes.io/hostname","operator":"In","values":["node-c"]}]}]}});
+    let volumes = json!({"items":[
+        volume(tied, json!({"nodeAffinity":affinity})),
+        volume(movable, json!({"csi":{"driver":"driver.longhorn.io","volumeHandle":"pv"}})),
+    ]});
+    fs::write(fixture.file("volumes.json"), volumes.to_string()).unwrap();
+    let activity = |workspace: &Value| {
+        let (list, _) = fixture.cli_ok(&["list", "--json"]);
+        let list: Value = serde_json::from_str(&list).unwrap();
+        let list = list.as_array().unwrap();
+        let found = list.iter().find(|w| w["id"] == workspace["id"]).unwrap();
+        found["runtime_status"]["activity"].clone()
+    };
+
+    fixture.nodes(&[("node-c", "Unknown", 240)]);
+    let log = fixture.sweep_ok();
+    assert!(log.contains("waits for its node"), "{log}");
+    fixture.phase_reaches(id_of(movable), "queued");
+    assert_eq!(fixture.slots(), "7", "6 for the live nodes, 1 it keeps");
+    let deleted = fixture.lines("deleted-pods").join("\n");
+    assert!(deleted.contains(movable["namespace"].as_str().unwrap()));
+    assert!(!deleted.contains(tied["namespace"].as_str().unwrap()));
+    let kept = || {
+        assert_eq!(fixture.record(id_of(tied))["phase"], "ready");
+        assert_eq!(fixture.replicas(tied).0, Some(1));
+        assert_eq!(fixture.holds(tied), 1);
+    };
+    kept();
+    // Nothing changed: nothing is written.
+    let cohort = fs::read(fixture.file("cohort.json")).unwrap();
+    fixture.sweep_ok();
+    assert_eq!(fs::read(fixture.file("cohort.json")).unwrap(), cohort);
+
+    // The list names the node, but asks for it only without Longhorn.
+    let address = fixture.file("runtime-ip");
+    let answers = fs::read(&address).unwrap();
+    fs::write(fixture.file("scratch-provisioner"), "rancher.io/local-path").unwrap();
+    assert_ne!(activity(tied)["status"], "unavailable");
+    fs::write(&address, "127.0.0.2").unwrap(); // where nobody listens
+    let waits = "waiting for node node-c, which holds its files";
+    assert_eq!(activity(tied)["error"], waits);
+    let (status, _) = fixture.cli_ok(&["status", tied["name"].as_str().unwrap()]);
+    assert!(status.contains(waits), "{status}");
+    fs::remove_file(fixture.file("scratch-provisioner")).unwrap();
+    assert_ne!(activity(tied)["error"], waits);
+    fs::write(&address, answers).unwrap();
+
+    fixture.nodes(&[]);
+    fixture.sweep_ok();
+    assert_eq!(fixture.slots(), "9");
+    kept();
+}
+
+/// ADM-295: when the volumes can't be read, a dead node's agent goes back in
+/// line as it does with Longhorn.
+#[test]
+fn unreadable_volumes_count_as_able_to_move() {
+    let fixture = start_slots_fixture();
+    let agent = fixture.ready_workspace(ticket_spec("unknown-disk"));
+    fixture.runs_on(&agent, "node-c");
+    fs::write(fixture.file("volumes-unreadable"), "").unwrap();
+    fixture.nodes(&[("node-c", "Unknown", 240)]);
+    let log = fixture.sweep_ok();
+    assert!(log.contains("injected volume list failure"), "{log}");
+    assert_eq!(fixture.slots(), "6");
+    wait_for(|| {
+        fixture
+            .workloads(&agent)
+            .iter()
+            .any(|workload| workload["spec"]["priority"] == 2_000_000)
+            .then_some(())
+    });
 }
 
 /// ADM-250: a stop that waited for the agent's work has nothing left to wait

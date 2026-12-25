@@ -34,6 +34,7 @@ mod lost_agents;
 mod manager_messages;
 mod models;
 mod node_cache;
+mod node_files;
 mod node_report;
 mod pod_wait;
 mod port_forward;

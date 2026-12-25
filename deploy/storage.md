@@ -38,7 +38,7 @@ In a terminal, plain `adm setup` asks for them, after it has said what is lost. 
 **What you do without:**
 
 - **Nothing may limit a scratch disk.** Each workspace asks for 16Gi, but some storage ignores that, `local-path` for one. A workspace then sees and can fill its node's whole disk, which other workspaces and ADM itself may share.
-- **On node-local storage a workspace can't leave its node.** While the node is down, the workspace waits. If the node's disk is lost, its files are too, uncommitted work included. The same goes for ADM's own state, such as its logins.
+- **On node-local storage a workspace can't leave its node.** While the node is down, the workspace waits, and `adm list` names the node ([details](../docs/node-failover.md#files-on-the-dead-nodes-own-disk-adm-295)). If the node's disk is lost, its files are too, uncommitted work included. The same goes for ADM's own state, such as its logins.
 - **No disk reports.** `adm storage` refuses, the DISK column shows `—`, and `adm doctor`, `adm status` and `adm images list` leave the sizes out. Watch the nodes' disks yourself, with `df` for example.
 - **No check for room.** `adm create` doesn't look whether the disk has space.
 - **No shared repository copies.** Each workspace downloads every repository it opens, and keeps its own copy.
