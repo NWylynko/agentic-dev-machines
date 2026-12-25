@@ -208,6 +208,8 @@ POST /v1/repos/create {}
   400 application/json {"error":{"code":"INVALID_REQUEST","message":"repo must be OWNER/REPO"}}
 POST /v1/repos/check {}
   400 application/json {"error":{"code":"INVALID_REQUEST","message":"repo must be OWNER/REPO"}}
+POST /v1/repos/dev-image {}
+  400 application/json {"error":{"code":"INVALID_REQUEST","message":"repo must be OWNER/REPO"}}
 POST /v1/repos/login {}
   400 application/json {"error":{"code":"INVALID_REQUEST","message":"only the github repository provider is available"}}
 GET /v1/repos/login

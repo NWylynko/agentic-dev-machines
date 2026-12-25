@@ -13,6 +13,7 @@ mod cluster_requirements;
 mod connectors;
 mod controller_rollout;
 mod create_dialogue;
+mod dev_images;
 mod diagnostics;
 mod external_mcp;
 mod failover;
@@ -1950,6 +1951,9 @@ fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Wo
         })),
     )?;
     print_warnings(&receipt);
+    if let Some(image) = receipt["image"].as_str() {
+        eprintln!("adm: image {image}");
+    }
     let operation_id = receipt["operationId"]
         .as_str()
         .context("lifecycle receipt omitted operationId")?;

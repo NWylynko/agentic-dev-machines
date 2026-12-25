@@ -183,14 +183,17 @@ RUN ln -sfn /workspace/.adm/catalog /repos \
 # TASK-87: caches go on the Pod's scratch disk (/var/lib/adm-scratch, one Longhorn copy on the
 # Pod's node, deleted with the Pod); installed tools (fnm's Node versions, ~/.local) stay on the
 # replicated work volume. The directory is in the image too, so tools work without the mount.
-# TASK-176: the content-addressed language caches (Go build and modules, npm; Cargo's registry
+# TASK-176: the content-addressed language caches (Go build and modules, npm, pnpm; Cargo's registry
 # through adm-node-cache-links) go in /var/lib/adm-node-cache instead: one host folder per node,
 # shared by the coding workspaces there and kept under a cap by the adm-node-cache DaemonSet.
 # A bot's is its own scratch disk. Set here, not on the Pod, so a project image's own ENV wins.
-# pnpm 11 reads pnpm_config_store_dir (below); pnpm 8-10 only this rc, seeded into a new workspace's
-# ~. Not npm_config_store_dir or an npmrc: npm warns about store-dir on every command.
+# ADM-106: pnpm copies out of its shared store and never links, so that an edit in node_modules stays
+# in its workspace. pnpm 11 and later read pnpm_config_* (below); pnpm 8-10 only this rc, seeded into a
+# new workspace's ~. Not npm_config_store_dir or an npmrc: npm warns about store-dir on every command.
+# Without a global virtual store, or pnpm 11 and later install `pnpm add -g` and `pnpm dlx` tools in the
+# shared store itself.
 RUN install -d -o 1000 -g 1000 -m 0755 /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-node-cache /home/node/.config /home/node/.config/pnpm \
- && printf 'store-dir=/var/lib/adm-scratch/cache/pnpm-store\n' > /home/node/.config/pnpm/rc \
+ && printf 'store-dir=/var/lib/adm-node-cache/pnpm\npackage-import-method=copy\n' > /home/node/.config/pnpm/rc \
  && chown 1000:1000 /home/node/.config/pnpm/rc
 # TASK-205/206: agent shells (Pi's bash tool, Claude's Bash, `adm exec`, `adm shell -- CMD`) are
 # non-interactive and get only this environment. Installers read an exported SHELL; tools installed
@@ -207,7 +210,9 @@ ENV SHELL=/usr/bin/zsh \
     npm_config_cache=/var/lib/adm-node-cache/npm \
     GOCACHE=/var/lib/adm-node-cache/go-build \
     GOMODCACHE=/var/lib/adm-node-cache/go-mod \
-    pnpm_config_store_dir=/var/lib/adm-scratch/cache/pnpm-store \
+    pnpm_config_store_dir=/var/lib/adm-node-cache/pnpm \
+    pnpm_config_package_import_method=copy \
+    pnpm_config_enable_global_virtual_store=false \
     COREPACK_HOME=/var/lib/adm-scratch/cache/corepack \
     LANG=C.UTF-8
 WORKDIR /

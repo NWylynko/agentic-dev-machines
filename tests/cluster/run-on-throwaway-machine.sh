@@ -4,6 +4,7 @@
 # binaries and cluster jobs in .github/workflows/build.yml.
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 2
+. tests/cluster/download.sh
 # Out of the environment, so that the build never sees it.
 github_token=${CLUSTER_GITHUB_TOKEN:-}
 unset CLUSTER_GITHUB_TOKEN
@@ -144,7 +145,8 @@ phase() {
 install_tools() {
   sudo apt-get update -qq
   sudo apt-get install -y -qq curl jq python3 xz-utils
-  curl -fsSL "https://nodejs.org/dist/$node_version/node-$node_version-linux-x64.tar.xz" | tar -xJ -C "$work"
+  download "https://nodejs.org/dist/$node_version/node-$node_version-linux-x64.tar.xz" "$work/node.tar.xz"
+  tar -xJ -C "$work" -f "$work/node.tar.xz"
 }
 
 build_images() {

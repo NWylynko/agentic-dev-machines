@@ -87,6 +87,16 @@ pub fn build_digest(image: &str) -> Result<String> {
     }
 }
 
+/// What the build `image` names by digest is; none when its registry has no
+/// such build. Runs in the lifecycle.
+pub fn pinned_build(image: &str) -> Result<Option<ImageBuild>> {
+    let (repository, _, digest) = split_image(image);
+    let digest = digest.context("the image has no digest")?;
+    let registry = Registry::for_repository(repository)?;
+    let token = registry.pull_token()?;
+    Ok(registry.build(token.as_deref(), digest)?.ok())
+}
+
 pub(crate) fn routes() -> Router<Arc<Api>> {
     Router::new().route(LATEST_BUILD_ROUTE, operator(&Method::POST, answer_latest))
 }

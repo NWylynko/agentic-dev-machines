@@ -658,6 +658,8 @@ jobs:
             cargo build --release --locked
           fi
 
+      # The Helm chart is built too, but stays on this runner until it may be
+      # published (ADM-313).
       - name: Package native client release
         run: |
           set -eu
@@ -674,6 +676,7 @@ jobs:
             --code-image "$image/adm-code:sha-${COMMIT::12}" \
             --bot-image "$image/adm-bot:sha-${COMMIT::12}" \
             --adm target/release/adm $args \
+            --chart "$RUNNER_TEMP/adm-chart" \
             --output "dist/${{ matrix.platform }}"
           cp install.sh "dist/${{ matrix.platform }}/install.sh"
 
