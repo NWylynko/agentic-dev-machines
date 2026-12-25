@@ -641,23 +641,25 @@ test("git sees every edit in a linked worktree of a /repos repository, and the m
   await adm("repos", "remove", repository);
 });
 
+// ADM-308. `adm update` to a release whose controller runs `image`; its stderr.
+const updateTo = async (image) => {
+  const installed = dirname(dirname(realpathSync(admBin)));
+  const release = mkdtempSync(join(tmpdir(), "adm-308-"));
+  for (const file of readdirSync(installed)) if (file !== "CONTROL_IMAGE") symlinkSync(join(installed, file), join(release, file));
+  writeFileSync(join(release, "CONTROL_IMAGE"), image);
+  return (await run(admBin, ["--project-dir", release, "__update-services"], { maxBuffer: 16 << 20, timeout: 900_000 })).stderr;
+};
+const lifecyclePods = async () =>
+  JSON.parse(await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-lifecycle", "-o", "json")).items;
+const noPullersLeft = async () => {
+  assert.doesNotMatch(await kubectl("-n", "adm-system", "get", "daemonset", "-o", "name"), /adm-control-image/);
+  await eventually("the Pods that pulled are gone", async () =>
+    assert.doesNotMatch(await kubectl("-n", "adm-system", "get", "pods", "-o", "name"), /adm-control-image/));
+};
+
 // ADM-308: what tests/controller_rollout.rs can't show: a real DaemonSet, the
 // kubelet's own reason, and an image named by digest that then rolls out.
 test("adm update has the node pull the new controller image before it stops the running one", async () => {
-  const lifecyclePods = async () =>
-    JSON.parse(await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-lifecycle", "-o", "json")).items;
-  const nothingLeft = async () => {
-    assert.equal(await kubectl("-n", "adm-system", "get", "daemonset", "adm-control-image", "--ignore-not-found"), "");
-    await eventually("the Pods that pulled are gone", async () =>
-      assert.equal(await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-control-image", "-o", "name"), ""));
-  };
-  const installed = dirname(dirname(realpathSync(admBin)));
-  const updateTo = async (image) => {
-    const release = mkdtempSync(join(tmpdir(), "adm-308-"));
-    for (const file of readdirSync(installed)) if (file !== "CONTROL_IMAGE") symlinkSync(join(installed, file), join(release, file));
-    writeFileSync(join(release, "CONTROL_IMAGE"), image);
-    return (await run(admBin, ["--project-dir", release, "__update-services"], { maxBuffer: 16 << 20, timeout: 900_000 })).stderr;
-  };
   const [before] = await lifecyclePods();
   const { image, imageID } = before.status.containerStatuses.find((container) => container.name === "lifecycle");
   const repository = image.replace(/:[^/:]*$/, "");
@@ -668,13 +670,49 @@ test("adm update has the node pull the new controller image before it stops the 
     assert.doesNotMatch(stderr, /active workspace leases/);
     return true;
   });
-  await nothingLeft();
+  await noPullersLeft();
   assert.deepEqual((await lifecyclePods()).map((pod) => pod.metadata.uid), [before.metadata.uid]);
 
   // The same build under its digest is another image to ADM.
   const told = await updateTo(`${repository}@${imageID.slice(imageID.indexOf("sha256:"))}`);
   assert.ok(told.includes(`has the new controller image: ${before.spec.nodeName}`), told);
-  await nothingLeft();
+  await noPullersLeft();
   await adm("__update-services");
   await lifecycleBack();
+});
+
+// ADM-308: an image that every node can pull and that has no `adm` in it, so
+// its container never starts. The times are for real here: the agents' leases
+// last 300 s, and the previous controller has 60 s of that for its own start.
+test("adm update puts the previous controller back when the new one doesn't start, and an agent keeps running", async () => {
+  const name = "ci-put-back";
+  await adm("create", name, ...small);
+  const agent = async () => {
+    const pods = JSON.parse(await kubectl("-n", await namespaceOf(name), "get", "pods", "-l", "app.kubernetes.io/managed-by=adm", "-o", "json")).items;
+    const pod = pods.find((found) => found.metadata.name.startsWith("workspace-"));
+    return [pod.metadata.uid, pod.status.containerStatuses.map((container) => [container.name, container.restartCount])];
+  };
+  const running = await agent();
+  const controller = async () => JSON.parse(await kubectl("-n", "adm-system", "get", "deploy", "adm-lifecycle", "-o", "json")).spec;
+  const before = await controller();
+  const withoutAdm = readFileSync(join(dirname(dirname(realpathSync(admBin))), "WORKSPACE_IMAGE"), "utf8").trim();
+
+  const told = await updateTo(withoutAdm).then(
+    (stderr) => assert.fail(`the update passed:\n${stderr}`),
+    ({ stderr }) => stderr,
+  );
+  assert.match(told, /container lifecycle keeps crashing|not ready after/, told);
+  assert.match(told, /The previous release was put back, and its controller \(.*\) is ready/, told);
+  assert.match(told, /released controller maintenance window/, told);
+  const [, away, start] = told.match(/the previous controller is ready, (\d+) s after it was stopped; its own start took (\d+) s/).map(Number);
+  console.log(`ADM-308: ${away} s without a ready controller, of which the previous one's own start took ${start} s`);
+  assert.ok(start <= 60, `its own start took ${start} s`);
+  assert.ok(away <= 215, `${away} s without a controller`);
+
+  assert.deepEqual(await controller(), before);
+  await noPullersLeft();
+  await lifecycleBack();
+  assert.equal(await inWorkspace(name, "echo still here"), "still here\n");
+  assert.deepEqual(await agent(), running);
+  await destroyPassed(name);
 });

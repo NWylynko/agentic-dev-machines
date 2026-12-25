@@ -51,6 +51,7 @@ pub fn run(
     operation_id: Option<&str>,
 ) -> Result<()> {
     refuse_workspace_selection(workspaces, operation_id)?;
+    crate::controller_rollout::start_if_stopped(cli)?;
     // Before the installer, so a blocked update leaves the client matching
     // the cluster and `adm destroy` still works.
     let blocking = {
@@ -490,10 +491,13 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
         }
     };
     // Before the window opens, so that a slow pull takes nothing from it.
-    if let Err(error) = crate::controller_rollout::pull_first(cli, &target_image) {
-        let way_back = put_back_the_clusters_client(&old, "use ADM until then")?;
-        anyhow::bail!("{error:#} {way_back}");
-    }
+    let images = match crate::controller_rollout::pull_first(cli, &target_image) {
+        Ok(images) => images,
+        Err(error) => {
+            let way_back = put_back_the_clusters_client(&old, "use ADM until then")?;
+            anyhow::bail!("{error:#} {way_back}");
+        }
+    };
     // The pull may have outlasted the first connection.
     drop(connection);
     let (connected, maintenance_connection) = connect()?;
@@ -537,9 +541,14 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
         Ok(updated) => updated,
         Err(error) => {
             cancel_update_maintenance(cli, &maintenance_id, maintenance_expires_at);
+            if error.is::<crate::controller_rollout::PutBack>() {
+                let way_back = put_back_the_clusters_client(&old, "use ADM until then")?;
+                anyhow::bail!("{error:#} {way_back}");
+            }
             return Err(error);
         }
     };
+    drop(images);
     crate::installation_defaults::move_defaults(&connected)?;
     crate::workspace_egress::finish_update(&connected, api_workspaces)?;
     crate::agent_slots::install(&connected)?;

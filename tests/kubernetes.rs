@@ -306,6 +306,82 @@ fn the_next_lifecycle_waits_for_the_lease_of_a_crashed_one_and_takes_over_when_i
     assert!(took < Duration::from_secs(20), "took over after {took:?}");
 }
 
+/// The state folder's files and what is in them.
+fn state(folder: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut files: Vec<_> = fs::read_dir(folder.join("state"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .map(|path| (path.clone(), fs::read(&path).unwrap()))
+        .collect();
+    files.sort();
+    files
+}
+
+/// ADM-308: `adm update` puts the previous controller back when the Lease's
+/// token hasn't changed. That is safe only while a lifecycle writes nothing to
+/// the database before it has raised the token.
+#[test]
+fn a_lifecycle_without_the_lease_leaves_the_database_and_the_token_unchanged() {
+    let (api, folder) = cluster();
+    let mut first = Lifecycle::start(folder.path(), &api.kubeconfig());
+    let owned = taken(&api, "1");
+    assert_eq!(first.health(), 200);
+    first.terminate();
+    assert_eq!(first.end().code(), Some(0));
+    let before = state(folder.path());
+    assert!(
+        before
+            .iter()
+            .any(|(path, _)| path.ends_with("workspaces.sqlite"))
+    );
+
+    // Another one holds the Lease.
+    let hold = |holder: &str| {
+        let until = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 600;
+        let patch = json!({"metadata":{"annotations":{"adm.dev/renew-unix":until.to_string()}},"spec":{"holderIdentity":holder}});
+        kubectl(
+            &api,
+            &[
+                "patch",
+                "lease",
+                "adm-lifecycle-owner",
+                "-n",
+                "adm-system",
+                "--type=merge",
+                "-p",
+                &patch.to_string(),
+            ],
+        );
+    };
+    hold("somebody-else");
+    let mut waits = Lifecycle::start(folder.path(), &api.kubeconfig());
+    waits.waiting();
+    thread::sleep(Duration::from_secs(2));
+    assert!(waits.child.try_wait().unwrap().is_none(), "it waits");
+    assert_eq!(state(folder.path()), before);
+    drop(waits);
+
+    // The Lease is free, and the write that would take it never arrives.
+    hold("");
+    let proxy = ApiProxy::start(&api);
+    proxy.set(Fault::HoldAll);
+    let mut refused = Lifecycle::start(folder.path(), &proxy.kubeconfig);
+    wait_for("it to ask for the Lease", || {
+        (proxy.held() > 0).then_some(())
+    });
+    assert!(!refused.end().success());
+    assert_eq!(state(folder.path()), before);
+    assert_eq!(fencing_token(&lease(&api).unwrap()), fencing_token(&owned));
+
+    // The next owner has a higher one.
+    let _next = Lifecycle::start(folder.path(), &api.kubeconfig());
+    taken(&api, "2");
+}
+
 /// The write is in the cluster, so the next try finds a newer Lease that is
 /// its own.
 #[test]
