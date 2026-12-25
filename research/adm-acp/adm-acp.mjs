@@ -157,6 +157,12 @@ function toolCall({ id, name, input }) {
   };
 }
 
+// t3code ends the bridge at any time; what follows a transcript ends with it.
+const followers = new Set();
+process.on("exit", () => followers.forEach((child) => child.kill()));
+for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"])
+  process.on(signal, () => process.exit(0));
+
 /** Claude's own transcript, followed in the agent's Pod. */
 function followTranscript(session) {
   // A new Claude makes its transcript a second or two after it started.
@@ -171,6 +177,8 @@ function followTranscript(session) {
     ["exec", session.agent, "--", "sh", "-c", script, "follow", from],
     { stdio: ["ignore", "pipe", "ignore"] },
   );
+  followers.add(child);
+  child.on("close", () => followers.delete(child));
   session.seen = true;
   const open = new Set();
   createInterface({ input: child.stdout }).on("line", (line) => {
@@ -373,61 +381,79 @@ async function createAgent(session, text, signal, operationId) {
 
 async function runTurn(session, text, signal) {
   session.said = false;
-  let stopFollowing;
-  let turn;
-  const status = await agentStatus(session.agent);
-  if (isGone(status)) {
-    if (session.id.startsWith(EXISTING))
-      throw new RpcError(-32603, `${session.agent} is gone`);
-    // The create of an agent that is gone would only be answered again.
-    const operationId = status ? randomUUID() : session.id;
-    session.seen = false;
-    session.creating = true;
-    try {
-      if (!(await createAgent(session, text, signal, operationId))) return;
-    } finally {
-      session.creating = false;
-    }
-    stopFollowing =
-      STREAM === "history"
-        ? followHistory(session, 0)
-        : followTranscript(session);
-    turn = await turnEnd(session);
-  } else {
-    session.seen = true;
-    turn = { status: "prompt", text };
+  let following;
+  // Once, also when the turn fails.
+  const stopFollowing = async () => {
+    const stop = following;
+    following = undefined;
+    await stop?.();
+  };
+  try {
+    await followTurn();
+  } finally {
+    await stopFollowing();
   }
-  for (;;) {
-    if (turn.status === "prompt") {
-      const { nextAfter } =
+
+  async function followTurn() {
+    let turn;
+    const status = await agentStatus(session.agent);
+    if (isGone(status)) {
+      if (session.id.startsWith(EXISTING))
+        throw new RpcError(-32603, `${session.agent} is gone`);
+      // The create of an agent that is gone would only be answered again.
+      const operationId = status ? randomUUID() : session.id;
+      session.seen = false;
+      session.creating = true;
+      try {
+        if (!(await createAgent(session, text, signal, operationId))) return;
+      } finally {
+        session.creating = false;
+      }
+      following =
         STREAM === "history"
-          ? await admJson(["history", session.agent])
-          : { nextAfter: 0 };
-      stopFollowing ??=
-        STREAM === "history"
-          ? followHistory(session, nextAfter)
+          ? followHistory(session, 0)
           : followTranscript(session);
-      const args = ["prompt", session.agent, turn.text, "--wait"];
-      ({ turn } = await promptAgent(args));
-      if (turn.status === "running") turn = await turnEnd(session);
+      turn = await turnEnd(session);
+    } else {
+      session.seen = true;
+      turn = { status: "prompt", text };
     }
-    if (turn.status === "waiting" && turn.pendingQuestions && !signal.aborted) {
-      const answer = await askPerson(session, turn.pendingQuestions);
-      // ADM can't answer Claude's question: close it, then say the answer.
-      await admJson(["abort", session.agent, "--json"]);
-      if (answer === undefined) break;
-      turn = {
-        status: "prompt",
-        text: `My answer to your question:\n\n${answer}`,
-      };
-      continue;
+    for (;;) {
+      if (turn.status === "prompt") {
+        const { nextAfter } =
+          STREAM === "history"
+            ? await admJson(["history", session.agent])
+            : { nextAfter: 0 };
+        following ??=
+          STREAM === "history"
+            ? followHistory(session, nextAfter)
+            : followTranscript(session);
+        const args = ["prompt", session.agent, turn.text, "--wait"];
+        ({ turn } = await promptAgent(args));
+        if (turn.status === "running") turn = await turnEnd(session);
+      }
+      if (
+        turn.status === "waiting" &&
+        turn.pendingQuestions &&
+        !signal.aborted
+      ) {
+        const answer = await askPerson(session, turn.pendingQuestions);
+        // ADM can't answer Claude's question: close it, then say the answer.
+        await admJson(["abort", session.agent, "--json"]);
+        if (answer === undefined) break;
+        turn = {
+          status: "prompt",
+          text: `My answer to your question:\n\n${answer}`,
+        };
+        continue;
+      }
+      break;
     }
-    break;
+    await stopFollowing();
+    if (signal.aborted) return;
+    if (turn.status === "failed") throw new RpcError(-32603, turn.error);
+    if (!session.said && turn.reply) say(session, turn.reply);
   }
-  await stopFollowing?.();
-  if (signal.aborted) return;
-  if (turn.status === "failed") throw new RpcError(-32603, turn.error);
-  if (!session.said && turn.reply) say(session, turn.reply);
 }
 
 /** With --json, adm prints the turn and exits 1 for one that is not over. */

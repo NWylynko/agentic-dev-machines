@@ -2,7 +2,7 @@
 
 **It works, with no change to t3code or ADM.** `adm-acp.mjs` is an ACP agent on stdio that only runs `adm`. t3code runs it as a "Local ACP command", and a new thread there starts a Claude agent of its own.
 
-Tried with the released t3code 0.1.17 in a browser, against a **stand-in** for ADM: the real runner, `adm-claude` and Claude Code 2.1.354 per agent, but a fake model, no Kubernetes and no lifecycle. **Nothing here has run against a cluster.** So these are read from ADM's source, not tried: the real create, Kueue, `adm exec` through kubectl, and how long each `adm` call takes.
+Tried with the released t3code 0.1.17 in a browser, against a **stand-in** for ADM: the real runner, `adm-claude` and Claude Code 2.1.354 per agent, but a fake model, no Kubernetes and no lifecycle. **Nothing here has run against a cluster.** So these are read from ADM's source, not tried: the real create, Kueue, `adm exec` through kubectl (and if the `tail` in the Pod ends with it), and how long each `adm` call takes.
 
 ## What happens in t3code
 
