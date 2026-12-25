@@ -103,8 +103,9 @@ fn cluster_address(request: &Request) -> Option<(&'static str, bool)> {
     Some((kind, query.contains("watch=true")))
 }
 
-/// Those in the test's `cluster-network.json`. No fake kubectl, since every
-/// lifecycle asks for them and follows them all the time.
+/// Those in the test's `cluster-network.json`, and in a list also the nodes of
+/// its `nodes.json`. No fake kubectl, since every lifecycle asks for them and
+/// follows them all the time.
 fn cluster_addresses(
     mut connection: TcpStream,
     folder: &Path,
@@ -121,7 +122,19 @@ fn cluster_addresses(
         std::mem::take(items)
     };
     if !watch {
-        let list = json!({"metadata":{"resourceVersion":"1"},"items":items()});
+        let mut items = items();
+        if kind == "Node" {
+            if folder.join("nodes-unreadable").exists() {
+                let failure = json!({"kind":"Status","apiVersion":"v1","status":"Failure","message":"injected node list failure","reason":"InternalError","code":500});
+                return respond(connection, 500, &failure);
+            }
+            // The nodes whose state the test's fake kubectl tells.
+            if let Ok(nodes) = fs::read(folder.join("nodes.json")) {
+                let mut nodes: Value = serde_json::from_slice(&nodes).unwrap();
+                items.append(nodes["items"].as_array_mut().unwrap());
+            }
+        }
+        let list = json!({"metadata":{"resourceVersion":"1"},"items":items});
         return respond(connection, 200, &list);
     }
     // Ends with its connection, which `close` says it does. Real watches
