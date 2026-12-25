@@ -41,6 +41,7 @@ mod port_forward;
 mod provider_auth;
 mod provider_auth_routes;
 mod published_releases;
+mod refused_prompt;
 mod registry_pull;
 mod repo_registry;
 mod repos;
@@ -1719,6 +1720,9 @@ fn print_summary_errors(status: &Value) {
     }
     if let Some(error) = workspace["last_error"].as_str() {
         println!("Workspace failure for {identity}: {error}");
+    }
+    if let Some(line) = refused_prompt::summary_line(workspace) {
+        println!("{line}");
     }
 }
 

@@ -27,6 +27,11 @@ export type Runner = {
   eventsKeepaliveMs: number;
   /** Runs one change at a time. */
   serialized<T>(operation: () => Promise<T>): Promise<T>;
+  /** After a prompt was taken: clears an earlier refused one (ADM-322). */
+  reportPromptTaken(
+    id: string,
+    authorization: AgentMessageAuthorization | undefined,
+  ): void;
 };
 
 export type RunnerVariables = {

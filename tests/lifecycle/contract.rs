@@ -134,6 +134,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/workspaces/{alpha}/runtime/check", "{}"),
     ("POST", "/v1/workspaces/{alpha}/runtime/idle-stop", "{}"),
     ("POST", "/v1/workspaces/{alpha}/runtime/activity", "{}"),
+    ("POST", "/v1/workspaces/{alpha}/runtime/prompt-taken", "{}"),
 ];
 
 /// Requests no route takes, or takes only by a loose match.
