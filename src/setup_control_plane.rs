@@ -145,28 +145,11 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str, storage: &Storage) -
             "adm: setup: the external MCP for Claude is not served: it has no public URL; set one with adm external-mcp url https://HOST/mcp"
         ),
     }
-    let manifest = json!({"apiVersion":"v1","kind":"List","items":resources});
-    workspaces::kubectl(
-        cli,
-        &["apply", "-f", "-"],
-        Some(&serde_json::to_vec(&manifest)?),
-    )?;
-    eprintln!("adm: setup: waiting for lifecycle control plane");
-    workspaces::kubectl(
-        cli,
-        &[
-            "-n",
-            "adm-system",
-            "rollout",
-            "status",
-            "deployment/adm-lifecycle",
-            "--timeout=180s",
-        ],
-        None,
-    )
-    .map_err(|error| match unbound_repository_bases(cli, storage_class) {
-        Some(reason) => error.context(reason),
-        None => error,
+    crate::controller_rollout::replace(cli, resources, image).map_err(|error| {
+        match unbound_repository_bases(cli, storage_class) {
+            Some(reason) => error.context(reason),
+            None => error,
+        }
     })?;
     // Its replicas become ready only once the new lifecycle answers with
     // their release, so this waits after the lifecycle's rollout.

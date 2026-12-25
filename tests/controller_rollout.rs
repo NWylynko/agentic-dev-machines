@@ -1,6 +1,7 @@
 //! `adm setup` and `adm update` replacing the controller of an installed
 //! release, against a real Kubernetes API server (ADM-308). It has no kubelet:
-//! `Kubelet` makes the DaemonSet's Pods and says how their pulls went.
+//! `Kubelet` makes the DaemonSets' Pods and says how their pulls went, and
+//! `Controller` runs the Deployment's Pod.
 #![cfg(target_os = "linux")]
 
 mod support;
@@ -13,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Output, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -28,6 +29,7 @@ const TOKEN: &str = "synthetic-lifecycle-token";
 const OLD: &str = "registry.example/adm-control:old";
 const NEW: &str = "registry.example/adm-control:new";
 const PULLER: &str = "adm-control-image";
+const PREVIOUS_PULLER: &str = "adm-control-image-previous";
 
 /// The real kubectl on the test's API server, except for a port-forward, which
 /// needs a kubelet: that goes to the lifecycle's own port. The first one is cut
@@ -76,16 +78,79 @@ fn done(output: Output) -> Vec<u8> {
     output.stdout
 }
 
+/// The temporary DaemonSets that are there now.
+fn pullers(kubeconfig: &Path) -> Vec<String> {
+    let names = done(kubectl(
+        kubeconfig,
+        &["get", "daemonset", "-n", "adm-system", "-o", "name"],
+        None,
+    ));
+    String::from_utf8(names)
+        .unwrap()
+        .lines()
+        .filter_map(|name| name.strip_prefix("daemonset.apps/"))
+        .filter(|name| name.starts_with(PULLER))
+        .map(str::to_owned)
+        .collect()
+}
+
 struct Cluster {
     api: ApiServer,
     folder: tempfile::TempDir,
-    lifecycle: Child,
+    /// Until a `Controller` takes it.
+    lifecycle: Option<Lifecycle>,
 }
 
-impl Drop for Cluster {
+/// A real `adm lifecycle-serve` on the cluster's one state folder.
+struct Lifecycle(Child);
+
+impl Drop for Lifecycle {
     fn drop(&mut self) {
-        let _ = self.lifecycle.kill();
-        let _ = self.lifecycle.wait();
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+impl Lifecycle {
+    /// Returns once it answers, on the port that port-forwards go to.
+    fn start(root: &Path, kubeconfig: &Path) -> Self {
+        let path = root.join("lifecycle.log");
+        let log = fs::File::create(&path).unwrap();
+        let lifecycle = Self(
+            ends_with_test(&mut adm_command())
+                .arg("--state-dir")
+                .arg(root.join("lifecycle-state"))
+                .arg("--kubeconfig")
+                .arg(kubeconfig)
+                .arg("--lifecycle-token-file")
+                .arg(root.join("token"))
+                .args(["lifecycle-serve", "--host", "127.0.0.1", "--port", "0"])
+                .env("ADM_PROVIDER_AUTH_URL", "http://127.0.0.1:9")
+                .stdout(Stdio::null())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let log = fs::read_to_string(&path).unwrap();
+            // Up to its newline: the line is written in pieces (ADM-331).
+            if let Some((port, _)) = log
+                .split_once("adm lifecycle ready on 127.0.0.1:")
+                .and_then(|(_, rest)| rest.split_once('\n'))
+            {
+                fs::write(root.join("lifecycle-port"), port).unwrap();
+                return lifecycle;
+            }
+            assert!(Instant::now() < deadline, "{log}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// As Kubernetes stops a Pod.
+    fn stop(mut self) {
+        unsafe { libc::kill(self.0.id() as i32, libc::SIGTERM) };
+        self.0.wait().unwrap();
     }
 }
 
@@ -98,7 +163,26 @@ impl Cluster {
         let kubeconfig = api.kubeconfig();
         let manifest = fs::read_to_string("deploy/lifecycle/control-plane.yaml")
             .unwrap()
-            .replace("ghcr.io/nwylynko/agentic-dev-machines:latest", OLD);
+            .replace("ghcr.io/nwylynko/agentic-dev-machines:latest", OLD)
+            // What else a release may change: a right, a ConfigMap, a Pod.
+            .replace(
+                "resources: [\"limitranges\"]",
+                "resources: [\"limitranges\", \"of-the-old-release\"]",
+            )
+            .replace(
+                "current-context: lifecycle",
+                "current-context: lifecycle # old",
+            )
+            .replace(
+                "terminationGracePeriodSeconds: 30",
+                "terminationGracePeriodSeconds: 29",
+            );
+        for old in ["of-the-old-release", "lifecycle # old", "Seconds: 29"] {
+            assert!(
+                manifest.contains(old),
+                "the manifest has no place for {old}"
+            );
+        }
         fs::write(folder.path().join("old.yaml"), manifest).unwrap();
         let old = folder.path().join("old.yaml");
         done(kubectl(
@@ -198,38 +282,11 @@ impl Cluster {
             root.join("release/deploy"),
         )
         .unwrap();
-        let log = fs::File::create(root.join("lifecycle.log")).unwrap();
-        let lifecycle = ends_with_test(&mut adm_command())
-            .arg("--state-dir")
-            .arg(root.join("lifecycle-state"))
-            .arg("--kubeconfig")
-            .arg(&kubeconfig)
-            .arg("--lifecycle-token-file")
-            .arg(root.join("token"))
-            .args(["lifecycle-serve", "--host", "127.0.0.1", "--port", "0"])
-            .env("ADM_PROVIDER_AUTH_URL", "http://127.0.0.1:9")
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let log = fs::read_to_string(root.join("lifecycle.log")).unwrap();
-            // Up to its newline: the line is written in pieces (ADM-331).
-            if let Some((port, _)) = log
-                .split_once("adm lifecycle ready on 127.0.0.1:")
-                .and_then(|(_, rest)| rest.split_once('\n'))
-            {
-                fs::write(root.join("lifecycle-port"), port).unwrap();
-                break;
-            }
-            assert!(Instant::now() < deadline, "{log}");
-            thread::sleep(Duration::from_millis(50));
-        }
+        let lifecycle = Lifecycle::start(root, &kubeconfig);
         Self {
             api,
             folder,
-            lifecycle,
+            lifecycle: Some(lifecycle),
         }
     }
 
@@ -251,12 +308,16 @@ impl Cluster {
             .unwrap_or(Value::Null)
     }
 
+    fn pullers(&self) -> Vec<String> {
+        pullers(&self.api.kubeconfig())
+    }
+
     fn controller(&self) -> Value {
         self.get(&["deployment", "adm-lifecycle"])["spec"].clone()
     }
 
-    /// Runs `adm` of the release on `NEW`; its stderr.
-    fn adm(&self, arguments: &[&str]) -> String {
+    /// Starts `adm` of the release on `NEW`.
+    fn start_adm(&self, arguments: &[&str]) -> Child {
         let mut child = adm_command()
             .env("HOME", self.path("home"))
             .env("XDG_CONFIG_HOME", self.path("config"))
@@ -278,12 +339,56 @@ impl Cluster {
         let mut stdin = child.stdin.take().unwrap();
         // Setup's questions; an update asks none and may be gone already.
         let _ = stdin.write_all(b"\n\n\n\n");
-        drop(stdin);
-        let output = child.wait_with_output().unwrap();
+        child
+    }
+
+    /// Runs it to its end, which must be a failure; its stderr.
+    #[track_caller]
+    fn adm(&self, arguments: &[&str]) -> String {
+        let output = self.start_adm(arguments).wait_with_output().unwrap();
         let stderr = String::from_utf8(output.stderr).unwrap();
-        // This cluster's Longhorn has no nodes, so every run ends there at the latest.
         assert!(!output.status.success(), "{stderr}");
         stderr
+    }
+
+    /// Storage as `adm setup --without-longhorn` leaves it, so that setup and
+    /// update get past it.
+    fn without_longhorn(self) -> Self {
+        let kubeconfig = self.api.kubeconfig();
+        done(kubectl(
+            &kubeconfig,
+            &["delete", "namespace", "longhorn-system", "--wait=false"],
+            None,
+        ));
+        done(kubectl(
+            &kubeconfig,
+            &[
+                "delete",
+                "configmap",
+                "longhorn-default-setting",
+                "-n",
+                "longhorn-system",
+            ],
+            None,
+        ));
+        for name in ["cloud", "adm-replicated", "adm-scratch"] {
+            let mut class = json!({"apiVersion":"storage.k8s.io/v1","kind":"StorageClass","metadata":{"name":name},"provisioner":"ebs.csi.aws.com"});
+            if name != "cloud" {
+                class["metadata"]["annotations"] = json!({"adm.dev/copied-from":"cloud"});
+            }
+            done(kubectl(&kubeconfig, &["create", "-f", "-"], Some(&class)));
+        }
+        self
+    }
+
+    /// Everything a release installs, without what Kubernetes counts.
+    fn release(&self) -> Vec<Value> {
+        let list = self.get(&["-f", self.path("old.yaml").to_str().unwrap()]);
+        let kept = |object: &Value| {
+            json!({"kind":object["kind"],"name":object["metadata"]["name"],
+                "spec":object["spec"],"data":object["data"],"rules":object["rules"]})
+        };
+        list["items"].as_array().unwrap().iter().map(kept).collect()
     }
 }
 
@@ -295,6 +400,8 @@ enum Pulls {
     /// `good` gets it, `other-platform` can't have it, and `slow` never gets
     /// it but is cordoned meanwhile.
     Work,
+    /// As `Work`, but the running controller's image can't be had any more.
+    WorkButNotPrevious,
 }
 
 /// Until it is dropped.
@@ -312,27 +419,23 @@ impl Kubelet {
                 while !stopped.load(Ordering::SeqCst) {
                     let found = kubectl(
                         &kubeconfig,
-                        &[
-                            "-n",
-                            "adm-system",
-                            "get",
-                            "daemonset",
-                            PULLER,
-                            "-o",
-                            "json",
-                            "--ignore-not-found",
-                        ],
+                        &["-n", "adm-system", "get", "daemonset", "-o", "json"],
                         None,
                     );
-                    if let Ok(set) = serde_json::from_slice::<Value>(&found.stdout)
-                        && !set["metadata"]["labels"]["left-over"].is_string()
-                        && !seen
-                            .iter()
-                            .any(|old| old["metadata"]["uid"] == set["metadata"]["uid"])
-                    {
+                    let sets = serde_json::from_slice::<Value>(&found.stdout).unwrap_or_default();
+                    for set in sets["items"].as_array().into_iter().flatten() {
+                        let name = set["metadata"]["name"].as_str().unwrap();
+                        if ![PULLER, PREVIOUS_PULLER].contains(&name)
+                            || set["metadata"]["labels"]["left-over"].is_string()
+                            || seen
+                                .iter()
+                                .any(|old| old["metadata"]["uid"] == set["metadata"]["uid"])
+                        {
+                            continue;
+                        }
                         fs::write(root.join("pull-seen"), "").unwrap();
-                        run_pods(&kubeconfig, &set, pulls);
-                        seen.push(set);
+                        run_pods(&kubeconfig, set, pulls);
+                        seen.push(set.clone());
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
@@ -360,13 +463,14 @@ fn nodes_of(set: &Value) -> Vec<String> {
 
 fn run_pods(kubeconfig: &Path, set: &Value, pulls: Pulls) {
     let template = &set["spec"]["template"];
+    let puller = set["metadata"]["name"].as_str().unwrap();
     let image = &template["spec"]["containers"][0]["image"];
     for node in nodes_of(set) {
-        let name = format!("{PULLER}-{node}");
+        let name = format!("{puller}-{node}");
         let mut pod = json!({"apiVersion":"v1","kind":"Pod","metadata":template["metadata"],"spec":template["spec"]});
         pod["metadata"]["name"] = json!(name);
         pod["metadata"]["namespace"] = json!("adm-system");
-        pod["metadata"]["ownerReferences"] = json!([{"apiVersion":"apps/v1","kind":"DaemonSet","name":PULLER,"uid":set["metadata"]["uid"],"controller":true}]);
+        pod["metadata"]["ownerReferences"] = json!([{"apiVersion":"apps/v1","kind":"DaemonSet","name":puller,"uid":set["metadata"]["uid"],"controller":true}]);
         pod["spec"]["nodeName"] = json!(node);
         kubectl(
             kubeconfig,
@@ -389,6 +493,9 @@ fn run_pods(kubeconfig: &Path, set: &Value, pulls: Pulls) {
         .unwrap();
         let reason = match (node.as_str(), pulls) {
             ("good", Pulls::Refused) => Some("denied: made-up refusal"),
+            ("good", Pulls::WorkButNotPrevious) if puller == PREVIOUS_PULLER => {
+                Some("made-up expiry")
+            }
             ("other-platform", _) => Some("no match for platform in manifest: not found"),
             _ => None,
         };
@@ -433,7 +540,7 @@ fn run_pods(kubeconfig: &Path, set: &Value, pulls: Pulls) {
             None,
         ));
     }
-    if pulls == Pulls::Work {
+    if pulls != Pulls::Refused {
         done(kubectl(
             kubeconfig,
             &[
@@ -479,7 +586,7 @@ fn a_new_controller_image_is_pulled_before_the_running_controller_stops() {
                 .exists()
         );
         assert_eq!(cluster.controller(), before);
-        assert_eq!(cluster.get(&["daemonset", PULLER]), Value::Null, "{told}");
+        assert!(cluster.pullers().is_empty(), "{told}");
 
         assert_eq!(nodes_of(&sets[0]), ["good", "other-platform", "slow"]);
         let pod = &sets[0]["spec"]["template"]["spec"];
@@ -552,7 +659,14 @@ fn a_new_controller_image_is_pulled_before_the_running_controller_stops() {
     }
     let kubelet = Kubelet::start(&cluster, Pulls::Work);
     let told = cluster.adm(&["__update-services"]);
-    assert_eq!(kubelet.stop().len(), 1, "{told}");
+    // Then the image that runs now, on the nodes that are left.
+    let sets = kubelet.stop();
+    let images: Vec<_> = sets
+        .iter()
+        .map(|set| set["spec"]["template"]["spec"]["containers"][0]["image"].clone())
+        .collect();
+    assert_eq!(images, [NEW, OLD], "{told}");
+    assert_eq!(nodes_of(&sets[1]), ["good", "other-platform"]);
     let at = |text: &str| told.find(text).unwrap_or_else(|| panic!("{text}: {told}"));
     assert!(at("slow: ") < at("has the new controller image"), "{told}");
     assert!(
@@ -569,7 +683,7 @@ fn a_new_controller_image_is_pulled_before_the_running_controller_stops() {
         told.contains("released controller maintenance window"),
         "{told}"
     );
-    assert_eq!(cluster.get(&["daemonset", PULLER]), Value::Null, "{told}");
+    assert!(cluster.pullers().is_empty(), "{told}");
 
     // The controller runs this image already: nothing to pull or wait for.
     let same = json!({"spec":{"template":{"spec":{
@@ -595,5 +709,457 @@ fn a_new_controller_image_is_pulled_before_the_running_controller_stops() {
     assert!(kubelet.stop().is_empty(), "{told}");
     assert!(told.contains("count Longhorn nodes"), "{told}");
     assert!(!told.contains("controller image"), "{told}");
-    assert_eq!(cluster.get(&["daemonset", PULLER]), Value::Null, "{told}");
+    assert!(cluster.pullers().is_empty(), "{told}");
+}
+
+/// What the controller of a release does in its Pod.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Runs {
+    Works,
+    /// Its container keeps ending before it asks for the Lease.
+    Crashes,
+    /// As `Crashes`, but it takes the Lease just as it is stopped.
+    TakesTheLeaseWhenStopped,
+    /// It runs without ever asking for the Lease.
+    NeverReady,
+    /// It takes the Lease and opens the database, and is never ready.
+    OpensTheDatabase,
+}
+
+/// A Pod's image, and the DaemonSets that were there when it started.
+type Started = (String, Vec<String>);
+
+/// The Deployment controller and the kubelet for the controller's one Pod.
+struct Controller {
+    stop: Arc<AtomicBool>,
+    new: Arc<Mutex<Runs>>,
+    /// Pods that are asked to stop stay for as long as this is set.
+    hold: Arc<AtomicBool>,
+    started: Arc<Mutex<Vec<Started>>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Controller {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let ended = self.thread.take().unwrap().join();
+        assert!(thread::panicking() || ended.is_ok(), "{ended:?}");
+    }
+}
+
+impl Controller {
+    /// `previous` is what the image `OLD` does once it is started again.
+    fn start(cluster: &mut Cluster, previous: Runs, new: Runs) -> Self {
+        let (kubeconfig, root) = (cluster.api.kubeconfig(), cluster.folder.path().to_owned());
+        let stop = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicBool::new(false));
+        let new = Arc::new(Mutex::new(new));
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let (stopped, held, now, log) = (stop.clone(), hold.clone(), new.clone(), started.clone());
+        let mut lifecycle = cluster.lifecycle.take();
+        let mut pod = Some((run_controller(&kubeconfig, 0, Runs::Works), Runs::Works));
+        let thread = thread::spawn(move || {
+            let mut number = 0;
+            while !stopped.load(Ordering::SeqCst) {
+                thread::sleep(Duration::from_millis(100));
+                let read = kubectl(
+                    &kubeconfig,
+                    &[
+                        "get",
+                        "deployment",
+                        "adm-lifecycle",
+                        "-n",
+                        "adm-system",
+                        "-o",
+                        "json",
+                    ],
+                    None,
+                );
+                let deployment: Value = serde_json::from_slice(&read.stdout).unwrap();
+                let wanted = deployment["spec"]["replicas"] != 0;
+                let template = &deployment["spec"]["template"]["spec"];
+                let same = pod
+                    .as_ref()
+                    .is_some_and(|((_, running), _)| running == template);
+                if !(same && wanted)
+                    && let Some(((name, _), runs)) = pod.as_ref()
+                {
+                    if held.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    if let Some(lifecycle) = lifecycle.take() {
+                        lifecycle.stop();
+                    }
+                    if *runs == Runs::TakesTheLeaseWhenStopped {
+                        let taken =
+                            json!({"metadata":{"annotations":{"adm.dev/fencing-token":"7"}}});
+                        done(kubectl(
+                            &kubeconfig,
+                            &[
+                                "patch",
+                                "lease",
+                                "adm-lifecycle-owner",
+                                "-n",
+                                "adm-system",
+                                "--type=merge",
+                                "-p",
+                                &taken.to_string(),
+                            ],
+                            None,
+                        ));
+                    }
+                    done(kubectl(
+                        &kubeconfig,
+                        &["delete", "pod", name, "-n", "adm-system", "--force"],
+                        None,
+                    ));
+                    pod = None;
+                }
+                if wanted && pod.is_none() {
+                    let image = template["containers"][0]["image"].as_str().unwrap();
+                    log.lock()
+                        .unwrap()
+                        .push((image.to_owned(), pullers(&kubeconfig)));
+                    let runs = if image == NEW {
+                        *now.lock().unwrap()
+                    } else {
+                        previous
+                    };
+                    number += 1;
+                    let made = run_controller(&kubeconfig, number, runs);
+                    if matches!(runs, Runs::Works | Runs::OpensTheDatabase) {
+                        lifecycle = Some(Lifecycle::start(&root, &kubeconfig));
+                    }
+                    pod = Some((made, runs));
+                }
+                let replicas = u8::from(pod.is_some());
+                let ready = u8::from(pod.as_ref().is_some_and(|(_, runs)| *runs == Runs::Works));
+                let status = json!({"status":{"observedGeneration":deployment["metadata"]["generation"],
+                    "replicas":replicas,"updatedReplicas":replicas,"readyReplicas":ready,"availableReplicas":ready}});
+                if deployment["status"]["observedGeneration"]
+                    != status["status"]["observedGeneration"]
+                    || deployment["status"]["replicas"].as_u64().unwrap_or(0) != u64::from(replicas)
+                    || deployment["status"]["readyReplicas"].as_u64().unwrap_or(0)
+                        != u64::from(ready)
+                {
+                    done(kubectl(
+                        &kubeconfig,
+                        &[
+                            "patch",
+                            "deployment",
+                            "adm-lifecycle",
+                            "-n",
+                            "adm-system",
+                            "--subresource=status",
+                            "--type=merge",
+                            "-p",
+                            &status.to_string(),
+                        ],
+                        None,
+                    ));
+                }
+            }
+        });
+        Self {
+            stop,
+            new,
+            hold,
+            started,
+            thread: Some(thread),
+        }
+    }
+
+    fn images(&self) -> Vec<String> {
+        let started = self.started.lock().unwrap();
+        started.iter().map(|(image, _)| image.clone()).collect()
+    }
+}
+
+/// Makes the Deployment's Pod as it is now; its name and the template it is of.
+fn run_controller(kubeconfig: &Path, number: u32, runs: Runs) -> (String, Value) {
+    let deployment: Value = serde_json::from_slice(&done(kubectl(
+        kubeconfig,
+        &[
+            "get",
+            "deployment",
+            "adm-lifecycle",
+            "-n",
+            "adm-system",
+            "-o",
+            "json",
+        ],
+        None,
+    )))
+    .unwrap();
+    let template = &deployment["spec"]["template"];
+    let name = format!("adm-lifecycle-{number}");
+    let mut pod = json!({"apiVersion":"v1","kind":"Pod","metadata":{"name":name,"namespace":"adm-system","labels":template["metadata"]["labels"]},"spec":template["spec"]});
+    pod["spec"]["nodeName"] = json!("good");
+    done(kubectl(kubeconfig, &["create", "-f", "-"], Some(&pod)));
+    let (restarts, state, last) = match runs {
+        Runs::Crashes | Runs::TakesTheLeaseWhenStopped => (
+            3,
+            json!({"waiting":{"reason":"CrashLoopBackOff"}}),
+            json!({"terminated":{"exitCode":128,"reason":"StartError","message":"made-up crash"}}),
+        ),
+        _ => (
+            0,
+            json!({"running":{"startedAt":"2026-12-24T00:00:00Z"}}),
+            json!({}),
+        ),
+    };
+    let status = json!({"status":{"phase":"Running","containerStatuses":[{"name":"lifecycle","image":template["spec"]["containers"][0]["image"],"imageID":"","ready":runs == Runs::Works,"restartCount":restarts,"state":state,"lastState":last}]}});
+    done(kubectl(
+        kubeconfig,
+        &[
+            "patch",
+            "pod",
+            &name,
+            "-n",
+            "adm-system",
+            "--subresource=status",
+            "--type=merge",
+            "-p",
+            &status.to_string(),
+        ],
+        None,
+    ));
+    (name, template["spec"].clone())
+}
+
+#[track_caller]
+fn wait_for(what: &str, mut there: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !there() {
+        assert!(Instant::now() < deadline, "waited 60 s for {what}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[track_caller]
+fn assert_tells(told: &str, texts: &[&str]) {
+    for text in texts {
+        assert!(told.contains(text), "{text}: {told}");
+    }
+}
+
+/// ADM-308: a new controller that never got the Lease can't have changed the
+/// database, so the whole previous release comes back, and agents keep working.
+#[test]
+fn an_update_whose_controller_never_gets_ready_puts_the_previous_release_back() {
+    let mut cluster = Cluster::start().without_longhorn();
+    let before = cluster.release();
+    let controller = Controller::start(&mut cluster, Runs::Works, Runs::NeverReady);
+    let kubelet = Kubelet::start(&cluster, Pulls::Work);
+    let told = cluster.adm(&["__update-services"]);
+    kubelet.stop();
+    assert_tells(
+        &told,
+        &[
+            "active workspace leases",
+            "waiting for its containers to report ready",
+            "adm update` again, or: kubectl -n adm-system scale deployment adm-lifecycle --replicas=1",
+            "--version old --no-setup && adm setup",
+            "the previous controller is ready, ",
+            "released controller maintenance window",
+            "The previous release was put back, and its controller (registry.example/adm-control:old) is ready",
+            // And the client that matches it, or how to get that.
+            "put back the client that matches the cluster",
+        ],
+    );
+    assert!(
+        !cluster
+            .path("client-state/update-maintenance.json")
+            .exists()
+    );
+    assert_eq!(cluster.release(), before);
+    // Both images were kept on the nodes until the end, and only until then.
+    assert_eq!(controller.images(), [NEW, OLD]);
+    for (image, there) in controller.started.lock().unwrap().iter() {
+        assert_eq!(there, &[PULLER, PREVIOUS_PULLER], "{image}");
+    }
+    assert!(cluster.pullers().is_empty());
+}
+
+/// A cluster can refuse one object of a release and take the others. What it
+/// took is put back too, whether or not the controller was replaced by then.
+#[test]
+fn a_release_that_the_cluster_refuses_partway_is_taken_back() {
+    let mut cluster = Cluster::start().without_longhorn();
+    let before = cluster.release();
+    let controller = Controller::start(&mut cluster, Runs::Works, Runs::NeverReady);
+    let kubeconfig = cluster.api.kubeconfig();
+    for refused in ["adm-lifecycle", "adm-failover"] {
+        let policy = json!({"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicy","metadata":{"name":"refuse"},"spec":{
+            "matchConstraints":{"resourceRules":[{"apiGroups":["apps"],"apiVersions":["v1"],"operations":["CREATE","UPDATE"],"resources":["deployments"]}]},
+            "validations":[{"expression":format!("object.metadata.name != '{refused}' || object.spec.template.spec.containers.all(c, c.image != '{NEW}')"),"message":format!("made-up refusal of {refused}")}]}});
+        let binding = json!({"apiVersion":"admissionregistration.k8s.io/v1","kind":"ValidatingAdmissionPolicyBinding","metadata":{"name":"refuse"},"spec":{"policyName":"refuse","validationActions":["Deny"]}});
+        for object in [&policy, &binding] {
+            done(kubectl(&kubeconfig, &["apply", "-f", "-"], Some(object)));
+        }
+        // The API server takes a moment to go by a new policy.
+        let mut try_new = cluster.get(&["deployment", refused]);
+        try_new["metadata"]
+            .as_object_mut()
+            .unwrap()
+            .remove("resourceVersion");
+        try_new["spec"]["template"]["spec"]["containers"][0]["image"] = json!(NEW);
+        let refusal = format!("made-up refusal of {refused}");
+        wait_for("the refusal", || {
+            let tried = kubectl(
+                &kubeconfig,
+                &["replace", "--dry-run=server", "-f", "-"],
+                Some(&try_new),
+            );
+            String::from_utf8_lossy(&tried.stderr).contains(&refusal)
+        });
+
+        let kubelet = Kubelet::start(&cluster, Pulls::Work);
+        let told = cluster.adm(&["__update-services"]);
+        kubelet.stop();
+        assert_tells(
+            &told,
+            &[
+                &refusal,
+                "The previous release was put back, and its controller (registry.example/adm-control:old) is ready",
+                "released controller maintenance window",
+            ],
+        );
+        assert_eq!(cluster.release(), before, "{told}");
+        assert!(cluster.pullers().is_empty(), "{told}");
+        let replaced = refused != "adm-lifecycle";
+        assert_eq!(told.contains("stopping it"), replaced, "{told}");
+        // The new one may be stopped before its Pod starts.
+        assert_eq!(
+            controller.images().last().map(String::as_str),
+            replaced.then_some(OLD),
+            "{told}"
+        );
+    }
+}
+
+/// Once the new controller may have opened the database it stays: an older one
+/// would drop what it doesn't know. It is never left at 0 replicas.
+#[test]
+fn a_controller_that_took_the_lease_while_it_was_stopped_is_started_again() {
+    let mut cluster = Cluster::start().without_longhorn();
+    let controller = Controller::start(&mut cluster, Runs::Works, Runs::TakesTheLeaseWhenStopped);
+    let kubelet = Kubelet::start(&cluster, Pulls::WorkButNotPrevious);
+    let told = cluster.adm(&["setup"]);
+    kubelet.stop();
+    assert_tells(
+        &told,
+        &[
+            // An image that nobody can pull any more is no reason to stop.
+            "warning: the running controller's image registry.example/adm-control:old can't be kept on the nodes: node good: ",
+            "made-up expiry",
+            "putting this one back may fail",
+            "container lifecycle keeps crashing (3 restarts): exit code 128 (StartError): made-up crash",
+            "It stays, and the previous controller (registry.example/adm-control:old) was not put back: it has taken over ADM's database",
+        ],
+    );
+    let now = cluster.controller();
+    assert_eq!(now["replicas"], 1, "{told}");
+    assert_eq!(now["template"]["spec"]["containers"][0]["image"], NEW);
+    wait_for("the new controller's second Pod", || {
+        controller.images() == [NEW, NEW]
+    });
+}
+
+/// It is only slow, or broken in a way that the previous release can't mend.
+#[test]
+fn a_controller_that_opened_the_database_is_waited_for_and_never_stopped() {
+    let mut cluster = Cluster::start().without_longhorn();
+    let controller = Controller::start(&mut cluster, Runs::Works, Runs::OpensTheDatabase);
+    let kubelet = Kubelet::start(&cluster, Pulls::Work);
+    let started = Instant::now();
+    let told = cluster.adm(&["__update-services"]);
+    kubelet.stop();
+    assert!(started.elapsed() > Duration::from_secs(180), "{told}");
+    assert_tells(
+        &told,
+        &[
+            "may have opened the database, so it stays",
+            "was not put back: it has taken over ADM's database",
+        ],
+    );
+    assert!(!told.contains("stopping it"), "{told}");
+    assert_eq!(controller.images(), [NEW]);
+    assert_eq!(cluster.controller()["replicas"], 1);
+}
+
+/// The previous controller fails too: both reasons, and it isn't left at 0.
+#[test]
+fn an_error_names_both_reasons_when_the_previous_controller_fails_too() {
+    let mut cluster = Cluster::start().without_longhorn();
+    let _controller = Controller::start(&mut cluster, Runs::Crashes, Runs::Crashes);
+    let kubelet = Kubelet::start(&cluster, Pulls::Work);
+    let told = cluster.adm(&["__update-services"]);
+    kubelet.stop();
+    assert_tells(
+        &told,
+        &[
+            "the new controller (registry.example/adm-control:new) didn't start: container lifecycle keeps crashing",
+            "The previous controller (registry.example/adm-control:old) was put back and didn't start either: container lifecycle keeps crashing",
+            "kubectl -n adm-system describe pods",
+            "could not release controller maintenance window",
+        ],
+    );
+    assert_eq!(cluster.controller()["replicas"], 1);
+    assert!(
+        cluster
+            .path("client-state/update-maintenance.json")
+            .exists()
+    );
+}
+
+/// Nothing runs when the command is cut off between stopping the new controller
+/// and putting the previous one back. The next `adm update` starts one first.
+#[test]
+fn an_update_starts_the_controller_that_a_cut_off_one_left_stopped() {
+    let mut cluster = Cluster::start().without_longhorn();
+    let controller = Controller::start(&mut cluster, Runs::Works, Runs::Crashes);
+    let kubelet = Kubelet::start(&cluster, Pulls::Work);
+    let mut cut_off = cluster.start_adm(&["__update-services"]);
+    wait_for("the new controller to start", || {
+        controller.images() == [NEW]
+    });
+    controller.hold.store(true, Ordering::SeqCst);
+    wait_for("the new controller to be stopped", || {
+        cluster.controller()["replicas"] == 0
+    });
+    cut_off.kill().unwrap();
+    let output = cut_off.wait_with_output().unwrap();
+    assert_tells(
+        &String::from_utf8(output.stderr).unwrap(),
+        &[
+            "If this command is cut off",
+            "adm update` again, or: kubectl -n adm-system scale",
+        ],
+    );
+    kubelet.stop();
+    *controller.new.lock().unwrap() = Runs::Works;
+    controller.hold.store(false, Ordering::SeqCst);
+    // kubectl prints nothing for an empty list with --ignore-not-found.
+    wait_for("its Pod to go", || {
+        cluster.get(&["pods", "-l", "app.kubernetes.io/name=adm-lifecycle"]) == Value::Null
+    });
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(
+        cluster.controller()["replicas"],
+        0,
+        "nothing else starts it"
+    );
+
+    // It ends at the download of a client, after it has asked the controller.
+    let told = cluster.adm(&["update", "--base-url", "http://127.0.0.1:9/none"]);
+    assert_tells(
+        &told,
+        &[
+            "no controller runs, it is scaled to 0; starting it",
+            "managed ADM client update failed",
+        ],
+    );
+    assert_eq!(cluster.controller()["replicas"], 1);
+    assert_eq!(controller.images(), [NEW, NEW]);
 }
