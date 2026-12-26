@@ -104,33 +104,39 @@ fn watch_provider_auth(cli: &crate::Cli) {
 
 /// True once nobody is left to tell, and the list is closed.
 fn tell_if_back(cli: &crate::Cli) -> Result<bool> {
+    let seen = turned_away().clone().unwrap_or_default();
+    let mut waiting = seen.clone();
     let up = claude_pods(cli)?;
-    let waiting = {
-        let mut list = turned_away();
-        let waiting = list.get_or_insert_default();
-        waiting.retain(|id, pod| up.get(id) == Some(pod));
-        if waiting.is_empty() {
-            *list = None;
-            return Ok(true);
-        }
-        waiting.clone()
+    waiting.retain(|id, pod| up.get(id) == Some(pod));
+    let back = !waiting.is_empty() && provider_auth_answers();
+    let runners = if back {
+        runners_of(cli, |workspace, pod| waiting.get(workspace) == Some(pod))?
+    } else {
+        Vec::new()
     };
-    if !provider_auth_answers() {
-        return Ok(false);
+    let nobody_left = {
+        let mut list = turned_away();
+        let entries = list.get_or_insert_default();
+        // Only what was looked at: a next Pod may have been turned away since.
+        entries
+            .retain(|id, pod| seen.get(id) != Some(pod) || (!back && waiting.get(id) == Some(pod)));
+        let nobody_left = entries.is_empty();
+        if nobody_left {
+            *list = None;
+        }
+        nobody_left
+    };
+    if back {
+        let cli = cli.clone_for_lifecycle();
+        // Told once off the list, so one turned away again is a new entry. Not
+        // waited for: a slow runner must not hold up the next ones.
+        thread::spawn(move || {
+            let told = tell(&cli, &runners);
+            eprintln!(
+                "adm lifecycle: provider-auth is back; told {}",
+                told.pushed.join(", ")
+            );
+        });
     }
-    let runners = runners_of(cli, |workspace, pod| waiting.get(workspace) == Some(pod))?;
-    // Off the list before they are told: one turned away after that is a new entry.
-    turned_away()
-        .get_or_insert_default()
-        .retain(|id, pod| waiting.get(id) != Some(pod));
-    let cli = cli.clone_for_lifecycle();
-    // Not waited for: a slow runner must not hold up the next ones.
-    thread::spawn(move || {
-        let told = tell(&cli, &runners);
-        eprintln!(
-            "adm lifecycle: provider-auth is back; told {}",
-            told.pushed.join(", ")
-        );
-    });
-    Ok(false)
+    Ok(nobody_left)
 }
