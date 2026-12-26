@@ -266,7 +266,7 @@ esac
 if [ "$action" = boot ] && [ ! -f "$state/enabled" ]; then exit 0; fi
 # A failed boot (ADM-195) keeps why in $state/boot-failed.json, which the
 # runner shows in status until the next boot or start; the runner runs boot
-# again once the lifecycle reconnects. The boot itself is this script run
+# again once the lifecycle or provider-auth is back. The boot itself is this script run
 # again with its stderr kept, since the reason is the failing helper's line.
 if [ "$action" = boot ] && [ -z "${ADM_CLAUDE_BOOTING:-}" ]; then
   mkdir -p "$state"

@@ -11,6 +11,8 @@ mod server;
 mod support;
 #[path = "lifecycle/templates.rs"]
 mod templates;
+#[path = "lifecycle/turned_away.rs"]
+mod turned_away;
 use serde_json::{Value, json};
 use std::{
     fs,

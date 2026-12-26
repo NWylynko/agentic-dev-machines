@@ -5,14 +5,14 @@
 
 use crate::{
     lifecycle::authorize_runtime_caller,
-    lifecycle_http::{Answer, Api, Call, NoSuchPath, operator, pod},
+    lifecycle_http::{Answer, Api, Call, NoSuchPath, Refusal, operator, pod},
     workspaces::{Workspace, WorkspaceStore},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{Router, http::Method};
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 pub(crate) fn routes() -> Router<Arc<Api>> {
     let (get, post, put, delete) = (Method::GET, Method::POST, Method::PUT, Method::DELETE);
@@ -56,7 +56,7 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
         .route("/v1/provider-auth/catalog", pod(&post, for_workspace))
         // Claude Code's shared login (TASK-90): an access token, never the
         // refresh token. For bots too, because they run Claude.
-        .route("/v1/runtime/claude/credentials", pod(&post, for_workspace))
+        .route("/v1/runtime/claude/credentials", pod(&post, claude_login))
         .route(
             "/v1/runtime/connectors/catalog",
             pod(&post, connector_catalog),
@@ -132,6 +132,18 @@ fn for_workspace(call: &Call) -> Answer<Value> {
     pass_on(call)
 }
 
+fn claude_login(call: &Call) -> Answer<Value> {
+    call.cli().check_lifecycle_fence()?;
+    let caller = running_caller(call, &call.cli().store()?)?;
+    pass_on_for_boot(call, &caller)
+}
+
+/// For what a Claude workspace's boot asks: it is told when provider-auth,
+/// away now, is back (ADM-195).
+fn pass_on_for_boot(call: &Call, caller: &Workspace) -> Answer<Value> {
+    pass_on(call).inspect_err(|error| crate::turned_away::remember(call.cli(), caller, error))
+}
+
 fn for_coding_workspace(call: &Call, what: &str) -> Answer<Value> {
     call.cli().check_lifecycle_fence()?;
     coding_caller(call, &call.cli().store()?, what)?;
@@ -156,7 +168,10 @@ fn infisical_token(call: &Call) -> Answer<Value> {
 fn connector_catalog(call: &Call) -> Answer<Value> {
     call.cli().check_lifecycle_fence()?;
     let caller = running_caller(call, &call.cli().store()?)?;
-    crate::connectors::restrict_runtime_catalog(&caller.connectors, pass_on(call)?)
+    crate::connectors::restrict_runtime_catalog(
+        &caller.connectors,
+        pass_on_for_boot(call, &caller)?,
+    )
 }
 
 /// Unknown fields are let through: a workspace keeps the runner it was made with.
@@ -177,6 +192,9 @@ fn connector_token(call: &Call) -> Answer<Value> {
 
 // --- Asking provider-auth -------------------------------------------------------------
 
+/// It is away: it can't be reached, or it has no lifecycle owner to serve for.
+/// Only this puts a workspace on the list in `turned_away.rs`, so a request that
+/// provider-auth itself failed must never be one.
 #[derive(Debug)]
 pub(crate) struct ProviderAuthUnavailable;
 
@@ -194,32 +212,55 @@ fn pass_on(call: &Call) -> Answer<Value> {
     proxy_provider_auth(call.method(), call.path_as_sent(), call.body_as_sent())
 }
 
+fn provider_auth_url() -> String {
+    std::env::var("ADM_PROVIDER_AUTH_URL").unwrap_or_else(|_| "http://127.0.0.1:7434".to_owned())
+}
+
+/// Whether provider-auth is up and serves for this lifecycle. Asking also makes
+/// it load for a new one.
+pub(crate) fn provider_auth_answers() -> bool {
+    reqwest::blocking::Client::new()
+        .get(format!("{}/health", provider_auth_url()))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .is_ok_and(|response| response.status().is_success())
+}
+
 pub(crate) fn proxy_provider_auth(method: &Method, path: &str, body: &[u8]) -> Answer<Value> {
     // A login's events request waits for the user (device code, OAuth page),
-    // so it has no timeout; reqwest's default would end it at 30s.
-    let client = if path.ends_with("/events") {
-        reqwest::blocking::Client::builder().timeout(None).build()?
-    } else {
-        reqwest::blocking::Client::new()
+    // so it has no timeout.
+    let limit = (!path.ends_with("/events")).then_some(Duration::from_secs(30));
+    let no_answer = |error: reqwest::Error| -> anyhow::Error {
+        // Slow is not away: a login may hang at its provider.
+        if error.is_timeout() && provider_auth_answers() {
+            Refusal::new(504, "PROVIDER_AUTH_TIMEOUT")
+                .because("provider authentication gave no answer within 30 s".into())
+                .into()
+        } else {
+            ProviderAuthUnavailable.into()
+        }
     };
-    let response = client
-        .request(
-            method.clone(),
-            format!(
-                "{}{path}",
-                std::env::var("ADM_PROVIDER_AUTH_URL")
-                    .unwrap_or_else(|_| "http://127.0.0.1:7434".to_owned())
-            ),
-        )
+    let response = reqwest::blocking::Client::builder()
+        .timeout(limit)
+        .build()?
+        .request(method.clone(), format!("{}{path}", provider_auth_url()))
         .body(body.to_vec())
         .send()
-        .map_err(|_| anyhow::Error::new(ProviderAuthUnavailable))?;
+        .map_err(no_answer)?;
     let status = response.status().as_u16();
-    let bytes = response
-        .bytes()
-        .map_err(|_| anyhow::Error::new(ProviderAuthUnavailable))?;
+    let bytes = response.bytes().map_err(no_answer)?;
     if status >= 500 {
-        return Err(anyhow::Error::new(ProviderAuthUnavailable));
+        let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        if status == 503 && answer["status"] == "unavailable" {
+            return Err(ProviderAuthUnavailable.into());
+        }
+        let message = match answer["error"]["message"].as_str() {
+            Some(message) => message.to_owned(),
+            None => format!("provider authentication failed with HTTP {status}"),
+        };
+        return Err(Refusal::new(status, "PROVIDER_AUTH_FAILED")
+            .because(message)
+            .into());
     }
     let value = if bytes.is_empty() {
         Value::Null

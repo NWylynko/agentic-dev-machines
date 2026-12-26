@@ -58,6 +58,7 @@ mod system_log;
 mod templates;
 mod termination;
 mod token_digest;
+mod turned_away;
 mod update;
 mod update_check;
 mod workspace_egress;

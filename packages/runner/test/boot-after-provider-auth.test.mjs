@@ -277,7 +277,7 @@ async function installation(t) {
 
 describe(
   "a Claude boot that provider-auth failed",
-  { skip, concurrency: 3 },
+  { skip, concurrency: 6 },
   () => {
     test("runs again once provider-auth is back, and only once", async (t) => {
       const world = await installation(t);

@@ -823,7 +823,7 @@ POST /v1/claude-login/push
 
 # What provider auth answers
 POST /v1/connectors/broken/logout {}
-    operator: 503 {"error":{"code":"PROVIDER_AUTH_UNAVAILABLE","message":"provider authentication authority is unavailable"}}
+    operator: 502 {"error":{"code":"PROVIDER_AUTH_FAILED","message":"provider authentication failed with HTTP 502"}}
 POST /v1/connectors/silent/logout {}
     operator: 200 null
 POST /v1/connectors/garbled/logout {}
