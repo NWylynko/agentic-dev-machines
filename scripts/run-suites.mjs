@@ -11,7 +11,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, utimesSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { builtSuites, packageSuites, programSuites } from "./ci.mjs";
+import { builtSuites, jobSuites, packageSuites, programSuites } from "./ci.mjs";
 import { useDejavu } from "./ci-plan.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -31,6 +31,13 @@ if (useDejavu && !hasDejavu)
 // As `dejavu` looks for them.
 const { DEJAVU_TOKEN, ACTIONS_ID_TOKEN_REQUEST_URL, ACTIONS_ID_TOKEN_REQUEST_TOKEN } = process.env;
 const hasLogin = Boolean(DEJAVU_TOKEN || (ACTIONS_ID_TOKEN_REQUEST_URL && ACTIONS_ID_TOKEN_REQUEST_TOKEN));
+
+// As scripts/dejavu compares them, which says so when they differ: on another build it
+// records nothing, so nothing has to be made again either (ADM-303).
+const digest = (text) => /^[^ \t\n@]+@(sha256:[0-9a-f]{64})\n?$/.exec(text)?.[1];
+const devImageFile = `${root}/.dev-image`;
+const named = existsSync(devImageFile) && digest(readFileSync(devImageFile, "utf8"));
+const inDevImage = !existsSync(devImageFile) || (named !== undefined && named === digest(process.env.DEV_IMAGE ?? ""));
 
 /** The committed tree, or nothing if a file isn't as committed: then `dejavu` records nothing. */
 function committedTree() {
@@ -82,16 +89,20 @@ function makeAgain(name, tree) {
 }
 
 for (const name of names) {
+  // A job's suites never run in the image that .dev-image names, not even in CI.
+  // A suite has this option always or never, or its results would mix (ADM-303).
+  const outside = jobSuites.includes(name) ? ["--outside-dev-image"] : [];
   console.log(`\n==> suite ${name}`);
   // Outside a workflow nothing says that the image here is this commit's (ADM-304).
   const asks = useDejavu && (!builtSuites.includes(name) || process.env.GITHUB_ACTIONS === "true");
   const env = { ...(asks ? process.env : withoutLogin) };
-  const tree = asks && hasDejavu && hasLogin ? committedTree() : undefined;
+  const records = asks && hasDejavu && hasLogin && (outside.length > 0 || inDevImage);
+  const tree = records ? committedTree() : undefined;
   if (tree) {
     makeAgain(name, tree);
     delete env.ADM_BIN; // Tests would start that program instead.
   }
-  const [command, ...args] = [...(asks ? ["scripts/dejavu", "run", "--suite", name, ...options, "--"] : []), ...suites[name].command];
+  const [command, ...args] = [...(asks ? ["scripts/dejavu", "run", "--suite", name, ...options, ...outside, "--"] : []), ...suites[name].command];
   const { status, signal } = spawnSync(command, args, { cwd: root, stdio: "inherit", env });
   if (status !== 0) {
     console.error(`suite ${name} failed (${signal ?? `exit ${status}`})`);
