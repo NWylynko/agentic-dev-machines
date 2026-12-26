@@ -6429,7 +6429,22 @@ fn manifest_sets_the_workspace_timezone_from_the_flag_then_this_machine() {
             .unwrap(),
     );
     assert_eq!(tz(&local), Some(Value::from("Asia/Tokyo")));
-    for invalid in ["Bad Zone", "../etc/passwd", "America//Toronto", "/UTC"] {
+    // Every machine takes the same names, whatever zones it has itself.
+    for real in ["US/Eastern", "UTC", "Etc/UTC"] {
+        let output = adm(root.path(), &["manifest", "example", "--timezone", real]);
+        assert_eq!(tz(&assert_ok(output)), Some(Value::from(real)));
+    }
+    for invalid in [
+        "Bad Zone",
+        "../etc/passwd",
+        "America//Toronto",
+        "/UTC",
+        "Mars/Base",
+        "Toronto",
+        "america/toronto",
+        "Factory",
+        "",
+    ] {
         let output = adm(root.path(), &["manifest", "example", "--timezone", invalid]);
         assert!(!output.status.success(), "{invalid} accepted");
         assert!(

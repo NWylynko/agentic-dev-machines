@@ -231,6 +231,18 @@ const smokeAgentShellEnvironment = async (pathPrefix = "") => {
   if (stdout.trim() !== expected) throw new Error(`agent shell environment:\n${stdout}expected:\n${expected}`);
 };
 
+// adm takes the names in src/timezones.txt (ADM-153). For one this image doesn't have, glibc
+// would silently use UTC, so each must be a zone file here.
+const smokeHasEveryTimezoneAdmTakes = async () => {
+  const zones = (await readFile(new URL("../src/timezones.txt", import.meta.url), "utf8")).trim().split("\n");
+  const script = `
+    const { readFileSync } = require("node:fs");
+    const isZone = (name) => { try { return readFileSync("/usr/share/zoneinfo/" + name).subarray(0, 4).toString() === "TZif"; } catch { return false; } };
+    console.log(JSON.stringify(process.argv.slice(1).filter((name) => !isZone(name))));`;
+  const { stdout } = await execute("docker", ["run", "--rm", "--entrypoint", "node", image, "-e", script, ...zones]);
+  if (zones.length < 500 || stdout.trim() !== "[]") throw new Error(`of the ${zones.length} timezones adm takes, this image lacks ${stdout}`);
+};
+
 // `adm shell` (TASK-106) runs this tool as UID 1000 for every interactive shell; without
 // it or dtach the client tells the user to run `adm update-workspace`.
 const smokeShellSessionTool = async () => {
@@ -418,6 +430,7 @@ if (role === "adm-dev") {
   await smokeDevToolchainsBuildOnTheVolume();
   await smokeKubernetesApiStarts();
   await smokeAgentShellEnvironment("/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:/opt/dejavu/bin:");
+  await smokeHasEveryTimezoneAdmTakes();
 } else if (role === "adm-repositories") {
   await smokeImageShipsMtab();
   await run(["test -x /usr/local/bin/adm-repositories", "test -x /usr/local/bin/artifact-fs", "getent passwd 1000 >/dev/null", ...["sudo", "node", "chromium", "gh"].map(absent)].join(" && "));
@@ -447,6 +460,7 @@ if (role === "adm-dev") {
   await smokeWorkspaceShellLocaleAndSudo();
   await smokeShellSessionTool();
   await smokeAgentShellEnvironment();
+  await smokeHasEveryTimezoneAdmTakes();
   await smokeInfisicalTokenInEveryShell();
   await smokeInfisicalRunReadsSecrets();
   await smokeClaudeCodeRunsAsTheWorkspaceUser();
@@ -460,6 +474,7 @@ if (role === "adm-dev") {
 } else if (role === "adm-bot") {
   await run(["test -x /usr/local/bin/adm-dev-entrypoint", 'test "$(locale charmap)" = UTF-8', "! command -v gh >/dev/null 2>&1", "! command -v chromium >/dev/null 2>&1", "test -x /usr/bin/zsh", "test -f /opt/adm/runner.mjs", 'test "$(node --version)" = "v$ADM_NODE_VERSION"', "fnm --version >/dev/null", "claude --version >/dev/null", "command -v tmux >/dev/null", "curl --version >/dev/null", "test -x /usr/local/bin/adm-claude", "! command -v adm-browser-mcp >/dev/null 2>&1", `printf '%s' '{"id":"b","name":"b","role":"bot","environment":"pod","localRoot":"/workspace"}' > /tmp/bot.json && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ADM_WORKSPACE_CONFIG=/tmp/bot.json ADM_LIFECYCLE_URL=http://127.0.0.1:1 node /opt/adm/bot-mcp.mjs | grep -q promptAgent`].join(" && "));
   await smokeAgentShellEnvironment();
+  await smokeHasEveryTimezoneAdmTakes();
   await smokeCachesGoToScratch();
 } else {
   await execute("docker", ["run", "--rm", image, "/usr/local/bin/adm-dev-entrypoint", "--check", "bot"]);

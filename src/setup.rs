@@ -69,19 +69,18 @@ fn validate_value(value: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
-/// An IANA zone name such as America/Toronto or UTC. The workspace image has
-/// tzdata, so the name only has to be well formed here; glibc falls back to
-/// UTC for a name it cannot find.
+/// Every zone name of the workspace images' tzdata, aliases included, one per
+/// line. In the program, so that a Mac, Linux and the lifecycle container give
+/// the same answer. The image smoke test fails on a name an image doesn't have;
+/// a zone that is new in tzdata is added here by hand.
+const TIMEZONES: &str = include_str!("timezones.txt");
+
+/// An IANA zone name such as America/Toronto or UTC. For any other name glibc
+/// silently uses UTC, so a made-up one is refused here (ADM-153).
 pub fn validate_timezone(timezone: &str) -> Result<()> {
     ensure!(
-        !timezone.is_empty()
-            && timezone.len() <= 64
-            && timezone
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"/_+-".contains(&byte))
-            && timezone.starts_with(|c: char| c.is_ascii_alphabetic())
-            && !timezone.split('/').any(str::is_empty),
-        "timezone must be an IANA zone name such as America/Toronto or UTC"
+        TIMEZONES.lines().any(|known| known == timezone),
+        "there is no timezone {timezone:?}: give an IANA zone name such as America/Toronto or UTC, with its capital letters"
     );
     Ok(())
 }

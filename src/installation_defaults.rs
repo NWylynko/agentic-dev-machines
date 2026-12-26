@@ -146,7 +146,8 @@ fn move_default(connected: &Cli, retired: &RetiredDefault) -> Result<()> {
 
 /// Fills the timezone of a create, or of an image update, that names none
 /// from the `default-timezone` setting. A create's model comes from the
-/// harness's default-model setting (`models::admit_create_model`).
+/// harness's default-model setting (`models::admit_create_model`). A made-up
+/// zone stored before they were checked is refused with the way out (ADM-153).
 pub fn apply_to_request(store: &WorkspaceStore, request: &mut Value) -> Result<()> {
     let target = match request["kind"].as_str() {
         Some("create") => &mut request["spec"],
@@ -159,6 +160,9 @@ pub fn apply_to_request(store: &WorkspaceStore, request: &mut Value) -> Result<(
     if target.get("timezone").is_none_or(Value::is_null)
         && let Some(timezone) = store.installation_settings()?.value(DEFAULT_TIMEZONE)?
     {
+        crate::setup::validate_timezone(&timezone).with_context(|| {
+            format!("the setting {DEFAULT_TIMEZONE} is wrong; change it with adm settings set {DEFAULT_TIMEZONE} ZONE")
+        })?;
         target.insert("timezone".into(), timezone.into());
     }
     Ok(())

@@ -283,6 +283,20 @@ test("a workspace Claude creates gets the installation's timezone and default mo
   assert.equal(explicit.timezone, "Europe/Berlin");
   assert.deepEqual(explicit.model, { provider: "openai", id: "gpt-6" });
 
+  // A zone that doesn't exist is refused, for one workspace and as the default (ADM-153).
+  for (const args of [
+    ["create", "--json", "lost", "--timezone", "Mars/Base"],
+    ["settings", "set", "default-timezone", "Mars/Base"],
+  ]) {
+    const refused = await execute(
+      replicas[0].url,
+      session.access_token,
+      `return await adm(${JSON.stringify(args)})`,
+    );
+    assert.notEqual(refused.value.exitCode, 0);
+    assert.match(refused.value.stderr, /no timezone "Mars\/Base"/);
+  }
+
   // The same connector rule as any create (ADM-218): the default ones, and an
   // opt-in one only when asked for.
   assert.deepEqual(workspace.connectors, ["notify"]);
