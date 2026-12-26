@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import YAML from "yaml";
 
 const execute = promisify(execFile);
 const roles = ["adm-bot", "adm-code", "adm-control", "adm-dev", "adm-repositories", "adm-workspace"];
@@ -37,11 +38,11 @@ async function fixture(t) {
   const work = join(directory, "work"), commands = join(directory, "commands");
   await mkdir(work);
   await mkdir(commands);
-  // Answers only the question for the latest release.
+  // Answers only the question for the latest release and when it was published.
   await writeFile(
     join(commands, "gh"),
     `#!/bin/sh
-[ "$*" = "api repos/NWylynko/agentic-dev-machines/releases/latest --jq .tag_name" ] || { echo "unexpected gh $*" >&2; exit 1; }
+[ "$*" = "api repos/NWylynko/agentic-dev-machines/releases/latest --jq .tag_name, .published_at" ] || { echo "unexpected gh $*" >&2; exit 1; }
 cat "${directory}/latest" || { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; }
 `,
   );
@@ -76,19 +77,20 @@ cat "${directory}/latest" || { echo "gh: Bad Gateway (HTTP 502)" >&2; exit 1; }
     push(commit, only = roles) {
       for (const role of only) images.set(`${role}:sha-${commit.slice(0, 12)}`, digestOf(role, commit));
     },
-    async release(commit) {
+    /** Published long before any window here, unless `published` says when. */
+    async release(commit, published = "2026-01-01T00:00:00Z") {
       const tag = `sha-${commit.slice(0, 12)}`;
-      await git("tag", tag, commit);
-      await writeFile(join(directory, "latest"), `${tag}\n`);
+      await git("tag", "--force", tag, commit);
+      await writeFile(join(directory, "latest"), `${tag}\n${published}\n`);
     },
     registry: (status) => (registryAnswers = status),
     forgetRelease: () => rm(join(directory, "latest")),
-    /** Everything the workflow gets to see. */
-    async pick(reason, more = {}) {
+    /** Everything the workflow gets to see. `now` is the time it runs at. */
+    async pick(reason, more = {}, now) {
       const output = join(directory, "output"), summary = join(directory, "summary");
       await writeFile(output, "");
       await writeFile(summary, "");
-      const result = await execute(process.execPath, [resolve("scripts/release-pick.mjs")], {
+      const result = await execute(process.execPath, [...(now ? ["--import", `data:text/javascript,Date.now=()=>${Date.parse(now)}`] : []), resolve("scripts/release-pick.mjs")], {
         cwd: work,
         env: { ...env, GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary, ...(reason === undefined ? {} : { RELEASE_REASON: reason }), ...more },
       }).catch((error) => error);
@@ -197,6 +199,78 @@ test("an urgent release says why, on one plain line that opens its notes", async
   assert.equal(picked.commit, commit, picked.said);
   assert.ok(picked.summary.includes(reason));
   assert.ok((await repo.notes("sha-urgent", "--reason", reason)).startsWith(`**Urgent release:** ${reason}\n\n## What's new\n`));
+});
+
+// ADM-346. adm-dev starts each window, and GitHub's own start comes hours later
+// or not at all, so a window can be started twice.
+const planned = { RELEASE_PLANNED: "true" };
+const starts = { "a planned start": planned, "a scheduled start": { RELEASE_PLANNED: "" } };
+
+test("a second start in the same window releases nothing, also when something was merged after the first release", async (t) => {
+  const repo = await fixture(t);
+  const first = await repo.merge({ "src/main.rs": "1" });
+  assert.equal((await repo.pick("", planned, "2026-12-27T05:15:20Z")).commit, first);
+  await repo.release(first, "2026-12-27T05:38:00Z");
+  const later = await repo.merge({ "src/main.rs": "2" });
+  for (const [name, start] of Object.entries(starts)) {
+    // GitHub's own start for this window can come hours late, up to the next one.
+    for (const now of ["2026-12-27T05:38:01Z", "2026-12-27T09:50:00Z", "2026-12-27T11:14:59Z"]) {
+      const second = await repo.pick("", start, now);
+      assert.deepEqual([second.status, second.commit, second.digests], [0, "", "{}"], `${name} ${now}: ${second.said}`);
+      assert.match(second.said, new RegExp(`::notice::.*sha-${first.slice(0, 12)}.*2026-12-27T05:15`), name);
+    }
+    assert.equal((await repo.pick("", start, "2026-12-27T11:15:00Z")).commit, later, `${name}: the next window takes it`);
+  }
+  // An urgent release waits for no window.
+  assert.equal((await repo.pick("agents can't start", {}, "2026-12-27T05:40:00Z")).commit, later);
+});
+
+test("a window that released nothing yet can still release when it is started again", async (t) => {
+  const repo = await fixture(t);
+  await repo.release(await repo.git("rev-parse", "HEAD"), "2026-12-26T23:38:00Z");
+  assert.equal((await repo.pick("", planned, "2026-12-27T05:15:20Z")).commit, "", "an empty window");
+  const commit = await repo.merge({ "src/main.rs": "1" });
+  // Its first run failed, or found nothing.
+  for (const [name, start] of Object.entries(starts)) assert.equal((await repo.pick("", start, "2026-12-27T08:03:00Z")).commit, commit, name);
+});
+
+test("windows begin when build.yml's schedule says, in UTC, also over midnight", async (t) => {
+  const { on } = YAML.parse(await readFile(".github/workflows/build.yml", "utf8"));
+  const [, minute, hours] = on.schedule[0].cron.match(/^(\d+) ([\d,]+) \* \* \*$/);
+  const repo = await fixture(t);
+  const released = await repo.git("rev-parse", "HEAD");
+  const commit = await repo.merge({ "src/main.rs": "1" });
+  const begins = hours.split(",").map((hour) => Date.UTC(2026, 11, 27, hour, minute));
+  const at = (time) => new Date(time).toISOString();
+  for (const [index, begin] of begins.entries()) {
+    const end = begins[index + 1] ?? begins[0] + 86_400_000;
+    for (const [published, expected] of [[begin - 1000, commit], [begin, ""], [end - 2000, ""]]) {
+      await repo.release(released, at(published));
+      assert.equal((await repo.pick("", planned, at(end - 1000))).commit, expected, `published ${at(published)}, started ${at(end - 1000)}`);
+    }
+  }
+});
+
+test("a planned window is refused outside main, or together with a reason", async (t) => {
+  const repo = await fixture(t);
+  await repo.merge({ "src/main.rs": "1" });
+  const elsewhere = await repo.pick("", { ...planned, GITHUB_REF: "refs/heads/feature" });
+  assert.notEqual(elsewhere.status, 0);
+  assert.equal(elsewhere.commit, undefined);
+  assert.match(elsewhere.said, /window.*only on main/);
+  const both = await repo.pick("agents can't start", planned);
+  assert.notEqual(both.status, 0);
+  assert.equal(both.commit, undefined);
+  assert.match(both.said, /planned-window.*release-reason/);
+});
+
+test("a latest release without a time stops a window instead of guessing", async (t) => {
+  const repo = await fixture(t);
+  const commit = await repo.merge({ "src/main.rs": "1" });
+  await repo.release(commit, "null");
+  const picked = await repo.pick();
+  assert.notEqual(picked.status, 0);
+  assert.match(picked.said, /when .* was published/);
 });
 
 test("a failed lookup stops the release instead of guessing", async (t) => {

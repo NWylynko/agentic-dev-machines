@@ -5,29 +5,33 @@
 #   leaves out what Déjà vu knows has passed on its commit (ADM-242).
 # - A merge to main builds, smoke tests and pushes the images as sha-<commit>.
 #   It runs no tests and releases nothing, so sha- doesn't mean tested.
-# - A release run, four times a day or by hand with a reason, takes the newest
-#   commit on main that has images and runs every test on it, with those images.
-#   Only then do the images get `latest` and does the GitHub release appear
-#   (ADM-305, scripts/release-pick.mjs). A failed one starts again once
+# - A release run, a window four times a day or by hand with a reason, takes the
+#   newest commit on main that has images and runs every test on it, with those
+#   images. Only then do the images get `latest` and does the GitHub release
+#   appear (ADM-305, scripts/release-pick.mjs). A failed one starts again once
 #   (rerun-release.yml).
+# - The bot adm-dev starts each window on time with planned-window. GitHub's
+#   schedule comes hours late or not at all, so it is only the fallback. The
+#   second start of a window that has a release does nothing (ADM-346).
 # - A version tag builds, tests and publishes its own pinned release.
-# - A manual run without a reason tests a branch and publishes nothing.
+# - Any other manual run tests a branch and publishes nothing.
 #
 # Markdown-only merges don't run this workflow; Markdown-only pull requests run
 # only plan, workflows-reviewed, secrets and tested, so that tested can be a
 # required check.
 
 name: Build
-# rerun-release.yml knows an urgent release by this name. It is there before the
-# reason is checked. A refused one is started again like any other failure, which
-# only refuses it again: plan checks it before any other job starts.
+# rerun-release.yml knows a planned window and an urgent release by this name. It
+# is there before the inputs are checked. A refused run is started again like any
+# other failure, which only refuses it again: plan checks before any other job starts.
 run-name: >-
-  ${{ github.event_name == 'schedule' && 'Release window' ||
+  ${{ (github.event_name == 'schedule' || github.ref == 'refs/heads/main' && inputs.planned-window) && 'Release window' ||
   github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.release-reason != '' && format('Urgent release: {0}', inputs.release-reason) || '' }}
 
 on:
   pull_request:
-  # UTC. GitHub may start one late or leave it out; the next takes what it left.
+  # UTC, and windowBegan in scripts/release-pick.mjs has the same times. Only the
+  # fallback for planned-window: GitHub may start one late or leave it out.
   schedule:
     - cron: "15 5,11,17,23 * * *"
   push:
@@ -37,6 +41,11 @@ on:
       - "**/*.md"
   workflow_dispatch:
     inputs:
+      planned-window:
+        description: "Start a release window of main, as the schedule does. Not for an urgent release"
+        type: boolean
+        required: false
+        default: false
       release-reason:
         description: "Only for an urgent release of main: why it can't wait for the next window. One plain line, PUBLIC, it opens the release notes"
         required: false
@@ -61,7 +70,7 @@ on:
 # One release run at a time. Each merge has a group of its own: GitHub keeps only
 # the newest waiting run of a group, and a merge without images can't be released.
 concurrency:
-  group: build-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.release-reason != '') && 'release' || github.ref == 'refs/heads/main' && github.event_name == 'push' && github.sha || github.ref }}
+  group: build-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.release-reason != '' || inputs.planned-window) && 'release' || github.ref == 'refs/heads/main' && github.event_name == 'push' && github.sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Each job names what it needs, and only promote and release may write. The
@@ -95,7 +104,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.release-reason != '') && '0' || 2 }}
+          fetch-depth: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.release-reason != '' || inputs.planned-window) && '0' || 2 }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -103,10 +112,11 @@ jobs:
 
       # When this run really starts, so one that waited takes the newest commit.
       - id: pick
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.release-reason != ''
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.release-reason != '' || inputs.planned-window
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_REASON: ${{ inputs.release-reason }}
+          RELEASE_PLANNED: ${{ inputs.planned-window }}
         run: node scripts/release-pick.mjs
 
       - id: plan
@@ -150,7 +160,7 @@ jobs:
   # The whole history of what would be merged. A key found here is public
   # already: revoke it (ADM-208).
   secrets:
-    if: github.event_name != 'push' && github.event_name != 'schedule'
+    if: github.event_name != 'push' && github.event_name != 'schedule' && !inputs.planned-window
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -270,7 +280,7 @@ jobs:
     if: needs.plan.outputs.verify == 'true'
     runs-on: ubuntu-24.04
     # A manual run may ask for many runs in a row.
-    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 75 || 15 }}
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && !inputs.planned-window && 75 || 15 }}
     permissions:
       contents: read
       # The login to Déjà vu, which only the step that runs the tests gets, as in cluster.
@@ -860,7 +870,7 @@ jobs:
   tested:
     # The name main requires belongs to a pull request's run.
     name: ${{ github.event_name == 'pull_request' && 'tested' || 'tested (manual run)' }}
-    if: always() && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch')
+    if: always() && (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' && !inputs.planned-window)
     needs: [plan, workflows-reviewed, secrets, verify, repositories, image, change-note, binaries, cluster]
     runs-on: ubuntu-24.04
     permissions: {}
@@ -889,7 +899,7 @@ jobs:
       !cancelled() &&
       (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.promote.result == 'success' ||
       github.ref == 'refs/heads/main' && needs.plan.outputs.commit != '' &&
-      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.release-reason != '')) &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' && inputs.release-reason != '' || inputs.planned-window)) &&
       needs.plan.result == 'success' && needs.verify.result == 'success' && needs.repositories.result == 'success' &&
       needs.binaries.result == 'success' && needs.cluster.result == 'success' &&
       needs.plan.outputs.tree != '' &&
@@ -1106,7 +1116,7 @@ jobs:
     if: >-
       always() &&
       (github.event_name == 'schedule' || github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') ||
-      github.event_name == 'workflow_dispatch' && inputs.release-reason != '')
+      github.event_name == 'workflow_dispatch' && inputs.release-reason != '' || inputs.planned-window)
     needs: [plan, verify, repositories, image, promote, binaries, cluster, release]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

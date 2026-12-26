@@ -4,6 +4,8 @@
 // release. It only reads. Run it in a full checkout with tags.
 //   RELEASE_REASON  why an urgent release can't wait for the next window. Empty
 //                   for a window.
+//   RELEASE_PLANNED "true" for a window that was started by hand (ADM-346)
+// A window has at most one release: started again after one, it releases nothing.
 // Outputs `commit` (empty: nothing to release) and `digests`, the images' by role.
 //
 // The images are the ones that the merge pushed as `sha-<commit>`. A release
@@ -42,6 +44,13 @@ function checkedReason(reason) {
   return reason.trim();
 }
 
+// When the window began that is open now. The times are build.yml's schedule:
+// every 6 hours, 05:15 UTC first.
+function windowBegan() {
+  const hour = 3_600_000, first = 5.25 * hour, length = 6 * hour;
+  return Math.floor((Date.now() - first) / length) * length + first;
+}
+
 /** The digest of each role's image of `commit`, or nothing if one is missing. */
 async function imagesOf(commit) {
   const registry = process.env.ADM_GHCR_URL ?? "https://ghcr.io";
@@ -66,11 +75,26 @@ async function imagesOf(commit) {
   return digests;
 }
 
+if (process.env.RELEASE_PLANNED === "true") {
+  if (process.env.RELEASE_REASON) throw new Error("planned-window and release-reason exclude each other: a planned window is not an urgent release");
+  if (process.env.GITHUB_REF !== "refs/heads/main") throw new Error("A release window is started only on main");
+}
 const reason = checkedReason(process.env.RELEASE_REASON);
 const main = run("git", "rev-parse", "origin/main^{commit}");
-const lastTag = run("gh", "api", `repos/${process.env.GITHUB_REPOSITORY}/releases/latest`, "--jq", ".tag_name");
+const [lastTag, published] = lines(run("gh", "api", `repos/${process.env.GITHUB_REPOSITORY}/releases/latest`, "--jq", ".tag_name, .published_at"));
+const publishedAt = Date.parse(published);
+if (Number.isNaN(publishedAt)) throw new Error(`GitHub doesn't say when ${lastTag} was published`);
 const last = run("git", "rev-parse", `refs/tags/${lastTag}^{commit}`);
 if (run("git", "rev-list", "--count", `${main}..${last}`) !== "0") throw new Error(`The latest release, ${lastTag}, is not on main`);
+
+const began = windowBegan();
+if (!reason && publishedAt >= began) {
+  const done = `Nothing to release: ${lastTag} was published at ${published}, in the window that began at ${new Date(began).toISOString()}. The next one takes what was merged since.`;
+  summary(done);
+  console.log(`::notice::${done}`);
+  output({ commit: "", digests: "{}" });
+  process.exit();
+}
 
 let commit, digests;
 const leftBehind = [];
