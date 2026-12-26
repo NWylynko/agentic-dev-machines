@@ -102,6 +102,10 @@ elif args[:2] == ['get', 'namespace']:
     if args[2] not in state:
         print('Error from server (NotFound): namespaces not found', file=sys.stderr); sys.exit(1)
     print(json.dumps(state[args[2]]))
+elif args[:2] == ['create', '--raw'] and args[2].endswith('/tokenreviews'):
+    # `pod-of:NAMESPACE` is the token of the Pod in that namespace.
+    namespace = json.load(sys.stdin)['spec']['token'].removeprefix('pod-of:')
+    print(json.dumps({'status': {'authenticated': True, 'audiences': ['adm-lifecycle'], 'user': {'username': 'system:serviceaccount:' + namespace + ':adm-runtime', 'extra': {'authentication.kubernetes.io/pod-uid': ['8b7dcaa0-fb7b-4e43-a668-23a2ae131a0a']}}}}))
 elif args[0] == 'apply':
     doc = json.load(sys.stdin)
     with locked():
