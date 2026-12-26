@@ -6634,6 +6634,57 @@ fn adm_update_moves_the_retired_default_env_into_settings_once() {
     }
 }
 
+/// ADM-153: before zones were checked against a list, a made-up one could be
+/// stored. That installation still starts, lists its settings and runs
+/// `adm update`; what would get the zone is refused, naming the setting.
+#[test]
+fn an_installation_with_a_made_up_default_timezone_still_works_and_says_so() {
+    let mut fixture = start_maintenance_fixture();
+    let workspace = fixture.ready_workspace(workspace_spec("before"));
+    set_setting(&fixture.url, "default-timezone", "America/Toronto");
+    let changed = rusqlite::Connection::open(fixture.root.path().join("state/workspaces.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE installation_settings SET document=replace(document,'America/Toronto','Mars/Base')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    fixture.restart();
+    let (status, settings) = fixture.admin("GET", "/v1/settings", None);
+    assert_eq!(status, 200, "{settings}");
+    assert!(settings.to_string().contains("Mars/Base"), "{settings}");
+
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let output = run_adm_update_services(&fixture, proxy);
+    assert!(
+        output.status.success(),
+        "{}",
+        update_report(&fixture, &output)
+    );
+
+    let operation = |mut body: Value| {
+        body["operationId"] = json!(uuid::Uuid::new_v4().to_string());
+        fixture.admin("POST", "/v1/operations", Some(&body))
+    };
+    for body in [
+        json!({"kind":"create","spec":workspace_spec("after")}),
+        json!({"kind":"update","workspaceId":workspace["id"],"image":"ghcr.io/example/adm-dev:next"}),
+    ] {
+        let (status, refused) = operation(body);
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert_eq!(status, 400, "{refused}");
+        assert!(
+            message.contains("Mars/Base")
+                && message.contains("adm settings set default-timezone ZONE"),
+            "{refused}"
+        );
+    }
+    let mut spec = workspace_spec("with-its-own");
+    spec["timezone"] = json!("US/Eastern");
+    assert_eq!(fixture.ready_workspace(spec)["timezone"], "US/Eastern");
+}
+
 /// The client picks a new workspace's images, so a client on another release
 /// than the cluster creates workspaces from that release's images (live: a
 /// Nov 3 client made a workspace without the Docker CLI on a cluster that ran
@@ -7502,6 +7553,21 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
         agent["model"],
         json!({"provider":"faux","id":"faux-default"})
     );
+
+    // A bot can't make an agent whose clock would be wrong (ADM-153).
+    let mut lost_spec = workspace_spec("lost-agent");
+    lost_spec["timezone"] = json!("Mars/Base");
+    let refused = request_with_token(
+        &url,
+        "POST",
+        "/v1/runtime/operations",
+        Some(&json!({"operationId":uuid::Uuid::new_v4().to_string(),"kind":"create","spec":lost_spec})),
+        Some("bot-token"),
+    )
+    .unwrap();
+    assert_eq!(refused.status(), 400);
+    let refused = refused.text().unwrap();
+    assert!(refused.contains("IANA zone name"), "{refused}");
 
     let mut pinned_spec = workspace_spec("pinned-agent");
     pinned_spec["image"] = json!("ghcr.io/example/adm-code:sha-pinned");
@@ -9141,12 +9207,22 @@ fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
 
     // ADM-153: the default timezone is a setting too, checked when it is set
     // and used by the next create.
-    let refused = adm(&["settings", "set", "default-timezone", "Bad Zone"]);
-    assert!(
-        !refused.status.success()
-            && String::from_utf8_lossy(&refused.stderr).contains("IANA zone name"),
-        "{refused:?}"
+    for made_up in ["Bad Zone", "Mars/Base", "Toronto"] {
+        let refused = adm(&["settings", "set", "default-timezone", made_up]);
+        assert!(
+            !refused.status.success()
+                && String::from_utf8_lossy(&refused.stderr).contains("IANA zone name"),
+            "{refused:?}"
+        );
+    }
+    // The lifecycle checks it too, for clients that don't.
+    let settings: Value = operator("GET", "/v1/settings", None).json().unwrap();
+    let refused = operator(
+        "PUT",
+        "/v1/settings/default-timezone",
+        Some(&json!({"value":"Mars/Base","baseRevision":settings["revision"]})),
     );
+    assert_eq!(refused.status(), 400);
     let set = adm(&["settings", "set", "default-timezone", "America/Toronto"]);
     assert!(set.status.success(), "{set:?}");
 
