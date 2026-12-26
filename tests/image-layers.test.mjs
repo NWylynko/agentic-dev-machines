@@ -4,6 +4,7 @@
 // files last (ADM-100): before that, one changed line in the runner made
 // 683 MB of adm-code new.
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import YAML from "yaml";
@@ -41,6 +42,23 @@ for (const role of ["adm-workspace", "adm-bot", "adm-code", "adm-dev"])
     assert.ok(lines.length > 0 && copies(lines).length === lines.length, `${role} may only copy: a tool goes in ${base}`);
     for (const { line, link, from } of copies(lines)) assert.ok(link && from, `${line} needs --link and --from`);
   });
+
+// ADM-345: they are most of the build's time, and a pull request rarely changes them.
+test("a change in src/ compiles only adm, and always the real one", () => {
+  const { base, lines } = stages.get("adm-build");
+  assert.deepEqual(repositoryFiles(base), [`${base}: COPY Cargo.toml Cargo.lock ./`]);
+  const steps = (line) => line.replace(/^RUN /, "").split(/\s+&&\s+/);
+  // With another command, profile or environment Cargo compiles the dependencies twice.
+  const build = "cargo build --release --bin adm";
+  assert.deepEqual(steps(lines.at(-1)), [build]);
+  assert.deepEqual([...stages.get(base).lines, ...lines].filter((line) => /^(ENV|ARG) /.test(line)), []);
+  for (const file of ["build.rs", ".cargo"])
+    assert.ok(!existsSync(new URL(`../${file}`, import.meta.url)), `${file} changes how dependencies compile: copy it in ${base} too`);
+  // Nothing of the empty adm may stay, or Cargo could take it for the real one.
+  assert.deepEqual(steps(stages.get(base).lines.at(-1)).slice(-4), [
+    build, "cargo clean --release --package adm", "rm -r src", "! find target -name 'adm*' | grep .",
+  ]);
+});
 
 // ADM-276: CI gives the build a new week, and the packages are installed again.
 const weekly = "ARG ADM_PACKAGES_WEEK";
