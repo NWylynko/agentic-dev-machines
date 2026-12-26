@@ -51,9 +51,18 @@ RUN npx esbuild packages/runner/src/main.ts --bundle --platform=node --format=es
  && npx esbuild packages/runner/src/remote-env-server.ts --bundle --platform=node --format=esm --outfile=/out/workspace-env.mjs \
  && npx esbuild packages/external-mcp/src/main.ts --bundle --platform=node --format=esm --external:@earendil-works/pi-codemode --outfile=/out/external-mcp.mjs
 
-FROM rust:${RUST_VERSION}-bookworm AS adm-build
+# adm's dependencies, compiled for an empty adm, so that a change in src/ doesn't compile them
+# again (ADM-345). It must end with nothing of the empty adm: Cargo decides by file times what to
+# compile, and COPY can bring older ones. With nothing there, it has to compile the real adm.
+FROM rust:${RUST_VERSION}-bookworm AS adm-dependencies
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
+RUN mkdir src && echo 'fn main() {}' > src/main.rs \
+ && cargo build --release --bin adm \
+ && cargo clean --release --package adm && rm -r src \
+ && ! find target -name 'adm*' | grep .
+
+FROM adm-dependencies AS adm-build
 COPY src ./src
 COPY install.sh ./install.sh
 RUN cargo build --release --bin adm
