@@ -4,13 +4,13 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { accessSync, constants, existsSync, readFileSync } from "node:fs";
-import { cp, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, readdir, rename, rm, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { delimiter, join, matchesGlob, resolve } from "node:path";
 import { test } from "node:test";
 import YAML from "yaml";
-import { builtSuites, clusterSuites, jobSuites, steps } from "../scripts/ci.mjs";
+import { builtSuites, clusterSuites, jobSuites, packageSuites, programSuites, steps } from "../scripts/ci.mjs";
 
 const read = (path) => readFile(new URL(`../${path}`, import.meta.url), "utf8");
 const { suites } = JSON.parse(await read("dejavu.json"));
@@ -105,6 +105,8 @@ async function startProject(t, { useDejavu = true } = {}) {
   git("commit", "-qm", "small");
   return {
     folder,
+    project,
+    git,
     tree: git("rev-parse", "HEAD^{tree}"),
     async ci({ args = [], ...more }) {
       const result = await this.run(["node", "run.mjs", ...args], more);
@@ -358,6 +360,114 @@ test("a cluster part never runs twice on one cluster, whatever dejavu does", asy
   assert.equal((await project.part("storage", { path: pathWithoutDejavu })).status, 0);
 });
 
+// ADM-332: Git ignores target/ and node_modules/, so `dejavu` can't see that they are of older code.
+// The program and the package both say which version they are, and the test writes that down.
+async function startProjectWithProgram(t) {
+  const made = await startProject(t);
+  const { folder, project, git } = made;
+  const saw = join(folder, "saw.json");
+  const execute = (command, args, cwd = project) =>
+    execFileSync(command, args, { cwd, encoding: "utf8", stdio: "pipe", env: { ...tools, HOME: folder, PATH: process.env.PATH } });
+  const tools = {
+    CARGO_HOME: process.env.CARGO_HOME ?? join(homedir(), ".cargo"),
+    RUSTUP_HOME: process.env.RUSTUP_HOME ?? join(homedir(), ".rustup"),
+  };
+  await writeFile(join(project, ".gitignore"), "/target/\n/node_modules/\n");
+  await mkdir(join(project, "src"));
+  await writeFile(join(project, "Cargo.toml"), '[package]\nname = "adm"\nversion = "0.1.0"\nedition = "2024"\n');
+  await writeFile(
+    join(project, "a.test.mjs"),
+    `import { execFileSync } from "node:child_process";\nimport { writeFileSync } from "node:fs";\nimport { test } from "node:test";\nimport version from "versioned";\ntest("one", () => writeFileSync(${JSON.stringify(saw)}, JSON.stringify([execFileSync(process.env.ADM_BIN ?? "target/debug/adm", { encoding: "utf8" }), version])));\n`,
+  );
+  const command = ["node", "--test", "*.test.mjs"], language = `node@${process.versions.node}`;
+  await writeFile(join(project, "dejavu.json"), JSON.stringify({ suites: { node: { command, language }, terminal: { command, language } } }));
+  const commit = async (version) => {
+    // A file moved into place keeps its old time, and Cargo compares times.
+    const source = join(folder, "main.rs");
+    await writeFile(source, `fn main() { print!("${version}"); }\n`);
+    await utimes(source, new Date("2020-01-01"), new Date("2020-01-01"));
+    await rename(source, join(project, "src/main.rs"));
+    const packed = join(folder, `package-${version}`);
+    await mkdir(packed);
+    await writeFile(join(packed, "package.json"), JSON.stringify({ name: "versioned", version: `${version}.0.0`, type: "module", main: "index.js" }));
+    await writeFile(join(packed, "index.js"), `export default "${version}";\n`);
+    execute("npm", ["pack", "--silent", "--pack-destination", project], packed);
+    // postinstall writes down the environment that npm ci gets.
+    await writeFile(
+      join(project, "package.json"),
+      JSON.stringify({ name: "small", type: "module", scripts: { postinstall: "node step.mjs", suite: "node scripts/run-suites.mjs node terminal" }, dependencies: { versioned: `file:versioned-${version}.0.0.tgz` } }),
+    );
+    execute("npm", ["install", "--package-lock-only", "--ignore-scripts", "--no-audit", "--no-fund"]);
+    git("add", ".");
+    git("commit", "-qm", version);
+  };
+  await commit("1");
+  execute("npm", ["ci", "--no-audit", "--no-fund"]);
+  execute("cargo", ["build", "--quiet"]);
+  git("add", ".");
+  git("commit", "-qm", "Cargo.lock");
+  // What the running `npm test` itself uses, such as the pinned Claude, is in here.
+  await mkdir(join(project, "node_modules/.cache/tool"), { recursive: true });
+  await writeFile(join(project, "node_modules/.cache/tool/program"), "kept");
+  return {
+    ...made,
+    commit,
+    async suite({ path, env, args = ["npm", "run", "suite"] }) {
+      await rm(saw, { force: true });
+      const result = await made.run(args, { path, env: { ...tools, ...env } });
+      assert.equal(await readFile(join(project, "node_modules/.cache/tool/program"), "utf8"), "kept", result.output);
+      return { ...result, saw: existsSync(saw) ? JSON.parse(readFileSync(saw, "utf8")) : undefined };
+    },
+  };
+}
+
+test("nothing is built again when nothing is going to be recorded", async (t) => {
+  const service = await startService(t), project = await startProjectWithProgram(t);
+  await project.commit("2");
+  const login = logins["a token"](service.url);
+  const runs = [{ path: pathWithoutDejavu, env: login }, ...(dejavuFolder ? [{ path: withDejavu, env: {} }] : [])];
+  for (const run of runs) {
+    const { status, output, saw } = await project.suite(run);
+    assert.deepEqual([status, saw], [0, ["1", "1"]], output);
+  }
+  // Not committed, so not recorded either.
+  await writeFile(join(project.project, "draft"), "");
+  const { status, output, saw } = await project.suite({ path: runs.at(-1).path, env: login });
+  assert.deepEqual([status, saw], [0, ["1", "1"]], output);
+  assert.equal(service.requests, 0);
+});
+
+test("a recorded run never tests an old program or old packages", { skip: dejavuFolder ? false : "dejavu is not on PATH" }, async (t) => {
+  for (const [kind, login] of Object.entries(logins)) {
+    const service = await startService(t), project = await startProjectWithProgram(t);
+    await project.commit("2");
+    const { status, output, saw, ran } = await project.suite({ path: withDejavu, env: login(service.url) });
+    assert.deepEqual([status, saw], [0, ["2", "2"]], `${kind}\n${output}`);
+    assert.ok(ran.includes("step"), "npm ci ran, and run() checked that it didn't see the login");
+    assert.deepEqual([service.runs[0].suite, service.runs[0].completion], ["node", "complete"], output);
+    assert.equal(output.match(/==> made again/g).length, 1, `once for both suites\n${output}`);
+
+    // Another program would be as wrong as an old one.
+    await project.commit("3");
+    service.runs.length = 0; // This service doesn't look at the commit.
+    const other = await project.suite({ path: withDejavu, env: { ...login(service.url), ADM_BIN: "/bin/false" } });
+    assert.deepEqual([other.status, other.saw], [0, ["3", "3"]], other.output);
+  }
+});
+
+test("a suite that starts target/debug/adm or uses packages is known as one", async () => {
+  const others = Object.keys(suites).filter((name) => !jobSuites.includes(name));
+  assert.deepEqual(packageSuites.toSorted(), others.filter((name) => !["rust", "install"].includes(name)).sort());
+  assert.doesNotMatch(await read("tests/install.test.mjs"), /from "(?!node:)/, "install uses no package");
+  const starts = execFileSync("git", ["grep", "-lE", "target/debug/adm|env\\.ADM_BIN", "--", "packages/*/test", "image", "tests/*.mjs", "tests/cluster"], { cwd: repository, encoding: "utf8" }).trim().split("\n");
+  const folders = (name) => suites[name].command.filter((word) => word.includes(".test."));
+  for (const name of others.filter((name) => name !== "rust" && !programSuites.includes(name)))
+    for (const pattern of folders(name)) {
+      const files = pattern.includes("*") ? starts.filter((file) => file.startsWith(pattern.split("*")[0])) : starts.filter((file) => file === pattern);
+      assert.deepEqual(files.filter((file) => file !== "tests/dejavu.test.mjs"), [], `${name} starts target/debug/adm, so it belongs in programSuites`);
+    }
+});
+
 test("every cluster suite notes that it started", async () => {
   assert.match(await read("tests/cluster/helpers.mjs"), /^import "\.\/one-start\.mjs";$/m);
   for (const { command } of ["workspaces", "queue", "storage"].map((name) => suites[name]))
@@ -375,7 +485,7 @@ test("npm run ci runs every suite of dejavu.json but the jobs' own once, and giv
   }
   // The others take over a machine, or test what a job has built.
   assert.deepEqual([...ran, ...jobSuites].sort(), Object.keys(suites).sort());
-  // The Node tests start target/debug/adm, which Déjà vu does not build when every Rust test has passed.
+  // The Node tests start target/debug/adm. Without a login run-suites.mjs doesn't build it.
   const position = (step) => steps.findIndex(({ run }) => run === step);
   assert.ok(position("cargo build") !== -1 && position("cargo build") < position("npm test"));
 });

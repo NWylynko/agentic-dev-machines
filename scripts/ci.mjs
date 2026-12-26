@@ -79,6 +79,11 @@ export const clusterSuites = ["workspaces", "queue", "storage"];
 export const builtSuites = ["images", "repositories"];
 export const jobSuites = [...clusterSuites, ...builtSuites];
 
+// What these suites use that Git ignores: target/debug/adm, and node_modules/.
+// scripts/run-suites.mjs makes it again before it records their results (ADM-332).
+export const programSuites = ["node"];
+export const packageSuites = ["pi-patch", "node", "terminal", "publish"];
+
 const root = fileURLToPath(new URL("..", import.meta.url));
 
 function programOnPath(name) {
