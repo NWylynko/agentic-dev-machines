@@ -427,6 +427,10 @@ POST /v1/workspaces/{alpha}/runtime/activity {}
     nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     wrong-token, unknown-pod, operator, coding, bot: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+POST /v1/workspaces/{alpha}/runtime/prompt-taken {}
+    nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, operator, coding, bot: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `holder` at line 1 column 2"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
 
 # Near misses
 GET /
@@ -819,7 +823,7 @@ POST /v1/claude-login/push
 
 # What provider auth answers
 POST /v1/connectors/broken/logout {}
-    operator: 503 {"error":{"code":"PROVIDER_AUTH_UNAVAILABLE","message":"provider authentication authority is unavailable"}}
+    operator: 502 {"error":{"code":"PROVIDER_AUTH_FAILED","message":"provider authentication failed with HTTP 502"}}
 POST /v1/connectors/silent/logout {}
     operator: 200 null
 POST /v1/connectors/garbled/logout {}

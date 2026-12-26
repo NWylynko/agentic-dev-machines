@@ -60,6 +60,8 @@ fn command(request: &Request) -> Vec<String> {
     });
     let (plural, name) = (parts[0], parts.get(1).copied());
     let kind = match plural {
+        _ if group == "longhorn.io" => format!("{plural}.{group}"),
+        "storageclasses" => "storageclass".into(),
         "cohorts" | "workloads" => format!("{plural}.{group}"),
         "persistentvolumes" => "pv".into(),
         _ if name.is_some() => plural.trim_end_matches('s').into(),
@@ -71,7 +73,7 @@ fn command(request: &Request) -> Vec<String> {
             let mut command = words(&format!("get {kind}"));
             if namespace.is_some() {
                 command.extend(place);
-            } else if ["pods", "workloads"].contains(&plural) {
+            } else if ["networkpolicies", "pods", "workloads"].contains(&plural) {
                 command.push("--all-namespaces".into());
             }
             if let Some(selector) = selector {
@@ -80,6 +82,9 @@ fn command(request: &Request) -> Vec<String> {
             command.extend(words("-o json"));
             command
         }
+        ("GET", Some(name)) if kind == "storageclass" => words(&format!(
+            "get storageclass {name} -o json --request-timeout=10s"
+        )),
         ("GET", Some(name)) => [
             words(&format!("get {kind} {name}")),
             place,

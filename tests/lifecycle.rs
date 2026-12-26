@@ -4,11 +4,15 @@ mod agent_states;
 mod contract;
 #[path = "lifecycle/dev_images.rs"]
 mod dev_images;
+#[path = "lifecycle/refused_prompt.rs"]
+mod refused_prompt;
 #[path = "lifecycle/server.rs"]
 mod server;
 mod support;
 #[path = "lifecycle/templates.rs"]
 mod templates;
+#[path = "lifecycle/turned_away.rs"]
+mod turned_away;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -333,22 +337,9 @@ fn fake_servers_survive_connections_that_close_without_a_request() {
     }
 }
 
-/// Where a test's lifecycle will be, also after a restart. The port is held
-/// until the test's process ends: a server that got it in between, such as a
-/// Lease stub, would answer in the lifecycle's place (ADM-319).
-#[cfg(target_os = "linux")]
+/// Where a test's lifecycle will be, also after a restart.
 fn lifecycle_url() -> (String, u16) {
-    let (port, held) = support::reserve_port(libc::SO_REUSEADDR);
-    std::mem::forget(held);
-    (format!("http://127.0.0.1:{port}"), port)
-}
-
-/// macOS lets no server on a port that is held, so there another one can still
-/// get it.
-#[cfg(not(target_os = "linux"))]
-fn lifecycle_url() -> (String, u16) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
+    let port = support::held_port();
     (format!("http://127.0.0.1:{port}"), port)
 }
 
@@ -620,7 +611,8 @@ elif args[:2] == ['get','node']:
 elif args[:2] == ['get','volumeattachments']:
     print(json.dumps({'items':[]}))
 elif args[:2] == ['get','pv'] and args[2]=='-o':
-    print(json.dumps({'items':[]}))
+    if (root/'volumes-unreadable').exists(): print('error: injected volume list failure',file=sys.stderr); sys.exit(1)
+    print((root/'volumes.json').read_text() if (root/'volumes.json').exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','namespaces']:
     with locked(): print(json.dumps({'items':list(load_state().values())}))
 # `adm update` reads and replaces the lifecycle control plane itself (adm-system). The applied image lands in
@@ -725,7 +717,8 @@ elif args[:2] == ['get','storageclass'] and '--ignore-not-found' in args:
 elif args[:3] == ['get','storageclass','adm-scratch']:
     # ADM-323: how many seconds the read of ADM's scratch class takes.
     if (root/'slow-scratch-class').exists(): time.sleep(float((root/'slow-scratch-class').read_text()))
-    print(json.dumps({'provisioner':'driver.longhorn.io','metadata':{'name':args[2]}}))
+    provisioner=(root/'scratch-provisioner').read_text() if (root/'scratch-provisioner').exists() else 'driver.longhorn.io'
+    print(json.dumps({'provisioner':provisioner,'metadata':{'name':args[2]}}))
 elif args[:2] == ['get','storageclass']:
     entered=root/'storage-entered'; entered.write_text('yes')
     while not (root/'storage-release').exists(): time.sleep(.01)
@@ -752,6 +745,12 @@ elif args[:2] == ['get','pods']:
         print('Unable to connect to the server: net/http: TLS handshake timeout',file=sys.stderr); sys.exit(1)
     # ADM-315: how many seconds a list of every workspace's Pods takes.
     if '--all-namespaces' in args and (root/'slow-pod-list').exists(): time.sleep(float((root/'slow-pod-list').read_text()))
+    # ADM-317: a list of every workspace's Pods that fails, with this on stderr.
+    if '--all-namespaces' in args and (root/'failing-pod-list').exists(): sys.exit((root/'failing-pod-list').read_text())
+    # ADM-324: the same for the list of one workspace's Pods.
+    one=args[args.index('-n')+1] if '-n' in args else ''
+    if (root/('slow-pod-list-'+one)).exists(): time.sleep(float((root/('slow-pod-list-'+one)).read_text()))
+    if (root/('failing-pod-list-'+one)).exists(): sys.exit((root/('failing-pod-list-'+one)).read_text())
     count_path=root/'pod-list-requests'
     with locked():
         count=int(count_path.read_text()) if count_path.exists() else 0
@@ -982,19 +981,10 @@ elif args[:2] == ['delete','namespace']:
         while not (root/'delete-release').exists(): time.sleep(.01)
     with locked():
         state=load_state(); state.pop(args[2],None); put(state_path, json.dumps(state))
-# The cluster's own addresses, which workspaces are kept from (ADM-161).
+# The cluster's own addresses, for `adm update`; the lifecycle asks the API for them (ADM-161).
 elif args[:2] == ['get','nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services']:
     network=root/'cluster-network.json'
-    print(network.read_text() if network.exists() else '{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}')
-# The lifecycle follows the nodes and the API's endpoints: each watch says a line when its own kind changed in `cluster-network.json`.
-elif args[:2] in (['get','nodes'],['get','endpointslices.discovery.k8s.io']) and '--watch' in args:
-    seen=None
-    while os.getppid() != 1:
-        network=root/'cluster-network.json'
-        kind='Node' if args[1]=='nodes' else 'EndpointSlice'
-        now=[item for item in json.loads(network.read_text())['items'] if item['kind']==kind] if network.exists() else []
-        if now != seen: print('changed',flush=True)
-        seen=now; time.sleep(.05)
+    print((network if network.exists() else root/'cluster-addresses.json').read_text())
 elif args[:2] == ['get','networkpolicies']:
     with locked(): live=load_live(); state=load_state()
     print(json.dumps({'kind':'List','items':[item for item in live.values() if item['kind']=='NetworkPolicy' and item['metadata']['namespace'] in state]}))
@@ -4187,11 +4177,9 @@ fn the_lifecycle_runs_no_node_failover_sweep() {
     let taken = lease();
     wait_for(|| (lease() != taken).then_some(()));
     assert!(
-        !kubectl_invocations(root.path()).iter().any(
-            |args| args.starts_with(&["get".to_owned(), "nodes".to_owned()])
-                // The network policy follows which nodes exist (ADM-161).
-                && args[2..] != ["--watch", "-o", "name"]
-        ),
+        !kubectl_invocations(root.path())
+            .iter()
+            .any(|args| args.starts_with(&["get".to_owned(), "nodes".to_owned()])),
         "{:#?}",
         kubectl_invocations(root.path())
     );
@@ -4621,19 +4609,21 @@ fn health_and_doctor_report_a_broken_database_instead_of_ok() {
     assert_eq!(healthy.json::<Value>().unwrap()["status"], "ok");
 
     let state = fixture.root.path().join("state");
-    for sidecar in ["workspaces.sqlite-wal", "workspaces.sqlite-shm"] {
-        if state.join(sidecar).exists() {
-            fs::remove_file(state.join(sidecar)).unwrap();
+    // Again if need be: a connection the lifecycle has open at that moment
+    // writes good pages back when it closes.
+    let broken = wait_for(|| {
+        for sidecar in ["workspaces.sqlite-wal", "workspaces.sqlite-shm"] {
+            let _ = fs::remove_file(state.join(sidecar));
         }
-    }
-    fs::write(
-        state.join("workspaces.sqlite"),
-        "this is not a sqlite database, and it is long enough to be read as a header. ".repeat(64),
-    )
-    .unwrap();
-
-    let broken = request(&fixture.url, "GET", "/health", None).unwrap();
-    assert_eq!(broken.status(), 503);
+        fs::write(
+            state.join("workspaces.sqlite"),
+            "this is not a sqlite database, and it is long enough to be read as a header. "
+                .repeat(64),
+        )
+        .unwrap();
+        let health = request(&fixture.url, "GET", "/health", None).unwrap();
+        (health.status() == 503).then_some(health)
+    });
     let body = broken.json::<Value>().unwrap();
     assert_eq!(body["status"], "unavailable");
     assert!(
@@ -13144,6 +13134,37 @@ fn an_agent_idle_past_the_limit_is_stopped_and_a_prompt_brings_it_back() {
     assert!(started.get("idle_stop").is_none(), "{started}");
 }
 
+/// ADM-299: a Claude that is still coming up is `starting`, in the tables and
+/// in `--json`, with no idle time and nothing said to be wrong with it.
+#[test]
+fn an_agent_whose_claude_comes_up_shows_as_starting() {
+    let fixture = start_power_fixture();
+    for role in ["coding", "bot"] {
+        let name = format!("new-{role}");
+        let mut spec = workspace_spec(&name);
+        spec["role"] = role.into();
+        let workspace = fixture.ready_workspace(spec);
+        let id = workspace["id"].as_str().unwrap();
+        fs::write(fixture.file(&format!("activity-{id}")), "starting").unwrap();
+        fs::write(fixture.file(&format!("idle-{id}")), r#"{"forSeconds":3}"#).unwrap();
+        fs::write(fixture.file(&format!("worked-{id}")), "3").unwrap();
+        // A runner on a busy machine can miss the 1 s it has to answer.
+        let shows = |command: &[&str], text: &str| {
+            wait_for(|| Some(fixture.cli_ok(command).0).filter(|out| out.contains(text)))
+        };
+        for command in [&["list"][..], &["status", &name]] {
+            let shown = shows(command, " starting ");
+            for wrong in ["idle", "Idle", "Agent unavailable"] {
+                assert!(!shown.contains(wrong), "{wrong}: {shown}");
+            }
+        }
+        let listed: Value = serde_json::from_str(&shows(&["list", "--json"], "starting")).unwrap();
+        let listed = listed.as_array().unwrap();
+        let entry = listed.iter().find(|entry| entry["id"] == id).unwrap();
+        assert_eq!(entry["activity"], json!({"status":"starting"}));
+    }
+}
+
 /// ADM-263: `adm list` shows how long a bot has been idle, in one unit, and a
 /// bot is never stopped for it.
 #[test]
@@ -14705,6 +14726,120 @@ fn a_bots_message_wakes_a_stopped_bot() {
     );
 }
 
+/// ADM-324: without the runner's address a forced stop goes on without ending the
+/// agent's work, so it waits longer for Kubernetes than any other request does.
+#[test]
+fn a_forced_stop_still_reaches_its_agent_when_kubernetes_is_slow() {
+    let fixture = start_power_fixture();
+    let agent = fixture.ready_workspace(workspace_spec("slow-to-find"));
+    let (id, namespace) = (
+        agent["id"].as_str().unwrap(),
+        agent["namespace"].as_str().unwrap(),
+    );
+    // Over the 10 s that a request from a workspace may take.
+    let slow = fixture.file(&format!("slow-pod-list-{namespace}"));
+    fs::write(&slow, "11").unwrap();
+    let stop = fixture.admitted("stop", id, json!({"force":true}));
+    let asked = Instant::now();
+    while fixture.lines("drains").is_empty() && asked.elapsed() < Duration::from_secs(25) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::remove_file(&slow).unwrap();
+    fixture.operation_reaches(&stop, "completed");
+    assert_eq!(
+        fixture.lines("drains").first(),
+        Some(&format!("{id} force")),
+        "the stop asked the agent to end its work"
+    );
+}
+
+/// ADM-324: a report or message whose receiver's Pods Kubernetes didn't list says
+/// so. The receiver may be running, and the sender must not take it for gone.
+#[test]
+fn a_message_whose_pod_list_failed_says_so_and_not_that_the_receiver_is_gone() {
+    let fixture = start_power_fixture();
+    fs::write(fixture.file("expected-namespace"), "adm-none").unwrap();
+    let (boss, other) = (fixture.bot("boss"), fixture.bot("other"));
+    let agent = fixture.ready_workspace(workspace_spec("reporter"));
+    let boss_id = boss["id"].as_str().unwrap();
+    fixture
+        .database()
+        .execute(
+            "UPDATE workspaces SET spec=json_set(spec,'$.manager',?2) WHERE id=?1",
+            [agent["id"].as_str().unwrap(), boss_id],
+        )
+        .unwrap();
+    let senders = [
+        (fixture.leased_pod_token(&agent), "manager bot"),
+        (fixture.leased_pod_token(&other), "bot"),
+    ];
+    // Each sender's request IDs are its own; the runner admits one once.
+    let send = |token: &str, id: &str| {
+        fixture.message_bot(token, boss_id, &format!("{id}."), &format!("{id}-{token}"))
+    };
+    let counted = || -> i64 {
+        fixture
+            .database()
+            .query_row("SELECT COUNT(*) FROM bot_messages", [], |row| row.get(0))
+            .unwrap()
+    };
+    for (token, _) in &senders {
+        assert_eq!(send(token, "first").0, 202);
+    }
+    let not_listed = |called: &str| {
+        json!({"error":{"code":"WORKSPACE_UNAVAILABLE","message":format!(
+            "Kubernetes did not list the workspace Pods, so this message was not delivered to {called} boss ({boss_id}), which may be running. If an earlier try got no answer, that one may still have arrived."
+        )}})
+    };
+
+    let namespace = boss["namespace"].as_str().unwrap();
+    let failing = fixture.file(&format!("failing-pod-list-{namespace}"));
+    let raw = "Unable to connect to the server: dial tcp 10.0.0.9:6443: i/o timeout";
+    fs::write(&failing, raw).unwrap();
+    for (token, called) in &senders {
+        assert_eq!(send(token, "second"), (410, not_listed(called)));
+    }
+    assert!(
+        fixture
+            .lines("service.log")
+            .iter()
+            .any(|line| line.contains("boss") && line.contains(raw)),
+        "the lifecycle's log has Kubernetes' own error"
+    );
+    fs::remove_file(&failing).unwrap();
+
+    // Far longer than the list may take: it only comes back if ADM gives up on it.
+    let slow = fixture.file(&format!("slow-pod-list-{namespace}"));
+    fs::write(&slow, "600").unwrap();
+    assert_eq!(
+        send(&senders[0].0, "second"),
+        (410, not_listed(senders[0].1))
+    );
+    fs::remove_file(&slow).unwrap();
+    assert_eq!(fixture.lines("turns").len(), 2, "no failed one arrived");
+    assert_eq!(counted(), 1, "nor does one count for the pair's limit");
+
+    // The same request goes through once the list works again.
+    for (token, _) in &senders {
+        assert_eq!(send(token, "second").0, 202);
+    }
+    assert_eq!(fixture.lines("turns").len(), 4);
+
+    // A Pod that is listed and isn't there is told as before.
+    fs::remove_file(fixture.file("runtime-ip")).unwrap();
+    for (token, called) in &senders {
+        assert_eq!(
+            send(token, "third"),
+            (
+                410,
+                json!({"error":{"code":"WORKSPACE_UNAVAILABLE","message":format!(
+                    "{called} boss ({boss_id}) is not running: its workspace Pod is missing or has no IP"
+                )}})
+            )
+        );
+    }
+}
+
 /// `adm update` passes a stopped workspace by; `adm update-workspace` records
 /// its new images without a Pod, and the next start runs them.
 #[test]
@@ -15105,6 +15240,68 @@ fn a_pod_list_that_hangs_ends_and_is_named_as_the_cause() {
     assert!(line.contains(", storage class 5."), "{line}");
 }
 
+/// ADM-317: what needs the Pod names a failed Pod list as the reason, and calls a
+/// repeat safe only where it is. Another bot learns that much and no more.
+#[test]
+fn a_failed_pod_list_is_the_reason_that_commands_and_bots_give() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
+    let agent = fixture.ready_workspace(workspace_spec("unread"));
+    let boss = fixture.bot("boss");
+    let other = fixture.bot("other");
+    let token = fixture.leased_pod_token(&boss);
+    let bots = || {
+        let (status, bots) = fixture.with_token(&token, "GET", "/v1/runtime/bots", &Value::Null);
+        assert_eq!(status, 200, "{bots}");
+        bots[0].clone()
+    };
+    let entry =
+        |status: &str| json!({"id":other["id"],"name":"other","harness":"pi","status":status});
+
+    // A bot's own error stays its own: it can quote what is on its screen.
+    let own =
+        json!({"activity":{"status":"error","error":"other's own screen"},"selectedModel":null});
+    let report = format!("runtime-status-{}.json", other["id"].as_str().unwrap());
+    fs::write(fixture.file(&report), own.to_string()).unwrap();
+    wait_for(|| (bots() == entry("error")).then_some(()));
+
+    let raw = "Unable to connect to the server: dial tcp 10.0.0.9:6443: i/o timeout";
+    fs::write(fixture.file("failing-pod-list"), raw).unwrap();
+    let mut unread = entry("unavailable");
+    unread["error"] = json!(
+        "Kubernetes did not list the workspace Pods, so this bot was not asked for its status and may be working. Listing the bots again is safe."
+    );
+    assert_eq!(bots(), unread, "ADM's own words, without Kubernetes'");
+
+    // What the bot tools go by (bot-management.ts): an error and no Pod phase.
+    let (_, agents) = fixture.with_token(&token, "GET", "/v1/runtime/workspaces", &Value::Null);
+    let status = &agents[0]["runtime_status"];
+    assert_eq!(agents[0]["id"], agent["id"], "{agents}");
+    assert!(status["error"].as_str().unwrap().contains(raw), "{status}");
+    assert!(status["podPhase"].is_null(), "{status}");
+
+    for (arguments, advice) in [
+        (&["unread"][..], "Trying again is safe."),
+        (&["history", "unread"], "Trying again is safe."),
+        (
+            &["prompt", "unread", "Fix it."],
+            "This request was not sent to it. If an earlier one may have arrived, check adm history unread before you run the command again.",
+        ),
+    ] {
+        let output = run_released_adm(&fixture, "v9.9.9", fixture.port, arguments);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{arguments:?}");
+        assert!(
+            stderr.contains("could not reach unread: Kubernetes did not list the workspace Pods"),
+            "{arguments:?}: {stderr}"
+        );
+        assert!(
+            stderr.trim_end().ends_with(advice),
+            "{arguments:?}: {stderr}"
+        );
+        assert!(!stderr.contains("no ready Pod"), "{arguments:?}: {stderr}");
+    }
+}
+
 // --- ADM-250: agent slots follow the live nodes ----------------------------------
 
 /// The Cohort as `adm setup` and `adm update` create it.
@@ -15142,7 +15339,7 @@ impl MaintenanceFixture {
                 .iter()
                 .find(|(changed, _, _)| *changed == name)
                 .map_or(("True", 86_400), |(_, status, seconds)| (*status, *seconds));
-            json!({"metadata":{"name":name},"status":{"conditions":[
+            json!({"metadata":{"name":name,"labels":{"kubernetes.io/hostname":name}},"status":{"conditions":[
                 {"type":"Ready","status":status,"lastTransitionTime":kubernetes_time(now - seconds)}]}})
         });
         let scratch = self.file("nodes.json.next");
@@ -15499,6 +15696,111 @@ fn kueue_trouble_holds_back_only_a_dead_nodes_coding_agents() {
     fixture.sweep_ok();
     fixture.phase_reaches(id_of(&agent), "ready"); // 6 slots, 1 agent
     assert_eq!(fixture.workloads(&agent)[0]["spec"]["priority"], 2_000_000);
+}
+
+/// ADM-295: files on a dead node's own disk can't go anywhere, so their agent
+/// keeps its Pod and its slot, and takes no slot from the live nodes. One on the
+/// same node whose files can move goes back in line, as ever.
+#[test]
+fn an_agent_whose_files_are_on_the_dead_node_keeps_its_slot_and_waits_for_it() {
+    let fixture = start_slots_fixture();
+    let agents = ["tied", "movable"].map(|name| {
+        let agent = fixture.ready_workspace(ticket_spec(name));
+        fixture.runs_on(&agent, "node-c");
+        agent
+    });
+    let [tied, movable] = &agents;
+    let volume = |workspace: &Value, source: Value| {
+        let mut spec = source;
+        spec["claimRef"] = json!({"namespace":workspace["namespace"],"name":"work"});
+        json!({"metadata":{"name":format!("pv-{}", id_of(workspace))},"spec":spec})
+    };
+    let affinity = json!({"required":{"nodeSelectorTerms":[{"matchExpressions":[
+        {"key":"kubernetes.io/hostname","operator":"In","values":["node-c"]}]}]}});
+    let volumes = json!({"items":[
+        volume(tied, json!({"nodeAffinity":affinity})),
+        volume(movable, json!({"csi":{"driver":"driver.longhorn.io","volumeHandle":"pv"}})),
+    ]});
+    fs::write(fixture.file("volumes.json"), volumes.to_string()).unwrap();
+    let activity = |workspace: &Value| {
+        let (list, _) = fixture.cli_ok(&["list", "--json"]);
+        let list: Value = serde_json::from_str(&list).unwrap();
+        let list = list.as_array().unwrap();
+        let found = list.iter().find(|w| w["id"] == workspace["id"]).unwrap();
+        found["runtime_status"]["activity"].clone()
+    };
+
+    fixture.nodes(&[("node-c", "Unknown", 240)]);
+    let log = fixture.sweep_ok();
+    assert!(log.contains("waits for its node"), "{log}");
+    fixture.phase_reaches(id_of(movable), "queued");
+    assert_eq!(fixture.slots(), "7", "6 for the live nodes, 1 it keeps");
+    let deleted = fixture.lines("deleted-pods").join("\n");
+    assert!(deleted.contains(movable["namespace"].as_str().unwrap()));
+    assert!(!deleted.contains(tied["namespace"].as_str().unwrap()));
+    let kept = || {
+        assert_eq!(fixture.record(id_of(tied))["phase"], "ready");
+        assert_eq!(fixture.replicas(tied).0, Some(1));
+        assert_eq!(fixture.holds(tied), 1);
+    };
+    kept();
+    // Nothing changed: nothing is written.
+    let cohort = fs::read(fixture.file("cohort.json")).unwrap();
+    fixture.sweep_ok();
+    assert_eq!(fs::read(fixture.file("cohort.json")).unwrap(), cohort);
+
+    // The list names the node, but asks for it only without Longhorn.
+    let address = fixture.file("runtime-ip");
+    let answers = fs::read(&address).unwrap();
+    fs::write(fixture.file("scratch-provisioner"), "rancher.io/local-path").unwrap();
+    assert_ne!(activity(tied)["status"], "unavailable");
+    fs::write(&address, "127.0.0.2").unwrap(); // where nobody listens
+    let waits = "waiting for node node-c, which holds its files";
+    assert_eq!(activity(tied)["error"], waits);
+    let (status, _) = fixture.cli_ok(&["status", tied["name"].as_str().unwrap()]);
+    assert!(status.contains(waits), "{status}");
+    fs::remove_file(fixture.file("scratch-provisioner")).unwrap();
+    let as_it_was = activity(tied);
+    assert_ne!(as_it_was["error"], waits);
+    fs::write(fixture.file("scratch-provisioner"), "rancher.io/local-path").unwrap();
+    // A failed read leaves the list as it was.
+    for trouble in ["nodes-unreadable", "volumes-unreadable"] {
+        fs::write(fixture.file(trouble), "").unwrap();
+        assert_eq!(activity(tied), as_it_was, "{trouble}");
+        fs::remove_file(fixture.file(trouble)).unwrap();
+        assert_eq!(activity(tied)["error"], waits);
+    }
+    // So does a node that is up.
+    fixture.nodes(&[]);
+    assert_eq!(activity(tied), as_it_was);
+    fs::remove_file(fixture.file("scratch-provisioner")).unwrap();
+    fs::write(&address, answers).unwrap();
+
+    fixture.nodes(&[]);
+    fixture.sweep_ok();
+    assert_eq!(fixture.slots(), "9");
+    kept();
+}
+
+/// ADM-295: when the volumes can't be read, a dead node's agent goes back in
+/// line as it does with Longhorn.
+#[test]
+fn unreadable_volumes_count_as_able_to_move() {
+    let fixture = start_slots_fixture();
+    let agent = fixture.ready_workspace(ticket_spec("unknown-disk"));
+    fixture.runs_on(&agent, "node-c");
+    fs::write(fixture.file("volumes-unreadable"), "").unwrap();
+    fixture.nodes(&[("node-c", "Unknown", 240)]);
+    let log = fixture.sweep_ok();
+    assert!(log.contains("injected volume list failure"), "{log}");
+    assert_eq!(fixture.slots(), "6");
+    wait_for(|| {
+        fixture
+            .workloads(&agent)
+            .iter()
+            .any(|workload| workload["spec"]["priority"] == 2_000_000)
+            .then_some(())
+    });
 }
 
 /// ADM-250: a stop that waited for the agent's work has nothing left to wait

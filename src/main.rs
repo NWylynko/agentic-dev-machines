@@ -34,12 +34,14 @@ mod lost_agents;
 mod manager_messages;
 mod models;
 mod node_cache;
+mod node_files;
 mod node_report;
 mod pod_wait;
 mod port_forward;
 mod provider_auth;
 mod provider_auth_routes;
 mod published_releases;
+mod refused_prompt;
 mod registry_pull;
 mod repo_registry;
 mod repos;
@@ -56,6 +58,7 @@ mod system_log;
 mod templates;
 mod termination;
 mod token_digest;
+mod turned_away;
 mod update;
 mod update_check;
 mod workspace_egress;
@@ -1350,6 +1353,7 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
             "status": activity["status"],
             "error": activity["error"],
             "pendingQuestions": activity.get("pendingQuestions"),
+            "waitsFor": workspace.runtime_status.as_ref().and_then(|status| status.get("waitsFor")),
             "selectedModel": workspace.runtime_status.as_ref().and_then(|status| status.get("selectedModel")),
             "wakeup": workspace.runtime_status.as_ref().and_then(|status| status.get("wakeup")).filter(|wakeup| !wakeup.is_null()),
             "loops": workspace.runtime_status.as_ref().and_then(|status| status.get("loops")).filter(|loops| !loops.is_null()),
@@ -1717,6 +1721,9 @@ fn print_summary_errors(status: &Value) {
     }
     if let Some(error) = workspace["last_error"].as_str() {
         println!("Workspace failure for {identity}: {error}");
+    }
+    if let Some(line) = refused_prompt::summary_line(workspace) {
+        println!("{line}");
     }
 }
 

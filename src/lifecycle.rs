@@ -416,6 +416,7 @@ impl CreateIntent {
             waiting_prompts: 0,
             created_at: crate::workspaces::now(),
             last_error: None,
+            refused_prompt: None,
         })
     }
 }
@@ -516,6 +517,9 @@ pub(crate) fn wait_for_runtime_maintenance(
             .expect("runtime maintenance signal wait");
     }
 }
+
+/// How the error of a workspace starts whose Pod nobody read.
+pub(crate) const PODS_NOT_LISTED: &str = "Kubernetes did not list the workspace Pods";
 
 #[derive(Clone)]
 struct RuntimeStatusTarget {
@@ -654,6 +658,8 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     crate::workspace_egress::spawn_cluster_watchers(&cli);
     // Puts a dead node's agents back in line (ADM-250).
     crate::lost_agents::spawn_lost_agent_watcher(cli.clone_for_lifecycle(), wake.clone());
+    // Claude boots that the last lifecycle turned away (ADM-195).
+    crate::turned_away::remember_all_running(&cli)?;
     // After the first store open above, which creates the database.
     let bases_cli = cli.clone_for_lifecycle();
     thread::spawn(move || {
@@ -928,10 +934,21 @@ fn run_operation(cli: &crate::Cli, operation_id: &str) -> bool {
     let superseded_by = if cli.check_lifecycle_fence().is_ok()
         && let Ok(mut store) = cli.store()
     {
-        store
-            .record_operation_failure(operation_id, &format!("{error:#}"))
-            .ok()
-            .flatten()
+        if error.is::<crate::refused_prompt::StartedButRefused>() {
+            // The workspace didn't fail: it keeps the refusal itself (ADM-322).
+            let _ = store.update_lifecycle_operation(
+                operation_id,
+                "failed",
+                "failed",
+                Some(&format!("{error:#}")),
+            );
+            None
+        } else {
+            store
+                .record_operation_failure(operation_id, &format!("{error:#}"))
+                .ok()
+                .flatten()
+        }
     } else {
         None
     };
@@ -1167,10 +1184,12 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
     // Longhorn, and the CPU and memory in use from metrics-server, read
     // alongside the Pods and runtimes (TASK-87, TASK-114, ADM-265).
     let (reads, disk, without_longhorn, usage) = thread::scope(|scope| {
-        let without_longhorn =
-            scope.spawn(|| timed(|| crate::longhorn_storage::runs_without_longhorn_bounded(cli)));
-        let disk =
-            scope.spawn(|| timed(|| crate::longhorn_storage::namespace_disk_use_bounded(cli)));
+        let without_longhorn = scope.spawn(|| {
+            timed(|| crate::longhorn_storage::runs_without_longhorn_within(cli, LIST_READ_LIMIT))
+        });
+        let disk = scope.spawn(|| {
+            timed(|| crate::longhorn_storage::namespace_disk_use_within(cli, LIST_READ_LIMIT))
+        });
         let usage = scope.spawn(|| timed(|| namespace_usage(cli)));
         let reads = enrich_pods_and_runtimes(cli, workspaces);
         (reads, disk.join(), without_longhorn.join(), usage.join())
@@ -1184,6 +1203,9 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
         let error = anyhow::anyhow!("metrics read panicked");
         (Err(error), Duration::ZERO)
     });
+    if without_longhorn {
+        show_waits_for_nodes(cli, workspaces);
+    }
     // A queued agent has no Pod yet: its activity is its place in line.
     let ((), queue_took) = timed(|| crate::agent_queue::show_places_in_line(cli, workspaces));
     crate::workspace_power::show_power_phases(cli, workspaces)?;
@@ -1249,6 +1271,58 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
         );
     }
     Ok(())
+}
+
+/// Says which node holds the files of a workspace that doesn't answer, when
+/// that node is down (ADM-295). A read that fails leaves the list as it was.
+fn show_waits_for_nodes(cli: &crate::Cli, workspaces: &mut [Workspace]) {
+    use k8s_openapi::api::core::v1::{Node, PersistentVolume};
+    let mut silent: Vec<&mut Workspace> = workspaces
+        .iter_mut()
+        .filter(|w| !["deleted", "stopped", "queued"].contains(&w.phase.as_str()))
+        .filter(|w| {
+            w.runtime_status
+                .as_ref()
+                // With an error of its own, its Pod wasn't read, or failed.
+                .is_some_and(|status| {
+                    status["activity"]["status"] == "unavailable" && status["error"].is_null()
+                })
+        })
+        .collect();
+    if silent.is_empty() {
+        return;
+    }
+    fn all<T>(cli: &crate::Cli, what: &str) -> Result<Vec<T>>
+    where
+        T: kube::Resource<DynamicType = ()> + Clone + std::fmt::Debug + serde::de::DeserializeOwned,
+    {
+        let list = ask(cli, LIST_READ_LIMIT, what, async |client| {
+            Api::<T>::all(client).list(&ListParams::default()).await
+        })?;
+        Ok(list.items)
+    }
+    let (nodes, volumes) = thread::scope(|scope| {
+        let nodes = scope.spawn(|| all::<Node>(cli, "list nodes"));
+        let volumes = all::<PersistentVolume>(cli, "list volumes");
+        (nodes.join(), volumes)
+    });
+    let (Ok(Ok(nodes)), Ok(volumes)) = (nodes, volumes) else {
+        return;
+    };
+    let waiting = crate::node_files::waiting_for_nodes(&volumes, &nodes, |node| {
+        crate::failover::ready_condition(node).is_some_and(|ready| ready.status == "True")
+    });
+    for workspace in &mut silent {
+        if let Some(nodes) = waiting.get(&workspace.namespace)
+            && let Some(status) = &mut workspace.runtime_status
+        {
+            status["ready"] = Value::Bool(false);
+            status["activity"] = serde_json::json!({
+                "status":"unavailable",
+                "error":crate::node_files::explain(nodes),
+            });
+        }
+    }
 }
 
 fn timed<T>(read: impl FnOnce() -> T) -> (T, Duration) {
@@ -1349,7 +1423,11 @@ fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> P
             reads.runtimes_took = asked_at.elapsed();
         }
         Err(error) => {
-            let cause = format!("Kubernetes did not list the workspace Pods, so no agent was asked for its status: {error:#}").chars().take(2000).collect::<String>();
+            let cause =
+                format!("{PODS_NOT_LISTED}, so no agent was asked for its status: {error:#}")
+                    .chars()
+                    .take(2000)
+                    .collect::<String>();
             for workspace in workspaces
                 .iter_mut()
                 .filter(|workspace| workspace.phase != "deleted")
@@ -1534,6 +1612,10 @@ fn collect_runtime_status(
                         if let Some(seconds) = report.get("idleSeconds") {
                             status["idleSeconds"] = seconds.clone();
                         }
+                        // What it waits for with its turn over (ADM-307).
+                        if let Some(waits_for) = report.get("waitsFor") {
+                            status["waitsFor"] = waits_for.clone();
+                        }
                         // Claude Code runs here (the in-Pod marker, TASK-240).
                         if report["claudeCode"] == true {
                             status["claudeCode"] = Value::Bool(true);
@@ -1661,6 +1743,27 @@ fn valid_idle_report(idle: &Value) -> bool {
         })
 }
 
+/// What an agent with no turn going waits for (ADM-307, `waitsFor` in
+/// packages/runner/src/claude-agent.ts).
+fn valid_waits_for_report(waits_for: &Value) -> bool {
+    waits_for.as_object().is_some_and(|object| {
+        object
+            .keys()
+            .all(|key| ["kind", "seconds", "commands"].contains(&key.as_str()))
+    }) && ["command", "answer"].contains(&waits_for["kind"].as_str().unwrap_or(""))
+        && waits_for["seconds"].as_u64().is_some()
+        && waits_for.get("commands").is_none_or(|commands| {
+            commands.as_array().is_some_and(|commands| {
+                commands.len() <= 16
+                    && commands.iter().all(|command| {
+                        command
+                            .as_str()
+                            .is_some_and(|command| command.chars().count() <= 500)
+                    })
+            })
+        })
+}
+
 fn valid_runtime_status_report(report: &Value) -> bool {
     let activity = &report["activity"];
     let status = activity["status"].as_str();
@@ -1677,6 +1780,8 @@ fn valid_runtime_status_report(report: &Value) -> bool {
             "idle",
             "unavailable",
             "waiting",
+            // Claude Code is coming up (ADM-299).
+            "starting",
             // A workspace with no agent (harness none, TASK-268).
             "none",
         ]
@@ -1726,6 +1831,11 @@ fn valid_runtime_status_report(report: &Value) -> bool {
     if report
         .get("idleSeconds")
         .is_some_and(|seconds| seconds.as_u64().is_none())
+    {
+        return false;
+    }
+    if let Some(waits_for) = report.get("waitsFor")
+        && !valid_waits_for_report(waits_for)
     {
         return false;
     }

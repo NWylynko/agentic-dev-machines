@@ -46,6 +46,11 @@ export async function startPodLifecycle({
     agoMs: number;
   }[] = [];
   let activityStatus = 200;
+  /** The refused prompt `runtime/authorize` names (ADM-322). */
+  let refusedPrompt: number | undefined;
+  const promptsTaken: { sourceId: string; refusedPrompt: number }[] = [];
+  /** A report of a taken prompt is answered with this, once it resolves. */
+  let promptTakenStatus: number | Promise<number> = 200;
   const server = createServer(async (request, response) => {
     const headers = { "content-type": "application/json" };
     const source = identities.get(
@@ -113,7 +118,7 @@ export async function startPodLifecycle({
         .end(await upstream.text());
     }
     const runtime =
-      /^\/v1\/workspaces\/([^/]+)\/runtime\/(authorize|lease|lease\/renew|check|activity)$/.exec(
+      /^\/v1\/workspaces\/([^/]+)\/runtime\/(authorize|lease|lease\/renew|check|activity|prompt-taken)$/.exec(
         requestUrl,
       );
     if (request.method === "POST" && runtime) {
@@ -121,7 +126,7 @@ export async function startPodLifecycle({
       if (runtime[2] === "authorize")
         return response
           .writeHead(200, headers)
-          .end(JSON.stringify({ allowed: true }));
+          .end(JSON.stringify({ allowed: true, refusedPrompt }));
       if (decodeURIComponent(runtime[1]!) !== sourceId)
         return response
           .writeHead(403, headers)
@@ -137,6 +142,12 @@ export async function startPodLifecycle({
         return response
           .writeHead(activityStatus, headers)
           .end(JSON.stringify({ recorded: true }));
+      }
+      if (runtime[2] === "prompt-taken") {
+        promptsTaken.push({ sourceId, ...value });
+        return response
+          .writeHead(await promptTakenStatus, headers)
+          .end(JSON.stringify({ cleared: true }));
       }
       return response.writeHead(200, headers).end(
         JSON.stringify({
@@ -164,6 +175,13 @@ export async function startPodLifecycle({
     activityReports,
     set activityStatus(value: number) {
       activityStatus = value;
+    },
+    promptsTaken,
+    set refusedPrompt(value: number | undefined) {
+      refusedPrompt = value;
+    },
+    set promptTakenStatus(value: number | Promise<number>) {
+      promptTakenStatus = value;
     },
     get failAgentsFile() {
       return failAgentsFile;

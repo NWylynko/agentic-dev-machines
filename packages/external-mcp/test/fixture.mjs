@@ -19,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { serveLease } from "../../../tests/support/lease-stub.mjs";
+import { unusedFixedPort } from "../../runner/test/fixed-port.mjs";
 
 // The CLI under test: CI's `cargo test` builds it before `npm test`.
 export const admBinary =
@@ -38,16 +39,6 @@ function capture(child) {
   child.stdout?.on("data", (chunk) => (output.stdout += chunk));
   child.stderr?.on("data", (chunk) => (output.stderr += chunk));
   return output;
-}
-
-async function freePort() {
-  const server = createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const { port } = server.address();
-  server.close();
-  await once(server, "close");
-  return port;
 }
 
 /**
@@ -161,7 +152,17 @@ async function startRunnerStub() {
  * The real lifecycle on a fake cluster. `t.after` cleanup is registered
  * before anything starts, so a failed start never leaves processes behind.
  */
-export async function startCluster(t, { lifecycleEnv = {} } = {}) {
+export async function startCluster(
+  t,
+  {
+    lifecycleEnv = {},
+    lifecycleProgram = admBinary,
+    // A test with a real runner names its port, and the lifecycle's, which
+    // that runner keeps calling after a restart.
+    runtimeStatusPort,
+    lifecyclePort = 0,
+  } = {},
+) {
   const root = await mkdtemp(join(tmpdir(), "adm-external-mcp-"));
   const processes = [];
   const closers = [];
@@ -204,54 +205,61 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
   const runner = await startRunnerStub();
   closers.push(runner.close);
   await writeFile(join(root, "runner-url"), runner.url);
-  const lifecycle = spawn(
-    admBinary,
-    [
-      "--state-dir",
-      join(root, "lifecycle-state"),
-      "--kubectl",
-      kubectl,
-      "--kubeconfig",
-      kubeconfig,
-      "--runner-url",
-      runner.url,
-      "--runtime-status-port",
-      String(runner.port),
-      "--lifecycle-token-file",
-      join(root, "lifecycle-token"),
-      "lifecycle-serve",
-      "--host",
-      "127.0.0.1",
-      "--port",
-      "0",
-    ],
-    {
-      stdio: ["ignore", "ignore", "pipe"],
-      env: {
-        PATH: process.env.PATH,
-        HOME: root,
-        ADM_PROVIDER_AUTH_URL: runner.url,
-        ...lifecycleEnv,
+  const lifecycleLog = { stderr: "" };
+  let lifecycle;
+  const startLifecycle = async () => {
+    lifecycle = spawn(
+      lifecycleProgram,
+      [
+        "--state-dir",
+        join(root, "lifecycle-state"),
+        "--kubectl",
+        kubectl,
+        "--kubeconfig",
+        kubeconfig,
+        "--runner-url",
+        runner.url,
+        "--runtime-status-port",
+        String(runtimeStatusPort ?? runner.port),
+        "--lifecycle-token-file",
+        join(root, "lifecycle-token"),
+        "lifecycle-serve",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        String(lifecyclePort),
+      ],
+      {
+        stdio: ["ignore", "ignore", "pipe"],
+        env: {
+          PATH: process.env.PATH,
+          HOME: root,
+          ADM_PROVIDER_AUTH_URL: runner.url,
+          ...lifecycleEnv,
+        },
       },
-    },
-  );
-  processes.push(lifecycle);
-  const lifecycleLog = capture(lifecycle);
-  // It picks its own port: one picked here could go to another test's server
-  // first, such as a Lease stub, which would answer in its place (ADM-319).
-  const deadline = Date.now() + 15_000;
-  let lifecycleUrl;
-  while (!lifecycleUrl) {
-    const ready = /^adm lifecycle ready on (\S+)$/m.exec(lifecycleLog.stderr);
-    if (ready) lifecycleUrl = `http://${ready[1]}`;
-    else {
+    );
+    processes.push(lifecycle);
+    const from = lifecycleLog.stderr.length;
+    lifecycle.stderr.on("data", (chunk) => (lifecycleLog.stderr += chunk));
+    // It picks its own port: one picked here could go to another test's server
+    // first, such as a Lease stub, which would answer in its place (ADM-319).
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      // Up to its newline: the line arrives in pieces, and half an address is
+      // one too, http://127 (ADM-331).
+      const ready = /^adm lifecycle ready on (\S+)\n/m.exec(
+        lifecycleLog.stderr.slice(from),
+      );
+      if (ready) return `http://${ready[1]}`;
       assert.ok(
         Date.now() < deadline && lifecycle.exitCode === null,
         `lifecycle did not start: ${lifecycleLog.stderr}`,
       );
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-  }
+  };
+  const lifecycleUrl = await startLifecycle();
   await writeFile(join(root, "lifecycle-url"), lifecycleUrl);
 
   /** The operator's own `adm`, on a client machine with its own state. */
@@ -284,7 +292,8 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
       },
     );
     const output = capture(child);
-    const [code] = await once(child, "exit");
+    // Not "exit", which can come before the last of its output.
+    const [code] = await once(child, "close");
     return { code, ...output };
   };
 
@@ -323,7 +332,7 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
       } catch {}
     });
     if (publicUrl === undefined) {
-      const [code] = await once(child, "exit");
+      const [code] = await once(child, "close");
       return { code, log };
     }
     const listening = await new Promise((resolve, reject) => {
@@ -340,7 +349,7 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
 
   /** The first replica; its own address is the public URL Claude knows. */
   const startServers = async (count = 1) => {
-    const port = await freePort();
+    const port = await unusedFixedPort();
     const publicUrl = `http://127.0.0.1:${port}/mcp`;
     const replicas = [];
     for (let index = 0; index < count; index++)
@@ -368,6 +377,13 @@ export async function startCluster(t, { lifecycleEnv = {} } = {}) {
       lifecycle.kill("SIGKILL");
       if (lifecycle.exitCode === null && lifecycle.signalCode === null)
         await once(lifecycle, "exit");
+    },
+    /** As Kubernetes does it: a SIGTERM, then the next one. */
+    restartLifecycle: async () => {
+      lifecycle.kill("SIGTERM");
+      if (lifecycle.exitCode === null && lifecycle.signalCode === null)
+        await once(lifecycle, "exit");
+      assert.equal(await startLifecycle(), lifecycleUrl);
     },
     /** Every argv the servers ran adm with, one line each. */
     admRuns: () =>

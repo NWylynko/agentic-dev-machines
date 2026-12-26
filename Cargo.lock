@@ -11,6 +11,7 @@ dependencies = [
  "base64 0.23.1",
  "clap",
  "clap_complete",
+ "futures-util",
  "http-body-util",
  "hyper",
  "hyper-util",

@@ -3,7 +3,8 @@
 //! A refresh revokes the old access token at once, so provider-auth, in the
 //! same Pod, posts `/v1/claude-login/push` after each one. The lifecycle asks
 //! every Claude Code workspace's runner, all at once, to fetch its login again.
-//! Nothing here carries a token.
+//! Nothing here carries a token. Runners are told the same way when provider-auth
+//! is back (ADM-195, `turned_away.rs`).
 
 use crate::{
     cluster::READ_LIMIT,
@@ -31,20 +32,36 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
 
 /// Workspaces by name.
 #[derive(Serialize)]
-struct Pushed {
-    pushed: Vec<String>,
+pub(crate) struct Pushed {
+    pub(crate) pushed: Vec<String>,
     failed: Vec<FailedPush>,
 }
 
 #[derive(Serialize)]
-struct FailedPush {
+pub(crate) struct FailedPush {
     name: String,
     error: String,
+}
+
+/// A Claude workspace's runner.
+pub(crate) struct Runner {
+    name: String,
+    id: String,
+    ip: IpAddr,
 }
 
 fn push_claude_login(call: &Call) -> Answer<Pushed> {
     let cli = call.cli();
     cli.check_lifecycle_fence()?;
+    Ok((200, tell(cli, &runners_of(cli, |_, _| true)?)))
+}
+
+/// The runners of the running Claude workspaces that `wanted` picks by
+/// workspace ID and Pod UID.
+pub(crate) fn runners_of(
+    cli: &crate::Cli,
+    wanted: impl Fn(&str, &String) -> bool,
+) -> Result<Vec<Runner>> {
     let workspaces: Vec<_> = cli
         .store()?
         .list(false)?
@@ -56,28 +73,37 @@ fn push_claude_login(call: &Call) -> Answer<Pushed> {
     let pods = crate::cluster::pods(cli, READ_LIMIT, None, WORKSPACE_PODS)?;
     // A workspace without a running Pod (a stopped one, ADM-68) fetches the
     // login when it starts, before Claude does; so does a Pod's successor.
-    let targets: Vec<(&str, &str, IpAddr)> = pods
+    Ok(pods
         .iter()
         .filter(|pod| pod.metadata.deletion_timestamp.is_none())
         .filter_map(|pod| {
             let id = pod.labels().get("adm.dev/workspace-id")?;
             let workspace = workspaces.iter().find(|workspace| workspace.id == *id)?;
-            Some((workspace.name.as_str(), workspace.id.as_str(), pod_ip(pod)?))
+            wanted(id, pod.metadata.uid.as_ref()?).then_some(Runner {
+                name: workspace.name.clone(),
+                id: id.clone(),
+                ip: pod_ip(pod)?,
+            })
         })
-        .collect();
+        .collect())
+}
+
+/// Asks `runners`, all at once, to fetch the login again.
+pub(crate) fn tell(cli: &crate::Cli, runners: &[Runner]) -> Pushed {
     let client = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(2))
         .timeout(CLAUDE_LOGIN_PUSH_TIMEOUT)
-        .build()?;
+        .build()
+        .expect("an HTTP client");
     let mut pushed = Vec::new();
     let mut failed = Vec::new();
     thread::scope(|scope| {
-        let pushes: Vec<_> = targets
+        let pushes: Vec<_> = runners
             .iter()
-            .map(|&(name, id, ip)| {
+            .map(|Runner { name, id, ip }| {
                 let client = &client;
                 let push = scope.spawn(move || {
-                    push_to_runner(client, ip, cli.runtime_status_port, id)
+                    push_to_runner(client, *ip, cli.runtime_status_port, id)
                         .map_err(|error| format!("{error:#}"))
                 });
                 (name, push)
@@ -85,18 +111,18 @@ fn push_claude_login(call: &Call) -> Answer<Pushed> {
             .collect();
         for (name, push) in pushes {
             match push.join().expect("Claude login push thread") {
-                Ok(()) => pushed.push(name.to_owned()),
+                Ok(()) => pushed.push(name.clone()),
                 Err(error) => {
                     eprintln!("adm lifecycle: Claude login push to {name} failed: {error}");
                     failed.push(FailedPush {
-                        name: name.to_owned(),
+                        name: name.clone(),
                         error,
                     });
                 }
             }
         }
     });
-    Ok((200, Pushed { pushed, failed }))
+    Pushed { pushed, failed }
 }
 
 fn push_to_runner(

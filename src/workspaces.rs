@@ -204,6 +204,10 @@ pub struct Workspace {
     pub waiting_prompts: u64,
     pub created_at: u64,
     pub last_error: Option<String>,
+    /// The last prompt a start brought, if the agent refused it and has taken
+    /// none since (ADM-322).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_prompt: Option<crate::refused_prompt::RefusedPrompt>,
 }
 
 /// GitHub's and Anthropic's base URLs. Set only in the CI cluster, from the
@@ -642,6 +646,7 @@ impl CreateOptions {
             waiting_prompts: 0,
             created_at: now(),
             last_error: None,
+            refused_prompt: None,
         })
     }
 }

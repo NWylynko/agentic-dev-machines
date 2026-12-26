@@ -481,20 +481,27 @@ pub fn describe_duration(seconds: u64) -> String {
     }
 }
 
-/// The runner's idle report, unless a turn runs or waits for an answer. The
-/// status needn't be `idle`: a Pi agent with no model (`needs_model`) or a
-/// failed turn (`error`) does nothing either, and is stopped just the same.
+/// The runner's idle report, unless a turn runs or waits for an answer, or
+/// Claude is still coming up (ADM-299). The status needn't be `idle`: a Pi
+/// agent with no model (`needs_model`) or a failed turn (`error`) does nothing
+/// either, and is stopped just the same.
 fn idle_report<'a>(workspace: &'a Value, activity: &Value) -> Option<&'a Value> {
-    (!matches!(activity["status"].as_str()?, "running" | "waiting"))
-        .then(|| workspace["runtime_status"].get("idle"))
-        .flatten()
+    (!matches!(
+        activity["status"].as_str()?,
+        "running" | "waiting" | "starting"
+    ))
+    .then(|| workspace["runtime_status"].get("idle"))
+    .flatten()
 }
 
 /// How long ago the agent last worked (ADM-263). A runner from before says
 /// only for how long a coding agent has counted as idle, which starts again
 /// while something such as an open shell keeps it from being stopped.
 pub fn worked_seconds_ago(workspace: &Value, activity: &Value) -> Option<u64> {
-    if matches!(activity["status"].as_str()?, "running" | "waiting") {
+    if matches!(
+        activity["status"].as_str()?,
+        "running" | "waiting" | "starting"
+    ) {
         return None;
     }
     workspace["runtime_status"]["idleSeconds"]
@@ -507,8 +514,10 @@ pub fn worked_seconds_ago(workspace: &Value, activity: &Value) -> Option<u64> {
         })
 }
 
-/// `adm status`'s ACTIVITY for an idle or stopped agent: "idle 1h 5m",
-/// "needs_model, idle 1h 5m", "stopped (idle)".
+/// `adm status`'s ACTIVITY for an agent with no turn going: "idle 1h 5m",
+/// "needs_model, idle 1h 5m", "stopped (idle)", and with a background command
+/// or its own question left "waiting 34m (command)", "waiting 5m (answer)"
+/// (ADM-307). A runner from before doesn't say the last two.
 pub fn describe_idle(workspace: &Value, activity: &Value) -> Option<String> {
     describe_idle_as(workspace, activity, describe_duration)
 }
@@ -523,6 +532,11 @@ pub fn describe_idle_as(
     if status == STOPPED {
         return (workspace["idle_stop"] == true).then(|| "stopped (idle)".into());
     }
+    let waits_for = &workspace["runtime_status"]["waitsFor"];
+    if let (Some(kind), Some(seconds)) = (waits_for["kind"].as_str(), waits_for["seconds"].as_u64())
+    {
+        return Some(format!("waiting {} ({kind})", describe(seconds)));
+    }
     let idle = format!(
         "idle {}",
         describe(worked_seconds_ago(workspace, activity)?)
@@ -532,6 +546,33 @@ pub fn describe_idle_as(
     } else {
         format!("{status}, {idle}")
     })
+}
+
+/// `adm status`: what an agent whose turn is over waits for (ADM-307). Its
+/// question has lines of its own when the runner could read it.
+fn waits_for_line(workspace: &Value) -> Option<String> {
+    let waits_for = &workspace["runtime_status"]["waitsFor"];
+    let time = describe_duration(waits_for["seconds"].as_u64()?);
+    if waits_for["kind"] == "answer" {
+        return workspace["runtime_status"]["activity"]
+            .get("pendingQuestions")
+            .is_none()
+            .then(|| format!("Waits for: an answer to its own question, for {time}"));
+    }
+    let commands: Vec<&str> = waits_for["commands"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let named = if commands.is_empty() {
+        String::new()
+    } else {
+        format!(": {}", commands.join("; "))
+    };
+    Some(format!(
+        "Waits for: a background command, its turn has been over for {time}{named}"
+    ))
 }
 
 /// `adm status`: since when the agent is idle and what happens next, or why
@@ -716,6 +757,11 @@ pub(crate) fn authorize_lifecycle_call(
     })
 }
 
+/// How long Kubernetes may take to say where a runner is. Far longer than a
+/// message waits: without an answer, `adm stop --force` goes on without the
+/// agent's work, and a start with a waiting prompt fails.
+const RUNNER_ADDRESS_LIMIT: Duration = Duration::from_secs(30);
+
 fn call_runner(
     cli: &Cli,
     w: &Workspace,
@@ -723,7 +769,7 @@ fn call_runner(
     body: &Value,
     timeout: Duration,
 ) -> Result<(u16, Value)> {
-    let ip = crate::manager_messages::workspace_pod_ip(cli, w)?;
+    let ip = crate::manager_messages::workspace_pod_ip(cli, w, RUNNER_ADDRESS_LIMIT)?;
     let call = LifecycleCall::to(w);
     let response = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(2))
@@ -901,7 +947,7 @@ fn drain_runner(
     force: bool,
     idle_seconds: Option<u64>,
 ) -> Result<()> {
-    let ip: IpAddr = crate::manager_messages::workspace_pod_ip(cli, w)?;
+    let ip: IpAddr = crate::manager_messages::workspace_pod_ip(cli, w, RUNNER_ADDRESS_LIMIT)?;
     let address = SocketAddr::new(ip, cli.runtime_status_port);
     let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(2))
         .context("connect to its runner")?;
@@ -1224,7 +1270,11 @@ pub fn start_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
         }
     };
     if let Some(refusal) = cli.store()?.take_refused_prompt(&operation_id)? {
-        bail!("{} is running, but refused the prompt: {refusal}", w.name);
+        return Err(crate::refused_prompt::StartedButRefused(format!(
+            "{} is running, but refused the prompt: {refusal}",
+            w.name
+        ))
+        .into());
     }
     Ok(w)
 }
@@ -1329,14 +1379,16 @@ fn deliver_waiting_prompts(cli: &Cli, w: &Workspace, operation_id: &str) -> Resu
             "deliver a waiting prompt to {}: {status} {reason}",
             w.name
         );
-        cli.store()?.step(&w.id, operation_id, |connection, _| {
+        cli.store()?.step(&w.id, operation_id, |connection, w| {
             if status < 300 {
+                w.refused_prompt = None;
                 connection.execute("DELETE FROM waiting_prompts WHERE seq=?1", [seq])?;
             } else {
                 connection.execute(
                     "UPDATE waiting_prompts SET refused=?2 WHERE seq=?1",
                     params![seq, reason],
                 )?;
+                w.refused_prompt = Some(crate::refused_prompt::RefusedPrompt { id: seq, reason });
             }
             Ok(())
         })?;
@@ -1416,7 +1468,10 @@ pub fn status_lines(workspace: &Value) -> Vec<String> {
                 )
             });
         }
-        Some("ready") => lines.extend(idle_line(workspace)),
+        Some("ready") => {
+            lines.extend(waits_for_line(workspace));
+            lines.extend(idle_line(workspace));
+        }
         _ => {}
     }
     if let Some(waiting @ 1..) = workspace["waiting_prompts"].as_u64() {

@@ -693,9 +693,9 @@ PUT {claude} {"id":"claudette","name":"claudette","localRoot":"/tmp/adm-test-run
 PUT {bot} {"id":"claudia","name":"claudia","localRoot":"/tmp/adm-test-runner-routes","environment":"pod","role":"bot","harness":"claude"}
   200 application/json no-store {activeBash cacheWarming connectors conversationId environment goals harness id localRoot loops model name onboardingRequired profile role status tasks tools wakeup}
 GET {claude}
-  200 application/json no-store {harness id name promptCache status}
+  200 application/json no-store {error harness id name promptCache status}
 GET {bot}
-  200 application/json no-store {harness id loops name promptCache status wakeup}
+  200 application/json no-store {error harness id loops name promptCache status wakeup}
 GET {claude}/runtime-status
   200 application/json no-store {activity idle idleSeconds}
 GET {claude}/nothing
@@ -767,7 +767,7 @@ POST {claude}/input {"message":"Hi.","conversation":"other"}
 POST {claude}/clear {"value":1}
   409 application/json no-store {"error":{"code":"NOT_A_BOT","message":"claudette is a coding agent: only a bot's chat can be cleared. Start its next task in a new chat with adm prompt claudette TEXT --clear"}}
 POST {claude}/abort
-  200 application/json no-store {harness id name status}
+  200 application/json no-store {error harness id name status}
 POST {claude}/resume {}
   409 application/json no-store {"error":{"code":"CLAUDE_CODE_AGENT","message":"resume is not supported for Claude Code agents: they run Claude Code in tmux, not Pi. Prompt, monitor or abort them instead"}}
 POST {claude}/retry {}
@@ -1171,7 +1171,7 @@ DELETE {pi}
 DELETE {claude}
   200 application/json no-store {id status}
 GET {claude}
-  200 application/json no-store {harness id name promptCache status}
+  200 application/json no-store {error harness id name promptCache status}
 PUT {claude} {}
   400 application/json no-store {"error":{"code":"INVALID_WORKSPACE","message":"id, role, and environment must be valid"}}
 GET {claude}/history
@@ -1217,7 +1217,7 @@ PUT {claude}/trust {}
 POST {claude}/drain {}
   200 application/x-ndjson no-store {"drained":true}
 POST {claude}/agent-ready {}
-  409 application/json no-store {"error":{"code":"CLAUDE_CODE_NOT_READY","message":"Claude Code did not start within 0.1 s"}}
+  409 application/json no-store {"error":{"code":"CLAUDE_CODE_NOT_READY","message":"Claude Code has not been started yet: adm create does that last, once the workspace is ready, and adm claudette does it too"}}
 POST {claude}/agent-messages {}
   404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Agent messages go to a bot workspace on this runner"}}
 POST {claude}/clear {}

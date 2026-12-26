@@ -1,10 +1,10 @@
 //! Stands between an `adm` service and its real API server, and loses or delays
-//! the writes a test names (ADM-168). Plain HTTP on ADM's side.
+//! the writes a test names, or lets watches go silent (ADM-168). Plain HTTP on ADM's side.
 
 use super::{api_server::ApiServer, lease_stub};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::PathBuf,
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -32,6 +32,10 @@ struct State {
     delivering: bool,
     delivered: Vec<u16>,
     overtaken: Option<u16>,
+    /// How often the watches open at that moment went silent.
+    silences: usize,
+    /// Open watches of the cluster's machines and of the API's endpoints.
+    following: usize,
 }
 
 pub struct ApiProxy {
@@ -56,6 +60,8 @@ impl ApiProxy {
                 delivering: false,
                 delivered: Vec::new(),
                 overtaken: None,
+                silences: 0,
+                following: 0,
             }),
             Condvar::new(),
         ));
@@ -78,6 +84,18 @@ impl ApiProxy {
 
     pub fn set(&self, fault: Fault) {
         lock(&self.state).fault = fault;
+    }
+
+    /// The watches that are open now hear nothing more, not even their end, as
+    /// when the other machine lost its power. New ones are fine. Waits until
+    /// the lifecycle follows both the machines and the API's endpoints, since a
+    /// new watch of either looks at everything.
+    pub fn silence_watches(&self) {
+        let mut state = lock(&self.state);
+        while state.following < 2 {
+            state = self.state.1.wait(state).unwrap();
+        }
+        state.silences += 1;
     }
 
     /// Writes held back so far.
@@ -161,6 +179,22 @@ fn pass_on(
         .ok()?;
     let status = answer.status().as_u16();
     let kind = answer.headers().get("content-type").cloned();
+    if request.path.contains("watch=true") {
+        let counted = usize::from(
+            request.path.starts_with("/api/v1/nodes?") || request.path.contains("/endpointslices?"),
+        );
+        let silences = {
+            let mut state = lock(shared);
+            state.following += counted;
+            state.silences
+        };
+        shared.1.notify_all();
+        let ended = pass_events_on(connection, status, answer, || {
+            lock(shared).silences == silences
+        });
+        lock(shared).following -= counted;
+        return ended;
+    }
     let body = answer.bytes().ok()?;
     if waited {
         lock(shared).delivered.push(status);
@@ -184,4 +218,28 @@ fn pass_on(
     )
     .ok()?;
     connection.write_all(&body).ok()
+}
+
+fn pass_events_on(
+    mut connection: TcpStream,
+    status: u16,
+    mut answer: reqwest::blocking::Response,
+    heard: impl Fn() -> bool,
+) -> Option<()> {
+    write!(
+        connection,
+        "HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n"
+    )
+    .ok()?;
+    let mut events = [0; 4096];
+    loop {
+        let read = answer.read(&mut events).unwrap_or(0);
+        while !heard() {
+            thread::park();
+        }
+        if read == 0 {
+            return Some(());
+        }
+        connection.write_all(&events[..read]).ok()?;
+    }
 }

@@ -43,7 +43,7 @@ test("MCP calls without a token get 401 pointing at metadata that meets Claude's
     `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
   );
   const invalid = await mcp(replicas[0].url, "not-a-token", "tools/list");
-  assert.equal(invalid.status, 401);
+  assert.equal(invalid.status, 401, JSON.stringify(invalid.body));
   assert.match(invalid.headers.get("www-authenticate"), /invalid_token/);
 
   for (const path of [

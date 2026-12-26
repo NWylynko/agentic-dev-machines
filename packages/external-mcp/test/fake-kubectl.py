@@ -79,11 +79,6 @@ elif args[:3] == ['get', 'pv', 'pvc-bases']:
     print(json.dumps({'metadata': {'name': 'pvc-bases'}, 'spec': {'csi': {'driver': 'driver.longhorn.io', 'volumeHandle': 'pvc-bases'}}}))
 elif args[:2] == ['delete', 'pv']:
     print('deleted')
-# The cluster's own addresses, which workspaces are kept from (ADM-161).
-elif args[:2] == ['get', 'nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services']:
-    print('{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}')
-elif args[0] == 'get' and '--watch' in args and args[1] in ('nodes', 'endpointslices.discovery.k8s.io'):
-    while os.getppid() != 1: time.sleep(.05)
 elif args[:2] == ['get', 'nodes']:
     # The size check at create (TASK-310): one node, roomy enough for every test.
     print(json.dumps({'kind': 'NodeList', 'items': [{'metadata': {'name': 'node-a'}, 'spec': {}, 'status': {'conditions': [{'type': 'Ready', 'status': 'True'}], 'allocatable': {'cpu': '64', 'memory': '256Gi'}}}]}))
@@ -107,6 +102,10 @@ elif args[:2] == ['get', 'namespace']:
     if args[2] not in state:
         print('Error from server (NotFound): namespaces not found', file=sys.stderr); sys.exit(1)
     print(json.dumps(state[args[2]]))
+elif args[:2] == ['create', '--raw'] and args[2].endswith('/tokenreviews'):
+    # `pod-of:NAMESPACE` is the token of the Pod in that namespace.
+    namespace = json.load(sys.stdin)['spec']['token'].removeprefix('pod-of:')
+    print(json.dumps({'status': {'authenticated': True, 'audiences': ['adm-lifecycle'], 'user': {'username': 'system:serviceaccount:' + namespace + ':adm-runtime', 'extra': {'authentication.kubernetes.io/pod-uid': ['8b7dcaa0-fb7b-4e43-a668-23a2ae131a0a']}}}}))
 elif args[0] == 'apply':
     doc = json.load(sys.stdin)
     with locked():
