@@ -32,21 +32,32 @@ write_credentials() {
 case "$action" in
   start | attach | boot) ;;
   exited)
-    # tmux's pane-died hook on session claude (below): Claude has exited and
-    # its pane is kept (remain-on-exit) so its last screen can be read. Keep
-    # status and screen in $state/exit.json for the runner, which shows them
-    # in adm list/status instead of a bare "not running" (TASK-309), then end
-    # the session as if the pane had closed.
-    screen=$(tmux capture-pane -p -t =claude: 2>/dev/null || true)
-    log "Claude Code exited with status ${2:-unknown}"
+    # `exited PANE`: Claude has exited and its pane is kept (remain-on-exit)
+    # so its last screen can be read. Keep status and screen in
+    # $state/exit.json for the runner, which shows them in adm list/status
+    # instead of a bare "not running" (TASK-309), then end the session as if
+    # the pane had closed. Run by tmux's pane-died hook (below) and by the next
+    # start, because tmux can miss that Claude ended and never run the hook
+    # (ADM-357). One at a time, and only for that pane while it is dead: a hook
+    # that comes late finds it gone and never touches a newer Claude.
+    pane=$2
+    exec 8>> "$state/exited.lock"
+    flock 8
+    dead=$(tmux display-message -p -t "$pane" '#{pane_dead} #{pane_dead_status}' 2>/dev/null || true)
+    case "$dead" in 1*) ;; *) exit 0 ;; esac
+    # Empty when a signal ended Claude, or when tmux missed the end.
+    status=${dead#1}
+    status=${status# }
+    screen=$(tmux capture-pane -p -t "$pane" 2>/dev/null || true)
+    log "Claude Code exited with status ${status:-unknown}"
     printf '%s' "$screen" | node -e '
       const fs = require("fs");
       const [file, status] = process.argv.slice(1);
       const screen = fs.readFileSync(0, "utf8").split("\n").filter((line) => line.trim() && !line.startsWith("Pane is dead")).slice(-15).join("\n");
-      fs.writeFileSync(`${file}.tmp`, JSON.stringify({ status: Number(status), at: new Date().toISOString(), screen }));
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify({ status: status ? Number(status) : undefined, at: new Date().toISOString(), screen }));
       fs.renameSync(`${file}.tmp`, file);
-    ' "$state/exit.json" "${2:-}"
-    tmux kill-session -t =claude 2>/dev/null || true
+    ' "$state/exit.json" "$status"
+    tmux kill-session -t "$pane" 2>/dev/null || true
     exit 0
     ;;
   run)
@@ -261,7 +272,7 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
       sleep "$due"
     done
     ;;
-  *) echo "usage: adm-claude start|attach|boot|run|exited" >&2; exit 2 ;;
+  *) echo "usage: adm-claude start|attach|boot|run|exited PANE" >&2; exit 2 ;;
 esac
 if [ "$action" = boot ] && [ ! -f "$state/enabled" ]; then exit 0; fi
 # A failed boot (ADM-195) keeps why in $state/boot-failed.json, which the
@@ -299,10 +310,10 @@ if [ "$action" = start ] && [ "${2:-}" = --task ]; then
   cat > "$state/task.tmp"
   mv "$state/task.tmp" "$state/task"
 fi
-# A pane that died but whose hook has not ended the session yet is gone too.
-if [ "$(tmux display-message -p -t =claude: '#{pane_dead}' 2>/dev/null)" = 1 ]; then
-  tmux kill-session -t =claude
-fi
+# A Claude that ended but whose session is still there: its exit is saved and
+# the session ended here, or by its hook if that is at it already.
+ended=$(tmux display-message -p -t =claude: '#{?pane_dead,#{pane_id},}' 2>/dev/null || true)
+if [ -n "$ended" ]; then "$0" exited "$ended"; fi
 # Installation MCP connectors, written only when Claude is about to start: it
 # reads them only then, so mcp.json stays the list the running Claude loaded,
 # which the runner compares with the installation's (ADM-177). Tokens are
@@ -335,7 +346,7 @@ if ! tmux has-session -t =claude 2>/dev/null; then
   self=$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")
   tmux new-session -d -s claude -x 200 -y 50 -c "$cwd" "exec sleep 86400" \; \
     set-option -w -t =claude: remain-on-exit on \; \
-    set-hook -w -t =claude: pane-died "run-shell \"ADM_CLAUDE_STATE='$state' '$self' exited #{pane_dead_status}\"" \; \
+    set-hook -w -t =claude: pane-died "run-shell \"ADM_CLAUDE_STATE='$state' '$self' exited #{pane_id}\"" \; \
     respawn-pane -k -t =claude: -c "$cwd" adm-claude run --remote-control "$name" 9>&-
 fi
 exec 9>&-

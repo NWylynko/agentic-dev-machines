@@ -305,16 +305,17 @@ export class ClaudeCodeSession {
     // tmux 3.3 answers a missing session with an empty line and exit 0 while
     // another session (claude-credentials) exists; that read as pid 0 and
     // "not ready after 60 s" (TASK-309). A dead pane is kept only until
-    // adm-claude's pane-died hook has saved its exit and ended the session.
+    // `adm-claude exited` has saved its exit and ended the session.
     const [pid, created, dead] = output.trim().split(" ").map(Number);
     if (!pid || dead === 1) return undefined;
     return { pid, createdAt: created! * 1000 };
   }
 
   /**
-   * How Claude last exited (TASK-309): from its dead pane while adm-claude's
-   * pane-died hook is still saving it, else from `$state/exit.json`, which
-   * that hook (`adm-claude exited`) writes before it ends the session.
+   * How Claude last exited (TASK-309): from its dead pane until `adm-claude
+   * exited` (tmux's pane-died hook, or the next start if tmux never ran it)
+   * has saved it, else from `$state/exit.json`, which that writes before it
+   * ends the session.
    */
   async lastExit(): Promise<string | undefined> {
     const dead = await this.tmux(
@@ -339,7 +340,8 @@ export class ClaudeCodeSession {
     } catch {
       return undefined; // none yet, or being written: the next read sees it
     }
-    return `it exited with status ${exit.status} at ${exit.at}; its last screen:\n${exit.screen}`;
+    // No status: a signal ended it, or tmux missed the end (ADM-357).
+    return `it exited${exit.status === undefined ? "" : ` with status ${exit.status}`} at ${exit.at}; its last screen:\n${exit.screen}`;
   }
 
   /**
