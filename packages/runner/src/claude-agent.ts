@@ -345,8 +345,8 @@ export class ClaudeCodeSession {
   /**
    * Why the Pod's boot (`adm-claude boot`, run after the runner's lease) did
    * not start Claude (ADM-195), from `$state/boot-failed.json`, which the next
-   * boot or start removes. The runner runs the boot again once the lifecycle
-   * reconnects (runAfterLeaseCommand in main.ts).
+   * boot or start removes. The runner runs the boot again once the lifecycle or
+   * provider-auth is back (runAfterLeaseCommand in main.ts).
    */
   async bootFailure(): Promise<string | undefined> {
     let failed: { status?: number; at?: string; reason?: string };
@@ -357,7 +357,7 @@ export class ClaudeCodeSession {
     } catch {
       return undefined; // none, or being written: the next read sees it
     }
-    return `Claude Code did not start: adm-claude boot failed with status ${failed.status} at ${failed.at} (${failed.reason || "no reason given"}); it runs again when the lifecycle reconnects, or start it with adm ${this.config.name}`.slice(
+    return `Claude Code did not start: adm-claude boot failed with status ${failed.status} at ${failed.at} (${failed.reason || "no reason given"}); it runs again when provider-auth is back or has a new login, or when the lifecycle reconnects; or start it with adm ${this.config.name}`.slice(
       0,
       2000,
     );

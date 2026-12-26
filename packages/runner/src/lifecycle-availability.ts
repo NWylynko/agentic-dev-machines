@@ -17,12 +17,6 @@ export function suspendLifecycleAvailability(cause: unknown) {
 }
 
 const reconnectListeners = new Set<() => void>();
-let reconnects = 0;
-
-/** How many times the lifecycle came back after being unavailable. */
-export function lifecycleReconnects() {
-  return reconnects;
-}
 
 /**
  * Calls `listener` each time the lifecycle is reachable again after a call
@@ -38,7 +32,6 @@ export function restoreLifecycleAvailability() {
   const reconnected = unavailable !== undefined;
   unavailable = undefined;
   if (reconnected) {
-    reconnects += 1;
     for (const listener of reconnectListeners) listener();
   }
   for (const waiter of waiters) {

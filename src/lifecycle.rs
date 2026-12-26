@@ -658,6 +658,8 @@ pub fn serve(mut cli: crate::Cli, bind: &str, port: u16) -> Result<()> {
     crate::workspace_egress::spawn_cluster_watchers(&cli);
     // Puts a dead node's agents back in line (ADM-250).
     crate::lost_agents::spawn_lost_agent_watcher(cli.clone_for_lifecycle(), wake.clone());
+    // Claude boots that the last lifecycle turned away (ADM-195).
+    crate::turned_away::remember_all_running(&cli)?;
     // After the first store open above, which creates the database.
     let bases_cli = cli.clone_for_lifecycle();
     thread::spawn(move || {

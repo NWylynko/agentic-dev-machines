@@ -23,7 +23,6 @@ import { reportActivity } from "./activity.ts";
 import {
   failLifecycleAvailability,
   lifecycleAvailabilityError,
-  lifecycleReconnects,
   onLifecycleReconnected,
   restoreLifecycleAvailability,
   suspendLifecycleAvailability,
@@ -697,17 +696,19 @@ function runtimeStartingError() {
 // slow helper must not hold up serving; a failure is logged, and the helper
 // itself says what to run.
 //
-// A failure runs the command again once, when the lifecycle is next reachable
-// after being unavailable (ADM-195): a boot that failed because the lifecycle
-// was restarting comes back with it. If the lifecycle already came back while
-// the command ran, it runs again at once. A success never runs again. No
-// timer: a failure with no outage behind it waits for the next reconnect, or
-// for a person (`adm NAME` starts Claude).
-let afterLeaseRerunOnReconnect = false;
+// A failure runs the command again once, on the next sign that what it needs is
+// back (ADM-195): the lifecycle is reachable after being unavailable, or it
+// posts /claude-login, because provider-auth is back or has a new login. If
+// the sign came while the command ran, it runs again at once. A success never
+// runs again. No timer: a failure with no outage behind it waits for the next
+// sign, or for a person (`adm NAME` starts Claude).
+let afterLeaseSigns = 0;
+let afterLeaseFailed = false;
 function runAfterLeaseCommand() {
   const command = values["after-lease-command"];
   if (!command) return;
-  const reconnectsAtStart = lifecycleReconnects();
+  afterLeaseFailed = false;
+  const signsAtStart = afterLeaseSigns;
   // Until it ends, a Claude that isn't up yet is starting (ADM-299).
   const claudeBoots = (since?: number) => {
     for (const { claudeCode } of workspaces.values())
@@ -725,7 +726,7 @@ function runAfterLeaseCommand() {
   child.once("exit", (code, signal) => {
     claudeBoots(undefined);
     if (code === 0) return;
-    const reconnectedMeanwhile = lifecycleReconnects() !== reconnectsAtStart;
+    const signMeanwhile = afterLeaseSigns !== signsAtStart;
     process.stderr.write(
       `${JSON.stringify({
         level: "error",
@@ -733,23 +734,28 @@ function runAfterLeaseCommand() {
         command,
         code,
         signal,
-        next: reconnectedMeanwhile
-          ? "the lifecycle reconnected while it ran: running it again now"
-          : "it runs again when the lifecycle reconnects",
+        next: signMeanwhile
+          ? "the lifecycle or provider-auth came back while it ran: running it again now"
+          : "it runs again when the lifecycle or provider-auth is back",
       })}\n`,
     );
     if (stopping || runtimeLeaseError) return;
-    if (reconnectedMeanwhile) runAfterLeaseCommand();
-    else afterLeaseRerunOnReconnect = true;
+    if (signMeanwhile) runAfterLeaseCommand();
+    else afterLeaseFailed = true;
   });
 }
+/** Runs a failed after-lease command again; says whether it did. */
+function rerunFailedAfterLeaseCommand() {
+  afterLeaseSigns += 1;
+  const rerun = afterLeaseFailed && !stopping && !runtimeLeaseError;
+  if (rerun) runAfterLeaseCommand();
+  return rerun;
+}
 onLifecycleReconnected(() => {
-  const rerun = afterLeaseRerunOnReconnect && !stopping && !runtimeLeaseError;
-  afterLeaseRerunOnReconnect = false;
+  const rerun = rerunFailedAfterLeaseCommand();
   process.stderr.write(
     `${JSON.stringify({ level: "info", event: "lifecycle_reconnected", afterLeaseRerun: rerun })}\n`,
   );
-  if (rerun) runAfterLeaseCommand();
 });
 // A slow or unreachable lifecycle at startup is waited out, as renewal does,
 // rather than exiting into Kubernetes restart backoff. Rejections still exit.
@@ -1361,9 +1367,10 @@ app.get("/v1/workspaces/:id/runtime-status", async (c) => {
   return reply(c, 200, await runtimeStatusReport(workspace));
 });
 
-// The lifecycle's push after a Claude login refresh (ADM-217). Like
+// The lifecycle's push after a Claude login refresh (ADM-217), or once
+// provider-auth, which this Pod found away, is back (ADM-195). Like
 // runtime-status, only the NetworkPolicy guards it: it carries nothing and
-// only makes this Pod fetch its own login again.
+// only makes this Pod fetch its own login again, and boot Claude if that failed.
 app.post("/v1/workspaces/:id/claude-login", async (c) => {
   const claude = workspaces.get(openRouteId(c))?.claudeCode;
   if (!claude)
@@ -1371,6 +1378,11 @@ app.post("/v1/workspaces/:id/claude-login", async (c) => {
       404,
       "NOT_A_CLAUDE_AGENT",
       "No Claude Code agent with this workspace ID runs here",
+    );
+  // The boot fetches the login too, but not if an earlier one got that far.
+  if (rerunFailedAfterLeaseCommand())
+    process.stderr.write(
+      `${JSON.stringify({ level: "info", event: "claude_login_told", afterLeaseRerun: true })}\n`,
     );
   await pullClaudeLogin(claude);
   return reply(c, 200, { written: true });

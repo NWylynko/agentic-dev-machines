@@ -210,7 +210,7 @@ test(
     assert.match(shown, /adm-claude boot failed/);
     assert.match(
       shown,
-      /it runs again when the lifecycle reconnects, or start it with adm claude-boot/,
+      /or when the lifecycle reconnects; or start it with adm claude-boot/,
     );
     assert.equal(await claudeUp(), false);
     // The runner notices the outage (a renewal fails), and nothing reruns
