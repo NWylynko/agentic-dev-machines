@@ -786,6 +786,12 @@ elif args[:2] == ['get','pods']:
             (root/'resize-held').touch()
         ending={'deletionTimestamp':'2026-01-01T00:00:00Z'} if (root/('pod-ending-'+namespace)).exists() else {}
         items.append({'kind':'Pod','metadata':{**ending,'name':'workspace-pod','namespace':namespace,'uid':pod_uid,'labels':{'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id,'adm.dev/role':resource['metadata']['labels'].get('adm.dev/role','coding')}},'spec':{'nodeName':node_name,'containers':[{'name':container_name,'image':image,'resources':resources['spec']}]},'status':{'phase':'Running','podIP':runtime_ip,'conditions':conditions,'containerStatuses':[{'name':container_name,'ready':not (root/('pod-not-ready-'+namespace)).exists(),'imageID':image_id,'state':{'running':{}},'resources':resources['status']}]}})
+        # ADM-295: a second Pod of the same workspace, by how it differs from the first.
+        second=root/('second-pod-'+namespace)
+        if second.exists():
+            items.append(json.loads(json.dumps(items[-1])))
+            items[-1]['metadata'].pop('deletionTimestamp',None)
+            merge(items[-1],json.loads(second.read_text()))
     # Other workloads' Pods, on the nodes of nodes.json (TASK-310's committed limits).
     if not selected_namespace and not selected_workspace and (root/'cluster-pods.json').exists():
         items.extend(json.loads((root/'cluster-pods.json').read_text()))
@@ -975,6 +981,11 @@ elif args[0] == 'wait':
     if (root/'fail-wait').exists() and 'deployment/workspace' in args:
         print('injected workspace rollout readiness failure',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['delete','namespace']:
+    # ADM-295: so many deletes give up before the namespace is gone.
+    timeouts=root/'namespace-delete-timeouts'
+    if timeouts.exists() and int(timeouts.read_text()):
+        put(timeouts, str(int(timeouts.read_text())-1))
+        print('error: timed out waiting for the condition on namespaces/'+args[2],file=sys.stderr); sys.exit(1)
     if (root/'hold-delete').exists():
         (root/'deleting-entered').write_text('yes')
         put(root/'delete-process', str(os.getpid()))
@@ -15856,6 +15867,150 @@ fn an_agent_whose_files_are_on_the_dead_node_keeps_its_slot_and_waits_for_it() {
     fixture.sweep_ok();
     assert_eq!(fixture.slots(), "9");
     kept();
+}
+
+impl MaintenanceFixture {
+    /// The files of these workspaces are on node-c's own disk, and each runs there.
+    fn files_on_node_c(&self, workspaces: &[&Value]) {
+        let affinity = json!({"required":{"nodeSelectorTerms":[{"matchExpressions":[
+            {"key":"kubernetes.io/hostname","operator":"In","values":["node-c"]}]}]}});
+        let volumes: Vec<Value> = workspaces
+            .iter()
+            .map(|workspace| {
+                json!({"metadata":{"name":format!("pv-{}", id_of(workspace))},"spec":{
+                    "nodeAffinity":affinity,
+                    "claimRef":{"namespace":workspace["namespace"],"name":"work"}}})
+            })
+            .collect();
+        fs::write(
+            self.file("volumes.json"),
+            json!({"items":volumes}).to_string(),
+        )
+        .unwrap();
+        for workspace in workspaces {
+            self.runs_on(workspace, "node-c");
+        }
+    }
+}
+
+/// ADM-295: five minutes after a node dies Kubernetes evicts its Pods and makes
+/// new ones, which no other node can take. The workspace still only waits for
+/// its node, and its commands say so. Several Pods for any other reason stay
+/// what they are: nobody can tell which one is the workspace's.
+#[test]
+fn an_evicted_workspace_still_waits_for_the_node_that_holds_its_files() {
+    let fixture = start_power_fixture();
+    let evicted = fixture.ready_workspace(workspace_spec("evicted"));
+    let doubled = fixture.ready_workspace(workspace_spec("doubled"));
+    fixture.files_on_node_c(&[&evicted, &doubled]);
+    let name = |what: &str, workspace: &Value| {
+        fixture.file(&format!(
+            "{what}-{}",
+            workspace["namespace"].as_str().unwrap()
+        ))
+    };
+    fs::write(name("pod-ending", &evicted), "").unwrap();
+    fs::write(name("pod-not-ready", &evicted), "").unwrap();
+    let unscheduled = json!({"metadata":{"name":"workspace-pod-2","uid":"second"},
+        "spec":{"nodeName":null},"status":{"phase":"Pending","podIP":null,"containerStatuses":null}});
+    let write = |workspace: &Value, second: &Value| {
+        fs::write(name("second-pod", workspace), second.to_string()).unwrap();
+    };
+    write(&evicted, &unscheduled);
+    // Its first Pod isn't being deleted.
+    write(&doubled, &unscheduled);
+    let status = |workspace: &Value| {
+        let (list, _) = fixture.cli_ok(&["list", "--json"]);
+        let list: Value = serde_json::from_str(&list).unwrap();
+        let list = list.as_array().unwrap();
+        let found = list.iter().find(|w| w["id"] == workspace["id"]).unwrap();
+        found["runtime_status"].clone()
+    };
+    let several = "multiple Pods match the canonical workspace ID";
+    let waits = "waiting for node node-c, which holds its files";
+    fs::write(fixture.file("scratch-provisioner"), "rancher.io/local-path").unwrap();
+    fixture.nodes(&[("node-c", "Unknown", 400)]);
+
+    let shown = status(&evicted);
+    assert_eq!(shown["activity"]["error"], waits, "{shown}");
+    assert_eq!(shown["error"], Value::Null, "{shown}");
+    assert_eq!(shown["nodeName"], "node-c", "{shown}");
+    assert_eq!(shown["ready"], false, "{shown}");
+    for command in ["list", "status"] {
+        let arguments: &[&str] = if command == "list" {
+            &["list"]
+        } else {
+            &["status", "evicted"]
+        };
+        let (output, _) = fixture.cli_ok(arguments);
+        assert!(output.contains(waits), "{command}: {output}");
+        let line = output.lines().find(|line| line.contains(several));
+        assert!(
+            !line.is_some_and(|line| line.contains("evicted")),
+            "{output}"
+        );
+    }
+    for arguments in [
+        &["history", "evicted"][..],
+        &["prompt", "evicted", "Go on."],
+    ] {
+        let output = fixture.cli(arguments).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{arguments:?}");
+        assert!(
+            error.contains(&format!("could not reach evicted: {waits}")),
+            "{arguments:?}: {error}"
+        );
+    }
+
+    assert_eq!(status(&doubled)["error"], several);
+    // One more that runs, on a live node, beside the one being deleted.
+    write(
+        &evicted,
+        &json!({"metadata":{"name":"workspace-pod-2","uid":"second"},"spec":{"nodeName":"node-a"}}),
+    );
+    assert_eq!(status(&evicted)["error"], several);
+    write(&evicted, &unscheduled);
+    assert_eq!(status(&evicted)["activity"]["error"], waits);
+    // The node is up, so nothing waits for it.
+    fixture.nodes(&[]);
+    assert_eq!(status(&evicted)["error"], several);
+    // With Longhorn the files can go to another node.
+    fixture.nodes(&[("node-c", "Unknown", 400)]);
+    fs::remove_file(fixture.file("scratch-provisioner")).unwrap();
+    assert_eq!(status(&evicted)["error"], several);
+}
+
+/// ADM-295: adm-failover gives up a dead node after as long as a destroy waits
+/// for the namespace. So one admitted as the node dies waits once more, but only
+/// where the files are on a node that is down.
+#[test]
+fn a_destroy_waits_until_the_dead_node_with_its_files_is_given_up() {
+    let fixture = start_power_fixture();
+    let workspaces = ["on-dead-node", "on-live-node", "with-longhorn"]
+        .map(|name| fixture.ready_workspace(workspace_spec(name)));
+    fixture.files_on_node_c(&workspaces.each_ref());
+    let destroy = |workspace: &Value, outcome: &str| {
+        fs::write(fixture.file("namespace-delete-timeouts"), "1").unwrap();
+        let operation = fixture.admitted("delete", id_of(workspace), json!({}));
+        fixture.operation_reaches(&operation, outcome)
+    };
+    let provisioner = fixture.file("scratch-provisioner");
+    fs::write(&provisioner, "rancher.io/local-path").unwrap();
+    let [dead, live, longhorn] = &workspaces;
+    let timed_out = "timed out waiting for the condition on namespaces";
+
+    fixture.nodes(&[]);
+    let failed = destroy(live, "failed");
+    assert!(failed["lastError"].as_str().unwrap().contains(timed_out));
+
+    fixture.nodes(&[("node-c", "Unknown", 100)]);
+    destroy(dead, "completed");
+    assert_eq!(fixture.record(id_of(dead))["phase"], "deleted");
+
+    fs::remove_file(&provisioner).unwrap();
+    let failed = destroy(longhorn, "failed");
+    assert!(failed["lastError"].as_str().unwrap().contains(timed_out));
 }
 
 /// ADM-295: when the volumes can't be read, a dead node's agent goes back in

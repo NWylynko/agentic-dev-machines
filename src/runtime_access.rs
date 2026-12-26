@@ -36,11 +36,16 @@ fn pod_identity(
         .runtime_status
         .as_ref()
         .context("workspace runtime status is unavailable; retry `adm status`")?;
-    // Nobody read its Pod, so it isn't known to be gone (ADM-317).
-    if let Some(error) = status["error"]
-        .as_str()
-        .filter(|_| status["podPhase"].is_null())
-    {
+    // Nobody read its Pod, so it isn't known to be gone (ADM-317), or it can't
+    // answer before its node is back (ADM-295).
+    let unreachable = if status["waitsForNodes"].is_array() {
+        &status["activity"]["error"]
+    } else if status["podPhase"].is_null() {
+        &status["error"]
+    } else {
+        &Value::Null
+    };
+    if let Some(error) = unreachable.as_str() {
         let advice = if repeatable {
             "Trying again is safe.".to_owned()
         } else {

@@ -3683,27 +3683,41 @@ pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {
             Ok(())
         })?;
     }
-    lifecycle_stage(
+    let remove_namespace = || {
+        kubectl(
+            cli,
+            &[
+                "delete",
+                "namespace",
+                &w.namespace,
+                "--ignore-not-found=true",
+                "--wait=true",
+                "--timeout=180s",
+            ],
+            None,
+        )
+    };
+    let removed = lifecycle_stage(
         cli,
         "destroy",
         &w.name,
         "waiting for namespace removal",
-        || {
-            kubectl(
-                cli,
-                &[
-                    "delete",
-                    "namespace",
-                    &w.namespace,
-                    "--ignore-not-found=true",
-                    "--wait=true",
-                    "--timeout=180s",
-                ],
-                None,
-            )?;
-            Ok(())
-        },
-    )?;
+        remove_namespace,
+    );
+    if let Err(error) = removed {
+        // adm-failover removes the Pods from a dead node, but only once it has
+        // been down for as long as this waited (ADM-295).
+        let Some(nodes) = crate::lifecycle::waits_for_nodes(cli, &w) else {
+            return Err(error);
+        };
+        let stage = format!(
+            "waiting for its Pods to be removed from {}, which is down",
+            nodes.join(", ")
+        );
+        lifecycle_stage(cli, "destroy", &w.name, &stage, || {
+            crate::lifecycle::without_worker(remove_namespace)
+        })?;
+    }
     if w.repository_bases.is_some() {
         // Not waited for (ADM-196): a node has one VolumeAttachment for every
         // workspace's bases PV, so Kubernetes can keep this one Terminating

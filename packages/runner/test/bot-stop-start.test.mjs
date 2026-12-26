@@ -329,6 +329,19 @@ test(
         /This try sent it nothing\. .*If an earlier try may have arrived, look with monitorAgent first/,
       );
 
+    // One that waits for the node with its files has a Pod there, which can't
+    // answer (ADM-295).
+    const waits = "waiting for node n3, which holds its files";
+    c.agent.runtime_status = {
+      podPhase: "Running",
+      podIP: "192.0.2.1",
+      ready: false,
+      waitsForNodes: ["n3"],
+      activity: { status: "unavailable", error: waits },
+    };
+    const waiting = await c.call("promptAgent", { agentId, message: "After." });
+    assert.ok(waiting.error?.includes(waits), waiting.error);
+
     // An agent whose Pod really is missing is still told apart.
     c.agent.runtime_status = {
       podPhase: "Missing",

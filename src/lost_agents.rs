@@ -28,7 +28,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use k8s_openapi::api::{
     apps::v1::Deployment,
-    core::v1::{Node, Pod},
+    core::v1::{Namespace, Node, Pod},
 };
 use kube::{
     Api, Client, ResourceExt,
@@ -86,6 +86,13 @@ pub async fn slot_holders(client: &Client) -> Result<HashSet<String>> {
 
 /// Whether the workspace is meant to have a Pod: not stopped, nor destroyed.
 pub async fn should_run(client: &Client, namespace: &str) -> Result<bool> {
+    // Kubernetes deletes the Pods of such a namespace first. Its Deployment
+    // stays as it was until they are gone, so that doesn't tell.
+    let namespaces: Api<Namespace> = Api::all(client.clone());
+    let found = answered(REQUEST_TIMEOUT, namespaces.get_opt(namespace)).await?;
+    if found.is_none_or(|found| found.metadata.deletion_timestamp.is_some()) {
+        return Ok(false);
+    }
     let deployments: Api<Deployment> = Api::namespaced(client.clone(), namespace);
     let deployment = answered(REQUEST_TIMEOUT, deployments.get_opt("workspace")).await?;
     Ok(deployment.is_some_and(|deployment| {
