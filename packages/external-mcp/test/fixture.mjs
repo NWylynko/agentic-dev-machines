@@ -292,7 +292,8 @@ export async function startCluster(
       },
     );
     const output = capture(child);
-    const [code] = await once(child, "exit");
+    // Not "exit", which can come before the last of its output.
+    const [code] = await once(child, "close");
     return { code, ...output };
   };
 
@@ -331,7 +332,7 @@ export async function startCluster(
       } catch {}
     });
     if (publicUrl === undefined) {
-      const [code] = await once(child, "exit");
+      const [code] = await once(child, "close");
       return { code, log };
     }
     const listening = await new Promise((resolve, reject) => {
