@@ -363,6 +363,38 @@ export class ClaudeCodeSession {
     );
   }
 
+  /**
+   * Whether an `adm-claude start` is at work that has not made the tmux session
+   * yet (ADM-343): it holds `$state/starting.lock` until then, and one that
+   * fails or is killed holds it no longer. Like a boot, for at most the time
+   * that Claude has to come up.
+   */
+  private async startUnderWay() {
+    const lock = join(this.state, "starting.lock");
+    const since = await stat(lock).then(
+      ({ mtimeMs }) => mtimeMs,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined; // never started here
+        throw error;
+      },
+    );
+    if (since === undefined || Date.now() - since >= CLAUDE_READY_DEADLINE_MS)
+      return false;
+    // Shared, so that two looks at once never take each other for a start.
+    return execFileAsync("flock", [
+      "--shared",
+      "--nonblock",
+      lock,
+      "true",
+    ]).then(
+      () => false,
+      (error: { code?: unknown }) => {
+        if (error.code === 1) return true;
+        throw error;
+      },
+    );
+  }
+
   /** The record of the Claude in `pane`, or undefined before its first one. */
   async record({
     pid,
@@ -476,6 +508,11 @@ export class ClaudeCodeSession {
       )
         return { status: "starting" };
       const exit = await this.lastExit();
+      if (!exit) {
+        if (await this.startUnderWay()) return { status: "starting" };
+        // That start may have ended well since the look at the pane above.
+        if (await this.pane()) return this.status();
+      }
       return {
         status: "error",
         error: (exit

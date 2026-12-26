@@ -333,6 +333,99 @@ test(
   },
 );
 
+// ADM-343: adm create marks Claude enabled, then gets its connectors and login
+// before the tmux session exists. Until that start is over nothing has failed;
+// what did fail or end is reported as ever.
+for (const role of ["coding", "bot"])
+  test(
+    `a Claude that adm create is still starting says so, and a failed start or an ended Claude is still an error (${role})`,
+    { skip, timeout: 120000 },
+    async (t) => {
+      const c = await claudeWorkspace(t, { role });
+      const bin = join(c.state, "..", "fake-bin");
+      await mkdir(bin, { recursive: true });
+      const reached = join(bin, "reached");
+      const outcome = join(bin, "outcome");
+      // The step after the marker, held until `outcome` says how it ends.
+      await writeFile(
+        join(bin, "adm-claude-mcp"),
+        `#!/bin/sh\n[ "$1" = config ] || exec '${imageDir}adm-claude-mcp' "$@"\n: > '${reached}'\nwhile [ -e '${reached}' ] && [ ! -s '${outcome}' ]; do sleep 0.05; done\n[ "$(cat '${outcome}')" = ok ] || exit 7\nexec '${imageDir}adm-claude-mcp' "$@"\n`,
+        { mode: 0o755 },
+      );
+      const start = async () => {
+        await rm(reached, { force: true });
+        await rm(outcome, { force: true });
+        const ended = c
+          .admClaude(["start", "--task"], "the task", {
+            PATH: `${bin}:${imageDir}:${process.env.PATH}`,
+          })
+          .then(
+            () => "started",
+            (error) => error.message,
+          );
+        await c.within(
+          (async () => {
+            while (!(await readFile(reached).catch(() => undefined)))
+              await new Promise((resolve) => setTimeout(resolve, 20));
+          })(),
+          "the start under way",
+        );
+        return async (how) => {
+          await writeFile(outcome, how);
+          return c.within(ended, "the start is over");
+        };
+      };
+
+      let finish = await start();
+      assert.deepEqual(await c.activity(), { status: "starting" });
+      assert.match(await finish("fail"), /adm-claude start --task/);
+      assert.deepEqual(await c.activity(), {
+        status: "error",
+        error:
+          "Claude Code is not running: its tmux session claude ended. See why with adm claude-131",
+      });
+
+      finish = await start();
+      assert.deepEqual(await c.activity(), { status: "starting" });
+      assert.equal(await finish("ok"), "started");
+      await c.within(
+        c.activityUntil((a) => {
+          assert.notEqual(a.status, "error", a.error);
+          return a.status === "idle";
+        }),
+        "idle on the task",
+      );
+
+      // A Claude that ended is known to have, also while the next one starts.
+      const pid = await c.tmux(
+        "display-message",
+        "-p",
+        "-t",
+        "=claude:",
+        "#{pane_pid}",
+      );
+      process.kill(Number(pid), "SIGKILL");
+      const isExit = (a) =>
+        a.status === "error" &&
+        /^Claude Code is not running: it exited/.test(a.error);
+      await c.within(c.activityUntil(isExit), "the exit is reported");
+      await c.within(
+        (async () => {
+          while (!(await readFile(join(c.state, "exit.json")).catch(() => 0)))
+            await new Promise((resolve) => setTimeout(resolve, 20));
+        })(),
+        "the exit is saved",
+      );
+      finish = await start();
+      assert.ok(isExit(await c.activity()), JSON.stringify(await c.activity()));
+      assert.equal(await finish("ok"), "started");
+      await c.within(
+        c.activityUntil((a) => a.status === "idle"),
+        "idle again",
+      );
+    },
+  );
+
 test(
   "a Claude agent's status comes from Claude's session record, and Pi takes no turns",
   { skip, timeout: 120000 },
@@ -825,9 +918,7 @@ for (const role of ["coding", "bot"])
       const command = `cat ${fifo} >/dev/null`;
       assert.deepEqual(waitsFor, {
         kind: "command",
-        commands: [
-          command.length > 80 ? `${command.slice(0, 79)}…` : command,
-        ],
+        commands: [command.length > 80 ? `${command.slice(0, 79)}…` : command],
       });
       assert.ok(seconds < 60, String(seconds));
 
@@ -1487,6 +1578,86 @@ test(
       "the second fresh prompt",
     );
     assert.notEqual(await sessionId(), fresh);
+  },
+);
+
+// ADM-343: Claude's session record says that it waits a moment before its
+// question is in the transcript, and a permission screen has no question.
+test(
+  "adm prompt --wait shows the question Claude asks, and nothing in its place when there is none",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    const adm = await admReachingRunner(t, c.runner.url);
+    await c.admClaude(["start", "--task"], "warm up");
+    await c.within(
+      c.api.waitFor((line) => line.text === "warm up"),
+      "the task",
+    );
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "idle after the task",
+    );
+    const waited = adm(["prompt", "claude-131", "go on HOLD", "--wait"]);
+    await c.within(
+      c.api.waitFor((line) => line.text?.endsWith("go on HOLD")),
+      "the turn streams",
+    );
+    const { file, record } = await sessionRecordOf(c);
+    await writeFile(
+      file,
+      JSON.stringify({
+        ...record,
+        status: "waiting",
+        waitingFor: "permission prompt",
+      }),
+    );
+    const unasked = await c.within(waited, "the wait ends");
+    assert.equal(unasked.code, 1, JSON.stringify(unasked));
+    assert.equal(
+      unasked.stderr,
+      "adm: claude-131 is waiting on its own question; answer it with adm claude-131\n",
+    );
+    c.api.release();
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "idle after the held turn",
+    );
+
+    // The answer with a question, from a stand-in for the runner: with Claude
+    // it is chance whether the question is in the transcript in time.
+    const turn = {
+      status: "waiting",
+      pendingQuestions: [
+        {
+          header: "Colour",
+          question: "Which colour?",
+          multiSelect: false,
+          options: [{ label: "Red", description: "red" }, { label: "Blue" }],
+        },
+      ],
+    };
+    const answering = createServer((request, response) => {
+      request.resume();
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ status: "admitted", turn }));
+    });
+    t.after(() => {
+      answering.closeAllConnections();
+      answering.close();
+    });
+    await new Promise((resolve) => answering.listen(0, "127.0.0.1", resolve));
+    const askingAdm = await admReachingRunner(
+      t,
+      `http://127.0.0.1:${answering.address().port}`,
+    );
+    const asked = await askingAdm(["prompt", "claude-131", "ASK", "--wait"]);
+    assert.equal(asked.code, 1, JSON.stringify(asked));
+    assert.equal(
+      asked.stderr,
+      "adm: claude-131 is waiting on its own question; answer it with adm claude-131:\n  Colour: Which colour?\n    - Red: red\n    - Blue\n",
+    );
   },
 );
 

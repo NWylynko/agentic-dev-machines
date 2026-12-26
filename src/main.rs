@@ -1049,10 +1049,16 @@ fn finish_prompt_wait(name: &str, turn: &Value, timeout: Duration, json: bool) -
             "{name} is still running after {}; the turn continues. Follow it with adm status {name} and adm history {name}",
             format_wait(timeout)
         ),
-        Some("waiting") => anyhow::bail!(
-            "{name} is waiting on its own question; answer it with adm {name}: {}",
-            serde_json::to_string(&turn["pendingQuestions"]).unwrap_or_default()
-        ),
+        Some("waiting") => {
+            // None while Claude hasn't written its question down yet, and for
+            // a screen that isn't a question (ADM-343).
+            let question = question_lines(turn);
+            let separator = if question.is_empty() { "" } else { ":\n" };
+            anyhow::bail!(
+                "{name} is waiting on its own question; answer it with adm {name}{separator}{}",
+                question.join("\n")
+            )
+        }
         _ => anyhow::bail!(
             "the workspace runtime did not report how the turn ended (it may predate adm prompt --wait; run adm update-workspace {name}): {turn}"
         ),
@@ -1609,17 +1615,24 @@ fn chat_cleared_line(clear: &Value) -> Option<String> {
     })
 }
 
-/// What a waiting Claude Code agent asks (TASK-161): its AskUserQuestion,
-/// read from Claude's transcript by the runner.
+/// What a waiting Claude Code agent asks (TASK-161), with its heading.
 fn pending_question_lines(workspace: &Value, activity: &Value) -> Vec<String> {
-    let Some(questions) = activity["pendingQuestions"].as_array() else {
-        return Vec::new();
-    };
-    let name = workspace["name"].as_str().unwrap_or("NAME");
-    let mut lines = vec![format!(
-        "Waiting on its own question (answer it with adm {name}):"
-    )];
-    for question in questions {
+    let mut lines = question_lines(activity);
+    if !lines.is_empty() {
+        let name = workspace["name"].as_str().unwrap_or("NAME");
+        lines.insert(
+            0,
+            format!("Waiting on its own question (answer it with adm {name}):"),
+        );
+    }
+    lines
+}
+
+/// The `pendingQuestions` of an activity or a waited-for turn: Claude's
+/// AskUserQuestion, read from its transcript by the runner.
+fn question_lines(waiting: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    for question in waiting["pendingQuestions"].as_array().into_iter().flatten() {
         let header = question["header"]
             .as_str()
             .map(|header| format!("{header}: "))
