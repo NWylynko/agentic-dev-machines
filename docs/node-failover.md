@@ -44,8 +44,10 @@ Without Longhorn a work volume can sit on one node, as `local-path` volumes do. 
 
 - **Which ones:** the node affinity of the volume behind claim `work` leaves only nodes that are down (`src/node_files.rs`). A cloud disk that another live node of its zone can attach moves as always. So does a Longhorn volume, and any volume whose affinity ADM doesn't understand or can't read.
 - **Its slot:** the agent keeps it, and the Cohort gets one slot more for each such agent. Otherwise it would take one from a live node while it can't run. The annotation `adm.dev/counted-nodes` holds that number too, so a stale replica still conflicts. When such an agent ends, its extra slot goes with the next sweep; in those seconds one agent too many can start.
-- **Stopping one:** `adm stop` waits for its runner to answer, so use `adm stop --force`, or `adm destroy`. Once it is meant to have no Pod, `adm-failover` force deletes what is on the dead node. An update waits for the node.
-- **What you see:** `adm list` and `adm status` say `waiting for node k2, which holds its files`, as soon as the node isn't Ready.
+- **Stopping one:** `adm stop` waits for its runner to answer, so use `adm stop --force`. An update waits for the node.
+- **Destroying one** finishes while the node is away.
+- **How failover knows:** a workspace that is stopped (its Deployment `workspace` at 0) or destroyed (its namespace being deleted) is meant to have no Pod, so `adm-failover` force deletes what is on the dead node. The Deployment alone doesn't tell for a destroyed one: Kubernetes removes the Pods of a namespace first and leaves the Deployment at 1 until they are gone. Failover acts only once the node has been down for 180 s, as long as a destroy waits for the namespace. So when that wait runs out and the files are on a node that is down, a destroy waits up to 180 s more.
+- **What you see:** `adm list` and `adm status` say `waiting for node k2, which holds its files`, as soon as the node isn't Ready, and `adm prompt` and `adm history` give it as the reason. After about 5 minutes Kubernetes evicts the Pod: it stays `Terminating` on the dead node, beside a new one that is `Pending` because no other node can take it. That still counts as waiting. Any other two Pods of one workspace are `multiple Pods match the canonical workspace ID`.
 - **A node that never comes back** took the files with it. Destroy the workspace. If the node was also deleted from the cluster, its waiting agents no longer add slots, and hold theirs until they are destroyed.
 
 ## Known costs
