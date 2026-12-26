@@ -1204,7 +1204,7 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
         (Err(error), Duration::ZERO)
     });
     if without_longhorn {
-        show_waits_for_nodes(cli, workspaces);
+        show_waits_for_nodes(cli, workspaces, &reads.evicted);
     }
     // A queued agent has no Pod yet: its activity is its place in line.
     let ((), queue_took) = timed(|| crate::agent_queue::show_places_in_line(cli, workspaces));
@@ -1275,23 +1275,69 @@ pub(crate) fn enrich_runtime_status(cli: &crate::Cli, workspaces: &mut [Workspac
 
 /// Says which node holds the files of a workspace that doesn't answer, when
 /// that node is down (ADM-295). A read that fails leaves the list as it was.
-fn show_waits_for_nodes(cli: &crate::Cli, workspaces: &mut [Workspace]) {
-    use k8s_openapi::api::core::v1::{Node, PersistentVolume};
+fn show_waits_for_nodes(
+    cli: &crate::Cli,
+    workspaces: &mut [Workspace],
+    evicted: &HashMap<String, Vec<Pod>>,
+) {
     let mut silent: Vec<&mut Workspace> = workspaces
         .iter_mut()
         .filter(|w| !["deleted", "stopped", "queued"].contains(&w.phase.as_str()))
         .filter(|w| {
-            w.runtime_status
-                .as_ref()
-                // With an error of its own, its Pod wasn't read, or failed.
-                .is_some_and(|status| {
-                    status["activity"]["status"] == "unavailable" && status["error"].is_null()
-                })
+            evicted.contains_key(&w.id)
+                || w.runtime_status
+                    .as_ref()
+                    // With an error of its own, its Pod wasn't read, or failed.
+                    .is_some_and(|status| {
+                        status["activity"]["status"] == "unavailable" && status["error"].is_null()
+                    })
         })
         .collect();
     if silent.is_empty() {
         return;
     }
+    let Some(waiting) = waiting_for_nodes(cli) else {
+        return;
+    };
+    for workspace in &mut silent {
+        let Some(nodes) = waiting.get(&workspace.namespace) else {
+            continue;
+        };
+        if let Some(pods) = evicted.get(&workspace.id) {
+            let there = |pod: &Pod| {
+                let node = pod.spec.as_ref().and_then(|spec| spec.node_name.as_ref());
+                node.is_some_and(|node| nodes.contains(node))
+            };
+            if !pods.iter().all(there) {
+                continue;
+            }
+            let mut status = pod_runtime_status(&serde_json::json!(pods[0]));
+            status["selectedModel"] = Value::Null;
+            workspace.runtime_status = Some(status);
+        }
+        if let Some(status) = &mut workspace.runtime_status {
+            status["ready"] = Value::Bool(false);
+            status["waitsForNodes"] = serde_json::json!(nodes);
+            status["activity"] = serde_json::json!({
+                "status":"unavailable",
+                "error":crate::node_files::explain(nodes),
+            });
+        }
+    }
+}
+
+/// The nodes that a workspace's files are on, when all of them are down.
+/// `None` also with Longhorn, and when that can't be read.
+pub(crate) fn waits_for_nodes(cli: &crate::Cli, workspace: &Workspace) -> Option<Vec<String>> {
+    if !crate::longhorn_storage::runs_without_longhorn(cli) {
+        return None;
+    }
+    waiting_for_nodes(cli)?.remove(&workspace.namespace)
+}
+
+/// The same by namespace, for every workspace.
+fn waiting_for_nodes(cli: &crate::Cli) -> Option<BTreeMap<String, Vec<String>>> {
+    use k8s_openapi::api::core::v1::{Node, PersistentVolume};
     fn all<T>(cli: &crate::Cli, what: &str) -> Result<Vec<T>>
     where
         T: kube::Resource<DynamicType = ()> + Clone + std::fmt::Debug + serde::de::DeserializeOwned,
@@ -1307,22 +1353,29 @@ fn show_waits_for_nodes(cli: &crate::Cli, workspaces: &mut [Workspace]) {
         (nodes.join(), volumes)
     });
     let (Ok(Ok(nodes)), Ok(volumes)) = (nodes, volumes) else {
-        return;
+        return None;
     };
-    let waiting = crate::node_files::waiting_for_nodes(&volumes, &nodes, |node| {
+    let is_up = |node: &Node| {
         crate::failover::ready_condition(node).is_some_and(|ready| ready.status == "True")
-    });
-    for workspace in &mut silent {
-        if let Some(nodes) = waiting.get(&workspace.namespace)
-            && let Some(status) = &mut workspace.runtime_status
-        {
-            status["ready"] = Value::Bool(false);
-            status["activity"] = serde_json::json!({
-                "status":"unavailable",
-                "error":crate::node_files::explain(nodes),
-            });
-        }
-    }
+    };
+    Some(crate::node_files::waiting_for_nodes(
+        &volumes, &nodes, is_up,
+    ))
+}
+
+/// The Pods being deleted, when `pods` are what the eviction from a dead node
+/// leaves (ADM-295): those, and at most one new Pod that no node has taken.
+fn evicted(pods: &[&Pod]) -> Option<Vec<Pod>> {
+    let (leaving, new): (Vec<&Pod>, Vec<&Pod>) = pods
+        .iter()
+        .partition(|pod| pod.metadata.deletion_timestamp.is_some());
+    let taken = |pod: &&Pod| {
+        pod.spec
+            .as_ref()
+            .is_some_and(|spec| spec.node_name.is_some())
+    };
+    (!leaving.is_empty() && new.len() <= 1 && !new.iter().any(taken))
+        .then(|| leaving.into_iter().cloned().collect())
 }
 
 fn timed<T>(read: impl FnOnce() -> T) -> (T, Duration) {
@@ -1339,6 +1392,8 @@ struct PodAndRuntimeReads {
     asked: usize,
     /// The names of those that didn't answer.
     unanswered: Vec<String>,
+    /// By workspace ID, the Pods that may have been evicted from a dead node.
+    evicted: HashMap<String, Vec<Pod>>,
 }
 
 /// CPU cores and memory bytes each workspace uses now, from metrics-server:
@@ -1373,6 +1428,7 @@ fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> P
         runtimes_took: Duration::ZERO,
         asked: 0,
         unanswered: Vec::new(),
+        evicted: HashMap::new(),
     };
     match pods {
         Ok(pods) => {
@@ -1406,6 +1462,9 @@ fn enrich_pods_and_runtimes(cli: &crate::Cli, workspaces: &mut [Workspace]) -> P
                         serde_json::json!({"podName":null,"nodeName":null,"podPhase":"Missing","ready":false,"activity":{"status":"unavailable","error":"workspace Pod is missing"},"selectedModel":null}),
                     );
                 } else {
+                    if let Some(pods) = evicted(&matches) {
+                        reads.evicted.insert(workspace.id.clone(), pods);
+                    }
                     workspace.runtime_status = Some(
                         serde_json::json!({"error":"multiple Pods match the canonical workspace ID","activity":{"status":"unavailable","error":"multiple Pods match the canonical workspace ID"},"selectedModel":null}),
                     );

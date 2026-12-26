@@ -1005,6 +1005,7 @@ fn failover_leaves_a_workspace_alone_whose_files_are_on_the_dead_node() {
         ("waits", Some(1)),
         ("stopped", Some(0)),
         ("destroyed", None),
+        ("being-destroyed", Some(1)),
     ] {
         let name = format!("adm-ws-{id}");
         let labels = workspace_labels(&format!("ws-{id}"));
@@ -1032,6 +1033,21 @@ fn failover_leaves_a_workspace_alone_whose_files_are_on_the_dead_node() {
         }
     }
     create_all(&api, &objects);
+    // Kubernetes deletes the Pods of such a namespace first, and keeps its
+    // Deployment as it is until they are gone. An evicted Pod is being deleted
+    // too, and stays.
+    let delete = ["delete", "--wait=false"];
+    kubectl(
+        &api,
+        &[&delete[..], &["namespace", "adm-ws-being-destroyed"]].concat(),
+    );
+    for namespace in ["adm-ws-being-destroyed", "adm-ws-waits"] {
+        kubectl(
+            &api,
+            &[&delete[..], &["pods", "--all", "-n", namespace]].concat(),
+        );
+    }
+    assert_eq!(names(&api, &["pods", "--all-namespaces"]).len(), 8);
     let log = swept(start_sweep(&folder.path().join("failover")));
     assert_eq!(
         names(&api, &["pods", "--all-namespaces"]),

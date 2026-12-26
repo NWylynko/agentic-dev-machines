@@ -21,6 +21,8 @@ export type RuntimeWorkspace = {
     podPhase?: string;
     /** Without a podPhase: why nobody read its Pod (ADM-315). */
     error?: string;
+    /** The nodes with its files, all down (ADM-295); activity.error says so. */
+    waitsForNodes?: string[];
     ready?: boolean;
     /** How long it has been idle, or why it doesn't count as idle. */
     idle?: { forSeconds: number; blockedBy?: string[] };
@@ -240,9 +242,16 @@ export function botAgentManagementFromEnvironment(config: {
         typeof entry === "object" &&
         (entry as RuntimeWorkspace).id === id,
     );
-    const { podIP, podPhase, error } = workspace?.runtime_status ?? {};
-    // Its Pod wasn't read, so it isn't known to be gone (ADM-317).
-    if (error && !podPhase)
+    const { podIP, podPhase, waitsForNodes, activity, ...status } =
+      workspace?.runtime_status ?? {};
+    // Its Pod wasn't read, so it isn't known to be gone (ADM-317), or can't
+    // answer before its node is back.
+    const error = waitsForNodes
+      ? activity?.error
+      : podPhase
+        ? undefined
+        : status.error;
+    if (error)
       throw new Error(
         `Could not reach coding agent ${workspace!.name} (${id}): ${error}. ${
           NEW_REQUEST_EACH_CALL.has(action)
