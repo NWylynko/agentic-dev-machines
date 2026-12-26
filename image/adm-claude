@@ -287,6 +287,13 @@ if [ "$action" = boot ] && [ -z "${ADM_CLAUDE_BOOTING:-}" ]; then
   exit "$status"
 fi
 mkdir -p "$state/config"
+# Held until Claude's tmux session exists or this start fails, however it ends:
+# the kernel lets go of it. It tells the runner that a Claude without a session
+# is starting, not gone (ADM-343); its mtime is since when. tmux must not
+# inherit it (9>&-), or it would be held for as long as Claude runs.
+exec 9>> "$state/starting.lock"
+flock 9
+touch "$state/starting.lock"
 : > "$state/enabled"
 if [ "$action" = start ] && [ "${2:-}" = --task ]; then
   cat > "$state/task.tmp"
@@ -315,7 +322,7 @@ adm-claude-agents-file start "$state" 2>> "$state/agents-file.log" || true
 if ! tmux has-session -t =claude-credentials 2>/dev/null; then
   write_credentials > /dev/null
   tmux new-session -d -s claude-credentials \
-    "exec adm-claude credentials-loop >> '$state/credentials.log' 2>&1"
+    "exec adm-claude credentials-loop >> '$state/credentials.log' 2>&1" 9>&-
 fi
 if ! tmux has-session -t =claude 2>/dev/null; then
   name=$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).name' "$config")
@@ -329,8 +336,9 @@ if ! tmux has-session -t =claude 2>/dev/null; then
   tmux new-session -d -s claude -x 200 -y 50 -c "$cwd" "exec sleep 86400" \; \
     set-option -w -t =claude: remain-on-exit on \; \
     set-hook -w -t =claude: pane-died "run-shell \"ADM_CLAUDE_STATE='$state' '$self' exited #{pane_dead_status}\"" \; \
-    respawn-pane -k -t =claude: -c "$cwd" adm-claude run --remote-control "$name"
+    respawn-pane -k -t =claude: -c "$cwd" adm-claude run --remote-control "$name" 9>&-
 fi
+exec 9>&-
 if [ "$action" = attach ]; then
   # Drawing the session wipes the hint adm printed, and Ctrl-C twice quits
   # Claude: the status line keeps the way out in view (ADM-2).
