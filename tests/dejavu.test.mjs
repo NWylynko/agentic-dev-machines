@@ -449,6 +449,7 @@ test("a recorded run never tests an old program or old packages", { skip: dejavu
 
     // Another program would be as wrong as an old one.
     await project.commit("3");
+    service.runs.length = 0; // This service doesn't look at the commit.
     const other = await project.suite({ path: withDejavu, env: { ...login(service.url), ADM_BIN: "/bin/false" } });
     assert.deepEqual([other.status, other.saw], [0, ["3", "3"]], other.output);
   }
