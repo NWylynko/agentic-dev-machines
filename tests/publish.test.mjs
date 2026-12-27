@@ -311,23 +311,31 @@ test("a failed release run of main is started again once, and no other run ever 
     run_attempt: 1, display_title: "Build", repository, head_repository: { id: 7 },
   };
   const urgent = { ...failed, event: "workflow_dispatch", display_title: "Urgent release: agents can't start" };
+  // The same window, started by hand (ADM-346).
+  const planned = { ...failed, event: "workflow_dispatch", display_title: "Release window" };
   const condition = new Function("github", "startsWith", `return (${rerun.if});`);
   const starts = (run, run_attempt = "1") =>
     condition({ event: { workflow_run: run, repository }, run_attempt }, (text, start) => text.toLowerCase().startsWith(start.toLowerCase()));
   assert.equal(starts(failed), true);
   assert.equal(starts(urgent), true);
+  assert.equal(starts(planned), true);
   // The name that build.yml gives a run. GitHub makes up its own for an empty one.
-  const title = ({ event_name, ref = "refs/heads/main", reason = "" }) =>
-    new Function("github", "inputs", "format", `return ${workflow["run-name"].match(/^\$\{\{(.*)\}\}$/s)[1].replaceAll("inputs.release-reason", 'inputs["release-reason"]')};`)(
-      { event_name, ref }, { "release-reason": reason }, (text, value) => text.replace("{0}", value),
+  const title = ({ event_name, ref = "refs/heads/main", reason = "", planned }) =>
+    new Function("github", "inputs", "format", `return ${workflow["run-name"].match(/^\$\{\{(.*)\}\}$/s)[1].replace(/inputs\.([a-z]+-[a-z]+)/g, 'inputs["$1"]')};`)(
+      { event_name, ref }, { "release-reason": reason, "planned-window": planned }, (text, value) => text.replace("{0}", value),
     );
   assert.equal(title({ event_name: "workflow_dispatch", reason: "agents can't start" }), urgent.display_title);
   assert.equal(title({ event_name: "schedule" }), "Release window");
-  for (const other of [{ event_name: "push" }, { event_name: "pull_request" }, { event_name: "workflow_dispatch" }, { event_name: "workflow_dispatch", ref: "refs/heads/feature", reason: "x" }])
+  assert.equal(title({ event_name: "workflow_dispatch", planned: true }), planned.display_title);
+  for (const other of [{ event_name: "push" }, { event_name: "pull_request" }, { event_name: "workflow_dispatch" }, { event_name: "workflow_dispatch", ref: "refs/heads/feature", reason: "x" }, { event_name: "workflow_dispatch", ref: "refs/heads/feature", planned: true }])
     assert.equal(title(other), "", JSON.stringify(other));
   for (const [why, run] of Object.entries({
     "a second failure": { ...failed, run_attempt: 2 },
     "a second failure of an urgent release": { ...urgent, run_attempt: 2 },
+    "a second failure of a planned window": { ...planned, run_attempt: 2 },
+    "a planned window outside main": { ...planned, head_branch: "feature" },
+    "a pull request with a window's title": { ...planned, event: "pull_request" },
+    "a merge with a window's title": { ...planned, event: "push" },
     "a cancelled run": { ...failed, conclusion: "cancelled" },
     "a green run": { ...failed, conclusion: "success" },
     "a skipped run": { ...failed, conclusion: "skipped" },
@@ -521,7 +529,7 @@ test("a pull request that changes how CI decides needs the workflows-reviewed la
 
 test("gitleaks, pinned by checksum, scans the full history of every pull request", async () => {
   const job = workflow.jobs.secrets;
-  assert.equal(job.if, "github.event_name != 'push' && github.event_name != 'schedule'");
+  assert.equal(job.if, "github.event_name != 'push' && github.event_name != 'schedule' && !inputs.planned-window");
   assert.equal(job.needs, undefined, "what plan answers can't leave it out");
   assert.deepEqual(job.permissions, { contents: "read" });
   assert.equal(job.steps[0].with["fetch-depth"], 0);
@@ -661,7 +669,7 @@ test("an urgent release's notes open with its reason, and the reason reaches no 
   const { body } = (await fixture.state()).releases["sha-0123456789ab"];
   assert.ok(body.startsWith(`**Urgent release:** ${reason}\n\n## What's new\n`), body);
   for (const job of Object.values(workflow.jobs))
-    for (const { run } of job.steps) assert.doesNotMatch(run ?? "", /inputs\.release-reason/);
+    for (const { run } of job.steps) assert.doesNotMatch(run ?? "", /inputs\.(release-reason|planned-window)/);
 });
 
 test("a later main build becomes the default download without changing the previous release", async (t) => {

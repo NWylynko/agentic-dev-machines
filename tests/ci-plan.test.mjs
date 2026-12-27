@@ -23,14 +23,14 @@ const starts = (value, prefix) => value.startsWith(prefix);
 const format = (text, value) => text.replace("{0}", value);
 
 // Whether GitHub starts a job. Every test ran on the planned tree, unless `named` says otherwise.
-function runs(job, { event_name, ref = "refs/heads/main", reason = "", outputs, results = {}, named = {}, cancelled = false }) {
+function runs(job, { event_name, ref = "refs/heads/main", reason = "", planned, outputs, results = {}, named = {}, cancelled = false }) {
   const plan = { tree: "", commit: "", digests: "", ...outputs };
   const full = { verify: { "fully-tested-tree": plan.tree }, repositories: { "fully-tested-tree": plan.tree }, cluster: { workspaces: plan.tree, queue: plan.tree, storage: plan.tree } };
   const needs = Object.fromEntries(
     [jobs[job].needs].flat().map((name) => [name, { result: results[name] ?? "success", outputs: name === "plan" ? plan : { ...full[name], ...named[name] } }]),
   );
   const names = ["github", "inputs", "needs", "cancelled", "always"];
-  const values = [{ event_name, ref }, { "release-reason": reason }, needs, () => cancelled, () => true];
+  const values = [{ event_name, ref }, { "release-reason": reason, "planned-window": planned }, needs, () => cancelled, () => true];
   return Boolean(expression(jobs[job].if, names)(...values, starts, format));
 }
 const text = (outputs) => Object.fromEntries(Object.entries(outputs).map(([name, value]) => [name, String(value)]));
@@ -154,6 +154,8 @@ test("everything the cluster tests import counts as a cluster change", async () 
 const tree = "abc", picked = { tree, commit: "def", digests: '{"adm-code":"sha256:1"}' };
 const release = (run) => ({ outputs: { ...text(plan({ event: run.event_name, ref: "refs/heads/main", release: true, commit: "def" })), ...picked }, ...run });
 const window = release({ event_name: "schedule" });
+// The same window, started by hand (ADM-346).
+const planned = release({ event_name: "workflow_dispatch", planned: true });
 const urgent = release({ event_name: "workflow_dispatch", reason: "agents can't start" });
 const tag = { event_name: "push", ref: "refs/tags/v1.0.0", outputs: { ...text(plan({ event: "push", ref: "refs/tags/v1.0.0" })), tree } };
 // GitHub's result for a job that plan left out.
@@ -171,7 +173,7 @@ test("a merge to main pushes its images and does nothing else", () => {
 });
 
 test("a window and an urgent release test everything on the picked commit, build no images, and an empty window does nothing", () => {
-  for (const run of [window, urgent]) {
+  for (const run of [window, planned, urgent]) {
     assert.deepEqual(plan({ event: run.event_name, ref: "refs/heads/main", release: true, commit: "def" }), { ...everything, image: false });
     const results = left(run);
     assert.deepEqual(results, { image: "skipped", promote: "skipped" });
@@ -189,7 +191,7 @@ test("a window and an urgent release test everything on the picked commit, build
 // The images are on GHCR before anything has tested them, so this is what keeps
 // a red commit from being released.
 test("a release needs this run's own tests, each on the whole of that commit", () => {
-  for (const [name, run] of Object.entries({ window, urgent, tag })) {
+  for (const [name, run] of Object.entries({ window, planned, urgent, tag })) {
     const results = left(run);
     assert.equal(runs("release", { ...run, results }), true, name);
     for (const job of ["plan", "verify", "repositories", "binaries", "cluster", ...(run === tag ? ["promote"] : [])])
@@ -207,11 +209,25 @@ test("a release needs this run's own tests, each on the whole of that commit", (
     assert.equal(runs("release-report", { ...run, results, cancelled: true }), true, "someone is told");
   }
   assert.equal(runs("release", { ...window, results: left(window), ref: "refs/heads/feature" }), false);
+  assert.equal(runs("release", { ...planned, results: left(planned), ref: "refs/heads/feature" }), false);
   assert.equal(runs("release", { ...urgent, results: left(urgent), ref: "refs/heads/feature" }), false);
   assert.equal(runs("release", { ...urgent, results: left(urgent), reason: "" }), false);
   // A version tag's images wait for verify.
   for (const job of ["verify", "repositories", "image"])
     assert.equal(runs("promote", { ...tag, results: { [job]: "failure" } }), false, job);
+});
+
+test("a planned window starts the same jobs as a scheduled one", () => {
+  for (const cancelled of [false, true])
+    for (const [job, { if: condition }] of Object.entries(jobs)) {
+      if (!condition) continue;
+      const [byHand, scheduled] = [planned, window].map((run) => runs(job, { ...run, results: left(run), cancelled }));
+      assert.equal(byHand, scheduled, job);
+    }
+  const input = on.workflow_dispatch.inputs["planned-window"];
+  assert.deepEqual([input.type, input.default, input.required], ["boolean", false, false]);
+  // Any other manual run still scans and reports.
+  for (const job of ["secrets", "tested"]) assert.equal(runs(job, { ...urgent, planned: false, results: left(urgent) }), true, job);
 });
 
 test("every job of a release run takes the picked commit, and its names", async () => {
@@ -232,14 +248,16 @@ test("every job of a release run takes the picked commit, and its names", async 
 
 test("four windows a day, one release run at a time, and no merge loses its images to a later one", () => {
   assert.deepEqual(on.schedule, [{ cron: "15 5,11,17,23 * * *" }]);
-  const values = ({ event_name, ref = "refs/heads/main", sha = "abc", reason = "" }) => [{ workflow: "Build", event_name, ref, sha }, { "release-reason": reason }];
+  const values = ({ event_name, ref = "refs/heads/main", sha = "abc", reason = "", planned }) => [{ workflow: "Build", event_name, ref, sha }, { "release-reason": reason, "planned-window": planned }];
   const group = (run) => concurrency.group.replace(/\$\{\{(.*?)\}\}/g, (_, inner) => expression(inner, ["github", "inputs"])(...values(run), starts, format));
   const release = group({ event_name: "schedule" });
   assert.equal(group({ event_name: "workflow_dispatch", reason: "x" }), release);
+  assert.equal(group({ event_name: "workflow_dispatch", planned: true }), release);
   const others = [
     { event_name: "push" }, { event_name: "push", sha: "abd" }, { event_name: "push", ref: "refs/tags/v1.0.0" }, { event_name: "workflow_dispatch" },
     { event_name: "workflow_dispatch", ref: "refs/heads/feature", reason: "x" }, { event_name: "pull_request", ref: "refs/pull/1/merge" },
   ].map(group);
+  assert.equal(group({ event_name: "workflow_dispatch", ref: "refs/heads/feature", planned: true }), group({ event_name: "workflow_dispatch", ref: "refs/heads/feature" }));
   assert.equal(new Set([release, ...others]).size, others.length + 1, [release, ...others].join(" "));
   assert.equal(concurrency["cancel-in-progress"], "${{ github.event_name == 'pull_request' }}");
 });
@@ -248,16 +266,19 @@ test("four windows a day, one release run at a time, and no merge loses its imag
 // also when rerun-release.yml starts the run a second time.
 test("a reason is refused before anything else runs, and an urgent release only takes main", async () => {
   const pick = jobs.plan.steps.find((step) => step.id === "pick");
-  const picks = (event_name, reason) => expression(pick.if, ["github", "inputs"])({ event_name }, { "release-reason": reason }, starts, format);
-  assert.deepEqual([picks("schedule", ""), picks("workflow_dispatch", "x"), picks("workflow_dispatch", " ")], [true, true, true]);
+  const picks = (event_name, reason, planned) => Boolean(expression(pick.if, ["github", "inputs"])({ event_name }, { "release-reason": reason, "planned-window": planned }, starts, format));
+  assert.deepEqual([picks("schedule", ""), picks("workflow_dispatch", "x"), picks("workflow_dispatch", " "), picks("workflow_dispatch", "", true)], [true, true, true, true]);
   for (const event_name of ["push", "pull_request", "workflow_dispatch"]) assert.equal(picks(event_name, ""), false, event_name);
-  assert.deepEqual([pick.run, pick["continue-on-error"], pick.env.RELEASE_REASON], ["node scripts/release-pick.mjs", undefined, "${{ inputs.release-reason }}"]);
+  assert.deepEqual(
+    [pick.run, pick["continue-on-error"], pick.env.RELEASE_REASON, pick.env.RELEASE_PLANNED],
+    ["node scripts/release-pick.mjs", undefined, "${{ inputs.release-reason }}", "${{ inputs.planned-window }}"],
+  );
   assert.ok(jobs.plan.steps.indexOf(pick) < jobs.plan.steps.findIndex((step) => step.id === "plan"));
   assert.equal(jobs.plan.outputs.digests, "${{ steps.pick.outputs.digests }}");
   // The history and tags it needs. The number 0 would be false, as here.
   const depth = jobs.plan.steps[0].with["fetch-depth"].match(/^\$\{\{(.*)\}\}$/)[1];
-  const deep = (event_name, reason = "") => Number(expression(depth, ["github", "inputs"])({ event_name }, { "release-reason": reason }, starts, format));
-  assert.deepEqual([deep("schedule"), deep("workflow_dispatch", "x"), deep("pull_request"), deep("push"), deep("workflow_dispatch")], [0, 0, 2, 2, 2]);
+  const deep = (event_name, reason = "", planned) => Number(expression(depth, ["github", "inputs"])({ event_name }, { "release-reason": reason, "planned-window": planned }, starts, format));
+  assert.deepEqual([deep("schedule"), deep("workflow_dispatch", "", true), deep("workflow_dispatch", "x"), deep("pull_request"), deep("push"), deep("workflow_dispatch")], [0, 0, 0, 2, 2, 2]);
   // Whatever plan refuses, no job but the two scans and the report starts.
   for (const [name, job] of Object.entries(jobs))
     if (!["plan", "workflows-reviewed", "secrets", "tested", "release-report"].includes(name)) assert.ok([job.needs].flat().includes("plan"), name);

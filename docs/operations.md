@@ -146,13 +146,21 @@ A release includes native archives for Linux amd64/arm64 and macOS x86_64/arm64,
 
 - **Nothing to release:** it stops after a minute if only Markdown, `docs/`, `changes/`, tests or CI changed since the last release.
 - **A commit whose images aren't there** is left for the next window, with a warning that names it.
-- **Late or missing:** GitHub can start a window late, or leave it out. The next one takes everything since the last release, and so do its notes.
+- **Who starts it:** the bot adm-dev, on time, with the command below. GitHub's own schedule comes hours late or not at all, so it is only the fallback.
+- **One release per window:** a second start stops, green, if the latest release was published after the window began, an urgent one included. What was merged since waits for the next window. If the first start failed or found nothing, a second one can still release.
+- **Missing:** the next window takes everything since the last release, and so do its notes.
 - **One at a time:** a release run waits for the one before it, and picks its commit when it really starts.
 
-**Did it work?** Look about 45 minutes after the start:
+**Start a window by hand,** only as the bot that merges, and without `release-reason`. Outside `main` it is refused:
 
 ```sh
-gh run list --workflow build.yml --event schedule --limit 4
+gh workflow run build.yml --ref main -f planned-window=true
+```
+
+**Did it work?** Look about 45 minutes after the start. Windows are named `Release window`, whoever started them:
+
+```sh
+gh run list --workflow build.yml --branch main --limit 40 --json databaseId,displayTitle,event,createdAt,conclusion --jq '.[] | select(.displayTitle == "Release window")'
 gh run view ID
 ```
 
@@ -161,9 +169,9 @@ gh run view ID
 | It says                         | Meaning                                                                    |
 | ------------------------------- | -------------------------------------------------------------------------- |
 | `Released sha-…`                | done                                                                       |
-| `Nothing to release`            | an empty window                                                            |
+| `Nothing to release`            | an empty window, or one that has its release already. The line above says which |
 | `Nothing was released. JOB: TEST` | red. The job and the test that failed, and a link to the log             |
-| no run at all                   | GitHub left the window out                                                 |
+| no run at all                   | nobody started the window, and GitHub left it out                          |
 
 **When it is red,** nothing is released and `latest` stays where it is. The failed jobs start again once by themselves, on the same commit; if they fail again, that window is over. Then merge nothing but the fix or the revert until the cause is known. The next window starts from the newest commit.
 
@@ -177,7 +185,7 @@ gh workflow run build.yml --ref main -f release-reason="agents can't start since
 
 - **The reason is public** and opens the release notes: one plain line, at most 200 characters, without `@ < > [ ]` or a backtick.
 - **It runs the same tests,** and none can be left out. It takes `main`'s newest commit, so wait until that commit's images are there, about 10 minutes after the merge.
-- **Look whether it really started,** with `gh run list --workflow build.yml --event workflow_dispatch`. It waits for a release run that is already going, and GitHub keeps only one waiting: a window that comes meanwhile takes its place, and the urgent run shows as cancelled. The window releases the fix too, but without the reason.
+- **Look whether it really started,** with `gh run list --workflow build.yml --event workflow_dispatch`. It waits for a release run that is already going, and GitHub keeps only one waiting: a window that comes meanwhile takes its place, and the urgent run shows as cancelled. Start it again then: if the run that was going made a release, the window stops too, and doesn't bring the fix (ADM-359).
 - **If it stops because of the reason,** it is started once more by itself and refuses it again. That does no harm: the reason is checked before any other job. Start a new one with a better reason.
 
 Each release's notes start with **What's new**: the change notes (`changes/<id>.md`, format in `changes/README.md`) added since the previous release tag, grouped into New, Fixed, Changed and Removed. Internal notes are left out, and a release with none says "No user-facing changes." Because a release covers everything since the previous tag, docs-only merges, empty windows and red ones in between are included. The full changelog of every release, newest first, is attached to each release as `CHANGELOG.md` (CI never commits it). Releases from before change notes existed are not in it. Render either locally with `node scripts/release-notes.mjs --tag NAME [--all]`. A pull request that touches `src/`, `packages/`, `image/`, `deploy/` or `install.sh` fails the `change-note` check until it adds a note.

@@ -149,10 +149,10 @@ test("the repositories job runs the /repos suite as UID 1000 on every run that v
     run.run.replace('"$RUNS"', "1"),
   );
   assert.equal(on.workflow_dispatch.inputs["repositories-runs"].default, "1");
-  // A manual run has room for 20.
+  // A manual run has room for 20. A planned window is no such run.
   assert.equal(
     job["timeout-minutes"],
-    "${{ github.event_name == 'workflow_dispatch' && 75 || 15 }}",
+    "${{ github.event_name == 'workflow_dispatch' && !inputs.planned-window && 75 || 15 }}",
   );
 });
 
