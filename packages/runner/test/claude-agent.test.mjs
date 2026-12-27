@@ -20,6 +20,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { startTuiFake } from "../../../image/claude-tui-fake-api.mjs";
 import { askIdle, followDrain } from "./drain-stream.mjs";
@@ -146,8 +147,13 @@ async function claudeWorkspace(t, { readyDeadlineMs, role = "coding" } = {}) {
   };
   const tmux = (...args) =>
     run("tmux", args, { env }).then(({ stdout }) => stdout);
+  // Between two looks of a wait. It throws once the test is over, so a wait
+  // that ran out stops looking and never keeps the test process alive.
+  const over = new AbortController();
+  const pause = (ms) => sleep(ms, undefined, { signal: over.signal });
   let runner;
   t.after(async () => {
+    over.abort(new Error("the test is over"));
     await runner?.stop();
     const pid = (
       await tmux(
@@ -198,7 +204,7 @@ async function claudeWorkspace(t, { readyDeadlineMs, role = "coding" } = {}) {
     for (;;) {
       const value = await activity();
       if (test(value)) return value;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await pause(50);
     }
   };
   return {
@@ -209,6 +215,7 @@ async function claudeWorkspace(t, { readyDeadlineMs, role = "coding" } = {}) {
     runtimeStatus,
     activity,
     activityUntil,
+    pause,
     state: env.ADM_CLAUDE_STATE,
     checkout,
     within: (promise, what) => within(promise, 20000, what),
@@ -366,7 +373,7 @@ for (const role of ["coding", "bot"])
         await c.within(
           (async () => {
             while (!(await readFile(reached).catch(() => undefined)))
-              await new Promise((resolve) => setTimeout(resolve, 20));
+              await c.pause(20);
           })(),
           "the start under way",
         );
@@ -396,32 +403,62 @@ for (const role of ["coding", "bot"])
         "idle on the task",
       );
 
-      // A Claude that ended is known to have, also while the next one starts.
-      const pid = await c.tmux(
-        "display-message",
-        "-p",
-        "-t",
-        "=claude:",
-        "#{pane_pid}",
-      );
-      process.kill(Number(pid), "SIGKILL");
+      // A Claude that ended is known to have, also while the next one starts,
+      // which may be at once: tmux's pane-died hook, which saves the exit, may
+      // be at work then, or never have run, because tmux can miss that a
+      // pane's process ended (ADM-357).
+      const pane = async () =>
+        (
+          await c.tmux(
+            "display-message",
+            "-p",
+            "-t",
+            "=claude:",
+            "#{pane_id} #{pane_pid}",
+          )
+        )
+          .trim()
+          .split(" ");
       const isExit = (a) =>
         a.status === "error" &&
-        /^Claude Code is not running: it exited/.test(a.error);
-      await c.within(c.activityUntil(isExit), "the exit is reported");
+        /^Claude Code is not running: it exited[; ]/.test(a.error) &&
+        !/with status/.test(a.error); // a signal ended it: there is none
+      let earlier;
+      for (const hook of ["runs", "is lost"]) {
+        if (hook === "is lost")
+          await c.tmux("set-hook", "-u", "-w", "-t", "=claude:", "pane-died");
+        const [ended, pid] = await pane();
+        process.kill(Number(pid), "SIGKILL");
+        await c.within(
+          c.activityUntil(isExit),
+          `the exit is reported (the hook ${hook})`,
+        );
+        if (earlier) {
+          // The first Claude's hook, so late that the next one ended too.
+          await c.admClaude(["exited", earlier]);
+          assert.deepEqual(await pane(), [ended, pid]);
+        }
+        earlier = ended;
+        finish = await start();
+        const starting = await c.activity();
+        assert.ok(isExit(starting), `${hook}: ${JSON.stringify(starting)}`);
+        assert.equal(await finish("ok"), "started");
+        await c.within(
+          c.activityUntil((a) => a.status === "idle"),
+          `idle again (the hook ${hook})`,
+        );
+      }
+
+      // A hook that comes late leaves the Claude that runs by then alone.
+      const running = await pane();
+      await c.admClaude(["exited", earlier]);
+      assert.deepEqual(await pane(), running);
       await c.within(
-        (async () => {
-          while (!(await readFile(join(c.state, "exit.json")).catch(() => 0)))
-            await new Promise((resolve) => setTimeout(resolve, 20));
-        })(),
-        "the exit is saved",
-      );
-      finish = await start();
-      assert.ok(isExit(await c.activity()), JSON.stringify(await c.activity()));
-      assert.equal(await finish("ok"), "started");
-      await c.within(
-        c.activityUntil((a) => a.status === "idle"),
-        "idle again",
+        c.activityUntil((a) => {
+          assert.notEqual(a.status, "error", a.error);
+          return a.status === "idle";
+        }),
+        "the Claude that runs is left alone",
       );
     },
   );
@@ -679,7 +716,7 @@ test(
             page.body.events.at(-1)?.kind === "assistant"
           )
             return page;
-          await new Promise((resolve) => setTimeout(resolve, 50));
+          await c.pause(50);
         }
       })(),
       "the final reply in the transcript",
@@ -815,7 +852,7 @@ test(
           for (;;) {
             const records = await claudeSessionRecords(sessions);
             if (records.some((record) => record.status === status)) return;
-            await new Promise((resolve) => setTimeout(resolve, 50));
+            await c.pause(50);
           }
         })(),
         what,
@@ -934,8 +971,7 @@ for (const role of ["coding", "bot"])
       c.api.release();
       await c.within(
         (async () => {
-          while (!(await c.runtimeStatus()).waitsFor)
-            await new Promise((resolve) => setTimeout(resolve, 50));
+          while (!(await c.runtimeStatus()).waitsFor) await c.pause(50);
         })(),
         "waiting again after the turn",
       );
@@ -1017,7 +1053,7 @@ test(
           for (;;) {
             const value = await cache();
             if (test(value)) return value;
-            await new Promise((resolve) => setTimeout(resolve, 50));
+            await c.pause(50);
           }
         })(),
         what,
@@ -1441,7 +1477,7 @@ test(
           const { body } = await c.runner.request(`/v1/workspaces/${id}`);
           if (body.status === "idle" && body.promptCache?.state === "warm")
             return;
-          await new Promise((resolve) => setTimeout(resolve, 50));
+          await c.pause(50);
         }
       })(),
       "idle on a warm cache",
@@ -1498,7 +1534,7 @@ test(
           const cache = (await c.runner.request(`/v1/workspaces/${id}`)).body
             .promptCache;
           if (cache?.state === "warm") return;
-          await new Promise((resolve) => setTimeout(resolve, 50));
+          await c.pause(50);
         }
       })(),
       "the cache is warm after the task",
@@ -1690,7 +1726,7 @@ test(
             `/v1/workspaces/${id}/history?last=3`,
           );
           if (value.body.events?.at(-1)?.text === "ECHO: three") return value;
-          await new Promise((resolve) => setTimeout(resolve, 50));
+          await c.pause(50);
         }
       })(),
       "the newest reply",
@@ -1845,8 +1881,7 @@ test(
     await c.within(
       (async () => {
         const status = () => c.runner.request(`/v1/workspaces/${id}`);
-        while (!(await status()).body.backgroundShell)
-          await new Promise((resolve) => setTimeout(resolve, 50));
+        while (!(await status()).body.backgroundShell) await c.pause(50);
       })(),
       "a background shell is left",
     );
