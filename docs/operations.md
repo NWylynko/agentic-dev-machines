@@ -440,7 +440,7 @@ adm create reader --role bot --no-control --mcp CONNECTOR
 - ADM refuses it everything about coding agents (list, read, prompt, create, adopt, stop, start, destroy) and about other bots (list, message), whatever it runs in its shell. The lifecycle decides that by its own record of the bot, not by anything in the bot's Pod. It can't connect to the agents' Pods either.
 - It keeps its shell, files, schedule, loops, wakeup, chat clearing, model login and connectors. Like every bot, it gets no GitHub login of the cluster and no repositories.
 - Another bot can still message it, and is told that it can't answer. It can't be an agent's `--manager`.
-- **Name its connectors.** Without `--mcp` it gets the installation's default ones, and what a connector may do, a misled bot may do: with one for GitHub it could merge. `--mcp ""` gives none.
+- **Name its connectors.** Without `--mcp` it gets the installation's default ones, and what a connector may do, a misled bot may do: with one for GitHub it could merge. `adm create` can't give a workspace no connectors at all while there are default ones, so name one that can do no harm.
 - **It still has the internet and its harness's login.** A misled bot can use that login, and send out whatever it can read. For a Claude bot that is the access token of the shared Claude account.
 - It is set at create and never changes. `adm inspect NAME` shows it as `Control`. For a bot with control, create another one.
 
