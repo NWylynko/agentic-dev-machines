@@ -147,6 +147,9 @@ test(
       "POST",
       {
         requestId: "admission-waits-for-authority",
+        // Both this and the held turn go on at the same renewal. A steer that
+        // is first joins that turn, whose planned answer then never comes.
+        whenBusy: "followUp",
         message:
           "Continue after the controller has the same runtime lease again.",
       },
