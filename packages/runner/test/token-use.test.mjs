@@ -5,7 +5,14 @@
 import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { appendFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import {
+  appendFile,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -324,6 +331,19 @@ test(
     await reboot();
     await turn("one more thing");
     const lost = issued.at(-1);
+    // Claude is idle before it has written its answer down. Killed in between,
+    // it leaves the request nowhere.
+    await until(async () => {
+      for (const file of await readdir(projects, { recursive: true })) {
+        if (!file.endsWith(".jsonl")) continue;
+        const lines = (await readFile(join(projects, file), "utf8")).split(
+          "\n",
+        );
+        lines.pop(); // Still being written.
+        if (lines.some((line) => line.includes(`"requestId":"${lost}"`)))
+          return true;
+      }
+    }, `Claude never wrote the transcript line of ${lost}`);
     await claude.crash();
     await runner.stop();
     runner = await start();
