@@ -32,12 +32,18 @@ import { botAgentManagementFromEnvironment } from "./bot-management.ts";
 import { claudeStateDirectory } from "./claude-agent.ts";
 import { pullClaudeLogin, watchClaudeLogin } from "./claude-login.ts";
 import { watchClaudeRestart } from "./claude-resume.ts";
+import {
+  announceTelemetry,
+  readClaudeTokenUse,
+  telemetryRequests,
+} from "./claude-token-use.ts";
 import { claudeUsageReport } from "./claude-usage.ts";
 import { connectorLifecycleFromEnvironment } from "./connectors.ts";
 import { KeptMessages } from "./kept-messages.ts";
 import { type AgentMessageAuthorization } from "./manager-messages.ts";
 import { chatClears } from "./chat-clear.ts";
 import { createApp, serveApp } from "./http-app.ts";
+import { openTokenUse, sendTokenUse, type TokenUse } from "./token-use.ts";
 import { ApiError, workspaceIdPattern, type WorkspaceConfig } from "./types.ts";
 import { bashRoutes } from "./routes/bash.ts";
 import { conversationRoutes } from "./routes/conversations.ts";
@@ -264,6 +270,10 @@ try {
   if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 }
 const workspaces = new Map<string, Workspace>();
+/** Of the one workspace of a Pod (ADM-373). */
+let tokenUse: TokenUse | undefined;
+/** Whether a request comes from this workspace's own Claude. */
+let isOwnTelemetry: ((authorization?: string) => boolean) | undefined;
 async function isDeleted(id: string) {
   try {
     await access(join(stateDirectory, "tombstones", `${id}.json`));
@@ -430,6 +440,8 @@ async function lifecycleRuntimeCall(
     valid?: boolean;
     acknowledged?: boolean;
     reason?: string;
+    /** Model requests the lifecycle left out (ADM-373). */
+    refused?: number;
   };
   if (!response.ok)
     throw new ApiError(
@@ -580,9 +592,14 @@ async function openWorkspace(
   passive = false,
   deferActivation = false,
 ) {
+  const directory = join(stateDirectory, "sessions", config.id);
+  if (lifecycleUrl && !passive) {
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    tokenUse = openTokenUse(join(directory, "token-use.sqlite"), config.id);
+  }
   const workspace = await Workspace.open(
     config,
-    join(stateDirectory, "sessions", config.id),
+    directory,
     (signal) => assertActive(config.id, signal),
     values["auth-path"],
     botAgents,
@@ -596,6 +613,7 @@ async function openWorkspace(
         }
       : undefined,
     connectorLifecycleFromEnvironment({ lifecycleUrl, tokenFile }),
+    tokenUse,
   );
   workspaces.set(config.id, workspace);
   // A turn its Pod's end cut off goes on by itself (ADM-180), before any
@@ -810,6 +828,23 @@ async function startRuntimeLeaseRenewal() {
           isLifecycleUnavailable,
         )
       : undefined;
+  // Not through the renewal, whose unknown fields a lifecycle refuses.
+  const lookAtTokenUse =
+    tokenUse &&
+    sendTokenUse(
+      tokenUse,
+      (requests) =>
+        lifecycleRuntimeCall(workspaceId, "token-use", {
+          holder,
+          fencingToken: runtimeLease!.fencingToken,
+          requests,
+        }),
+      isLifecycleUnavailable,
+    );
+  const readTranscripts =
+    tokenUse && agent?.claudeCode
+      ? readClaudeTokenUse(tokenUse, agent.config)
+      : undefined;
   let renewing = false;
   const renewal = setInterval(async () => {
     if (renewing || !runtimeLease || runtimeLeaseError) return;
@@ -856,6 +891,8 @@ async function startRuntimeLeaseRenewal() {
       if (renewed.name) agent?.renamed(renewed.name);
       agent?.lookAgain();
       lookAtActivity?.();
+      readTranscripts?.();
+      lookAtTokenUse?.();
       if (agent?.config.role === "bot") {
         const limit = renewed.idleClearAfterSeconds;
         void agent.idle.renewed(limit, () => clearIdleChat(agent, limit!));
@@ -1388,6 +1425,22 @@ app.post("/v1/workspaces/:id/claude-login", async (c) => {
   return reply(c, 200, { written: true });
 });
 
+// What each model request of this Pod's Claude used (ADM-373), from its own
+// telemetry. Claude sends it again after a 5xx.
+app.post("/v1/claude-telemetry", async (c) => {
+  if (!isOwnTelemetry?.(c.req.header("authorization")))
+    throw new ApiError(401, "UNAUTHORIZED", "Not this workspace's Claude");
+  const requests = telemetryRequests(
+    await body(c.env.incoming, 16 * 1024 * 1024),
+  );
+  try {
+    tokenUse?.record(requests);
+  } catch {
+    throw new ApiError(503, "TOKEN_USE_NOT_KEPT", "The counts were not saved");
+  }
+  return reply(c, 200, {});
+});
+
 app.use(async (c, next) => {
   const workRequestDone = countWorkRequest(c.env.incoming, c.req.path);
   try {
@@ -1635,6 +1688,7 @@ async function shutdown() {
   const errors = closing.flatMap((result) =>
     result.status === "rejected" ? [result.reason] : [],
   );
+  tokenUse?.close();
   try {
     await unlink(ownerPath);
   } catch (error) {
@@ -1696,8 +1750,16 @@ if (!stopping) {
       await openWorkspace(config, await isDeleted(config.id));
   if (lifecycleUrl) await startRuntimeLeaseRenewal();
   runtimeServing = true;
-  runAfterLeaseCommand();
   const address = server.address();
+  for (const { claudeCode, config } of workspaces.values())
+    if (claudeCode && tokenUse && address && typeof address !== "string")
+      await tokenUse.attempt("token_use_telemetry_off", async () => {
+        isOwnTelemetry = await announceTelemetry(
+          config,
+          `http://127.0.0.1:${address.port}`,
+        );
+      });
+  runAfterLeaseCommand();
   if (address && typeof address !== "string")
     console.log(
       JSON.stringify({

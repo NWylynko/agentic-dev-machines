@@ -1808,6 +1808,8 @@ export type TranscriptEntry = {
   content?: string;
   isMeta?: boolean;
   isSidechain?: boolean;
+  /** assistant: the API's ID of the request it answers. */
+  requestId?: string;
   uuid?: string;
   /** The summary a compaction left in place of the conversation so far. */
   isCompactSummary?: boolean;
@@ -1818,6 +1820,7 @@ export type TranscriptEntry = {
   error?: string;
   attachment?: { type?: string; prompt?: string };
   message?: {
+    id?: string;
     model?: string;
     stop_reason?: string | null;
     content?:

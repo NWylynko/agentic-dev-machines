@@ -123,6 +123,23 @@ Read 2m ago, by Claude in worker.
 - Your own status line (`/statusline`) keeps working in a workspace.
 - Only times, states, names and ticket numbers are kept: nothing an agent was told or wrote. ADM records from the update to this release on, and removes nothing.
 
+#### Which agent, ticket or model used the tokens
+
+`adm usage --by ticket`, `--by agent` and `--by model` show the tokens that agents and bots used in the last 7 days, destroyed ones included:
+
+```
+TICKET            REQUESTS   INPUT  CACHE WRITE   CACHE READ   OUTPUT
+ADM-1                  412   3,120    1,904,112   48,220,951  310,442
+no ticket (bots)       268   1,877    2,410,018   21,004,377   96,120
+TOTAL                  680   4,997    4,314,130   69,225,328  406,562
+```
+
+- `--since 24h` or `30d` picks another period. `--json` prints the same for a script, with the time of the oldest request on record in `recordedFromMs`.
+- Every model request counts once, and the four kinds of tokens stay apart because they weigh differently.
+- An agent or bot is counted once it runs on this release (`adm update-workspace NAME`, or a new build of its own image). It then also hands in what the conversations on its volume show from before. That older part is a little too low: Claude Code's transcripts leave out its compactions, prompt suggestions and titles.
+- What an agent used in its last second or two before `adm destroy` may be missing.
+- Only times, request IDs, model names, kinds and counts are kept, and nothing is removed. Work outside ADM isn't in them.
+
 ## Published builds
 
 `.github/workflows/build.yml` tests pull requests in full, on a throwaway cluster too, and publishes nothing from them. A merge to `main` pushes `linux/amd64` images to `ghcr.io/nwylynko/agentic-dev-machines` and nothing else. ADM is released from `main` in windows, four times a day.

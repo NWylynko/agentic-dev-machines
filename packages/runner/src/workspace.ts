@@ -66,7 +66,13 @@ import {
   workspaceBranchList,
   workspaceBranches,
 } from "./navigation.ts";
+import {
+  countCompactions,
+  readPiTokenUse,
+  recordPiCommit,
+} from "./pi-token-use.ts";
 import { clearWorkspaceInputQueue, workspaceInputQueue } from "./queue.ts";
+import type { TokenUse } from "./token-use.ts";
 import type { Message } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
 import type {
@@ -297,6 +303,7 @@ export class Workspace {
     typeof createScheduleExtension
   >["wakeupTask"];
   private commitObservation: { detach(): void };
+  private tokenUse?: TokenUse;
   private sandbox?: CodemodeSandbox;
   private connectors?: WorkspaceConnectors;
   browser?: WorkspaceBrowser;
@@ -371,6 +378,7 @@ export class Workspace {
     this.commitObservation = harness.observeCommits({
       advance: (publication) => {
         this.events.emit("commit");
+        if (this.tokenUse) recordPiCommit(this.tokenUse, publication);
         return this.cacheWarming.observeCommit(publication);
       },
       // The Session ended: close() is already under way or the storage failed,
@@ -487,6 +495,7 @@ export class Workspace {
     runtimeProvider?: string,
     availability?: LifecycleAuthorityAvailability,
     connectorLifecycle?: ConnectorLifecycle,
+    tokenUse?: TokenUse,
   ): Promise<Workspace> {
     if (!passive) await assertActive();
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -730,7 +739,10 @@ export class Workspace {
             ? Number(openedWorkspace.conversation.id)
             : undefined,
       );
-      const harnessModels = cacheWarming.wrapModels();
+      const warmingModels = cacheWarming.wrapModels();
+      const harnessModels = tokenUse
+        ? countCompactions(tokenUse, warmingModels)
+        : warmingModels;
       const fencedStorage = new Proxy(storage, {
         get(target, property) {
           if (property === "commit")
@@ -803,6 +815,11 @@ export class Workspace {
         connectors,
       );
       openedWorkspace = workspace;
+      if (tokenUse) {
+        workspace.tokenUse = tokenUse;
+        // Not awaited: an agent never waits for its old counts.
+        void readPiTokenUse(tokenUse, storage);
+      }
       workspace.resources = resources;
       workspace.agentsFile = agentsFile;
       workspace.browser = browser;

@@ -255,6 +255,20 @@ Files git ignores inside /repos checkouts (node_modules, build output, .env, loc
     # (claude-input-box.ts). Each of these can make Claude draw without styling.
     # Never set FORCE_COLOR instead: every command Claude runs would inherit it.
     unset CI NO_COLOR FORCE_COLOR
+    # What each model request used (ADM-373): Claude's own telemetry, to this
+    # workspace's runner and nowhere else. The runner takes only the counts of
+    # it (packages/runner/src/claude-token-use.ts), so no metrics, and prompts
+    # stay redacted as they are by default. Claude gives no OTEL_* to commands.
+    if telemetry=$(node -p '
+      const { url, key } = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+      `${url} ${key}`' "$state/telemetry.json" 2>/dev/null); then
+      export CLAUDE_CODE_ENABLE_TELEMETRY=1 \
+        OTEL_LOGS_EXPORTER=otlp OTEL_METRICS_EXPORTER=none OTEL_TRACES_EXPORTER=none \
+        OTEL_EXPORTER_OTLP_LOGS_PROTOCOL=http/json \
+        OTEL_EXPORTER_OTLP_LOGS_ENDPOINT="${telemetry% *}" \
+        OTEL_EXPORTER_OTLP_LOGS_HEADERS="Authorization=Bearer ${telemetry#* }" \
+        OTEL_LOGS_EXPORT_INTERVAL=1000 OTEL_METRICS_INCLUDE_ACCOUNT_UUID=false
+    fi
     exec claude --mcp-config "$state/mcp.json" --no-chrome \
       --tools "Bash,Read,Edit,Write,Glob,Grep,ToolSearch,Skill,AskUserQuestion" \
       --settings "$settings" \
