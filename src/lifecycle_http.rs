@@ -178,6 +178,7 @@ pub(crate) struct Call {
     path: String,
     body: Bytes,
     authorization: String,
+    open_without_control: bool,
 }
 
 /// A status, and what becomes the JSON body.
@@ -215,6 +216,11 @@ impl Call {
 
     pub(crate) fn authorization(&self) -> &str {
         &self.authorization
+    }
+
+    /// The route was declared `pod_without_control`.
+    pub(crate) fn open_without_control(&self) -> bool {
+        self.open_without_control
     }
 
     /// The body as JSON. No content type is asked for.
@@ -302,6 +308,8 @@ enum Access {
     Operator,
     /// Any bearer: the handler has it reviewed as a workspace Pod's token.
     Pod,
+    /// The same, and a bot without control may use it too (`no_control.rs`).
+    PodWithoutControl,
     /// The operator, or a process in the lifecycle's own Pod.
     ThisPod,
 }
@@ -329,11 +337,21 @@ pub(crate) fn operator<T: Serialize + 'static>(
     declare(Access::Operator, Paths::Exact, method, handler)
 }
 
+/// Refused to a bot without control (ADM-378).
 pub(crate) fn pod<T: Serialize + 'static>(
     method: &Method,
     handler: fn(&Call) -> Answer<T>,
 ) -> MethodRouter<Arc<Api>> {
     declare(Access::Pod, Paths::Exact, method, handler)
+}
+
+/// Also for a bot without control (ADM-378), which is taken to be misled: only
+/// for what concerns the caller itself.
+pub(crate) fn pod_without_control<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::PodWithoutControl, Paths::Exact, method, handler)
 }
 
 /// For a path that ends in what a person typed, or has a query.
@@ -390,7 +408,7 @@ fn declare<T: Serialize + 'static>(
         let allowed = match access {
             Access::Public => true,
             Access::Operator => false,
-            Access::Pod => caller.has_bearer(),
+            Access::Pod | Access::PodWithoutControl => caller.has_bearer(),
             Access::ThisPod => peer.ip().to_canonical().is_loopback(),
         };
         if !matches!(access, Access::Public)
@@ -408,6 +426,7 @@ fn declare<T: Serialize + 'static>(
                 .to_owned(),
             body,
             authorization: caller.authorization,
+            open_without_control: matches!(access, Access::PodWithoutControl),
         };
         on_a_thread(&format!("{asked} {uri}"), caller.operator, move || {
             let (status, answer) = handler(&call)?;

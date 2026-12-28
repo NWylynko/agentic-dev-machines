@@ -15,7 +15,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { randomUUID } from "node:crypto";
 import { agentNeedsStart, type BotAgentManagement } from "./bot-management.ts";
-import { botMessageTools } from "./bot-messages.ts";
+import { botMessageTools, RECEIVED_BOT_MESSAGES_NOTE } from "./bot-messages.ts";
 import { agentMessagesBotNote } from "./manager-messages.ts";
 import { admDocCheckpointWhen, type WorkspaceConfig } from "./types.ts";
 
@@ -179,11 +179,20 @@ async function awakeAgent(
   }
 }
 
+/**
+ * What a bot without control keeps of the tools below (ADM-378): a tool added
+ * later isn't shown to it until it is named here.
+ */
+const TOOLS_WITHOUT_CONTROL = new Set(["saveProfile", "sendMessage"]);
+
 export function botExtension(
   config: WorkspaceConfig,
   assertActive: () => Promise<void>,
   agents: BotAgentManagement,
 ) {
+  const messagesNote = config.noControl
+    ? RECEIVED_BOT_MESSAGES_NOTE
+    : agentMessagesBotNote;
   return defineExtension({
     name: "bot-supervision",
     sections: [
@@ -197,8 +206,8 @@ export function botExtension(
           );
           if (!profile) return undefined;
           if (profile.state !== "ready")
-            return `You are a bot being set up. Ask the user for your identity and purpose. Publish setup questions and confirmations only by calling sendMessage. Save a confirmed identity and purpose with saveProfile before acting on them.\n${agentMessagesBotNote}`;
-          return `You are ${profile.identity}. Your purpose is: ${profile.purpose}\nPublish user-facing messages only with sendMessage.\n${agentMessagesBotNote}`;
+            return `You are a bot being set up. Ask the user for your identity and purpose. Publish setup questions and confirmations only by calling sendMessage. Save a confirmed identity and purpose with saveProfile before acting on them.\n${messagesNote}`;
+          return `You are ${profile.identity}. Your purpose is: ${profile.purpose}\nPublish user-facing messages only with sendMessage.\n${messagesNote}`;
         },
       },
     ],
@@ -843,6 +852,8 @@ export function botExtension(
           return { output: [{ type: "text", text: JSON.stringify(result) }] };
         },
       }),
-    ],
+    ].filter(
+      (tool) => !config.noControl || TOOLS_WITHOUT_CONTROL.has(tool.name),
+    ),
   });
 }

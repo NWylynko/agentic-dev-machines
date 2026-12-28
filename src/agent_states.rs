@@ -86,7 +86,7 @@ struct Recorded {
 fn record_activity(call: &Call) -> Answer<Recorded> {
     call.cli().check_lifecycle_fence()?;
     let report: ActivityReport = call.body()?;
-    authorize_runtime(call.cli(), call.id(), &report.holder, call.authorization())?;
+    authorize_runtime(call, &report.holder)?;
     let mut store = call.cli().store()?;
     store.check_runtime_lease(call.id(), &report.holder, report.fencing_token)?;
     store.connection.execute(

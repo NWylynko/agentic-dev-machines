@@ -178,6 +178,11 @@ pub struct Workspace {
     /// `adm create --skip-queue` (ADM-197): never waits in the agent queue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_queue: bool,
+    /// `adm create --no-control` (ADM-378): a bot that can't use coding agents or
+    /// message other bots. Set at create and changed by nothing; the lifecycle
+    /// decides by it for each request of the bot's Pod (`src/no_control.rs`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_control: bool,
     /// What the agent asked Kueue for, when the cluster queues coding agents
     /// (`src/agent_queue.rs`); none when it started straight away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -397,6 +402,11 @@ pub struct CreateOptions {
     /// starts straight away.
     #[arg(long, value_name = "KEY")]
     pub ticket: Option<String>,
+    /// Bot only: it can't see, start, prompt, stop or destroy coding agents, or message other
+    /// bots, whatever it runs in its shell. Other bots can still message it. For a bot that
+    /// reads what strangers write. It can't be changed after create.
+    #[arg(long)]
+    pub no_control: bool,
     /// Start straight away, outside the coding-agent queue, even with --ticket or --manager.
     /// The workspace takes no agent slot.
     #[arg(long)]
@@ -545,6 +555,7 @@ impl CreateOptions {
 
     pub fn workspace(&self) -> Result<Workspace> {
         validate_name(&self.name)?;
+        crate::no_control::require_bot(&self.role, self.no_control)?;
         validate_repository_selection(
             self.selected_repo().map(String::as_str),
             self.branch.as_deref(),
@@ -637,6 +648,7 @@ impl CreateOptions {
             ticket: self.ticket.clone(),
             ticket_url: None,
             skip_queue: self.skip_queue,
+            no_control: self.no_control,
             queue: None,
             lost_node: None,
             stopped_at: None,
@@ -2540,7 +2552,7 @@ pub(crate) fn isolation_policy(
         // The Docker engine pulls Docker Hub images through the image cache.
         egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":lifecycle_namespace}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":IMAGE_CACHE_NAME}}}],"ports":[{"protocol":"TCP","port":IMAGE_CACHE_PORT}]}));
         ingress.push(json!({"from":[{"namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"bot"}},"podSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"bot"}}}],"ports":[{"protocol":"TCP","port":7432}]}));
-    } else {
+    } else if !w.no_control {
         egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}},"podSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}}}],"ports":[{"protocol":"TCP","port":7432}]}));
     }
     Ok(
@@ -2588,6 +2600,10 @@ pub(crate) fn manifest(
     }
     if let Some(effort) = &w.effort {
         workspace_config["effort"] = json!(effort);
+    }
+    // For what the bot is told and shown; the lifecycle reads the record.
+    if w.no_control {
+        workspace_config["noControl"] = json!(true);
     }
     if !w.hidden_tools.is_empty() {
         workspace_config["hiddenTools"] = json!(w.hidden_tools);
@@ -3637,6 +3653,7 @@ fn same_creation_spec(existing: &Workspace, requested: &Workspace) -> bool {
         && existing.hidden_tools == requested.hidden_tools
         && existing.ticket == requested.ticket
         && existing.skip_queue == requested.skip_queue
+        && existing.no_control == requested.no_control
 }
 
 pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {

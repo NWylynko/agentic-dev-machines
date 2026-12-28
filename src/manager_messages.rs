@@ -92,6 +92,11 @@ pub(crate) fn resolve_create_manager(store: &WorkspaceStore, operation: &mut Val
         "manager bot {} has been deleted",
         bot.name
     );
+    ensure!(
+        !bot.no_control,
+        "bot {} was created without control, so it can't manage an agent",
+        bot.name
+    );
     operation["spec"]["manager"] = json!(bot.id);
     Ok(())
 }
@@ -150,7 +155,7 @@ pub(crate) fn deliver_message(call: &Call) -> Answer<Value> {
         .filter(|id| !id.is_empty() && id.len() <= 128)
         .context("agent message needs a requestId of 1-128 characters")?;
     let mut store = cli.store()?;
-    let sender = crate::lifecycle::authorize_runtime_caller(cli, &store, call.authorization())?;
+    let sender = crate::lifecycle::authorize_runtime_caller(call, &store)?;
     if sender.role != "bot" {
         let manager = manager_of(&store, &sender, call.id())?;
         return hand_over(call, store, &sender, &manager, text, request_id);
@@ -232,10 +237,11 @@ fn hand_over(
             sender.name, sender.id, receiver.name, receiver.id, receipt.operation_id
         );
         call.wake(&receipt.operation_id);
-        return Ok((
-            202,
-            json!({"status":"waiting","operationId":receipt.operation_id}),
-        ));
+        let mut answer = json!({"status":"waiting","operationId":receipt.operation_id});
+        if receiver.no_control {
+            answer["canAnswer"] = false.into();
+        }
+        return Ok((202, answer));
     }
     drop(store);
     let bearer = format!(
@@ -320,6 +326,9 @@ fn hand_over(
         "adm lifecycle: {speaker} {} ({}) message {request_id} to {called} {} ({}): HTTP {status}",
         sender.name, sender.id, receiver.name, receiver.id
     );
+    if receiver.no_control {
+        return crate::no_control::answer_for_the_sender(receiver, status, &reply);
+    }
     if status == 503 {
         return Err(not_running(
             reply["error"]["message"]
@@ -398,7 +407,7 @@ pub(crate) fn adopt_agent(call: &Call) -> Answer<AdoptedAgent> {
     call.cli().check_lifecycle_fence()?;
     let agent_id = call.id();
     let mut store = call.cli().store()?;
-    let bot = crate::lifecycle::authorize_runtime_caller(call.cli(), &store, call.authorization())?;
+    let bot = crate::lifecycle::authorize_runtime_caller(call, &store)?;
     ensure!(
         bot.role == "bot",
         "runtime caller is not authorized for workspace {agent_id}: only bots adopt agents"

@@ -33,6 +33,7 @@ mod loops;
 mod lost_agents;
 mod manager_messages;
 mod models;
+mod no_control;
 mod node_cache;
 mod node_files;
 mod node_report;
@@ -1777,6 +1778,7 @@ fn print_inspect(status: &Value) -> Result<()> {
         ("Pi model", "model"),
         ("Herdr space", "herdr_space"),
         ("Manager", "manager"),
+        ("Control", "no_control"),
         ("Harness", "harness"),
         ("Effort", "effort"),
         ("MCP connectors", "connectors"),
@@ -1812,6 +1814,10 @@ fn print_inspect(status: &Value) -> Result<()> {
                 Some(name) => format!("{name} ({id})"),
                 None => id.clone(),
             },
+            Value::Bool(true) if key == "no_control" => "none (--no-control)".to_owned(),
+            Value::Null if key == "no_control" && workspace["role"] == "bot" => {
+                "coding agents and other bots".to_owned()
+            }
             Value::Null => "—".to_owned(),
             Value::String(text) => text.clone(),
             _ => serde_json::to_string(value)?,
