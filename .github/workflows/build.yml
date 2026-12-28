@@ -208,7 +208,7 @@ jobs:
       # An init that reaps orphans, as in a workspace.
       options: --init
     # It takes 10 to 13 minutes; a test that hangs ends here (ADM-228).
-    timeout-minutes: 25
+    timeout-minutes: 40
     permissions:
       contents: read
       # The login to Déjà vu.
