@@ -137,6 +137,7 @@ async function startPodRunner(
     port = 7432,
     manager,
     harness,
+    noControl,
     env = {},
     // null: no Pi model, as a Claude workspace created with no model has.
     model = { provider: "faux", id: "faux-1" },
@@ -150,6 +151,7 @@ async function startPodRunner(
     phase: "ready",
     namespace: `fixture-${id}`,
     ...(manager ? { manager } : {}),
+    ...(noControl ? { noControl } : {}),
     runtimePort: port,
     runtime_status: {
       podIP: host,
@@ -170,6 +172,7 @@ async function startPodRunner(
       localRoot: join(root, id, role === "coding" ? "repos" : "home"),
       ...(manager ? { manager } : {}),
       ...(harness ? { harness } : {}),
+      ...(noControl ? { noControl } : {}),
       model,
     }),
     { mode: 0o600 },
@@ -433,6 +436,13 @@ async function startBotLifecycle(
         if (messageFaults.loseAnswer) {
           messageFaults.loseAnswer = false;
           response.destroy();
+          return;
+        }
+        // Its own words never reach the sender (ADM-378, src/no_control.rs).
+        if (manager.noControl && forwarded.ok) {
+          response
+            .writeHead(202, headers)
+            .end(JSON.stringify({ status: "delivered", canAnswer: false }));
           return;
         }
         response.writeHead(forwarded.status, headers).end(answer);

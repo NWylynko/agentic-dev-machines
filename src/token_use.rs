@@ -15,7 +15,7 @@
 use crate::Cli;
 use crate::external_mcp::utc;
 use crate::lifecycle::authorize_runtime;
-use crate::lifecycle_http::{Answer, Api, Call, operator_as_sent, pod};
+use crate::lifecycle_http::{Answer, Api, Call, operator_as_sent, pod_without_control};
 use crate::workspaces::WorkspaceStore;
 use anyhow::{Context, Result, ensure};
 use axum::{Router, http::Method};
@@ -120,7 +120,7 @@ fn record_token_use(call: &Call) -> Answer<Recorded> {
         report.requests.len() <= MOST_REQUESTS,
         "a report has at most {MOST_REQUESTS} requests"
     );
-    authorize_runtime(call.cli(), call.id(), &report.holder, call.authorization())?;
+    authorize_runtime(call, &report.holder)?;
     let mut store = call.cli().store()?;
     store.check_runtime_lease(call.id(), &report.holder, report.fencing_token)?;
     let requests: Vec<ModelRequest> = report
@@ -263,7 +263,7 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
         )
         .route(
             "/v1/workspaces/{id}/runtime/token-use",
-            pod(&Method::POST, record_token_use),
+            pod_without_control(&Method::POST, record_token_use),
         )
 }
 

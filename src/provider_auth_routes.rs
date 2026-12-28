@@ -5,7 +5,7 @@
 
 use crate::{
     lifecycle::authorize_runtime_caller,
-    lifecycle_http::{Answer, Api, Call, NoSuchPath, Refusal, operator, pod},
+    lifecycle_http::{Answer, Api, Call, NoSuchPath, Refusal, operator, pod, pod_without_control},
     workspaces::{Workspace, WorkspaceStore},
 };
 use anyhow::{Context, Result, ensure};
@@ -52,16 +52,28 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
         .route("/v1/infisical/status", operator(&get, proxy))
         .route("/v1/infisical/login", operator(&post, proxy))
         .route("/v1/infisical/logout", operator(&post, proxy))
-        .route("/v1/provider-auth/resolve", pod(&post, for_workspace))
-        .route("/v1/provider-auth/catalog", pod(&post, for_workspace))
+        .route(
+            "/v1/provider-auth/resolve",
+            pod_without_control(&post, model_login),
+        )
+        .route(
+            "/v1/provider-auth/catalog",
+            pod_without_control(&post, for_workspace),
+        )
         // Claude Code's shared login (TASK-90): an access token, never the
         // refresh token. For bots too, because they run Claude.
-        .route("/v1/runtime/claude/credentials", pod(&post, claude_login))
+        .route(
+            "/v1/runtime/claude/credentials",
+            pod_without_control(&post, claude_login),
+        )
         .route(
             "/v1/runtime/connectors/catalog",
-            pod(&post, connector_catalog),
+            pod_without_control(&post, connector_catalog),
         )
-        .route("/v1/runtime/connectors/token", pod(&post, connector_token))
+        .route(
+            "/v1/runtime/connectors/token",
+            pod_without_control(&post, connector_token),
+        )
         .route("/v1/runtime/agents-file", pod(&get, agents_file))
         // The cluster's GitHub login goes only to coding Pods (their git, gh
         // and repositories sidecar share one Pod identity, TASK-111).
@@ -107,7 +119,7 @@ fn log_out_of_github(call: &Call) -> Answer<Value> {
 
 /// The workspace whose Pod is asking.
 fn running_caller(call: &Call, store: &WorkspaceStore) -> Result<Workspace> {
-    let caller = authorize_runtime_caller(call.cli(), store, call.authorization())?;
+    let caller = authorize_runtime_caller(call, store)?;
     ensure!(
         crate::workspace_power::has_running_pod(&caller.phase),
         "workspace lifecycle is not active for provider requests"
@@ -132,9 +144,29 @@ fn for_workspace(call: &Call) -> Answer<Value> {
     pass_on(call)
 }
 
+/// Unknown fields are let through, as for a connector's token.
+#[derive(Deserialize)]
+struct ModelLoginRequest {
+    provider: String,
+}
+
+fn model_login(call: &Call) -> Answer<Value> {
+    call.cli().check_lifecycle_fence()?;
+    let caller = running_caller(call, &call.cli().store()?)?;
+    if caller.no_control {
+        let ModelLoginRequest { provider } = call.body()?;
+        crate::no_control::refuse_other_login(
+            &caller,
+            provider == crate::claude_agents::CLAUDE_HARNESS,
+        )?;
+    }
+    pass_on(call)
+}
+
 fn claude_login(call: &Call) -> Answer<Value> {
     call.cli().check_lifecycle_fence()?;
     let caller = running_caller(call, &call.cli().store()?)?;
+    crate::no_control::refuse_other_login(&caller, true)?;
     pass_on_for_boot(call, &caller)
 }
 

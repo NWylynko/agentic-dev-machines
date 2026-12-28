@@ -1000,6 +1000,15 @@ function validateConfig(id: string, input: unknown): WorkspaceConfig {
       "harness none is only for a coding workspace's Pod; a bot is an agent",
     );
   if (
+    config.noControl !== undefined &&
+    (typeof config.noControl !== "boolean" || config.role !== "bot")
+  )
+    throw new ApiError(
+      400,
+      "INVALID_NO_CONTROL",
+      "noControl is only for a bot, and true or false",
+    );
+  if (
     config.hiddenTools !== undefined &&
     (!Array.isArray(config.hiddenTools) ||
       !config.hiddenTools.every(

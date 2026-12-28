@@ -431,6 +431,19 @@ New bot conversations start one durable setup turn. The bot asks for an identity
 
 A bot can message another bot, for example to ask the bot that runs deploys to ship a merged pull request: `listBots` shows the others (name, ID, harness and status, nothing else) and `messageBot` sends one a message by name or ID. The receiver reads it as its next turn, marked `[bot NAME ID] From another bot, not from the user:` with every line quoted, and is told to weigh it as a request, not to take it as your order. Coding agents can't use either tool. A stopped bot is started by the message; one that is waiting on its own question refuses it, and the sender is told. Two bots can send each other 20 messages in 24 hours, both ways together, so that they can't keep each other awake; the sender of the next one is told that it was not delivered (also in `adm system-log`). A bot has the tools once it runs this release: `adm update`, then `adm update-workspace BOT`.
 
+**A bot that reads what strangers write** (web pages, mail, issues) can be misled by it. Create such a bot without control over your agents and other bots:
+
+```sh
+adm create reader --role bot --no-control --mcp CONNECTOR
+```
+
+- ADM refuses it everything about coding agents (list, read, prompt, create, adopt, stop, start, destroy) and about other bots (list, message), whatever it runs in its shell. The lifecycle decides that by its own record of the bot, not by anything in the bot's Pod. It can't connect to the agents' Pods either.
+- It keeps its shell, files, schedule, loops, wakeup, chat clearing, model login and connectors. Like every bot, it gets no GitHub login of the cluster and no repositories.
+- Another bot can still message it, and is told that it can't answer. It can't be an agent's `--manager`.
+- **Name its connectors.** Without `--mcp` it gets the installation's default ones, and what a connector may do, a misled bot may do: with one for GitHub it could merge. `adm create` can't give a workspace no connectors at all while there are default ones, so name one that can do no harm.
+- **It still has the internet and its harness's login.** A misled bot can use that login, and send out whatever it can read. For a Claude bot that is the access token of the shared Claude account.
+- It is set at create and never changes. `adm inspect NAME` shows it as `Control`. For a bot with control, create another one.
+
 A message, an agent's report or a wakeup that finds a bot's prompt cache expired starts a new conversation with it, for Claude bots too. If a wakeup is still pending then, the first prompt also shows its time and prompt, because the bot's next `scheduleWakeup` replaces it. `adm prompt BOT TEXT --clear` does the same.
 
 A Pi bot that wakes after its provider's prompt cache has expired (anthropic and openai 5 min, xai 20 min since its last model call) starts that turn in a new conversation instead of resending its whole history uncached. Its active goals, loops and pending wakeup move with it, its profile and the files in `~` carry over, and its first message starts with `New conversation: the previous one went idle past its prompt cache.` The old conversation stays in `/resume`. Other providers keep the conversation. The runner logs each switch (`adm runner: bot NAME started a new conversation after N min idle …`).

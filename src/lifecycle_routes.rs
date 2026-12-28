@@ -10,7 +10,9 @@ use crate::{
         request_from_json, revoke_lease_of_moved_workspace, revoke_leases_of_gone_pods,
         update_locks, wait_for_runtime_maintenance,
     },
-    lifecycle_http::{Answer, Api, BadBody, Call, NoSuchPath, Refusal, operator, pod, public},
+    lifecycle_http::{
+        Answer, Api, BadBody, Call, NoSuchPath, Refusal, operator, pod, pod_without_control, public,
+    },
     workspace_power::{STARTING, STOPPING},
     workspaces::{RuntimeMaintenanceAck, Workspace, WorkspaceStore},
 };
@@ -64,18 +66,24 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
         )
         .route(
             "/v1/workspaces/{id}/runtime/authorize",
-            pod(&post, authorize_action),
+            pod_without_control(&post, authorize_action),
         )
-        .route("/v1/workspaces/{id}/runtime/lease", pod(&post, claim_lease))
+        .route(
+            "/v1/workspaces/{id}/runtime/lease",
+            pod_without_control(&post, claim_lease),
+        )
         .route(
             "/v1/workspaces/{id}/runtime/lease/renew",
-            pod(&post, renew_lease),
+            pod_without_control(&post, renew_lease),
         )
         .route(
             "/v1/workspaces/{id}/runtime/lease/ack",
-            pod(&post, acknowledge_maintenance),
+            pod_without_control(&post, acknowledge_maintenance),
         )
-        .route("/v1/workspaces/{id}/runtime/check", pod(&post, check_lease))
+        .route(
+            "/v1/workspaces/{id}/runtime/check",
+            pod_without_control(&post, check_lease),
+        )
         .route(
             "/v1/workspaces/{id}/runtime/idle-stop",
             pod(&post, stop_idle_agent),
@@ -455,7 +463,7 @@ fn cancel_maintenance(call: &Call) -> Answer<MaintenanceCancelled> {
 
 /// The bot this request comes from; `refused_for` is what others may not do.
 fn calling_bot(call: &Call, store: &WorkspaceStore, refused_for: &str) -> Result<Workspace> {
-    let caller = authorize_runtime_caller(call.cli(), store, call.authorization())?;
+    let caller = authorize_runtime_caller(call, store)?;
     ensure!(
         caller.role == "bot",
         "runtime caller is not authorized for {refused_for}"
@@ -645,7 +653,7 @@ fn authorize_action(call: &Call) -> Answer<Authorized> {
         "runtime caller is not authorized for workspace {id}: agent messages arrive only through the lifecycle"
     );
     let mut store = call.cli().store()?;
-    let target = authorize_workspace_action(call.cli(), &store, id, &action, authorization)?;
+    let target = authorize_workspace_action(call, &store, &action)?;
     let mut stopping = target.phase == STOPPING;
     // New work for an agent the lifecycle is stopping because it was idle: it
     // isn't any more (ADM-198).
@@ -701,7 +709,7 @@ fn from_holder(call: &Call) -> Result<(LeaseRequest, WorkspaceStore)> {
         uuid::Uuid::parse_str(&request.holder).is_ok(),
         "holder must be a Pod UID"
     );
-    authorize_runtime(call.cli(), call.id(), &request.holder, call.authorization())?;
+    authorize_runtime(call, &request.holder)?;
     Ok((request, call.cli().store()?))
 }
 

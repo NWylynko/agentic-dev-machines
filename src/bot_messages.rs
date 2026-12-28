@@ -149,7 +149,7 @@ fn pods_not_listed(bot: &Workspace) -> bool {
 pub(crate) fn list_bots(call: &Call) -> Answer<Vec<BotEntry>> {
     call.cli().check_lifecycle_fence()?;
     let store = call.cli().store()?;
-    let caller = authorize_runtime_caller(call.cli(), &store, call.authorization())?;
+    let caller = authorize_runtime_caller(call, &store)?;
     ensure!(
         caller.role == "bot",
         "runtime caller is not authorized for workspace {}: only bots see other bots",

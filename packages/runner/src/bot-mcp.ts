@@ -87,7 +87,7 @@ async function ownWorkspace(tool: string, route = "", value?: unknown) {
 
 const scheduleClaudeWakeup: BotTool = {
   name: "scheduleWakeup",
-  description: scheduleWakeupDescription,
+  description: scheduleWakeupDescription(config.noControl),
   parameters: {
     type: "object",
     properties: {

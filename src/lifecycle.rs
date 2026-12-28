@@ -1,6 +1,7 @@
 //! Durable lifecycle operation receipts shared by CLI, bots, and Herdr.
 
 use crate::cluster::{KubernetesApiUnavailable, LIST_READ_LIMIT, READ_LIMIT, ask};
+use crate::lifecycle_http::Call;
 use crate::token_digest::TokenDigest;
 use crate::workspaces::{Workspace, WorkspaceStore};
 use anyhow::{Context, Result, ensure};
@@ -191,6 +192,9 @@ pub struct CreateIntent {
     /// refused from a bot.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_queue: bool,
+    /// A bot without control over agents and other bots (`src/no_control.rs`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_control: bool,
     #[serde(flatten, skip_serializing)]
     pub unknown_fields: serde_json::Map<String, Value>,
 }
@@ -236,6 +240,7 @@ impl CreateIntent {
             hidden_tools: workspace.hidden_tools.clone(),
             ticket: workspace.ticket.clone(),
             skip_queue: workspace.skip_queue,
+            no_control: workspace.no_control,
             unknown_fields: serde_json::Map::new(),
         }
     }
@@ -271,6 +276,7 @@ impl CreateIntent {
             self.role == "coding" || !self.skip_queue,
             "--skip-queue is only for coding workspaces; bots don't wait in the agent queue"
         );
+        crate::no_control::require_bot(&self.role, self.no_control)?;
         if let Some(repository) = &self.repository {
             ensure!(
                 self.role == "coding",
@@ -407,6 +413,7 @@ impl CreateIntent {
             ticket: self.ticket,
             ticket_url: None,
             skip_queue: self.skip_queue,
+            no_control: self.no_control,
             queue: None,
             lost_node: None,
             stopped_at: None,
@@ -2078,20 +2085,16 @@ pub(crate) fn revoke_leases_of_gone_pods(
     Ok(())
 }
 
-pub(crate) fn authorize_runtime(
-    cli: &crate::Cli,
-    workspace_id: &str,
-    holder: &str,
-    authorization: &str,
-) -> Result<()> {
-    let identity = review_runtime_token(cli, authorization)?;
-    let workspace = cli.store()?.find(workspace_id)?;
+/// The caller is Pod `holder` of the workspace in the route's path.
+pub(crate) fn authorize_runtime(call: &Call, holder: &str) -> Result<()> {
+    let identity = review_runtime_token(call.cli(), call.authorization())?;
+    let workspace = call.cli().store()?.find(call.id())?;
     let expected_user = format!("system:serviceaccount:{}:adm-runtime", workspace.namespace);
     ensure!(
         identity.username == expected_user && identity.pod_uid == holder,
         "runtime caller is not authorized for workspace"
     );
-    Ok(())
+    crate::no_control::refuse(call, &workspace)
 }
 
 /// How long a successful runtime TokenReview is reused, at most; never past the
@@ -2220,11 +2223,9 @@ fn review_runtime_token(cli: &crate::Cli, authorization: &str) -> Result<Runtime
 }
 
 pub(crate) fn authorize_workspace_action(
-    cli: &crate::Cli,
+    call: &Call,
     store: &WorkspaceStore,
-    target_id: &str,
     action: &str,
-    authorization: &str,
 ) -> Result<Workspace> {
     ensure!(
         matches!(
@@ -2243,8 +2244,9 @@ pub(crate) fn authorize_workspace_action(
         ),
         "unknown runtime action"
     );
-    let target = store.find(target_id)?;
-    let source = authorize_runtime_caller(cli, store, authorization)?;
+    let target = store.find(call.id())?;
+    let source = authorize_runtime_caller(call, store)?;
+    crate::no_control::refuse_other(&source, &target)?;
     if target.phase == "deleting" || target.phase == "deleted" {
         anyhow::bail!("workspace lifecycle is deleting");
     }
@@ -2276,12 +2278,10 @@ fn bash_action_allowed(
     source_id == target_id && source_role == "coding" && target_role == "coding"
 }
 
-pub(crate) fn authorize_runtime_caller(
-    cli: &crate::Cli,
-    store: &WorkspaceStore,
-    authorization: &str,
-) -> Result<Workspace> {
-    let identity = review_runtime_token(cli, authorization)?;
+/// The workspace whose Pod is calling, if it may use this route at all.
+pub(crate) fn authorize_runtime_caller(call: &Call, store: &WorkspaceStore) -> Result<Workspace> {
+    let cli = call.cli();
+    let identity = review_runtime_token(cli, call.authorization())?;
     let pod_uid = &identity.pod_uid;
     let (service_account, name) = identity
         .username
@@ -2322,6 +2322,7 @@ pub(crate) fn authorize_runtime_caller(
         confirm_runtime_owner_pod(&identity.token_digest);
     }
     store.check_runtime_owner(&source.id, pod_uid)?;
+    crate::no_control::refuse(call, &source)?;
     Ok(source)
 }
 

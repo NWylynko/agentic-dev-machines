@@ -14,7 +14,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { claudeUnderTest } from "./claude-under-test.mjs";
 import { startFakeAnthropic } from "./fake-anthropic.mjs";
-import { OTHER_BOTS_NOTE } from "../packages/runner/src/bot-messages.ts";
+import { OTHER_BOTS_NOTE, RECEIVED_BOT_MESSAGES_NOTE } from "../packages/runner/src/bot-messages.ts";
 import { GUIDE_AGENTS_BOT_NOTE, MANAGED_AGENT_NOTE } from "../packages/runner/src/manager-messages.ts";
 
 const admClaude = new URL("./adm-claude", import.meta.url).pathname;
@@ -176,5 +176,54 @@ test(
     const tools = turn.tools.map((tool) => tool.name);
     for (const name of ["mcp__bot__listAgents", "mcp__bot__promptAgent", "mcp__bot__createAgent"])
       assert.ok(tools.includes(name), `${name} in ${tools}`);
+  },
+);
+
+test(
+  "a Claude bot without control is told only of its own schedule and chat (ADM-378)",
+  { timeout: 120000, skip },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "adm-claude-no-control-"));
+    const model = startFakeAnthropic(() => [{ type: "text", text: "done" }]);
+    t.after(async () => {
+      model.server.closeAllConnections();
+      await new Promise((resolve) => model.server.close(resolve));
+      await rm(directory, { recursive: true });
+    });
+    await new Promise((resolve) => model.server.listen(0, "127.0.0.1", resolve));
+    const state = join(directory, "state");
+    await mkdir(state);
+    const botMcp = new URL("../packages/runner/src/bot-mcp.ts", import.meta.url).pathname;
+    await writeFile(join(state, "mcp.json"), JSON.stringify({ mcpServers: { bot: { type: "stdio", command: "node", args: [botMcp] } } }));
+    const workspace = join(directory, "workspace.json");
+    await writeFile(workspace, JSON.stringify({ name: "reader", role: "bot", harness: "claude", cwd: directory, repositories: false, noControl: true }));
+    const child = spawn(admClaude, ["run", "-p", "hello"], {
+      cwd: directory,
+      env: {
+        PATH: process.env.PATH,
+        HOME: directory,
+        ADM_CLAUDE_STATE: state,
+        ADM_WORKSPACE_CONFIG: workspace,
+        ANTHROPIC_BASE_URL: `http://127.0.0.1:${model.server.address().port}`,
+        ANTHROPIC_API_KEY: "sk-ant-fixture",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        ENABLE_TOOL_SEARCH: "false",
+        ADM_LIFECYCLE_URL: "http://127.0.0.1:1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.stderr.on("data", (chunk) => (output += chunk));
+    const [code] = await once(child, "close");
+    assert.equal(code, 0, output);
+    const turn = model.requests.find((body) => JSON.stringify(body.messages).includes("hello"));
+    assert.ok(turn, `no model request carried the prompt:\n${output}`);
+    const sent = JSON.stringify([turn.system, turn.messages]);
+    assert.ok(sent.includes(JSON.stringify(RECEIVED_BOT_MESSAGES_NOTE).slice(1, -1)), "it is told how to take a bot's message");
+    const tools = turn.tools.map((tool) => tool.name).filter((name) => name.startsWith("mcp__"));
+    assert.deepEqual(tools.sort(), ["mcp__bot__clearChat", "mcp__bot__saveLoop", "mcp__bot__scheduleWakeup"]);
+    for (const other of ["coding agents", "mcp__bot__createAgent", "listAgents", "messageBot"])
+      assert.ok(!JSON.stringify([sent, turn.tools]).includes(other), `it is not told of ${other}`);
   },
 );

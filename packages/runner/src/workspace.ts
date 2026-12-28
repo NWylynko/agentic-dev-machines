@@ -551,6 +551,7 @@ export class Workspace {
     );
     const schedule = createScheduleExtension(
       config.role === "bot",
+      config.noControl === true,
       (loopId, requestId, generation, conversationId, call) => {
         if (!openedWorkspace)
           throw new Error("Workspace is not ready to admit scheduled input");

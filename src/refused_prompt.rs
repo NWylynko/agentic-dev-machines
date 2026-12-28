@@ -10,7 +10,7 @@
 //! arrives late never clears a newer one.
 
 use crate::lifecycle::authorize_runtime;
-use crate::lifecycle_http::{Answer, Api, Call, pod};
+use crate::lifecycle_http::{Answer, Api, Call, pod_without_control};
 use crate::workspaces::{WorkspaceStore, ensure_store_fence};
 use anyhow::Result;
 use axum::{Router, http::Method};
@@ -58,7 +58,7 @@ struct Cleared {
 fn prompt_taken(call: &Call) -> Answer<Cleared> {
     call.cli().check_lifecycle_fence()?;
     let report: PromptTaken = call.body()?;
-    authorize_runtime(call.cli(), call.id(), &report.holder, call.authorization())?;
+    authorize_runtime(call, &report.holder)?;
     let mut store = call.cli().store()?;
     store.check_runtime_lease(call.id(), &report.holder, report.fencing_token)?;
     let cleared = store.clear_refused_prompt(call.id(), report.refused_prompt)?;
@@ -79,7 +79,7 @@ impl WorkspaceStore {
 pub(crate) fn routes() -> Router<Arc<Api>> {
     Router::new().route(
         "/v1/workspaces/{id}/runtime/prompt-taken",
-        pod(&Method::POST, prompt_taken),
+        pod_without_control(&Method::POST, prompt_taken),
     )
 }
 

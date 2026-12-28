@@ -22,7 +22,7 @@ const CODING_POD: &str = "5c4d3e2f-1a0b-4c9d-8e7f-6a5b4c3d2e1f";
 const BOT_POD: &str = "7a2b3c4d-1e2f-4a5b-8c6d-9e0f1a2b3c4d";
 const NOWHERE: &str = "00000000-0000-4000-8000-000000000001";
 
-const CALLERS: [&str; 7] = [
+const CALLERS: [&str; 8] = [
     "nobody",
     "wrong-token",
     "unknown-pod",
@@ -30,6 +30,8 @@ const CALLERS: [&str; 7] = [
     "operator",
     "coding",
     "bot",
+    // A bot created with --no-control (ADM-378).
+    "bot-without-control",
 ];
 
 /// Every route, with a body it reads (or none).
@@ -368,6 +370,11 @@ impl Contract {
                     .fill("target-token:{alpha-namespace}:{coding-pod}"),
             ),
             "bot" => bearer("bot-token"),
+            "bot-without-control" => bearer(
+                &self
+                    .names
+                    .fill("target-token:{reader-namespace}:{coding-pod}"),
+            ),
             "unknown-pod" => bearer("nobody-reviewed-this"),
             // Its Pod is known, but another one holds the workspace's lease.
             "replaced-pod" => bearer(&self.names.fill("target-token:{alpha-namespace}:{nowhere}")),
@@ -479,7 +486,7 @@ impl Contract {
 
 /// provider-auth as the lifecycle sees it: it answers with what it was asked,
 /// so the file shows what the lifecycle passed on.
-fn authority(first_line: &str, body: &[u8]) -> (&'static str, String) {
+pub(super) fn authority(first_line: &str, body: &[u8]) -> (&'static str, String) {
     let asked = first_line.trim_end_matches(" HTTP/1.1");
     let linear = json!({"name":"linear","access":"default","url":"https://linear.example/mcp"});
     let notion = json!({"name":"notion","access":"opt-in","url":"https://notion.example/mcp"});
@@ -526,7 +533,7 @@ fn runner(first_line: &str, _: &[u8]) -> (&'static str, String) {
 }
 
 /// Serves `answer` until the test process ends.
-fn serve(answer: fn(&str, &[u8]) -> (&'static str, String)) -> u16 {
+pub(super) fn serve(answer: fn(&str, &[u8]) -> (&'static str, String)) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     thread::spawn(move || {
@@ -575,6 +582,10 @@ fn start() -> Contract {
     alpha["manager"] = "boss".into();
     contract.workspace("alpha", alpha);
     contract.workspace("beta", workspace_spec("beta"));
+    let mut reader = workspace_spec("reader");
+    reader["role"] = "bot".into();
+    reader["no_control"] = true.into();
+    contract.workspace("reader", reader);
     let bot_namespace = contract.names.fill("{boss-namespace}");
     for (file, value) in [
         ("expected-bot-namespace", bot_namespace.as_str()),
@@ -608,6 +619,12 @@ fn the_api_answers_every_caller_as_recorded() {
         "POST",
         "/v1/workspaces/{boss}/runtime/lease",
         r#"{"holder":"{bot-pod}"}"#,
+    );
+    api.ask(
+        "bot-without-control",
+        "POST",
+        "/v1/workspaces/{reader}/runtime/lease",
+        holder,
     );
     for (endpoint, body) in [
         ("lease", with_fence("")),

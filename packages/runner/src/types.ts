@@ -15,6 +15,11 @@ export type WorkspaceConfig = {
   repositories?: boolean;
   /** MCP tools the agent is never offered, as CONNECTOR:TOOL (ADM-84). */
   hiddenTools?: string[];
+  /**
+   * A bot without control over agents and other bots (ADM-378): what it is told
+   * and shown. The lifecycle refuses by its own record, never by this.
+   */
+  noControl?: boolean;
   /** The bot (immutable ID) this coding agent reports to with messageManager. */
   manager?: string;
   /**
