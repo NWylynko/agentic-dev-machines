@@ -46,6 +46,13 @@ export async function startPodLifecycle({
     agoMs: number;
   }[] = [];
   let activityStatus = 200;
+  /** Model requests the runner reported (ADM-373), and the answer it got. */
+  const tokenReports: {
+    sourceId: string;
+    status: number;
+    requests: Record<string, string | number>[];
+  }[] = [];
+  let tokenUseStatus = 200;
   /** The refused prompt `runtime/authorize` names (ADM-322). */
   let refusedPrompt: number | undefined;
   const promptsTaken: { sourceId: string; refusedPrompt: number }[] = [];
@@ -118,7 +125,7 @@ export async function startPodLifecycle({
         .end(await upstream.text());
     }
     const runtime =
-      /^\/v1\/workspaces\/([^/]+)\/runtime\/(authorize|lease|lease\/renew|check|activity|prompt-taken)$/.exec(
+      /^\/v1\/workspaces\/([^/]+)\/runtime\/(authorize|lease|lease\/renew|check|activity|token-use|prompt-taken)$/.exec(
         requestUrl,
       );
     if (request.method === "POST" && runtime) {
@@ -142,6 +149,12 @@ export async function startPodLifecycle({
         return response
           .writeHead(activityStatus, headers)
           .end(JSON.stringify({ recorded: true }));
+      }
+      if (runtime[2] === "token-use") {
+        tokenReports.push({ sourceId, status: tokenUseStatus, ...value });
+        return response
+          .writeHead(tokenUseStatus, headers)
+          .end(JSON.stringify({ recorded: value.requests.length, refused: 0 }));
       }
       if (runtime[2] === "prompt-taken") {
         promptsTaken.push({ sourceId, ...value });
@@ -175,6 +188,10 @@ export async function startPodLifecycle({
     activityReports,
     set activityStatus(value: number) {
       activityStatus = value;
+    },
+    tokenReports,
+    set tokenUseStatus(value: number) {
+      tokenUseStatus = value;
     },
     promptsTaken,
     set refusedPrompt(value: number | undefined) {

@@ -3,6 +3,7 @@
 // runner at its heap limit, and the bot's Claude with it. So a transcript is
 // read line by line, from where it matters, and what a call needs in memory
 // never grows with the chat.
+import { createHash } from "node:crypto";
 import { type FileHandle, open } from "node:fs/promises";
 import {
   callsClearChat,
@@ -10,6 +11,7 @@ import {
   userText,
 } from "./claude-agent.ts";
 import { inConversation } from "./claude-resume.ts";
+import type { ReadMark } from "./token-use.ts";
 import { ApiError } from "./types.ts";
 
 const PIECE_BYTES = 256 * 1024;
@@ -96,6 +98,39 @@ export async function* transcriptEntries(
       const entry = text === undefined ? "too long" : parseLine(text);
       if (entry) yield entry;
     }
+  } finally {
+    await handle.close();
+  }
+}
+
+/** What stands right before `end`, to notice a file that was written anew. */
+async function hashBefore(handle: FileHandle, end: number) {
+  const bytes = await readBytes(handle, Math.max(0, end - 4096), end);
+  return createHash("sha256").update(bytes).digest("base64");
+}
+
+/**
+ * Gives `each` the entries Claude added to `file` since `mark`, or all of them
+ * if it was written anew, and answers where the next call goes on. Undefined
+ * when nothing was added.
+ */
+export async function readAppended(
+  file: string,
+  mark: ReadMark | undefined,
+  each: (entry: TranscriptEntry) => void,
+): Promise<ReadMark | undefined> {
+  const handle = await open(file);
+  try {
+    if ((await handle.stat()).size === (mark?.end ?? 0)) return undefined;
+    const goesOn = mark && (await hashBefore(handle, mark.end)) === mark.hash;
+    let end = goesOn ? mark.end : 0;
+    for await (const line of linesOf(handle, end)) {
+      if (!line.whole) break;
+      const entry = line.text === undefined ? undefined : parseLine(line.text);
+      if (entry) each(entry);
+      end = line.end;
+    }
+    return { end, hash: await hashBefore(handle, end) };
   } finally {
     await handle.close();
   }
