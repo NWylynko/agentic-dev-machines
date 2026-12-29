@@ -1,5 +1,7 @@
 #[path = "lifecycle/agent_states.rs"]
 mod agent_states;
+#[path = "lifecycle/bot_keys.rs"]
+mod bot_keys;
 #[path = "lifecycle/contract.rs"]
 mod contract;
 #[path = "lifecycle/dev_images.rs"]
@@ -12745,7 +12747,7 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                 let wanted = match (method, action.as_str()) {
                     ("POST", "input" | "clear") => "prompt",
                     ("POST", "agent-messages") => "message",
-                    ("POST", "drain" | "agent-ready") => "lifecycle",
+                    ("POST", "drain" | "agent-ready" | "owner-turn") => "lifecycle",
                     ("POST", "abort") => "abort",
                     _ => "read",
                 };
@@ -12803,7 +12805,17 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                         let _ = writeln!(stream, "{}", json!({"drained":true}));
                         log("drains", format!("{id} drained"));
                     }
+                    // What the runner tells of the bot's turn (ADM-379).
+                    "owner-turn" => {
+                        log("owner-turns", format!("{id} {}", body["requestId"]));
+                        let (status, told) = fs::read_to_string(root.join("owner-turn")).map_or(
+                            (200, r#"{"status":"idle","turn":null,"known":false}"#.into()),
+                            |told| (if told.contains("NOT_FOUND") { 404 } else { 200 }, told),
+                        );
+                        answer(&mut stream, status, told);
+                    }
                     "input" | "agent-messages" => {
+                        log("deliveries", format!("{id} {}", body["requestId"]));
                         if let Ok(reason) = fs::read_to_string(root.join("refuse-input")) {
                             return answer(
                                 &mut stream,
@@ -12819,6 +12831,10 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                         {
                             let message = body.get("message").unwrap_or(&body["text"]);
                             log("turns", json!({"id":id,"message":message,"conversation":body["conversation"],"authorized":authorized}).to_string());
+                        }
+                        // It has the message, and its answer is lost.
+                        if fs::remove_file(root.join("lose-input-answer")).is_ok() {
+                            return;
                         }
                         while root.join("hold-input").exists() {
                             thread::sleep(Duration::from_millis(20));

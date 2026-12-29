@@ -769,7 +769,19 @@ fn call_runner(
     body: &Value,
     timeout: Duration,
 ) -> Result<(u16, Value)> {
-    let ip = crate::manager_messages::workspace_pod_ip(cli, w, RUNNER_ADDRESS_LIMIT)?;
+    call_runner_within(cli, w, endpoint, body, timeout, RUNNER_ADDRESS_LIMIT)
+}
+
+/// `address_limit`: how long Kubernetes may take to say where the runner is.
+pub(crate) fn call_runner_within(
+    cli: &Cli,
+    w: &Workspace,
+    endpoint: &str,
+    body: &Value,
+    timeout: Duration,
+    address_limit: Duration,
+) -> Result<(u16, Value)> {
+    let ip = crate::manager_messages::workspace_pod_ip(cli, w, address_limit)?;
     let call = LifecycleCall::to(w);
     let response = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(2))
@@ -1362,14 +1374,9 @@ fn wait_for_rollout(cli: &Cli, w: &Workspace) -> Result<()> {
 fn deliver_waiting_prompts(cli: &Cli, w: &Workspace, operation_id: &str) -> Result<()> {
     while let Some((seq, body)) = cli.store()?.next_waiting_prompt(&w.id)? {
         ensure_operation_current(cli)?;
-        let (status, answer) = call_runner(
-            cli,
-            w,
-            "input",
-            &serde_json::from_str(&body)?,
-            PROMPT_TIMEOUT,
-        )
-        .with_context(|| format!("deliver a waiting prompt to {}", w.name))?;
+        let prompt: Value = serde_json::from_str(&body)?;
+        let (status, answer) = call_runner(cli, w, "input", &prompt, PROMPT_TIMEOUT)
+            .with_context(|| format!("deliver a waiting prompt to {}", w.name))?;
         let reason = answer["error"]["message"]
             .as_str()
             .unwrap_or("no reason given")
@@ -1382,6 +1389,9 @@ fn deliver_waiting_prompts(cli: &Cli, w: &Workspace, operation_id: &str) -> Resu
         cli.store()?.step(&w.id, operation_id, |connection, w| {
             if status < 300 {
                 w.refused_prompt = None;
+                if let Some(request_id) = prompt["requestId"].as_str() {
+                    crate::bot_keys::waiting_message_taken(connection, &w.id, request_id)?;
+                }
                 connection.execute("DELETE FROM waiting_prompts WHERE seq=?1", [seq])?;
             } else {
                 connection.execute(

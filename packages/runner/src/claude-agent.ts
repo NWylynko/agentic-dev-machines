@@ -14,7 +14,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { realpathSync, watch } from "node:fs";
 import { access, mkdir, open, readdir, readFile, stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import {
   abortClaudeLoginFailure,
@@ -49,6 +49,12 @@ import {
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
 import type { WorkspaceConnectors } from "./connectors.ts";
 import type { KeptMessages } from "./kept-messages.ts";
+import {
+  isOwnerRequest,
+  OWNER_REQUEST_PREFIX,
+  type OwnerTurn,
+  type OwnerTurnAnswer,
+} from "./owner-messages.ts";
 import { clockNote } from "./clock.ts";
 import { shortReason } from "./drain.ts";
 import { diskFullNote } from "./disk-full.ts";
@@ -750,7 +756,10 @@ export class ClaudeCodeSession {
         return taken || undefined;
       },
       async () => {
-        const screen = await this.screen().catch((error) => String(error));
+        // The screen has the message, and the owner's is in no log (ADM-379).
+        const screen = isOwnerRequest(requestId)
+          ? "(not shown: it has the owner's message)"
+          : await this.screen().catch((error) => String(error));
         process.stderr.write(
           `${JSON.stringify({ level: "error", event: "claude_prompt_unconfirmed", workspace: this.config.id, requestId, screen })}\n`,
         );
@@ -879,14 +888,28 @@ export class ClaudeCodeSession {
         )
       : undefined;
     if (!noted || noted.text !== textDigest(message)) return undefined;
-    const file = noted.file ?? (await this.transcriptFile());
-    const taken =
-      file &&
-      // A note for a new conversation may follow it.
-      (await tookPrompt(file, noted.offset, (prompt) =>
-        prompt.startsWith(message.trim()),
-      ));
-    return taken ? noted.result : undefined;
+    // Claude had no transcript yet: it is in one that was written since, and
+    // the chat may have been cleared again.
+    for (const file of noted.file ? [noted.file] : await this.everyTranscript())
+      if (
+        // A note for a new conversation may follow it.
+        await tookPrompt(file, noted.offset, (prompt) =>
+          prompt.startsWith(message.trim()),
+        )
+      )
+        return noted.result;
+    return undefined;
+  }
+
+  private async everyTranscript() {
+    const directory = this.transcriptDirectory();
+    const names = await readdir(directory).catch((error) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    return names
+      .filter((name) => name.endsWith(".jsonl"))
+      .map((name) => join(directory, name));
   }
 
   private async notedInputs() {
@@ -1657,6 +1680,101 @@ export class ClaudeCodeSession {
     return { harness: "claude", events, nextAfter, hasMore: nextAfter < total };
   }
 
+  /**
+   * What the owner's website sees (ADM-379): what Claude does now, and its
+   * last turn, or the one that read the message `requestId`.
+   */
+  async ownerTurn(requestId?: string): Promise<OwnerTurnAnswer> {
+    let turn = await this.readOwnerTurn(requestId);
+    let known = turn !== undefined;
+    if (!turn && requestId) {
+      const id = `${OWNER_REQUEST_PREFIX}${requestId}`;
+      const noted = (await this.notedInputs()).find(
+        (input) => input.requestId === id,
+      );
+      const current = await this.transcriptFile();
+      const files = noted?.file
+        ? [noted.file]
+        : noted
+          ? await this.everyTranscript()
+          : [];
+      for (const file of files.filter((file) => file !== current))
+        turn ??= await this.readOwnerTurn(requestId, basename(file, ".jsonl"));
+      // In Claude's queue, or about to be typed.
+      known =
+        turn !== undefined ||
+        this.kept?.has(id) === true ||
+        (noted !== undefined && (!noted.file || noted.file === current));
+    }
+    // After the transcript: a turn that ended meanwhile is only told later.
+    const now = await this.status();
+    const status =
+      now.error || now.status === "unavailable"
+        ? "error"
+        : now.status === "running"
+          ? now.backgroundShell
+            ? "idle"
+            : "working"
+          : now.status === "idle" && this.kept?.count
+            ? "starting"
+            : now.status;
+    if (!turn) return { status, turn: null, known };
+    const { goesOn, quietSince, ...told } = turn;
+    if (goesOn && status !== "error") {
+      const failure =
+        told.state === "failed" && (await claudeLoginFailure(this));
+      const over =
+        told.state === "working"
+          ? // Claude may be idle a moment before it writes its last words.
+            status === "idle" &&
+            !this.restart?.undecided &&
+            Date.now() - quietSince > CLAUDE_LAST_WORDS_MS
+          : !failure || !claudeLoginResumes(this, failure);
+      told.state = over
+        ? told.state === "working"
+          ? "failed"
+          : told.state
+        : "working";
+    } else if (told.state === "working") told.state = "failed";
+    if (told.state === "working") told.text = null;
+    return { status, turn: told, known };
+  }
+
+  /** `goesOn`: it is the current chat's last one, so more may come. */
+  private async readOwnerTurn(requestId?: string, sessionId?: string) {
+    return this.transcript(async ({ index, event, entries }) => {
+      const place = index.turn((event) =>
+        requestId ? !!event.ownerRequestIds?.includes(requestId) : true,
+      );
+      if (!place) return undefined;
+      const { from, to, last } = place;
+      const events = index.events.slice(from, to);
+      const final = events.at(-1);
+      const answer = events.findLast(({ kind }) => kind === "assistant");
+      const state: OwnerTurn["state"] =
+        last && !index.turnEnded
+          ? "working"
+          : final?.kind === "interrupted" || answer?.apiError
+            ? "failed"
+            : "finished";
+      const answered = answer && state === "finished" && (await event(answer));
+      const [newest] = await entries(index.last);
+      return {
+        // Of the chat, by where its first line is written: both stay.
+        id: `${await this.sessionOf(sessionId)}:${from + 1}`,
+        requestIds: events.flatMap((event) => event.ownerRequestIds ?? []),
+        state,
+        text: answered && answered.kind === "assistant" ? answered.text : null,
+        goesOn: last && !sessionId,
+        quietSince: Date.parse(newest?.timestamp ?? "") || 0,
+      };
+    }, sessionId);
+  }
+
+  private async sessionOf(sessionId?: string) {
+    return sessionId ?? basename((await this.transcriptFile())!, ".jsonl");
+  }
+
   /** Claude keeps a conversation per physical cwd (/repos is a symlink). */
   transcriptDirectory() {
     const cwd = realpathSync(this.config.cwd ?? this.config.localRoot!);
@@ -1768,6 +1886,9 @@ async function tookPrompt(
 
 /** How long Claude may take to show a prompt or an Escape in its files. */
 const CLAUDE_INPUT_DEADLINE_MS = 15_000;
+/** Claude is idle for good when its transcript is this old: it writes the last
+ * words of a turn some 85 ms later (ADM-258). */
+const CLAUDE_LAST_WORDS_MS = 10_000;
 /** How long Claude's screen may lag behind its session record. */
 const CLAUDE_SCREEN_SETTLE_MS = 2_000;
 /** Claude's 250 ms answer grace on a new question, plus timer slack. */

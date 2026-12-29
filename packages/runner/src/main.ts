@@ -485,8 +485,9 @@ function runtimeAction(method: string, pathname: string): string {
   if (method !== "POST") return "read";
   if (endpoint === "input") return "prompt";
   if (endpoint === "abort") return "abort";
-  // Only the lifecycle itself may drain (ADM-68).
-  if (endpoint === "drain" || endpoint === "agent-ready") return "lifecycle";
+  // Only the lifecycle itself may drain (ADM-68), or ask for a turn (ADM-379).
+  if (["drain", "agent-ready", "owner-turn"].includes(endpoint ?? ""))
+    return "lifecycle";
   if (endpoint === "resume" || endpoint === "retry") return "resume";
   if (endpoint === "goals") return "goal";
   if (endpoint === "loops" || endpoint === "wakeup") return "loop";

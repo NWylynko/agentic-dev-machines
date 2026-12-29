@@ -239,15 +239,18 @@ async function startBotLifecycle(
           `/v1/workspaces/${encodeURIComponent(delivery.managerId)}/runtime/authorize` &&
         JSON.parse(body || "{}").action === "message";
       agentMessageDeliveries.delete(bearer);
-      response
-        .writeHead(allowed ? 200 : 403, headers)
-        .end(
-          JSON.stringify(
-            allowed
-              ? { allowed: true, agent: delivery.agent, bot: delivery.bot }
-              : { error: { message: "not authorized" } },
-          ),
-        );
+      response.writeHead(allowed ? 200 : 403, headers).end(
+        JSON.stringify(
+          allowed
+            ? {
+                allowed: true,
+                agent: delivery.agent,
+                bot: delivery.bot,
+                owner: delivery.owner,
+              }
+            : { error: { message: "not authorized" } },
+        ),
+      );
       return;
     }
     const sourceId = tokens.get(bearer);
@@ -641,6 +644,29 @@ async function startBotLifecycle(
         else workspaces[existing] = workspace;
         return tokenPath;
       });
+    },
+    /**
+     * The owner's message as the lifecycle hands it over (ADM-379,
+     * src/bot_keys.rs); its answer's status and body.
+     */
+    async ownerMessage(botId, requestId, text) {
+      const { runtime_status, runtimePort } = workspaces.find(
+        ({ id }) => id === botId,
+      );
+      const bearer = `agent-message-delivery-${randomUUID()}`;
+      agentMessageDeliveries.set(bearer, { managerId: botId, owner: true });
+      const answer = await fetch(
+        `http://${runtime_status.podIP}:${runtimePort}/v1/workspaces/${botId}/agent-messages`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${bearer}` },
+          body: JSON.stringify({
+            requestId,
+            text: `[owner ${requestId}] From the user, through their website:\n\n${text}`,
+          }),
+        },
+      );
+      return { status: answer.status, body: await answer.json() };
     },
     authorizations,
     renewal,

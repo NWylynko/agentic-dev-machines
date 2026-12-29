@@ -71,7 +71,9 @@ function fauxUserText(message: Message | undefined): string {
         .map((part) => part.text)
         // A plan is the message without the time a bot's request adds.
         .filter((text) => !isMessageTime(text))
-        .join("");
+        .join("")
+        // Nor the line in front of the owner's message (ADM-379).
+        .replace(/^\[owner [^\]\n]+\][^\n]*\n\n/, "");
 }
 
 function relabelFauxAnswer(message: AssistantMessage): AssistantMessage {

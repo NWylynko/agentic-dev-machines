@@ -34,12 +34,12 @@ import { coalesced } from "./coalesce.ts";
 /** How often one prompt's work is carried on by itself. */
 export const CLAUDE_RESUME_LIMIT = 3;
 
-const RESUME_PREFIX = "[ADM] Your workspace restarted";
-export const CLAUDE_RESUME_PROMPT = `${RESUME_PREFIX} and cut your last turn off, not because of anything you did. Carry on from where you stopped. Everything above already happened: do not repeat finished work. A command that was running may have half finished: check what it did before you run it again.`;
+export const CLAUDE_RESUME_PREFIX = "[ADM] Your workspace restarted";
+export const CLAUDE_RESUME_PROMPT = `${CLAUDE_RESUME_PREFIX} and cut your last turn off, not because of anything you did. Carry on from where you stopped. Everything above already happened: do not repeat finished work. A command that was running may have half finished: check what it did before you run it again.`;
 const QUESTION_NOTE =
   "You were waiting for an answer to your question, and the question was lost: ask it again if you still need the answer.";
-const BACKGROUND_PROMPT = `${RESUME_PREFIX}, which stopped the background commands you had running. If you were waiting for one, start it again or check its result another way, and carry on. If you need none of them, there is nothing to do.`;
-const NEW_CONVERSATION_PROMPT = `${RESUME_PREFIX} and cut your work on the message below off. This is a new conversation, because reloading the old one would use a lot of the Claude plan. The work may be partly done: check what is there before you do any of it again.`;
+const BACKGROUND_PROMPT = `${CLAUDE_RESUME_PREFIX}, which stopped the background commands you had running. If you were waiting for one, start it again or check its result another way, and carry on. If you need none of them, there is nothing to do.`;
+const NEW_CONVERSATION_PROMPT = `${CLAUDE_RESUME_PREFIX} and cut your work on the message below off. This is a new conversation, because reloading the old one would use a lot of the Claude plan. The work may be partly done: check what is there before you do any of it again.`;
 const QUEUED_NOTE =
   "These messages arrived while you worked, and you have not seen them yet:";
 
@@ -197,7 +197,7 @@ class CutOffFinder {
       text === CLAUDE_LOGIN_RESUME_PROMPT
     )
       return;
-    if (text.startsWith(RESUME_PREFIX)) {
+    if (text.startsWith(CLAUDE_RESUME_PREFIX)) {
       this.resumed++;
       this.prompt ??= text;
     } else {
@@ -223,7 +223,8 @@ class CutOffFinder {
       }
     else if (entry.type === "user") {
       // An earlier message of ours has the prompts queued before it.
-      if ((userText(entry) ?? "").startsWith(RESUME_PREFIX)) this.startTurn();
+      if ((userText(entry) ?? "").startsWith(CLAUDE_RESUME_PREFIX))
+        this.startTurn();
       else if (!entry.isMeta) this.taken(userText(entry));
     }
   }
@@ -336,6 +337,11 @@ export class ClaudeRestart {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
       }
     return new ClaudeRestart(session, before, running || !before.size);
+  }
+
+  /** Whether a cut-off turn is still looked for, and may yet go on. */
+  get undecided() {
+    return !this.checked;
   }
 
   /** The cut-off turn that still waits for its message. */

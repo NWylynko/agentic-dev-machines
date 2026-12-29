@@ -19,6 +19,8 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   exec: "exposed",
   port: "blocked: interactive: it forwards a port to the caller's machine while it runs",
   prompt: "exposed",
+  "bot-key":
+    "blocked: credentials: its key lets a service speak to a bot as the owner",
   abort: "exposed",
   clear: "exposed",
   history: "exposed",

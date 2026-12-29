@@ -53,3 +53,17 @@ For an independently managed installation:
 The control-plane Deployment uses the ADM image containing the `adm` and pinned `kubectl` binaries. Create `adm-system`, a protected client-token file, and the Kubernetes Secret `adm-lifecycle-token` with key `token`; do not put the value in a manifest, shell history, normal ADM config, workspace spec, receipt, or log. Apply `deploy/lifecycle/control-plane.yaml`. The cluster must already provide the configured StorageClass.
 
 For an explicitly managed endpoint, forward the private Service and set `ADM_LIFECYCLE_URL` plus `ADM_LIFECYCLE_TOKEN_FILE` to the protected client copy. This explicit mode has no automatic fallback. Ordinary client commands instead fetch the Kubernetes Secret in memory and open a command-scoped local forward. Workspace Pods use the in-cluster Service address and projected Pod tokens. This installation recipe is not a live-cluster validation claim; see [validation](validation-2026-10-17.md) for current evidence and limits.
+
+## A bot's key
+
+ADM-379, `src/bot_keys.rs`. `POST /v1/workspaces/{botId}/bot-key` (operator) answers `201 {key}`, once: 409 `BOT_KEY_EXISTS` when the bot has one, 400 `NOT_A_BOT`. `DELETE` on it answers `{revoked:true}`, or 404 `BOT_KEY_NOT_FOUND`.
+
+`Authorization: Bearer admbot_…` opens these three routes, for its own bot, and every other one answers it 401 `UNAUTHORIZED` (`GET /health` needs no login). No other caller can use them.
+
+- `POST /v1/bot-key/messages` `{requestId, text}` (`requestId`: 1 to 64 of `A-Za-z0-9._-`; `text`: 1 to 20,000 characters, not blank) answers `202 {requestId, status:"accepted"}`. A stopped bot is started. The same ID and text again is 202 and never read twice; with another text it is 409 `REQUEST_ID_REUSED`.
+- `GET /v1/bot-key/messages/{requestId}` answers `{requestId, status, turn}`, the turn that read the message. `turn` is null while the bot hasn't read it, or can't be asked now.
+- `GET /v1/bot-key/status` answers `{bot:{id,name}, status, lastTurn}`.
+
+`status` is `idle`, `working`, `waiting` (on its own question), `error`, `starting`, `stopping`, `stopped` or `unreachable`. A turn is `{id, requestIds, state, text}`: `state` is `working` (`text` null), `finished` (`text` null when the bot said nothing) or `failed`, which can become `working` again after a restart. One turn can have read several messages.
+
+Errors: 400 `INVALID_REQUEST`; 401 `UNAUTHORIZED`; 404 `MESSAGE_NOT_FOUND`; 409 `REQUEST_ID_REUSED`, `BOT_MESSAGE_REFUSED`, `WORKSPACE_STOPPING`, `BOT_RELEASE_TOO_OLD`; 410 `BOT_DELETED`, `TURN_NOT_KEPT`; 413 `REQUEST_TOO_LARGE`; 503 (`BOT_UNAVAILABLE` and others); 504 `MESSAGE_UNCONFIRMED`. After no answer, 503 or 504, send the same message with the same ID again.

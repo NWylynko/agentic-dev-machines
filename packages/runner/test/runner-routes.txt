@@ -130,6 +130,8 @@ POST /v1/workspaces/shell/agent-ready {}
   409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
 POST /v1/workspaces/shell/agent-messages {}
   409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+POST /v1/workspaces/shell/owner-turn {}
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
 POST /v1/workspaces/shell/clear {}
   409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
 POST /v1/workspaces/shell/input {}
@@ -217,6 +219,8 @@ PATCH /v1/workspaces/shell/drain
 PATCH /v1/workspaces/shell/agent-ready
   409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
 PATCH /v1/workspaces/shell/agent-messages
+  409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
+PATCH /v1/workspaces/shell/owner-turn
   409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
 PATCH /v1/workspaces/shell/clear
   409 application/json no-store {"error":{"code":"NO_AGENT","message":"This workspace has no agent (harness none); use adm shell or adm exec"}}
@@ -308,6 +312,8 @@ POST /v1/workspaces/unknown/agent-ready {}
   404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
 POST /v1/workspaces/unknown/agent-messages {}
   404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Agent messages go to a bot workspace on this runner"}}
+POST /v1/workspaces/unknown/owner-turn {}
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
 POST /v1/workspaces/unknown/clear {}
   404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
 POST /v1/workspaces/unknown/input {}
@@ -395,6 +401,8 @@ PATCH /v1/workspaces/unknown/drain
 PATCH /v1/workspaces/unknown/agent-ready
   404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
 PATCH /v1/workspaces/unknown/agent-messages
+  404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
+PATCH /v1/workspaces/unknown/owner-turn
   404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
 PATCH /v1/workspaces/unknown/clear
   404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Unknown workspace"}}
@@ -487,6 +495,8 @@ PATCH {pi}/drain
 PATCH {pi}/agent-ready
   404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
 PATCH {pi}/agent-messages
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {pi}/owner-turn
   404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
 PATCH {pi}/clear
   404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
@@ -830,6 +840,8 @@ PATCH {claude}/agent-ready
   404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
 PATCH {claude}/agent-messages
   404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {claude}/owner-turn
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
 PATCH {claude}/clear
   404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
 PATCH {claude}/input
@@ -915,6 +927,8 @@ PATCH {bot}/drain
 PATCH {bot}/agent-ready
   404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
 PATCH {bot}/agent-messages
+  404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
+PATCH {bot}/owner-turn
   404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
 PATCH {bot}/clear
   404 application/json no-store {"error":{"code":"NOT_FOUND","message":"Endpoint is not implemented"}}
@@ -1038,6 +1052,8 @@ POST {pi}/agent-ready {}
   200 application/json no-store {status}
 POST {pi}/agent-messages {}
   404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Agent messages go to a bot workspace on this runner"}}
+POST {pi}/owner-turn {}
+  409 application/json no-store {"error":{"code":"NOT_A_BOT","message":"Only a bot has a key"}}
 POST {pi}/clear {}
   410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
 POST {pi}/input {}
@@ -1125,6 +1141,8 @@ PATCH {pi}/drain
 PATCH {pi}/agent-ready
   410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
 PATCH {pi}/agent-messages
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {pi}/owner-turn
   410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
 PATCH {pi}/clear
   410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
@@ -1220,6 +1238,8 @@ POST {claude}/agent-ready {}
   409 application/json no-store {"error":{"code":"CLAUDE_CODE_NOT_READY","message":"Claude Code has not been started yet: adm create does that last, once the workspace is ready, and adm claudette does it too"}}
 POST {claude}/agent-messages {}
   404 application/json no-store {"error":{"code":"WORKSPACE_NOT_FOUND","message":"Agent messages go to a bot workspace on this runner"}}
+POST {claude}/owner-turn {}
+  409 application/json no-store {"error":{"code":"NOT_A_BOT","message":"Only a bot has a key"}}
 POST {claude}/clear {}
   410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
 POST {claude}/input {}
@@ -1307,6 +1327,8 @@ PATCH {claude}/drain
 PATCH {claude}/agent-ready
   410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
 PATCH {claude}/agent-messages
+  410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
+PATCH {claude}/owner-turn
   410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}
 PATCH {claude}/clear
   410 application/json no-store {"error":{"code":"WORKSPACE_DELETED","message":"This workspace was deliberately deleted"}}

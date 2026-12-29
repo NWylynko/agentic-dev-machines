@@ -45,6 +45,10 @@ export class KeptMessages {
     return this.messages.length;
   }
 
+  has(requestId: string) {
+    return this.messages.some((kept) => kept.requestId === requestId);
+  }
+
   /**
    * Keeps the message if Claude is starting, or if earlier ones still wait
    * for a Claude that is not gone. False: it can be typed now, or refused.

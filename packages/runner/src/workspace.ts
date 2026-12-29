@@ -120,6 +120,15 @@ import {
 import { coalesced } from "./coalesce.ts";
 import { shortReason } from "./drain.ts";
 import {
+  isOwnerRequest,
+  OWNER_MESSAGES_KEPT,
+  OWNER_REQUEST_PREFIX,
+  OwnerMessagesDocument,
+  ownerRequestId,
+  type OwnerTurn,
+  type OwnerTurnAnswer,
+} from "./owner-messages.ts";
+import {
   type ChatClear,
   cameFirst,
   chatClears,
@@ -209,6 +218,60 @@ export function entryEvent(
       },
     };
   return undefined;
+}
+
+/** `resume()`'s prompt, which goes on with the turn whose model call failed. */
+const RESUMED_REQUEST =
+  /^Continue the unanswered request from assistant error entry (\d+)\.$/;
+
+/**
+ * The last turn in `entries`, or the last one that read `requestId`. A prompt
+ * begins a turn when nothing was left to do after the model's last answer;
+ * else it goes on with the one before. Without the chat's start (`whole`), the
+ * first turn of the list may have begun earlier, so it is not told.
+ */
+function ownerTurnIn(
+  entries: EntryRecord[],
+  requestId: string | undefined,
+  whole: boolean,
+): OwnerTurn | undefined {
+  let turn: (OwnerTurn & { sent: string[] }) | undefined;
+  let found: typeof turn;
+  let ended = whole;
+  for (const entry of entries) {
+    if (entry.kind === "adm.message")
+      turn?.sent.push(String((entry.data as { text?: unknown })?.text ?? ""));
+    const message = entry.model?.[0];
+    if (message?.role === "user") {
+      const text = textContent(message.content);
+      if (ended && !(turn && RESUMED_REQUEST.test(text))) {
+        turn = {
+          id: String(Number(entry.id)),
+          requestIds: [],
+          state: "working",
+          text: null,
+          sent: [],
+        };
+        if (!requestId) found = turn;
+      }
+      ended = false;
+      const id = ownerRequestId(text);
+      if (id) turn?.requestIds.push(id);
+      if (id && id === requestId) found = turn;
+    } else if (message?.role === "assistant") {
+      const { stopReason } = message;
+      ended = stopReason !== "toolUse";
+      if (turn)
+        turn.state = !ended
+          ? "working"
+          : stopReason === "error" || stopReason === "aborted"
+            ? "failed"
+            : "finished";
+    }
+  }
+  if (!found) return undefined;
+  const { sent, ...told } = found;
+  return { ...told, text: sent.length ? sent.join("\n\n") : null };
 }
 
 /** What a loop's run waits for, by the code its delivery was refused with. */
@@ -964,7 +1027,7 @@ export class Workspace {
     message: UserInput,
     requestId?: string,
     whenBusy: "steer" | "followUp" | "reject" = "steer",
-  ) {
+  ): Promise<{ submissionId?: number; status: string }> {
     // Before the connector refresh, so a prompt that can't run fails at once,
     // but admitted, so a runner that lost the workspace says that instead.
     if (!this.config.model)
@@ -973,6 +1036,10 @@ export class Workspace {
     await this.connectors?.refresh();
     return this.withAdmission(async () => {
       this.requireModel();
+      // Pi knows a request ID only in its own conversation.
+      const owners = isOwnerRequest(requestId);
+      if (owners && (await this.chatOfOwnerMessage(requestId!)))
+        return { status: "admitted" };
       await this.freshConversationIfCacheExpired(this.conversation.id);
       const submissionId = await this.submitTurn(
         this.conversation,
@@ -983,9 +1050,99 @@ export class Workspace {
           whenBusy,
         },
         context,
+        owners
+          ? async (tx) => {
+              const { messages } = await tx.doc(OwnerMessagesDocument);
+              messages.push({
+                requestId: requestId!,
+                conversationId: Number(this.conversation.id),
+              });
+              if (messages.length > OWNER_MESSAGES_KEPT) messages.shift();
+            }
+          : undefined,
       );
       return { submissionId: Number(submissionId), status: "admitted" };
     });
+  }
+
+  /** The conversation that took one of the owner's messages (ADM-379). */
+  private async chatOfOwnerMessage(requestId: string) {
+    const taken = await this.harness.snapshot(OwnerMessagesDocument, context);
+    return taken?.messages.find((message) => message.requestId === requestId)
+      ?.conversationId;
+  }
+
+  /**
+   * What the owner's website sees (ADM-379): what the bot does now, and its
+   * last turn, or the one that read the message `requestId`. Of a turn only
+   * what the bot sent the user, since its other output is private.
+   */
+  async ownerTurn(requestId?: string): Promise<OwnerTurnAnswer> {
+    let conversation = this.conversation;
+    let known = true;
+    if (requestId) {
+      const id = await this.chatOfOwnerMessage(
+        `${OWNER_REQUEST_PREFIX}${requestId}`,
+      );
+      const chat =
+        id !== undefined &&
+        (await this.harness.conversation(
+          id as unknown as ConversationId,
+          context,
+        ));
+      if (chat) conversation = chat;
+      else known = false;
+    }
+    for (;;) {
+      const turn = known
+        ? await this.readOwnerTurn(conversation, requestId)
+        : undefined;
+      const { status } = await this.status();
+      const answer = {
+        status:
+          status === "running"
+            ? ("working" as const)
+            : status === "idle"
+              ? ("idle" as const)
+              : ("error" as const),
+        known,
+      };
+      if (!turn) return { ...answer, turn: null };
+      const { newest, ...told } = turn;
+      if (told.state === "working" && status !== "running") {
+        // It ended since it was read, unless nothing was written.
+        const now = await this.readOwnerTurn(conversation, requestId);
+        if (now?.newest !== newest) continue;
+        told.state = "failed";
+      }
+      if (told.state === "working") told.text = null;
+      return { ...answer, turn: told };
+    }
+  }
+
+  /** From the newest entry back to the prompt that began the turn. */
+  private async readOwnerTurn(conversation: Conversation, requestId?: string) {
+    const entries: EntryRecord[] = [];
+    let cursor: Parameters<typeof conversation.entries>[2];
+    for (;;) {
+      const page = await conversation.entries(
+        { order: "descending" },
+        1000,
+        cursor,
+        context,
+      );
+      entries.unshift(...page.items.toReversed());
+      cursor = page.next;
+      const found = ownerTurnIn(entries, requestId, cursor === undefined);
+      if (found || cursor === undefined)
+        return (
+          found && {
+            ...found,
+            id: `${Number(conversation.id)}:${found.id}`,
+            newest: Number(entries.at(-1)!.id),
+          }
+        );
+    }
   }
 
   /**
@@ -1395,7 +1552,7 @@ export class Workspace {
 
   private clearedInputs = new Map<
     string,
-    { submissionId: number; status: string }
+    { submissionId?: number; status: string }
   >();
 
   // The conversation's own model; reads no catalogue and makes no provider
@@ -1843,10 +2000,7 @@ export class Workspace {
       const latestTurn = entries[latestTurnIndex];
       const message = latestTurn?.model?.[0];
       if (message?.role === "user" && typeof message.content === "string") {
-        const match =
-          /^Continue the unanswered request from assistant error entry (\d+)\.$/.exec(
-            message.content,
-          );
+        const match = RESUMED_REQUEST.exec(message.content);
         if (match) {
           const sourceEntryId = match[1]!;
           const submission = await this.conversation.submit(

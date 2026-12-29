@@ -4,74 +4,21 @@
 // real messageManager of a Claude agent (image/adm-claude-mcp).
 import "./host-environment.ts";
 import assert from "node:assert/strict";
-import { execFile, spawn } from "node:child_process";
-import { once } from "node:events";
-import {
-  chmod,
-  mkdir,
-  mkdtemp,
-  readFile,
-  rm,
-  writeFile,
-} from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
-import { promisify } from "node:util";
 import {
-  botWithTerminal,
+  botWithSlowClaude,
   noClaude,
   twoHoursPassFor,
   until,
   within,
 } from "./claude-bot.mjs";
 
-const run = promisify(execFile);
 const image = new URL("../../../image/", import.meta.url).pathname;
-
-/** A bot whose Claude the test starts again, and holds before its first word. */
-async function botWithSlowClaude(t, id) {
-  const bot = await botWithTerminal(t, id);
-  t.after(() => {
-    if (!t.passed) console.log("The runner's log:", bot.logs());
-  });
-  const directory = await mkdtemp(join(tmpdir(), "adm-slow-claude-"));
-  const held = join(directory, "held");
-  const claude = (
-    await run("sh", ["-c", "command -v claude"], { env: bot.env })
-  ).stdout.trim();
-  await writeFile(
-    join(directory, "claude"),
-    `#!/bin/sh\nwhile [ -e '${held}' ]; do sleep 0.1; done\nexec '${claude}' "$@"\n`,
-  );
-  await chmod(join(directory, "claude"), 0o755);
-  const env = { ...bot.env, PATH: `${directory}${delimiter}${bot.env.PATH}` };
-  t.after(() => rm(held, { force: true }));
-  return {
-    ...bot,
-    /** As in a new Pod: Claude and its tmux server are gone. */
-    holdNewClaude: async () => {
-      await bot.idle();
-      await writeFile(held, "");
-      await bot.tmux("kill-server");
-      const started = spawn(join(image, "adm-claude"), ["start"], {
-        env,
-        stdio: ["ignore", "ignore", "inherit"],
-      });
-      assert.equal((await once(started, "close"))[0], 0);
-      assert.equal((await bot.status()).status, "starting");
-    },
-    letClaudeStart: () => rm(held),
-    /** How often the model was given exactly this text as a prompt. */
-    timesRead: async (text) => {
-      const { body } = await bot.request(
-        `/v1/workspaces/${id}/history?limit=1000`,
-      );
-      return body.events.filter((event) => event.text === text).length;
-    },
-  };
-}
 
 /** A Claude agent's messageManager, whose answers its model reads. */
 async function agentOf(t, bot, botId, name) {

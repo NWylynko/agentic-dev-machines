@@ -10,7 +10,13 @@ import {
   type TranscriptEntry,
   userText,
 } from "./claude-agent.ts";
-import { inConversation } from "./claude-resume.ts";
+import {
+  CLAUDE_RESUME_PREFIX,
+  claudeTurnEnded,
+  inConversation,
+} from "./claude-resume.ts";
+import { CLAUDE_LOGIN_RESUME_PROMPT } from "./claude-login.ts";
+import { carriedOwnerRequestIds, ownerRequestId } from "./owner-messages.ts";
 import type { ReadMark } from "./token-use.ts";
 import { ApiError } from "./types.ts";
 
@@ -174,7 +180,16 @@ export function historyEvent(entry: TranscriptEntry): HistoryEvent | undefined {
 }
 
 /** A history event without its text. Its place in the list is its `seq`. */
-type IndexedEvent = Line & { kind: HistoryEvent["kind"]; characters: number };
+type IndexedEvent = Line & {
+  kind: HistoryEvent["kind"];
+  characters: number;
+  /** A prompt that began a turn, instead of going on with one (ADM-379). */
+  startsTurn?: true;
+  /** The owner's messages in this prompt. */
+  ownerRequestIds?: string[];
+  /** The API's error in place of an answer. */
+  apiError?: true;
+};
 
 /** What the runner's calls look for, as places in the file. */
 class TranscriptIndex {
@@ -193,6 +208,8 @@ class TranscriptIndex {
   /** One that may have been a history event. */
   tooLong?: Line;
   private newestMessage?: { message: IndexedEvent; answeredBefore: boolean };
+  /** Claude had nothing left to do after the conversation's newest message. */
+  turnEnded = true;
 
   addTooLong(line: Line) {
     this.tooLong = line;
@@ -226,15 +243,48 @@ class TranscriptIndex {
         }
     if (inConversation(entry)) this.last = line;
     const event = historyEvent(entry);
-    if (event) this.addEvent(event, line);
+    if (event) this.addEvent(event, line, entry);
+    if (inConversation(entry) && !entry.isCompactSummary)
+      this.turnEnded = endedTurn(entry);
   }
 
-  private addEvent(event: HistoryEvent, line: Line) {
+  /** The place of a turn in `events`, from its first prompt to the next one's. */
+  turn(isIt: (event: IndexedEvent) => boolean) {
+    const at = this.events.findLastIndex(isIt);
+    const from = this.events
+      .slice(0, at + 1)
+      .findLastIndex((event) => event.startsTurn);
+    if (from < 0) return undefined;
+    const next = this.events.findIndex(
+      (event, index) => index > from && event.startsTurn,
+    );
+    return { from, to: next < 0 ? this.events.length : next, last: next < 0 };
+  }
+
+  private addEvent(event: HistoryEvent, line: Line, entry: TranscriptEntry) {
     const indexed: IndexedEvent = {
       ...line,
       kind: event.kind,
       characters: "text" in event ? event.text.length : 0,
     };
+    if (entry.isApiErrorMessage) indexed.apiError = true;
+    if (event.kind === "user") {
+      const owner = ownerRequestId(event.text);
+      const ids = owner
+        ? [owner]
+        : event.text.startsWith(CLAUDE_RESUME_PREFIX)
+          ? carriedOwnerRequestIds(event.text)
+          : [];
+      if (ids.length) indexed.ownerRequestIds = ids;
+      if (
+        this.turnEnded &&
+        !event.midTurn &&
+        inConversation(entry) &&
+        !entry.isCompactSummary &&
+        event.text !== CLAUDE_LOGIN_RESUME_PROMPT
+      )
+        indexed.startsTurn = true;
+    }
     // Only the latest text of a turn is kept: its final reply.
     if (event.kind === "assistant" && this.events.at(-1)?.kind === "assistant")
       this.events.pop();
@@ -247,6 +297,15 @@ class TranscriptIndex {
     if (event.kind === "assistant") this.answered = true;
   }
   private answered = false;
+}
+
+/** An answer this release can't read ends no turn: `status` tells of it. */
+function endedTurn(entry: TranscriptEntry) {
+  try {
+    return claudeTurnEnded([entry]);
+  } catch {
+    return false;
+  }
 }
 
 /** A transcript as one call sees it: the index, and the lines it points at. */

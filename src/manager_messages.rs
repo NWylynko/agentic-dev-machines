@@ -20,7 +20,8 @@
 //! the current manager.
 //!
 //! A bot messages another bot over the same route and delivery (ADM-185);
-//! `bot_messages.rs` has what is different.
+//! `bot_messages.rs` has what is different. The bot's owner does so through a
+//! service with the bot's key (ADM-379, `bot_keys.rs`).
 
 use crate::{
     cluster::{KubernetesApiUnavailable, LIST_READ_LIMIT},
@@ -50,9 +51,31 @@ const MAX_AGENT_MESSAGE_RESPONSE_BYTES: u64 = 64 * 1024;
 
 struct AgentMessageDelivery {
     receiver_id: String,
-    sender_id: String,
-    sender_name: String,
-    from_bot: bool,
+    sender: Sender,
+}
+
+/// Who a message is from, as the lifecycle knows it.
+#[derive(Clone)]
+pub(crate) struct Sender {
+    pub(crate) speaker: Speaker,
+    /// `agent`, `bot` or `owner`.
+    pub(crate) kind: &'static str,
+}
+
+impl Sender {
+    fn workspace(workspace: &Workspace) -> Self {
+        Self {
+            speaker: Speaker {
+                id: workspace.id.clone(),
+                name: workspace.name.clone(),
+            },
+            kind: if workspace.role == "bot" {
+                "bot"
+            } else {
+                "agent"
+            },
+        }
+    }
 }
 
 /// Deliveries in flight, by bearer. An entry lives only while its forward to
@@ -158,12 +181,27 @@ pub(crate) fn deliver_message(call: &Call) -> Answer<Value> {
     let sender = crate::lifecycle::authorize_runtime_caller(call, &store)?;
     if sender.role != "bot" {
         let manager = manager_of(&store, &sender, call.id())?;
-        return hand_over(call, store, &sender, &manager, text, request_id);
+        let text = crate::bot_keys::without_owner_marker(text);
+        return hand_over(
+            call,
+            store,
+            &Sender::workspace(&sender),
+            &manager,
+            &text,
+            request_id,
+        );
     }
     let receiver = crate::bot_messages::receiver(&store, &sender, call.id())?;
     let text = crate::bot_messages::as_the_receiver_reads_it(&sender, text)?;
     store.count_bot_message(&sender, &receiver, request_id)?;
-    let answer = hand_over(call, store, &sender, &receiver, &text, request_id);
+    let answer = hand_over(
+        call,
+        store,
+        &Sender::workspace(&sender),
+        &receiver,
+        &text,
+        request_id,
+    );
     let may_have_arrived = match &answer {
         Ok((status, _)) => !(400..500).contains(status),
         Err(error) => error
@@ -180,20 +218,25 @@ pub(crate) fn deliver_message(call: &Call) -> Answer<Value> {
 /// The receiver was reached, but hasn't said whether it took the message.
 const MESSAGE_UNCONFIRMED: u16 = 504;
 
-fn hand_over(
+/// Of the owner's message the runner's answer comes back as it is, for
+/// `bot_keys.rs` to put into words.
+pub(crate) fn hand_over(
     call: &Call,
     mut store: WorkspaceStore,
-    sender: &Workspace,
+    from: &Sender,
     receiver: &Workspace,
     text: &str,
     request_id: &str,
 ) -> Answer<Value> {
     let cli = call.cli();
-    let from_bot = sender.role == "bot";
-    let (speaker, called) = if from_bot {
-        ("bot", "bot")
+    let Sender {
+        speaker: sender,
+        kind: speaker,
+    } = from;
+    let called = if *speaker == "agent" {
+        "manager bot"
     } else {
-        ("agent", "manager bot")
+        "bot"
     };
     ensure!(
         receiver.phase != crate::workspace_power::STOPPING,
@@ -221,12 +264,16 @@ fn hand_over(
                 operation_id: uuid::Uuid::new_v4().to_string(),
                 workspace_id: receiver.id.clone(),
                 prompt: Some(crate::workspace_power::WaitingPrompt {
-                    message: if from_bot {
-                        text.to_owned()
-                    } else {
+                    message: if *speaker == "agent" {
                         format!("[agent {} {}] {text}", sender.name, sender.id)
+                    } else {
+                        text.to_owned()
                     },
-                    request_id: format!("{speaker}-message:{}:{request_id}", sender.id),
+                    request_id: if *speaker == "owner" {
+                        crate::bot_keys::runner_request_id(request_id)
+                    } else {
+                        format!("{speaker}-message:{}:{request_id}", sender.id)
+                    },
                     when_busy: Some("followUp".into()),
                     conversation,
                 }),
@@ -257,9 +304,7 @@ fn hand_over(
             digest,
             AgentMessageDelivery {
                 receiver_id: receiver.id.clone(),
-                sender_id: sender.id.clone(),
-                sender_name: sender.name.clone(),
-                from_bot,
+                sender: from.clone(),
             },
         );
     let _bearer = AgentMessageDeliveryBearer(digest);
@@ -326,6 +371,9 @@ fn hand_over(
         "adm lifecycle: {speaker} {} ({}) message {request_id} to {called} {} ({}): HTTP {status}",
         sender.name, sender.id, receiver.name, receiver.id
     );
+    if *speaker == "owner" {
+        return Ok((status, reply));
+    }
     if receiver.no_control {
         return crate::no_control::answer_for_the_sender(receiver, status, &reply);
     }
@@ -339,7 +387,7 @@ fn hand_over(
         .into());
     }
     // A runner from before ADM-185 takes messages only from agents.
-    if from_bot && status == 403 && reply["error"]["code"] == "AGENT_MESSAGE_FORBIDDEN" {
+    if *speaker == "bot" && status == 403 && reply["error"]["code"] == "AGENT_MESSAGE_FORBIDDEN" {
         return Err(Refusal::new(409, "BOT_RELEASE_TOO_OLD")
             .because(format!(
                 "bot {} runs an older ADM release that takes no messages from bots; ask the user to run adm update-workspace {}",
@@ -385,14 +433,11 @@ pub(crate) fn authorize_agent_message_delivery(
         .remove(&TokenDigest::of(bearer));
     Some(match delivery {
         Some(delivery) if action == "message" && delivery.receiver_id == target_id => {
-            let speaker = Speaker {
-                id: delivery.sender_id,
-                name: delivery.sender_name,
-            };
-            Ok(if delivery.from_bot {
-                Authorized::message_from_bot(speaker)
-            } else {
-                Authorized::message_from_agent(speaker)
+            let Sender { speaker, kind } = delivery.sender;
+            Ok(match kind {
+                "owner" => Authorized::message_from_owner(),
+                "bot" => Authorized::message_from_bot(speaker),
+                _ => Authorized::message_from_agent(speaker),
             })
         }
         _ => Err(anyhow::anyhow!(
