@@ -3,6 +3,7 @@ mod agent_slots;
 mod agent_states;
 mod agents_file;
 mod auto_name;
+mod bot_keys;
 mod bot_messages;
 mod claude_agents;
 mod claude_login;
@@ -535,6 +536,12 @@ pub enum Action {
     ExternalMcp {
         #[command(subcommand)]
         command: external_mcp::ExternalMcpAction,
+    },
+    /// Let one service, such as your own website, pass your messages to one bot and read its answers.
+    #[command(name = "bot-key")]
+    BotKey {
+        #[command(subcommand)]
+        command: bot_keys::BotKeyAction,
     },
     /// Edit the installation-wide AGENTS.md shared by every coding agent.
     #[command(name = "agents-file")]
@@ -2797,6 +2804,7 @@ fn run(cli: &Cli) -> Result<()> {
         Action::Repos { command } => repos::run(cli, command),
         Action::Infisical { command } => infisical::run(cli, command),
         Action::ExternalMcp { command } => external_mcp::run(cli, command),
+        Action::BotKey { command } => bot_keys::run(cli, command),
         Action::AgentsFile { show } => agents_file::run(cli, *show),
         Action::Settings { action } => settings::run(cli, action.as_ref()),
         Action::Template { action } => templates::run(cli, action),

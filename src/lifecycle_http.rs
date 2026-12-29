@@ -86,6 +86,7 @@ pub(crate) fn serve(listener: std::net::TcpListener, api: Api) -> Result<()> {
             .merge(crate::image_builds::routes())
             .merge(crate::external_mcp::routes())
             .merge(crate::claude_login::routes())
+            .merge(crate::bot_keys::routes())
             .fallback(no_such_path)
             .method_not_allowed_fallback(no_such_path)
             .with_state(Arc::new(api));
@@ -312,6 +313,9 @@ enum Access {
     PodWithoutControl,
     /// The operator, or a process in the lifecycle's own Pod.
     ThisPod,
+    /// The key of one bot (`bot_keys.rs`), which opens nothing else. The
+    /// handler looks up whose it is.
+    BotKey,
 }
 
 /// Which paths a route takes.
@@ -377,6 +381,13 @@ pub(crate) fn this_pod<T: Serialize + 'static>(
     declare(Access::ThisPod, Paths::Exact, method, handler)
 }
 
+pub(crate) fn bot_key<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::BotKey, Paths::Exact, method, handler)
+}
+
 fn declare<T: Serialize + 'static>(
     access: Access,
     paths: Paths,
@@ -405,8 +416,15 @@ fn declare<T: Serialize + 'static>(
             return no_such_path(State(api), headers).await;
         }
         let caller = Caller::of(&api, &headers);
+        // Before any other look at the caller: a bot's key is no Pod's token
+        // to review, and a process that sends one is not this Pod's.
+        if matches!(access, Access::BotKey) != caller.has_bot_key()
+            && !matches!(access, Access::Public)
+        {
+            return unauthorized();
+        }
         let allowed = match access {
-            Access::Public => true,
+            Access::Public | Access::BotKey => true,
             Access::Operator => false,
             Access::Pod | Access::PodWithoutControl => caller.has_bearer(),
             Access::ThisPod => peer.ip().to_canonical().is_loopback(),
@@ -452,6 +470,12 @@ impl Caller {
             authorization,
             operator,
         }
+    }
+
+    fn has_bot_key(&self) -> bool {
+        self.authorization
+            .strip_prefix("Bearer ")
+            .is_some_and(|bearer| bearer.starts_with(crate::bot_keys::BOT_KEY_PREFIX))
     }
 
     fn has_bearer(&self) -> bool {

@@ -22,10 +22,19 @@ impl TokenDigest {
         )
     }
 
+    /// To keep it, and look it up, in the database.
+    pub(crate) fn hex(&self) -> String {
+        hex(&self.0)
+    }
+
     /// Whether `token` is this one, in the same time whatever it holds.
     pub(crate) fn is_of(&self, token: &str) -> bool {
         self.0.ct_eq(&Self::of(token).0).into()
     }
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 #[cfg(test)]
@@ -87,6 +96,7 @@ mod tests {
                 include_str!("provider_auth_routes.rs"),
             ),
             ("manager_messages.rs", include_str!("manager_messages.rs")),
+            ("bot_keys.rs", include_str!("bot_keys.rs")),
             ("workspace_power.rs", include_str!("workspace_power.rs")),
         ] {
             assert_eq!(

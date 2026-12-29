@@ -6,9 +6,17 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { startTuiFake } from "../../../image/claude-tui-fake-api.mjs";
@@ -326,5 +334,48 @@ export async function botWithTerminal(t, id) {
         new RegExp(text),
         "the draft was sent",
       ),
+  };
+}
+
+/** A bot whose Claude the test starts again, and holds before its first word. */
+export async function botWithSlowClaude(t, id) {
+  const bot = await botWithTerminal(t, id);
+  t.after(() => {
+    if (!t.passed) console.log("The runner's log:", bot.logs());
+  });
+  const directory = await mkdtemp(join(tmpdir(), "adm-slow-claude-"));
+  const held = join(directory, "held");
+  const claude = (
+    await run("sh", ["-c", "command -v claude"], { env: bot.env })
+  ).stdout.trim();
+  await writeFile(
+    join(directory, "claude"),
+    `#!/bin/sh\nwhile [ -e '${held}' ]; do sleep 0.1; done\nexec '${claude}' "$@"\n`,
+  );
+  await chmod(join(directory, "claude"), 0o755);
+  const env = { ...bot.env, PATH: `${directory}${delimiter}${bot.env.PATH}` };
+  t.after(() => rm(held, { force: true }));
+  return {
+    ...bot,
+    /** As in a new Pod: Claude and its tmux server are gone. */
+    holdNewClaude: async () => {
+      await bot.idle();
+      await writeFile(held, "");
+      await bot.tmux("kill-server");
+      const started = spawn(join(imageDir, "adm-claude"), ["start"], {
+        env,
+        stdio: ["ignore", "ignore", "inherit"],
+      });
+      assert.equal((await once(started, "close"))[0], 0);
+      assert.equal((await bot.status()).status, "starting");
+    },
+    letClaudeStart: () => rm(held),
+    /** How often the model was given exactly this text as a prompt. */
+    timesRead: async (text) => {
+      const { body } = await bot.request(
+        `/v1/workspaces/${id}/history?limit=1000`,
+      );
+      return body.events.filter((event) => event.text === text).length;
+    },
   };
 }

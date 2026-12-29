@@ -597,6 +597,9 @@ pub(crate) struct Authorized {
     agent: Option<Speaker>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bot: Option<Speaker>,
+    /// The bot's owner speaks, through a service with the bot's key (ADM-379).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<bool>,
     /// Before a prompt: the refused one on record, which the runner names when
     /// its agent has taken this one (ADM-322).
     #[serde(rename = "refusedPrompt", skip_serializing_if = "Option::is_none")]
@@ -604,7 +607,7 @@ pub(crate) struct Authorized {
 }
 
 /// Who a message to a bot comes from: an agent (TASK-140) or a bot (ADM-185).
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Speaker {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -618,6 +621,7 @@ impl Authorized {
             stopping: None,
             agent: None,
             bot: None,
+            owner: None,
             refused_prompt: None,
         }
     }
@@ -625,6 +629,13 @@ impl Authorized {
     pub(crate) fn message_from_agent(agent: Speaker) -> Self {
         Self {
             agent: Some(agent),
+            ..Self::call()
+        }
+    }
+
+    pub(crate) fn message_from_owner() -> Self {
+        Self {
+            owner: Some(true),
             ..Self::call()
         }
     }

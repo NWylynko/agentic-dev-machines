@@ -15,6 +15,7 @@ import test from "node:test";
 import { claudeUnderTest } from "./claude-under-test.mjs";
 import { startFakeAnthropic } from "./fake-anthropic.mjs";
 import { OTHER_BOTS_NOTE, RECEIVED_BOT_MESSAGES_NOTE } from "../packages/runner/src/bot-messages.ts";
+import { OWNER_MESSAGES_CLAUDE_NOTE } from "../packages/runner/src/owner-messages.ts";
 import { GUIDE_AGENTS_BOT_NOTE, MANAGED_AGENT_NOTE } from "../packages/runner/src/manager-messages.ts";
 
 const admClaude = new URL("./adm-claude", import.meta.url).pathname;
@@ -172,6 +173,7 @@ test(
     assert.ok(sent.includes("Every coding agent you manage"), "the bot's Claude is told its agents report to it");
     assert.ok(sent.includes(JSON.stringify(GUIDE_AGENTS_BOT_NOTE).slice(1, -1)), "the bot's Claude is told to guide its agents");
     assert.ok(sent.includes(JSON.stringify(OTHER_BOTS_NOTE).slice(1, -1)), "the bot's Claude is told how to take another bot's message");
+    assert.ok(sent.includes(JSON.stringify(OWNER_MESSAGES_CLAUDE_NOTE).slice(1, -1)), "it is told how the owner writes to it (ADM-379)");
     assert.ok(!sent.includes("You work for a bot that manages you"), "a workspace with no manager is not told it has one");
     const tools = turn.tools.map((tool) => tool.name);
     for (const name of ["mcp__bot__listAgents", "mcp__bot__promptAgent", "mcp__bot__createAgent"])
@@ -221,6 +223,7 @@ test(
     assert.ok(turn, `no model request carried the prompt:\n${output}`);
     const sent = JSON.stringify([turn.system, turn.messages]);
     assert.ok(sent.includes(JSON.stringify(RECEIVED_BOT_MESSAGES_NOTE).slice(1, -1)), "it is told how to take a bot's message");
+    assert.ok(sent.includes(JSON.stringify(OWNER_MESSAGES_CLAUDE_NOTE).slice(1, -1)), "it is told how the owner writes to it (ADM-379)");
     const tools = turn.tools.map((tool) => tool.name).filter((name) => name.startsWith("mcp__"));
     assert.deepEqual(tools.sort(), ["mcp__bot__clearChat", "mcp__bot__saveLoop", "mcp__bot__scheduleWakeup"]);
     for (const other of ["coding agents", "mcp__bot__createAgent", "listAgents", "messageBot"])

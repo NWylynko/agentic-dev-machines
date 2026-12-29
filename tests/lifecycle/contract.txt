@@ -309,6 +309,20 @@ POST /v1/infisical/logout {}
     nobody, wrong-token, unknown-pod, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
     operator: 200 {"asked":"POST /v1/infisical/logout","sent":{}}
+POST /v1/workspaces/{alpha}/bot-key {}
+    nobody, wrong-token, unknown-pod, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"NOT_A_BOT","message":"alpha is a coding workspace: only a bot can have a key"}}
+DELETE /v1/workspaces/{boss}/bot-key
+    nobody, wrong-token, unknown-pod, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 404 {"error":{"code":"BOT_KEY_NOT_FOUND","message":"this bot has no key"}}
+POST /v1/bot-key/messages {}
+    nobody, wrong-token, unknown-pod, old-client, operator, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/bot-key/messages/one
+    nobody, wrong-token, unknown-pod, old-client, operator, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/bot-key/status
+    nobody, wrong-token, unknown-pod, old-client, operator, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
 POST /v1/provider-auth/resolve {}
     nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}

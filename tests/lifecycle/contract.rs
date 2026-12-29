@@ -35,7 +35,7 @@ const CALLERS: [&str; 8] = [
 ];
 
 /// Every route, with a body it reads (or none).
-const ROUTES: &[(&str, &str, &str)] = &[
+pub(super) const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/health", ""),
     ("POST", "/v1/operations", "{}"),
     ("GET", "/v1/operations/{nowhere}", ""),
@@ -104,6 +104,13 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/v1/infisical/status", ""),
     ("POST", "/v1/infisical/login", "{}"),
     ("POST", "/v1/infisical/logout", "{}"),
+    // Of a coding agent, which has none: a bot's would be another each time.
+    ("POST", "/v1/workspaces/{alpha}/bot-key", "{}"),
+    ("DELETE", "/v1/workspaces/{boss}/bot-key", ""),
+    // The key of one bot, which none of these callers has (bot_keys.rs).
+    ("POST", "/v1/bot-key/messages", "{}"),
+    ("GET", "/v1/bot-key/messages/one", ""),
+    ("GET", "/v1/bot-key/status", ""),
     // Pods.
     ("POST", "/v1/provider-auth/resolve", "{}"),
     ("POST", "/v1/provider-auth/catalog", "{}"),

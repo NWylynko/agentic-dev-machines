@@ -17,6 +17,7 @@ import { randomUUID } from "node:crypto";
 import { agentNeedsStart, type BotAgentManagement } from "./bot-management.ts";
 import { botMessageTools, RECEIVED_BOT_MESSAGES_NOTE } from "./bot-messages.ts";
 import { agentMessagesBotNote } from "./manager-messages.ts";
+import { OWNER_MESSAGES_PI_NOTE } from "./owner-messages.ts";
 import { admDocCheckpointWhen, type WorkspaceConfig } from "./types.ts";
 
 const MessageReceipts = defineDoc<{ receipts: Record<string, number> }>({
@@ -190,9 +191,9 @@ export function botExtension(
   assertActive: () => Promise<void>,
   agents: BotAgentManagement,
 ) {
-  const messagesNote = config.noControl
-    ? RECEIVED_BOT_MESSAGES_NOTE
-    : agentMessagesBotNote;
+  const messagesNote = `${
+    config.noControl ? RECEIVED_BOT_MESSAGES_NOTE : agentMessagesBotNote
+  }\n${OWNER_MESSAGES_PI_NOTE}`;
   return defineExtension({
     name: "bot-supervision",
     sections: [

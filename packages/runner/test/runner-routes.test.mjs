@@ -38,7 +38,7 @@ const written = (request) =>
 const routes = Object.entries({
   GET: "history entries events notes tools branches tree settings models resources trust extensions queue bash/x/events extensions/commands/x/events",
   PUT: "kubernetes-connection branch settings model trust",
-  POST: "drain agent-ready agent-messages clear input abort resume retry queue/clear new import compact reset tree goals loops wakeup bash bash/x/abort resources/reload extensions/commands extensions/shortcuts extensions/commands/x/ui extensions/commands/x/cancel",
+  POST: "drain agent-ready agent-messages owner-turn clear input abort resume retry queue/clear new import compact reset tree goals loops wakeup bash bash/x/abort resources/reload extensions/commands extensions/shortcuts extensions/commands/x/ui extensions/commands/x/cancel",
 }).flatMap(([method, actions]) =>
   actions.split(" ").map((action) => ({ method, action })),
 );

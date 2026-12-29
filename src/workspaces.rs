@@ -884,6 +884,7 @@ impl WorkspaceStore {
         connection.execute_batch(crate::dev_images::DEV_IMAGE_TABLES)?;
         connection.execute_batch(crate::workspace_power::POWER_TABLES)?;
         connection.execute_batch(crate::bot_messages::BOT_MESSAGE_TABLES)?;
+        connection.execute_batch(crate::bot_keys::BOT_KEY_TABLES)?;
         connection.execute_batch(crate::agent_states::AGENT_STATE_TABLES)?;
         connection.execute_batch(crate::token_use::TOKEN_USE_TABLES)?;
         connection.execute(

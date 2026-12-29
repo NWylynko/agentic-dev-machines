@@ -14,6 +14,7 @@ import { obj, str } from "@earendil-works/pi-schema";
 import { defineExtension, defineTool } from "@earendil-works/pi-durable";
 import { readFile } from "node:fs/promises";
 import { OTHER_BOTS_NOTE } from "./bot-messages.ts";
+import { OWNER_REQUEST_PREFIX } from "./owner-messages.ts";
 import type { ConnectorLifecycle } from "./connectors.ts";
 import { ApiError, type WorkspaceConfig } from "./types.ts";
 
@@ -24,6 +25,8 @@ export type AgentMessageAuthorization = {
   agent?: { id?: unknown; name?: unknown };
   /** Another bot speaks (ADM-185). */
   bot?: { id?: unknown };
+  /** The bot's owner speaks, through a service with its key (ADM-379). */
+  owner?: boolean;
   /** Before a prompt: an earlier one the agent refused (ADM-322). */
   refusedPrompt?: number;
 };
@@ -134,15 +137,17 @@ export function managerMessageExtension(
   });
 }
 
-/** The bot conversation input for one authorized message from an agent or a bot. */
+/** The bot conversation input for one authorized message from an agent, a bot or the owner. */
 export function agentMessageInput(
   authorization: AgentMessageAuthorization | undefined,
   data: Record<string, unknown>,
 ) {
-  const { agent, bot } = authorization ?? {};
+  const { agent, bot, owner } = authorization ?? {};
   const fromBot = typeof bot?.id === "string";
+  // Marked, measured and, for a bot's, quoted by the lifecycle.
+  const ready = fromBot || owner === true;
   if (
-    !fromBot &&
+    !ready &&
     (typeof agent?.id !== "string" || typeof agent.name !== "string")
   )
     throw new ApiError(
@@ -153,8 +158,7 @@ export function agentMessageInput(
   if (
     typeof data.text !== "string" ||
     !data.text.trim() ||
-    // A bot's text was measured before the lifecycle quoted it.
-    (!fromBot && data.text.length > 20000)
+    (!ready && data.text.length > 20000)
   )
     throw new ApiError(
       400,
@@ -171,11 +175,12 @@ export function agentMessageInput(
       "INVALID_REQUEST_ID",
       "Agent message requestId must be 1-128 characters",
     );
-  if (fromBot)
+  if (ready)
     return {
-      // Marked and quoted by the lifecycle.
       content: data.text,
-      requestId: `bot-message:${bot.id}:${data.requestId}`,
+      requestId: fromBot
+        ? `bot-message:${bot.id}:${data.requestId}`
+        : `${OWNER_REQUEST_PREFIX}${data.requestId}`,
     };
   return {
     content: `[agent ${agent!.name} ${agent!.id}] ${data.text}`,
