@@ -30,7 +30,7 @@ Nick files raw notes into Backlog: a one-line title, maybe a screenshot. Triage 
 ## Steps
 
 1. **Read everything.** Description, images (`extract_images`), comments, relations. Read prior triage notes so you don't redo settled work.
-2. **Check for overlap.** Search the project for the same problem by concept, not wording (include Done and Canceled). Check [AGENTS.md](../../../AGENTS.md) project notes and the code. If it already exists, say where. If it duplicates a ticket, mark it Duplicate. If it fits an existing bundle, attach it there.
+2. **Check for overlap.** Search the project for the same problem by concept, not wording (include Done and Canceled). Check [AGENTS.md](../../../AGENTS.md), the area docs that its table links, and the code. If it already exists, say where. If it duplicates a ticket, mark it Duplicate. If it fits an existing bundle, attach it there.
 3. **Reproduce.** Prove the problem is real before writing it up.
    - Live, read-only, against the homelab cluster where possible (`KUBECONFIG=~/.cluster.yaml`, run a freshly built `adm` with temporary `XDG_*` dirs). Creating and destroying throwaway test workspaces is fine. Don't touch workspaces Nick is using, and don't spend his credentials (e.g. refresh tokens).
    - Otherwise reproduce in a test or locally.
