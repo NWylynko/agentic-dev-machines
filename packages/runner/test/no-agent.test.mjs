@@ -152,6 +152,6 @@ test("the runner refuses a harness it does not know", async (t) => {
         },
       );
     })(),
-    /harness may only be claude or none/,
+    /harness may only be claude, agy or none/,
   );
 });

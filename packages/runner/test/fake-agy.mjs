@@ -5,6 +5,7 @@
 // like real agy 1.6.6), and supports deterministic steering, cancel, slow
 // SIGTERM/ignored SIGTERM, hung init, ask_question, error, crash, and
 // server-to-client requests.
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
@@ -372,6 +373,20 @@ rl.on("line", (line) => {
         id: msg.id,
         error: { code: -32000, message: "model quota exceeded" },
       });
+      return;
+    }
+
+    // Like a command agy runs (`sleep 60`): a grandchild that keeps agy's
+    // stdout and stderr open after agy itself is gone.
+    if (text === "hold-stdout") {
+      const holder = spawn(
+        process.execPath,
+        ["-e", "setInterval(() => {}, 60_000)"],
+        { stdio: ["ignore", "inherit", "inherit"] },
+      );
+      writeFileSync(join(store, "holder-pid"), String(holder.pid));
+      openPrompts.push({ id: msg.id, sessionId, text });
+      record({ event: "prompt_held", id: msg.id, text, holder: holder.pid });
       return;
     }
 

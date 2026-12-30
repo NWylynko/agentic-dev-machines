@@ -194,6 +194,7 @@ export function claudeStateDirectory(config: WorkspaceConfig) {
 }
 
 export class ClaudeCodeSession {
+  readonly harness = "claude" as const;
   readonly config: WorkspaceConfig;
   readonly state: string;
   readonly configDir: string;
