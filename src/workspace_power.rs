@@ -243,6 +243,25 @@ pub(crate) fn admit_stop(
     Ok(None)
 }
 
+/// Kept until the workspace is up, for `operation_id` to deliver.
+pub(crate) fn keep_prompt(
+    connection: &Connection,
+    workspace_id: &str,
+    operation_id: &str,
+    prompt: &WaitingPrompt,
+) -> Result<()> {
+    connection.execute(
+        "INSERT INTO waiting_prompts(workspace_id,request_id,operation_id,body) VALUES(?1,?2,?3,?4) ON CONFLICT(workspace_id,request_id) DO NOTHING",
+        params![
+            workspace_id,
+            prompt.request_id,
+            operation_id,
+            serde_json::to_string(prompt)?
+        ],
+    )?;
+    Ok(())
+}
+
 pub(crate) fn admit_start(
     connection: &Connection,
     fence: i64,
@@ -275,15 +294,7 @@ pub(crate) fn admit_start(
             w.name,
             w.phase
         );
-        connection.execute(
-            "INSERT INTO waiting_prompts(workspace_id,request_id,operation_id,body) VALUES(?1,?2,?3,?4) ON CONFLICT(workspace_id,request_id) DO NOTHING",
-            params![
-                workspace_id,
-                prompt.request_id,
-                operation_id,
-                serde_json::to_string(prompt)?
-            ],
-        )?;
+        keep_prompt(connection, workspace_id, operation_id, prompt)?;
     }
     let scaling = w.stop_scaling
         && open_stop(connection, workspace_id)?.is_some_and(|(_, status, _)| status != "failed");
@@ -331,6 +342,7 @@ pub(crate) fn admit_delete(
         "DELETE FROM waiting_prompts WHERE workspace_id=?1",
         [workspace_id],
     )?;
+    crate::bot_maker::erase_connector_token(connection, workspace_id)?;
     Ok(())
 }
 
@@ -1049,7 +1061,7 @@ pub fn wait_for_start_apply(workspace_id: &str) {
 pub(crate) fn power_operation_id(cli: &Cli) -> Result<String> {
     cli.lifecycle_operation_id
         .clone()
-        .context("stop and start need a durable operation ID")
+        .context("create, stop and start need a durable operation ID")
 }
 
 pub fn stop_persisted(cli: &Cli, workspace_id: &str, force: bool, idle: bool) -> Result<Workspace> {
@@ -1233,15 +1245,7 @@ pub fn start_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
     }
     if is_claude && (!was_ready || cli.store()?.waiting_prompts(workspace_id)? > 0) {
         let ready = lifecycle_stage(cli, "start", &w.name, "waiting for Claude Code", || {
-            let (status, answer) =
-                call_runner(cli, &w, "agent-ready", &json!({}), AGENT_READY_TIMEOUT)?;
-            ensure!(
-                status == 200,
-                "{}{}",
-                answer["error"]["message"].as_str().unwrap_or("no reason"),
-                older_runner_hint(&status.to_string())
-            );
-            Ok(())
+            claude_ready(cli, &w)
         });
         if let Err(error) = ready {
             // Its Pod is up: people can open it and look.
@@ -1258,13 +1262,59 @@ pub fn start_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
             )));
         }
     }
-    // Marked ready only once no prompt waits, so none sent directly from then
-    // on overtakes one that waited.
-    let w = loop {
-        deliver_waiting_prompts(cli, &w, &operation_id)?;
+    let w = ready_once_no_prompt_waits(cli, w, &operation_id)?;
+    if let Some(refusal) = cli.store()?.take_refused_prompt(&operation_id)? {
+        return Err(crate::refused_prompt::StartedButRefused(format!(
+            "{} is running, but refused the prompt: {refusal}",
+            w.name
+        ))
+        .into());
+    }
+    Ok(w)
+}
+
+fn claude_ready(cli: &Cli, w: &Workspace) -> Result<()> {
+    let (status, answer) = call_runner(cli, w, "agent-ready", &json!({}), AGENT_READY_TIMEOUT)?;
+    ensure!(
+        status == 200,
+        "{}{}",
+        answer["error"]["message"].as_str().unwrap_or("no reason"),
+        older_runner_hint(&status.to_string())
+    );
+    Ok(())
+}
+
+/// The end of a create: a bot that a service made has its first message
+/// waiting, and what was sent to it since (ADM-386).
+pub(crate) fn ready_after_first_prompts(cli: &Cli, w: &Workspace) -> Result<Workspace> {
+    let operation_id = power_operation_id(cli)?;
+    if w.harness.as_deref() == Some(crate::claude_agents::CLAUDE_HARNESS)
+        && cli.store()?.waiting_prompts(&w.id)? > 0
+    {
+        lifecycle_stage(cli, "create", &w.name, "waiting for Claude Code", || {
+            claude_ready(cli, w)
+        })?;
+    }
+    let w = ready_once_no_prompt_waits(cli, w.clone(), &operation_id)?;
+    // `adm status` shows it (ADM-322); the text isn't kept.
+    cli.store()?.take_refused_prompt(&operation_id)?;
+    Ok(w)
+}
+
+/// Marked ready only once no prompt waits, so none sent directly from then on
+/// overtakes one that waited.
+fn ready_once_no_prompt_waits(cli: &Cli, w: Workspace, operation_id: &str) -> Result<Workspace> {
+    loop {
+        deliver_waiting_prompts(cli, &w, operation_id)?;
         let (w, done) = cli
             .store()?
-            .step(workspace_id, &operation_id, |connection, w| {
+            .step(&w.id, operation_id, |connection, w| {
+                ensure!(
+                    has_running_pod(&w.phase),
+                    "workspace {} changed or was deleted before it was ready (phase: {})",
+                    w.name,
+                    w.phase
+                );
                 let waiting: bool = connection.query_row(
                     "SELECT EXISTS(SELECT 1 FROM waiting_prompts WHERE workspace_id=?1 AND refused IS NULL)",
                     [&w.id],
@@ -1278,17 +1328,9 @@ pub fn start_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
                 Ok(!waiting)
             })?;
         if done {
-            break w;
+            return Ok(w);
         }
-    };
-    if let Some(refusal) = cli.store()?.take_refused_prompt(&operation_id)? {
-        return Err(crate::refused_prompt::StartedButRefused(format!(
-            "{} is running, but refused the prompt: {refusal}",
-            w.name
-        ))
-        .into());
     }
-    Ok(w)
 }
 
 /// Whether a coding agent has its Kueue slot (or needs none). Without one the

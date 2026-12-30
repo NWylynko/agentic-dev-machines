@@ -21,6 +21,8 @@ export const ADM_COMMANDS: Record<string, "exposed" | `blocked: ${string}`> = {
   prompt: "exposed",
   "bot-key":
     "blocked: credentials: its key lets a service speak to a bot as the owner",
+  "bot-maker-key":
+    "blocked: credentials: its key lets a service make bots and delete them",
   abort: "exposed",
   clear: "exposed",
   history: "exposed",

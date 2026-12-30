@@ -674,7 +674,7 @@ if (values["workspace-config"]) {
       ? previous.onboardingRequired
         ? { onboardingRequired: true }
         : {}
-      : config.role === "bot"
+      : config.role === "bot" && config.onboarding !== false
         ? { onboardingRequired: true }
         : {}),
   };

@@ -115,6 +115,8 @@ elif args[0] == 'apply':
         put(state_path, json.dumps(state))
     print('applied')
 elif args[0] == 'wait':
+    # A Pod that isn't up yet: its test starts the real runner meanwhile.
+    while (root / 'hold-wait').exists(): time.sleep(.05)
     print('condition met')
 elif args[:2] == ['delete', 'namespace']:
     with locked():

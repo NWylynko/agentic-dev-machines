@@ -4,6 +4,7 @@ mod agent_states;
 mod agents_file;
 mod auto_name;
 mod bot_keys;
+mod bot_maker;
 mod bot_messages;
 mod claude_agents;
 mod claude_login;
@@ -542,6 +543,12 @@ pub enum Action {
     BotKey {
         #[command(subcommand)]
         command: bot_keys::BotKeyAction,
+    },
+    /// Let one service, such as your own website, make bots without control, and list and delete those.
+    #[command(name = "bot-maker-key")]
+    BotMakerKey {
+        #[command(subcommand)]
+        command: bot_maker::BotMakerKeyAction,
     },
     /// Edit the installation-wide AGENTS.md shared by every coding agent.
     #[command(name = "agents-file")]
@@ -1801,7 +1808,14 @@ fn print_inspect(status: &Value) -> Result<()> {
             label
         };
         let value = &workspace[key];
+        let own = &workspace["own_connector"];
         let rendered = match value {
+            // Only this bot has it (ADM-386).
+            Value::Array(_) if key == "connectors" && own.is_object() => format!(
+                "{}, its own ({})",
+                own["name"].as_str().unwrap_or("?"),
+                own["url"].as_str().unwrap_or("?")
+            ),
             // Created before ADM-218 without --mcp: every installation connector.
             Value::Null if key == "connectors" => "all".to_owned(),
             Value::Array(names) if key == "connectors" && names.is_empty() => "none".to_owned(),
@@ -2805,6 +2819,7 @@ fn run(cli: &Cli) -> Result<()> {
         Action::Infisical { command } => infisical::run(cli, command),
         Action::ExternalMcp { command } => external_mcp::run(cli, command),
         Action::BotKey { command } => bot_keys::run(cli, command),
+        Action::BotMakerKey { command } => bot_maker::run(cli, command),
         Action::AgentsFile { show } => agents_file::run(cli, *show),
         Action::Settings { action } => settings::run(cli, action.as_ref()),
         Action::Template { action } => templates::run(cli, action),

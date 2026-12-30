@@ -111,6 +111,14 @@ pub(super) const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/bot-key/messages", "{}"),
     ("GET", "/v1/bot-key/messages/one", ""),
     ("GET", "/v1/bot-key/status", ""),
+    // A bot maker's key, which none of them has either (bot_maker.rs).
+    ("GET", "/v1/bot-maker-keys", ""),
+    ("POST", "/v1/bot-maker-keys", "{}"),
+    ("DELETE", "/v1/bot-maker-keys/nobody", ""),
+    ("GET", "/v1/bot-maker/choices", ""),
+    ("GET", "/v1/bot-maker/bots", ""),
+    ("POST", "/v1/bot-maker/bots", "{}"),
+    ("DELETE", "/v1/bot-maker/bots/{boss}", ""),
     // Pods.
     ("POST", "/v1/provider-auth/resolve", "{}"),
     ("POST", "/v1/provider-auth/catalog", "{}"),

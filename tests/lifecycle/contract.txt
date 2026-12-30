@@ -323,6 +323,26 @@ GET /v1/bot-key/messages/one
     nobody, wrong-token, unknown-pod, old-client, operator, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
 GET /v1/bot-key/status
     nobody, wrong-token, unknown-pod, old-client, operator, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/bot-maker-keys
+    nobody, wrong-token, unknown-pod, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 200 []
+POST /v1/bot-maker-keys {}
+    nobody, wrong-token, unknown-pod, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `name` at line 1 column 2"}}
+DELETE /v1/bot-maker-keys/nobody
+    nobody, wrong-token, unknown-pod, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
+    operator: 404 {"error":{"code":"BOT_MAKER_KEY_NOT_FOUND","message":"there is no key with this name that still works"}}
+GET /v1/bot-maker/choices
+    nobody, wrong-token, unknown-pod, old-client, operator, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+GET /v1/bot-maker/bots
+    nobody, wrong-token, unknown-pod, old-client, operator, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+POST /v1/bot-maker/bots {}
+    nobody, wrong-token, unknown-pod, old-client, operator, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+DELETE /v1/bot-maker/bots/{boss}
+    nobody, wrong-token, unknown-pod, old-client, operator, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
 POST /v1/provider-auth/resolve {}
     nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}

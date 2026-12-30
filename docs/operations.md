@@ -458,6 +458,21 @@ adm bot-key revoke BOT    # the key stops working at once
 - The bot needs this release: `adm update`, then `adm update-workspace BOT`, then make the key.
 - The service sees the last text of a Claude bot's turn, and what a Pi bot sent with `sendMessage`. A Claude bot that asks with its question screen waits for you at its terminal.
 
+**Your own website can make bots.** A bot maker's key lets one service make bots, list them and delete them, and nothing else in ADM:
+
+```sh
+adm bot-maker-key create NAME --connector-url https://bots.example.com/mcp/ [--max-bots 10]    # prints the key, once
+adm bot-maker-key list
+adm bot-maker-key revoke NAME    # the key stops working at once
+```
+
+- Every bot it makes is one without control, with the release's image, the normal size and one MCP connector: at the address you give and one part more, with a token that the service made for that bot. It gets none of the installation's connectors, and `NAME` is the connector's name in the bot.
+- The service chooses the bot's name, harness, model, timezone and first message. It sees and deletes only bots that it made, and can't have more than `--max-bots` at once.
+- `create` prints only the key on stdout; ADM keeps a hash. Keep it on the service's server, never in a page.
+- After `revoke` its bots, their connectors and the bots' own keys keep working. It prints the `adm bot-key revoke BOT` for each bot, for when the service was broken into. A new key with the same name is for the same bots, and needs the same address.
+- Whoever deletes such a bot, also with `adm destroy`, erases its connector's token and its own key.
+- The service must run in the cluster. The calls are in [the lifecycle API](lifecycle-api.md#a-bot-makers-key).
+
 A message, an agent's report or a wakeup that finds a bot's prompt cache expired starts a new conversation with it, for Claude bots too. If a wakeup is still pending then, the first prompt also shows its time and prompt, because the bot's next `scheduleWakeup` replaces it. `adm prompt BOT TEXT --clear` does the same.
 
 A Pi bot that wakes after its provider's prompt cache has expired (anthropic and openai 5 min, xai 20 min since its last model call) starts that turn in a new conversation instead of resending its whole history uncached. Its active goals, loops and pending wakeup move with it, its profile and the files in `~` carry over, and its first message starts with `New conversation: the previous one went idle past its prompt cache.` The old conversation stays in `/resume`. Other providers keep the conversation. The runner logs each switch (`adm runner: bot NAME started a new conversation after N min idle …`).
