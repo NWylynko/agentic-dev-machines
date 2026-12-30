@@ -614,23 +614,30 @@ test("fault 3: prompt is not lost when agy dies during save or runner crashes be
   await s1.start();
   const pid1 = await fx1.fakePid();
 
-  // Kill agy immediately before input() so it dies while inputs.json is being fsynced.
-  process.kill(pid1, "SIGKILL");
-  let admitted;
-  try {
-    admitted = await s1.input("must-not-be-lost", "req-lost", "steer");
-  } catch (err) {
-    assert.ok(err instanceof ApiError);
-    // Saved ID must have been removed so a retry actually sends the prompt!
-    const saved = JSON.parse(
-      await readFile(join(fx1.stateDirectory, "inputs.json"), "utf8"),
-    );
-    assert.equal(
-      saved.some((item) => item.requestId === "req-lost"),
-      false,
-    );
-    admitted = await s1.input("must-not-be-lost", "req-lost", "steer");
-  }
+  // agy dies inside the save, and the session has seen it before the save ends.
+  // Killing it just before input() left that to chance: a fast disk finished
+  // first, and the prompt went to a dead agy as a failed turn.
+  const { proc } = s1;
+  const save = s1.noteInput.bind(s1);
+  s1.noteInput = async (entry) => {
+    s1.noteInput = save;
+    await save(entry);
+    process.kill(pid1, "SIGKILL");
+    await proc.closedPromise;
+  };
+  await assert.rejects(
+    s1.input("must-not-be-lost", "req-lost", "steer"),
+    ApiError,
+  );
+  // Saved ID must have been removed so a retry actually sends the prompt!
+  const saved = JSON.parse(
+    await readFile(join(fx1.stateDirectory, "inputs.json"), "utf8"),
+  );
+  assert.equal(
+    saved.some((item) => item.requestId === "req-lost"),
+    false,
+  );
+  const admitted = await s1.input("must-not-be-lost", "req-lost", "steer");
   const outcome = await s1.waitForTurn(admitted.turnId, 5000);
   assert.equal(outcome.status, "completed");
   assert.equal(outcome.reply, "echo: must-not-be-lost");
