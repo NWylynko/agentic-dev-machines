@@ -341,6 +341,16 @@ fn a_lifecycle_without_the_lease_leaves_the_database_and_the_token_unchanged() {
     assert_eq!(first.health(), 200);
     first.terminate();
     assert_eq!(first.end().code(), Some(0));
+    // Stopped while one of its threads had the database open, it leaves SQLite's
+    // -wal and -shm there, which the next one to close the database removes.
+    let database = folder.path().join("state/workspaces.sqlite");
+    let settled = rusqlite::Connection::open(database).unwrap();
+    settled
+        .query_row("SELECT COUNT(*) FROM workspaces", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap();
+    settled.close().unwrap();
     let before = state(folder.path());
     assert!(
         before
