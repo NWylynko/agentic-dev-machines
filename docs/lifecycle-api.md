@@ -67,3 +67,20 @@ ADM-379, `src/bot_keys.rs`. `POST /v1/workspaces/{botId}/bot-key` (operator) ans
 `status` is `idle`, `working`, `waiting` (on its own question), `error`, `starting`, `stopping`, `stopped` or `unreachable`. A turn is `{id, requestIds, state, text}`: `state` is `working` (`text` null), `finished` (`text` null when the bot said nothing) or `failed`, which can become `working` again after a restart. One turn can have read several messages.
 
 Errors: 400 `INVALID_REQUEST`; 401 `UNAUTHORIZED`; 404 `MESSAGE_NOT_FOUND`; 409 `REQUEST_ID_REUSED`, `BOT_MESSAGE_REFUSED`, `WORKSPACE_STOPPING`, `BOT_RELEASE_TOO_OLD`; 410 `BOT_DELETED`, `TURN_NOT_KEPT`; 413 `REQUEST_TOO_LARGE`; 503 (`BOT_UNAVAILABLE` and others); 504 `MESSAGE_UNCONFIRMED`. After no answer, 503 or 504, send the same message with the same ID again.
+
+## A bot maker's key
+
+ADM-386, `src/bot_maker.rs`. `POST /v1/bot-maker-keys` `{name, connectorUrl, maxBots}` (operator) answers `201 {key, takesOver}`, the key once: 409 `BOT_MAKER_KEY_EXISTS` while the name has one, `BOT_MAKER_URL_FIXED` when a revoked name comes back with another address. `GET` lists them without the keys, `DELETE /v1/bot-maker-keys/{name}` answers `{revoked:true, bots:[{id, name, ownKey}]}` or 404 `BOT_MAKER_KEY_NOT_FOUND`.
+
+`Authorization: Bearer admmaker_…` opens these four routes, and every other one answers it 401 `UNAUTHORIZED`. No other caller can use them.
+
+- `GET /v1/bot-maker/choices` answers `{harnesses:[{id, models:[{id}]}]}`: what the installation's working logins can run now.
+- `POST /v1/bot-maker/bots` `{requestId, name, harness, model, timezone, prompt, botKey, connector:{url, token}}`, all required strings and nothing else, answers `202 {id, name, requestId}`.
+  - `requestId`: 1 to 64 of `A-Za-z0-9._-`. `name`: 1 to 48 of `a-z0-9-`, no `-` at an end. `prompt`: 1 to 20,000 characters, not blank. `botKey`: `admbot_` and 64 lowercase hex characters, made by the service.
+  - `connector.url`: the key's address and one part of 1 to 128 of `A-Za-z0-9_-`. `connector.token`: 32 to 512 of `A-Za-z0-9-._~+/=`.
+  - `prompt` is the bot's first message: `GET /v1/bot-key/messages/{requestId}` with `botKey` tells its turn. That key works from the 202 on, and messages sent before the bot is up are read after the prompt, in order.
+  - A repeat (the same ID and values) is recognised before every other check and answers the same 202; if making the bot had failed, it is tried again.
+- `GET /v1/bot-maker/bots` answers `{limit, bots:[{id, name, requestId, harness, model, timezone, status, createdAt}]}`, oldest first, without deleted ones. `status` is `starting`, `idle`, `working`, `waiting`, `error`, `stopping`, `stopped`, `unreachable`, `failed` (it couldn't be made) or `deleting`.
+- `DELETE /v1/bot-maker/bots/{id}` answers `202 {id, status:"deleting"}`, and `200 {id, status:"deleted"}` once it is gone. A repeat tries a stuck deletion again.
+
+Errors: 400 `INVALID_REQUEST`, `UNKNOWN_TIMEZONE`, `CONNECTOR_NOT_ALLOWED`; 401 `UNAUTHORIZED`; 404 `BOT_NOT_FOUND`, for every ID that this key didn't make; 409 `REQUEST_ID_REUSED`, `NAME_TAKEN`, `BOT_LIMIT`, `CHOICE_UNAVAILABLE`, `BOT_KEY_IN_USE`; 410 `BOT_DELETED`; 413 `REQUEST_TOO_LARGE`; 503. A 4xx leaves nothing behind. After no answer, 500, 503 or 504, send the same request again.

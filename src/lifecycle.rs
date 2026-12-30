@@ -174,6 +174,10 @@ pub struct CreateIntent {
     /// Never part of the request: a spec that names it is refused as unknown.
     #[serde(skip)]
     pub created_by_bot: Option<String>,
+    /// The connector that only this bot gets (`src/bot_maker.rs`, ADM-386).
+    /// Never part of the request, like the bot above.
+    #[serde(skip)]
+    pub own_connector: Option<crate::bot_maker::OwnConnector>,
     /// The template admission fills this create from (`src/templates.rs`, ADM-84).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -235,6 +239,7 @@ impl CreateIntent {
             with_connectors: None,
             admitted_connectors: None,
             created_by_bot: None,
+            own_connector: None,
             template: workspace.template.clone(),
             image_from: None,
             hidden_tools: workspace.hidden_tools.clone(),
@@ -408,6 +413,7 @@ impl CreateIntent {
             prompt: self.prompt,
             effort: self.effort,
             connectors: Some(connectors),
+            own_connector: self.own_connector,
             template: self.template,
             hidden_tools: self.hidden_tools,
             ticket: self.ticket,

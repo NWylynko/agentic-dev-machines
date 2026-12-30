@@ -160,6 +160,11 @@ pub struct Workspace {
     /// from before ADM-218, is every connector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connectors: Option<Vec<String>>,
+    /// A connector that only this bot has, beside no installation one: it was
+    /// made with a bot maker's key (ADM-386, `src/bot_maker.rs`). Its token is
+    /// never here, since records are shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_connector: Option<crate::bot_maker::OwnConnector>,
     /// The template it was created from, by its name then (ADM-84).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -643,6 +648,7 @@ impl CreateOptions {
             prompt: self.prompt.clone(),
             effort: self.effort.clone(),
             connectors: self.mcp.clone(),
+            own_connector: None,
             template: self.template.clone(),
             hidden_tools: Vec::new(),
             ticket: self.ticket.clone(),
@@ -864,6 +870,37 @@ fn asks_for_same_connectors(
     ))
 }
 
+/// It holds the tokens of bots' own connectors (ADM-386). SQLite gives the files
+/// that it makes beside it the same mode.
+fn only_for_its_owner(database: &Path) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // Never open one that exists: closing it again drops SQLite's locks on it in this whole process.
+    match fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(database)
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        created => drop(created.context("create the lifecycle's database")?),
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = database.as_os_str().to_owned();
+        file.push(suffix);
+        match fs::metadata(&file) {
+            Ok(found) if found.permissions().mode() & 0o077 != 0 => {
+                match fs::set_permissions(&file, fs::Permissions::from_mode(0o600)) {
+                    // The last other connection has just removed it.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    changed => changed.context("make the lifecycle's database private")?,
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// How long each write waits for another one before it fails as busy. A request
 /// can wait this long to open the store and again for its own write.
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -874,9 +911,11 @@ impl WorkspaceStore {
     }
     pub fn open_fenced(path: &Path, fencing_token: u64) -> Result<Self> {
         fs::create_dir_all(path)?;
-        let connection = Connection::open(path.join("workspaces.sqlite"))?;
+        let database = path.join("workspaces.sqlite");
+        only_for_its_owner(&database)?;
+        let connection = Connection::open(database)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY,name TEXT NOT NULL,phase TEXT NOT NULL,spec TEXT NOT NULL,fencing_token INTEGER NOT NULL DEFAULT 0);CREATE UNIQUE INDEX IF NOT EXISTS active_workspace_names ON workspaces(name) WHERE phase!='deleted'; CREATE TABLE IF NOT EXISTS lifecycle_operations(operation_id TEXT PRIMARY KEY,kind TEXT NOT NULL,request TEXT NOT NULL,workspace_id TEXT NOT NULL,status TEXT NOT NULL,accepted_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,stage TEXT,last_error TEXT,timings TEXT NOT NULL DEFAULT '{}',fencing_token INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS runtime_leases(workspace_id TEXT PRIMARY KEY,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,expires_at INTEGER NOT NULL,lifecycle_fencing_token INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS runtime_lease_revocations(workspace_id TEXT NOT NULL,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,operation_id TEXT NOT NULL,PRIMARY KEY(workspace_id,holder)); CREATE TABLE IF NOT EXISTS runtime_maintenance(singleton INTEGER PRIMARY KEY CHECK(singleton=1),maintenance_id TEXT NOT NULL,expires_at INTEGER NOT NULL,lifecycle_fencing_token INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS runtime_maintenance_leases(maintenance_id TEXT NOT NULL,workspace_id TEXT NOT NULL,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,expires_at INTEGER NOT NULL,acknowledged INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(maintenance_id,workspace_id)); CREATE TABLE IF NOT EXISTS lifecycle_owner(singleton INTEGER PRIMARY KEY CHECK(singleton=1),fencing_token INTEGER NOT NULL);")?;
+        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY,name TEXT NOT NULL,phase TEXT NOT NULL,spec TEXT NOT NULL,fencing_token INTEGER NOT NULL DEFAULT 0);CREATE UNIQUE INDEX IF NOT EXISTS active_workspace_names ON workspaces(name) WHERE phase!='deleted'; CREATE TABLE IF NOT EXISTS lifecycle_operations(operation_id TEXT PRIMARY KEY,kind TEXT NOT NULL,request TEXT NOT NULL,workspace_id TEXT NOT NULL,status TEXT NOT NULL,accepted_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,stage TEXT,last_error TEXT,timings TEXT NOT NULL DEFAULT '{}',fencing_token INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS runtime_leases(workspace_id TEXT PRIMARY KEY,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,expires_at INTEGER NOT NULL,lifecycle_fencing_token INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS runtime_lease_revocations(workspace_id TEXT NOT NULL,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,operation_id TEXT NOT NULL,PRIMARY KEY(workspace_id,holder)); CREATE TABLE IF NOT EXISTS runtime_maintenance(singleton INTEGER PRIMARY KEY CHECK(singleton=1),maintenance_id TEXT NOT NULL,expires_at INTEGER NOT NULL,lifecycle_fencing_token INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS runtime_maintenance_leases(maintenance_id TEXT NOT NULL,workspace_id TEXT NOT NULL,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,expires_at INTEGER NOT NULL,acknowledged INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(maintenance_id,workspace_id)); CREATE TABLE IF NOT EXISTS lifecycle_owner(singleton INTEGER PRIMARY KEY CHECK(singleton=1),fencing_token INTEGER NOT NULL);")?;
         connection.execute_batch(crate::repo_registry::REGISTRY_TABLES)?;
         connection.execute_batch(crate::external_mcp::EXTERNAL_MCP_TABLES)?;
         connection.execute_batch(crate::settings::SETTINGS_TABLES)?;
@@ -885,6 +924,7 @@ impl WorkspaceStore {
         connection.execute_batch(crate::workspace_power::POWER_TABLES)?;
         connection.execute_batch(crate::bot_messages::BOT_MESSAGE_TABLES)?;
         connection.execute_batch(crate::bot_keys::BOT_KEY_TABLES)?;
+        connection.execute_batch(crate::bot_maker::BOT_MAKER_TABLES)?;
         connection.execute_batch(crate::agent_states::AGENT_STATE_TABLES)?;
         connection.execute_batch(crate::token_use::TOKEN_USE_TABLES)?;
         connection.execute(
@@ -897,6 +937,19 @@ impl WorkspaceStore {
         };
         store.import_workspace_catalogs()?;
         Ok(store)
+    }
+    /// Runs `change` in one transaction, with this lifecycle's fencing token.
+    pub(crate) fn change<T>(
+        &mut self,
+        change: impl FnOnce(&Connection, i64) -> Result<T>,
+    ) -> Result<T> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_store_fence(&transaction, self.fencing_token)?;
+        let changed = change(&transaction, self.fencing_token as i64)?;
+        transaction.commit()?;
+        Ok(changed)
     }
     pub fn admit_lifecycle_operation(
         &mut self,
@@ -2154,37 +2207,6 @@ impl WorkspaceStore {
             params![w.id, w.phase, serde_json::to_string(w)?, expected, self.fencing_token as i64],
         )? == 1)
     }
-    pub fn admit_if_provisioning(
-        &mut self,
-        w: &Workspace,
-        admit: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        ensure_store_fence(&transaction, self.fencing_token)?;
-        let phase =
-            transaction.query_row("SELECT phase FROM workspaces WHERE id=?1", [&w.id], |row| {
-                row.get::<_, String>(0)
-            })?;
-        ensure!(
-            phase == "provisioning",
-            "workspace {} is no longer being provisioned (phase: {phase})",
-            w.name
-        );
-        admit()?;
-        let changed = transaction.execute(
-            "UPDATE workspaces SET phase=?2,spec=?3,fencing_token=?4 WHERE id=?1 AND phase='provisioning' AND fencing_token<=?4",
-            params![w.id, w.phase, serde_json::to_string(w)?, self.fencing_token as i64],
-        )?;
-        ensure!(
-            changed == 1,
-            "workspace {} changed during admission",
-            w.name
-        );
-        transaction.commit()?;
-        Ok(())
-    }
     pub fn list(&self, all: bool) -> Result<Vec<Workspace>> {
         let mut s = self.connection.prepare(if all {
             "SELECT spec FROM workspaces ORDER BY rowid"
@@ -2606,6 +2628,10 @@ pub(crate) fn manifest(
     if w.no_control {
         workspace_config["noControl"] = json!(true);
     }
+    // Its first message says who it is (ADM-386).
+    if w.own_connector.is_some() {
+        workspace_config["onboarding"] = json!(false);
+    }
     if !w.hidden_tools.is_empty() {
         workspace_config["hiddenTools"] = json!(w.hidden_tools);
     }
@@ -2930,7 +2956,7 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
     );
     let allow_node_local_storage = requested.allow_node_local_storage;
     let started = Instant::now();
-    let mut store = cli.store()?;
+    let store = cli.store()?;
     let existing = store
         .list(false)?
         .into_iter()
@@ -3108,9 +3134,7 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
                 crate::claude_agents::start_claude_agent(cli, &w)
             })?;
         }
-        w.phase = "ready".into();
-        w.lost_node = None;
-        store.admit_if_provisioning(&w, || Ok(()))?;
+        w = crate::workspace_power::ready_after_first_prompts(cli, &w)?;
         Ok(false)
     })();
     if let Ok(true) = provision {
@@ -3650,6 +3674,7 @@ fn same_creation_spec(existing: &Workspace, requested: &Workspace) -> bool {
         && existing.prompt == requested.prompt
         && existing.effort == requested.effort
         && existing.connectors == requested.connectors
+        && existing.own_connector == requested.own_connector
         && existing.template == requested.template
         && existing.hidden_tools == requested.hidden_tools
         && existing.ticket == requested.ticket
@@ -3809,6 +3834,35 @@ mod lifecycle_fence_tests {
         assert_eq!(updated.cwd, workspace.cwd);
         assert_eq!(updated.model, workspace.model);
         assert_eq!(updated.phase, "ready");
+    }
+
+    /// Without the lock, another process can take itself for the last user of
+    /// the database and remove the -wal under the open store (ADM-386).
+    #[test]
+    fn opening_the_store_again_leaves_the_locks_of_the_open_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let locked = || {
+            let answer = std::process::Command::new("python3")
+                .args([
+                    "-c",
+                    "import fcntl,sys
+with open(sys.argv[1],'r+b') as file:
+    try: fcntl.lockf(file,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError: print('locked')
+    else: print('free')",
+                ])
+                .arg(directory.path().join("workspaces.sqlite"))
+                .output()
+                .unwrap();
+            assert!(answer.status.success(), "{answer:?}");
+            String::from_utf8(answer.stdout).unwrap().trim() == "locked"
+        };
+        let first = WorkspaceStore::open_fenced(directory.path(), 1).unwrap();
+        assert!(locked(), "an open store locks its file");
+        drop(WorkspaceStore::open_fenced(directory.path(), 1).unwrap());
+        assert!(locked(), "opening it again dropped the first one's lock");
+        drop(first);
+        assert!(!locked(), "a closed store leaves no lock");
     }
 
     #[test]

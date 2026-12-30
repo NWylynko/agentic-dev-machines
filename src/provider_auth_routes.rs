@@ -6,12 +6,13 @@
 use crate::{
     lifecycle::authorize_runtime_caller,
     lifecycle_http::{Answer, Api, Call, NoSuchPath, Refusal, operator, pod, pod_without_control},
+    token_digest::TokenDigest,
     workspaces::{Workspace, WorkspaceStore},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{Router, http::Method};
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 
 pub(crate) fn routes() -> Router<Arc<Api>> {
@@ -200,6 +201,13 @@ fn infisical_token(call: &Call) -> Answer<Value> {
 fn connector_catalog(call: &Call) -> Answer<Value> {
     call.cli().check_lifecycle_fence()?;
     let caller = running_caller(call, &call.cli().store()?)?;
+    if let Some(own) = &caller.own_connector {
+        // As provider-auth lists one, whose login is always there.
+        return Ok((
+            200,
+            json!([{"name":own.name,"url":own.url,"revision":1,"signedIn":true}]),
+        ));
+    }
     crate::connectors::restrict_runtime_catalog(
         &caller.connectors,
         pass_on_for_boot(call, &caller)?,
@@ -208,15 +216,43 @@ fn connector_catalog(call: &Call) -> Answer<Value> {
 
 /// Unknown fields are let through: a workspace keeps the runner it was made with.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct ConnectorTokenRequest {
     name: String,
+    /// The connector's server refused this one.
+    #[serde(default)]
+    rejected_token: Option<String>,
 }
 
 fn connector_token(call: &Call) -> Answer<Value> {
     call.cli().check_lifecycle_fence()?;
-    let caller = running_caller(call, &call.cli().store()?)?;
+    let store = call.cli().store()?;
+    let caller = running_caller(call, &store)?;
+    // By the caller's own record: no name leads to another bot's token, nor to
+    // an installation connector's.
+    if let Some(own) = &caller.own_connector {
+        let request: ConnectorTokenRequest = call.body()?;
+        crate::connectors::require_runtime_connector(
+            std::slice::from_ref(&own.name),
+            &request.name,
+        )?;
+        let token = crate::bot_maker::connector_token(&store, &caller.id)?;
+        let refused = |token: &String| {
+            let rejected = request.rejected_token.as_deref();
+            rejected.is_some_and(|rejected| TokenDigest::of(token).is_of(rejected))
+        };
+        return match token.filter(|token| !refused(token)) {
+            Some(token) => Ok((200, json!({ "accessToken": token }))),
+            None => Err(Refusal::new(401, "CONNECTOR_TOKEN_REFUSED")
+                .because(format!(
+                    "MCP connector {} refused this bot's token, and there is no other one: only the service that made this bot can fix that",
+                    own.name
+                ))
+                .into()),
+        };
+    }
     if let Some(connectors) = &caller.connectors {
-        let ConnectorTokenRequest { name } = call.body()?;
+        let ConnectorTokenRequest { name, .. } = call.body()?;
         crate::connectors::require_runtime_connector(connectors, &name)?;
     }
     pass_on(call)

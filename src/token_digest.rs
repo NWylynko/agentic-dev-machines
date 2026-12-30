@@ -97,6 +97,7 @@ mod tests {
             ),
             ("manager_messages.rs", include_str!("manager_messages.rs")),
             ("bot_keys.rs", include_str!("bot_keys.rs")),
+            ("bot_maker.rs", include_str!("bot_maker.rs")),
             ("workspace_power.rs", include_str!("workspace_power.rs")),
         ] {
             assert_eq!(

@@ -19,12 +19,12 @@ use crate::{
     lifecycle_routes::Speaker,
     manager_messages::{Sender, hand_over},
     token_digest::TokenDigest,
-    workspaces::{Workspace, WorkspaceStore, ensure_store_fence, now},
+    workspaces::{Workspace, WorkspaceStore, now},
 };
 use anyhow::{Context, Result, ensure};
 use axum::{Router, http::Method};
 use clap::Subcommand;
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
@@ -105,7 +105,7 @@ fn create(call: &Call) -> Answer<Value> {
             ))
             .into());
     }
-    let key = new_key()?;
+    let key = new_key(BOT_KEY_PREFIX)?;
     if !store.keep_bot_key(&bot.id, &TokenDigest::of(&key))? {
         return Err(Refusal::new(409, "BOT_KEY_EXISTS")
             .because(format!(
@@ -132,14 +132,11 @@ fn revoke(call: &Call) -> Answer<Value> {
     Ok((200, json!({"revoked":true})))
 }
 
-fn new_key() -> Result<String> {
+pub(crate) fn new_key(prefix: &str) -> Result<String> {
     let mut bytes = [0u8; 32];
     ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
         .map_err(|_| anyhow::anyhow!("the system gave no random bytes"))?;
-    Ok(format!(
-        "{BOT_KEY_PREFIX}{}",
-        crate::token_digest::hex(&bytes)
-    ))
+    Ok(format!("{prefix}{}", crate::token_digest::hex(&bytes)))
 }
 
 // --- The key's side ---------------------------------------------------------------
@@ -174,7 +171,7 @@ struct OwnerMessage {
     text: String,
 }
 
-fn is_request_id(id: &str) -> bool {
+pub(crate) fn is_request_id(id: &str) -> bool {
     (1..=64).contains(&id.len())
         && id
             .bytes()
@@ -183,7 +180,7 @@ fn is_request_id(id: &str) -> bool {
 
 /// What every owner's message starts with. The runners read the ID back from
 /// it (packages/runner/src/owner-messages.ts).
-fn as_the_bot_reads_it(request_id: &str, text: &str) -> String {
+pub(crate) fn as_the_bot_reads_it(request_id: &str, text: &str) -> String {
     format!("[owner {request_id}] From the user, through their website:\n\n{text}")
 }
 
@@ -228,6 +225,11 @@ fn send(call: &Call) -> Answer<Value> {
     if store.note_owner_message(&bot.id, &request_id, &TokenDigest::of(&text))? {
         return Ok((202, accepted));
     }
+    if store.keep_for_a_bot_being_made(&bot.id, &request_id, &text)? {
+        return Ok((202, accepted));
+    }
+    // It may have become ready since.
+    let bot = store.find(&bot.id)?;
     let sender = Sender {
         speaker: Speaker {
             id: "owner".into(),
@@ -443,7 +445,7 @@ fn turn_of(told: &Value) -> Value {
 
 /// A waiting prompt was delivered: if it was the owner's, never again.
 pub(crate) fn waiting_message_taken(
-    connection: &rusqlite::Connection,
+    connection: &Connection,
     bot_id: &str,
     prompt_request_id: &str,
 ) -> Result<()> {
@@ -461,14 +463,35 @@ pub(crate) fn runner_request_id(request_id: &str) -> String {
 }
 
 impl WorkspaceStore {
-    fn bot_key_change<T>(&mut self, change: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        ensure_store_fence(&transaction, self.fencing_token)?;
-        let changed = change(&transaction)?;
-        transaction.commit()?;
-        Ok(changed)
+    fn bot_key_change<T>(&mut self, change: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        self.change(|connection, _| change(connection))
+    }
+
+    /// Before a bot is ready for the first time, its create delivers what was
+    /// sent to it, in order (ADM-386). `false`: it isn't being made.
+    fn keep_for_a_bot_being_made(
+        &mut self,
+        bot_id: &str,
+        request_id: &str,
+        text: &str,
+    ) -> Result<bool> {
+        self.bot_key_change(|connection| {
+            let bot = crate::workspace_power::load(connection, bot_id)?;
+            let Some(operation_id) = bot
+                .creation_operation_id
+                .as_deref()
+                .filter(|_| bot.phase == "provisioning")
+            else {
+                return Ok(false);
+            };
+            crate::workspace_power::keep_prompt(
+                connection,
+                bot_id,
+                operation_id,
+                &crate::bot_maker::owner_prompt(&bot, request_id, text),
+            )?;
+            Ok(true)
+        })
     }
 
     /// `false`: the bot has a key already.

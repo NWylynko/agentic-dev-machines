@@ -87,6 +87,7 @@ pub(crate) fn serve(listener: std::net::TcpListener, api: Api) -> Result<()> {
             .merge(crate::external_mcp::routes())
             .merge(crate::claude_login::routes())
             .merge(crate::bot_keys::routes())
+            .merge(crate::bot_maker::routes())
             .fallback(no_such_path)
             .method_not_allowed_fallback(no_such_path)
             .with_state(Arc::new(api));
@@ -316,6 +317,8 @@ enum Access {
     /// The key of one bot (`bot_keys.rs`), which opens nothing else. The
     /// handler looks up whose it is.
     BotKey,
+    /// A bot maker's key (`bot_maker.rs`), in the same way.
+    MakerKey,
 }
 
 /// Which paths a route takes.
@@ -388,6 +391,13 @@ pub(crate) fn bot_key<T: Serialize + 'static>(
     declare(Access::BotKey, Paths::Exact, method, handler)
 }
 
+pub(crate) fn maker_key<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::MakerKey, Paths::Exact, method, handler)
+}
+
 fn declare<T: Serialize + 'static>(
     access: Access,
     paths: Paths,
@@ -416,15 +426,18 @@ fn declare<T: Serialize + 'static>(
             return no_such_path(State(api), headers).await;
         }
         let caller = Caller::of(&api, &headers);
-        // Before any other look at the caller: a bot's key is no Pod's token
-        // to review, and a process that sends one is not this Pod's.
-        if matches!(access, Access::BotKey) != caller.has_bot_key()
-            && !matches!(access, Access::Public)
-        {
+        // Before any other look at the caller: a service's key is no Pod's
+        // token to review, and a process that sends one is not this Pod's.
+        let opened_by = match access {
+            Access::BotKey => Some(ServiceKey::Bot),
+            Access::MakerKey => Some(ServiceKey::Maker),
+            _ => None,
+        };
+        if opened_by != caller.service_key() && !matches!(access, Access::Public) {
             return unauthorized();
         }
         let allowed = match access {
-            Access::Public | Access::BotKey => true,
+            Access::Public | Access::BotKey | Access::MakerKey => true,
             Access::Operator => false,
             Access::Pod | Access::PodWithoutControl => caller.has_bearer(),
             Access::ThisPod => peer.ip().to_canonical().is_loopback(),
@@ -455,6 +468,13 @@ fn declare<T: Serialize + 'static>(
     axum::routing::on(filter, route)
 }
 
+/// A key for a service outside ADM. Each kind opens only its own routes.
+#[derive(Clone, Copy, PartialEq)]
+enum ServiceKey {
+    Bot,
+    Maker,
+}
+
 struct Caller {
     authorization: String,
     operator: bool,
@@ -472,10 +492,14 @@ impl Caller {
         }
     }
 
-    fn has_bot_key(&self) -> bool {
-        self.authorization
-            .strip_prefix("Bearer ")
-            .is_some_and(|bearer| bearer.starts_with(crate::bot_keys::BOT_KEY_PREFIX))
+    fn service_key(&self) -> Option<ServiceKey> {
+        let bearer = self.authorization.strip_prefix("Bearer ")?;
+        [
+            (crate::bot_keys::BOT_KEY_PREFIX, ServiceKey::Bot),
+            (crate::bot_maker::MAKER_KEY_PREFIX, ServiceKey::Maker),
+        ]
+        .into_iter()
+        .find_map(|(prefix, key)| bearer.starts_with(prefix).then_some(key))
     }
 
     fn has_bearer(&self) -> bool {

@@ -2,6 +2,8 @@
 mod agent_states;
 #[path = "lifecycle/bot_keys.rs"]
 mod bot_keys;
+#[path = "lifecycle/bot_maker.rs"]
+mod bot_maker;
 #[path = "lifecycle/contract.rs"]
 mod contract;
 #[path = "lifecycle/dev_images.rs"]
@@ -987,6 +989,8 @@ elif args[0] == 'wait':
     if (root/'fail-wait').exists() and 'deployment/workspace' in args:
         print('injected workspace rollout readiness failure',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['delete','namespace']:
+    if (root/'fail-namespace-delete').exists():
+        print('injected namespace deletion failure',file=sys.stderr); sys.exit(1)
     # ADM-295: so many deletes give up before the namespace is gone.
     timeouts=root/'namespace-delete-timeouts'
     if timeouts.exists() and int(timeouts.read_text()):
@@ -6481,6 +6485,7 @@ fn adm_update_waits_for_the_replaced_lifecycle_and_completes_its_maintenance_win
     }
     for (variable, role) in [
         ("ADM_CODE_IMAGE", "adm-code"),
+        ("ADM_BOT_IMAGE", "adm-bot"),
         ("ADM_WORKSPACE_IMAGE", "adm-workspace"),
         ("ADM_REPOSITORIES_IMAGE", "adm-repositories"),
     ] {

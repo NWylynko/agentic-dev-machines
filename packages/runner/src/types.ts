@@ -20,6 +20,8 @@ export type WorkspaceConfig = {
    * and shown. The lifecycle refuses by its own record, never by this.
    */
   noControl?: boolean;
+  /** `false`: its first message says who it is, so Pi doesn't ask (ADM-386). */
+  onboarding?: boolean;
   /** The bot (immutable ID) this coding agent reports to with messageManager. */
   manager?: string;
   /**

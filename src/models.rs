@@ -33,7 +33,7 @@ pub const DEFAULT_CLAUDE_EFFORT: &str = "default-claude-effort";
 /// `/effort` a person uses to change it for the session.
 pub const CLAUDE_EFFORT_LEVELS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
-const CLAUDE_ALIASES: [&str; 3] = ["opus", "sonnet", "haiku"];
+pub(crate) const CLAUDE_ALIASES: [&str; 3] = ["opus", "sonnet", "haiku"];
 
 /// The provider a Claude Code model is stored under.
 pub const CLAUDE_MODEL_PROVIDER: &str = "claude";
