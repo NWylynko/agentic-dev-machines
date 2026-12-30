@@ -874,11 +874,16 @@ fn asks_for_same_connectors(
 /// that it makes beside it the same mode.
 fn only_for_its_owner(database: &Path) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
+    // Never open one that exists: closing it again drops SQLite's locks on it in this whole process.
+    match fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
         .mode(0o600)
-        .open(database)?;
+        .open(database)
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        created => drop(created.context("create the lifecycle's database")?),
+    }
     for suffix in ["", "-wal", "-shm"] {
         let mut file = database.as_os_str().to_owned();
         file.push(suffix);
@@ -3829,6 +3834,35 @@ mod lifecycle_fence_tests {
         assert_eq!(updated.cwd, workspace.cwd);
         assert_eq!(updated.model, workspace.model);
         assert_eq!(updated.phase, "ready");
+    }
+
+    /// Without the lock, another process can take itself for the last user of
+    /// the database and remove the -wal under the open store (ADM-386).
+    #[test]
+    fn opening_the_store_again_leaves_the_locks_of_the_open_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let locked = || {
+            let answer = std::process::Command::new("python3")
+                .args([
+                    "-c",
+                    "import fcntl,sys
+with open(sys.argv[1],'r+b') as file:
+    try: fcntl.lockf(file,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError: print('locked')
+    else: print('free')",
+                ])
+                .arg(directory.path().join("workspaces.sqlite"))
+                .output()
+                .unwrap();
+            assert!(answer.status.success(), "{answer:?}");
+            String::from_utf8(answer.stdout).unwrap().trim() == "locked"
+        };
+        let first = WorkspaceStore::open_fenced(directory.path(), 1).unwrap();
+        assert!(locked(), "an open store locks its file");
+        drop(WorkspaceStore::open_fenced(directory.path(), 1).unwrap());
+        assert!(locked(), "opening it again dropped the first one's lock");
+        drop(first);
+        assert!(!locked(), "a closed store leaves no lock");
     }
 
     #[test]
