@@ -118,6 +118,8 @@ export function defineMcpTool(options: {
   assertActive: (signal?: AbortSignal) => Promise<void>;
   /** Returns the live client or throws the readable reason the tool is unavailable. */
   prepare: (signal?: AbortSignal) => Promise<McpClient>;
+  /** Which errors mean the session is lost; defaults to expired or closed. */
+  isLost?: (error: unknown) => boolean;
   /** The session died during a call; returns the error the agent sees. */
   onLost: (client: McpClient, error: unknown) => unknown;
 }) {
@@ -146,9 +148,11 @@ export function defineMcpTool(options: {
           isError: result.isError === true,
         };
       } catch (error) {
-        throw isMcpConnectionLost(error)
-          ? options.onLost(client, error)
-          : error;
+        const lost = options.isLost
+          ? options.isLost(error)
+          : error instanceof McpSessionExpiredError ||
+            error instanceof McpConnectionClosedError;
+        throw lost ? options.onLost(client, error) : error;
       }
     },
   });

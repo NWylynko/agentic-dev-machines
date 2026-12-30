@@ -20,7 +20,11 @@ import {
   defineExtension,
   type createRegistry,
 } from "@earendil-works/pi-durable";
-import { defineMcpTool, describeMcpError } from "./connectors.ts";
+import {
+  defineMcpTool,
+  describeMcpError,
+  isMcpConnectionLost,
+} from "./connectors.ts";
 import snapshotTools from "./browser-tools.json" with { type: "json" };
 
 export type BrowserStatus = {
@@ -159,6 +163,7 @@ export class WorkspaceBrowser {
             description: `Built-in browser: ${tool.description ?? tool.title ?? tool.name}`,
             assertActive: this.assertActive,
             prepare: () => this.running(),
+            isLost: isMcpConnectionLost,
             onLost: (client) => {
               if (this.client === client) this.client = undefined;
               this.error = STOPPED;

@@ -77,6 +77,7 @@ export async function startMcpOAuthServer({
   let holdSessions: Promise<void> | undefined;
   let holdRefresh: Promise<void> | undefined;
   let holdSignIn: Promise<void> | undefined;
+  let dropNextCall = false;
   const server = createServer(async (request, response) => {
     const url = new URL(request.url ?? "/", base);
     let raw = "";
@@ -289,6 +290,10 @@ export async function startMcpOAuthServer({
           ],
         });
       const tool = message.method === "tools/call" ? message.params.name : "";
+      if (tool && dropNextCall) {
+        dropNextCall = false;
+        return request.socket.destroy();
+      }
       if (tool) events.push({ type: "call", tool });
       if (tool === "lookup")
         return reply({
@@ -341,6 +346,10 @@ export async function startMcpOAuthServer({
     /** A sign-in's code gets no tokens until it resolves. */
     set holdSignIn(value: Promise<void> | undefined) {
       holdSignIn = value;
+    },
+    /** Drop the socket on the next tool call once, causing a fetch TypeError. */
+    set dropNextCall(value: boolean) {
+      dropNextCall = value;
     },
     /** Expire every issued access token, as an authorization server would. */
     expireAccessTokens() {
