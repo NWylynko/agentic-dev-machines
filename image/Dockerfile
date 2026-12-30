@@ -39,14 +39,24 @@ RUN npm ci --ignore-scripts && node scripts/patch-pi-interactive.mjs
 # What the runner loads at run time: new only when a dependency changes.
 # zod is only in the external MCP's bundle. npm keeps it as an optional peer of the model SDKs, and
 # its test files hold a sample JWT, which image/scan-secrets.mjs refuses.
+# @playwright/mcp and playwright only go into the images that run Chromium (browser-modules).
 FROM js-modules AS runtime-modules
-RUN npm prune --omit=dev --ignore-scripts && rm -r node_modules/zod
+RUN npm prune --omit=dev --ignore-scripts \
+ && rm -r node_modules/zod node_modules/@playwright node_modules/playwright node_modules/playwright-core \
+ && rm -f node_modules/.bin/playwright node_modules/.bin/playwright-core node_modules/.bin/playwright-mcp
+
+FROM js-modules AS browser-modules
+RUN mkdir -p /out/node_modules/@playwright \
+ && cp -a node_modules/@playwright/mcp /out/node_modules/@playwright/mcp \
+ && cp -a node_modules/playwright /out/node_modules/playwright \
+ && cp -a node_modules/playwright-core /out/node_modules/playwright-core
 
 FROM js-modules AS js-build
 COPY packages/runner packages/runner
 COPY packages/external-mcp packages/external-mcp
 RUN npx esbuild packages/runner/src/main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/runner.mjs \
  && npx esbuild packages/runner/src/bot-mcp.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/bot-mcp.mjs \
+ && npx esbuild packages/runner/src/browser-bridge.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/browser-bridge.mjs \
  && npx esbuild packages/runner/src/provider-auth-main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/provider-auth.mjs \
  && npx esbuild packages/runner/src/remote-env-server.ts --bundle --platform=node --format=esm --outfile=/out/workspace-env.mjs \
  && npx esbuild packages/external-mcp/src/main.ts --bundle --platform=node --format=esm --external:@earendil-works/pi-codemode --outfile=/out/external-mcp.mjs
@@ -249,7 +259,7 @@ ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/adm-dev-entrypoint"]
 FROM scratch AS workspace-files
 COPY LICENSE /usr/share/licenses/adm/LICENSE
 COPY image/zshrc image/zsh-identity.zsh /usr/local/share/adm/
-COPY --from=js-build /out/runner.mjs /out/bot-mcp.mjs /out/workspace-env.mjs /opt/adm/
+COPY --from=js-build /out/runner.mjs /out/bot-mcp.mjs /out/browser-bridge.mjs /out/workspace-env.mjs /opt/adm/
 COPY --chmod=755 image/adm-dev-entrypoint image/adm-after-lease image/adm-init-workspace image/adm-shell-session image/adm-node-cache-links /usr/local/bin/
 
 FROM workspace-tools AS adm-workspace
@@ -322,6 +332,7 @@ COPY --chmod=644 image/adm-infisical-env.sh /usr/local/share/adm/infisical-env.s
 
 FROM code-tools AS adm-code
 COPY --link --from=runtime-modules /src/node_modules /opt/adm/node_modules
+COPY --link --from=browser-modules /out/node_modules /opt/adm/node_modules
 COPY --link --from=code-files / /
 
 # Go without its own tests: they carry private-key fixtures the image credential scan rejects,
@@ -358,6 +369,7 @@ RUN cargo --version && cargo fmt --version && cargo clippy --version && go versi
 
 FROM dev-tools AS adm-dev
 COPY --link --from=runtime-modules /src/node_modules /opt/adm/node_modules
+COPY --link --from=browser-modules /out/node_modules /opt/adm/node_modules
 COPY --link --from=code-files / /
 
 FROM debian:bookworm-slim AS adm-repositories

@@ -12,10 +12,10 @@ export function startFakeAnthropic(respond) {
       return response.writeHead(404).end();
     const body = JSON.parse(raw);
     requests.push(body);
-    const content = respond(body);
+    const content = await respond(body);
     const wantsTool = content.some((block) => block.type === "tool_use");
     const message = {
-      id: "msg_fixture",
+      id: `msg_fixture_${requests.length}`,
       type: "message",
       role: "assistant",
       model: body.model,

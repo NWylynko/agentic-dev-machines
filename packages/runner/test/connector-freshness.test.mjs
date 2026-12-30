@@ -179,7 +179,10 @@ test(
       ).length;
 
     // Signed in: each harness is told, with its own tool names.
-    assert.match(await piTurn(), /- linear: connected; its tools are named mcp_linear_\*/);
+    assert.match(
+      await piTurn(),
+      /- linear: connected; its tools are named mcp_linear_\*/,
+    );
     await claude.admClaude(["start", "--task"], "FIRST JOB");
     assert.match(
       await claude.requestWith("FIRST JOB", "the first prompt"),
@@ -200,7 +203,10 @@ test(
       "nothing checks between turns",
     );
 
-    const [pi, second] = await Promise.all([piTurn(), claudeTurn("SECOND JOB")]);
+    const [pi, second] = await Promise.all([
+      piTurn(),
+      claudeTurn("SECOND JOB"),
+    ]);
     for (const [name, text] of [
       ["Pi", pi],
       ["Claude", second],
@@ -234,7 +240,8 @@ test(
     );
     assert.ok(
       lifecycle.connectorRequests.some(
-        ({ sourceId, path }) => sourceId === "claude" && path.endsWith("/token"),
+        ({ sourceId, path }) =>
+          sourceId === "claude" && path.endsWith("/token"),
       ),
       "the restarted Claude connects it",
     );
@@ -247,11 +254,18 @@ test(
       recursive: true,
       withFileTypes: true,
     });
-    const kept = [...claude.bodies, holder.pi.errors, holder.claudeRunner.errors];
+    const kept = [
+      ...claude.bodies,
+      holder.pi.errors,
+      holder.claudeRunner.errors,
+    ];
     for (const entry of files)
       if (entry.isFile() && !entry.parentPath.includes("/authority"))
         kept.push(await readFile(join(entry.parentPath, entry.name), "latin1"));
-    const tokens = [...holder.linear.issuedTokens, ...holder.github.issuedTokens];
+    const tokens = [
+      ...holder.linear.issuedTokens,
+      ...holder.github.issuedTokens,
+    ];
     assert.ok(tokens.length > 0);
     for (const [index, token] of tokens.entries())
       assert.ok(
@@ -305,7 +319,10 @@ test(
     holder.lifecycle.failConnectors = true;
     assert.match(await piTurn(), /- linear: connected/);
     assert.equal(await note(), known);
-    assert.match(holder.bot.errors, /"connectors_unavailable".*connectors are down/);
+    assert.match(
+      holder.bot.errors,
+      /"connectors_unavailable".*connectors are down/,
+    );
     holder.lifecycle.failConnectors = false;
 
     await signOut("linear");
@@ -396,5 +413,56 @@ test(
     await signIn("linear");
     assert.match(await piTurn(), /- linear: connected/);
     assert.equal((await tools()).length, 2);
+  },
+);
+
+test(
+  "one failed fetch on a normal connector leaves its session up for the next call in the same turn",
+  { timeout: 60000 },
+  async (t) => {
+    const holder = {};
+    t.after(async () => {
+      await holder.pi?.stop();
+      await stopInstallation(holder);
+    });
+    const directory = (holder.directory = await mkdtemp(
+      join(tmpdir(), "adm-connector-hiccup-"),
+    ));
+    await startInstallation(holder, directory);
+    holder.pi = await startPodRunner(directory, holder.lifecycle, {
+      id: "pi",
+      name: "pi",
+      role: "coding",
+    });
+
+    holder.linear.dropNextCall = true;
+    await holder.pi.request("/input", "POST", {
+      message: `/faux ${JSON.stringify({
+        calls: [
+          { tool: "mcp_linear_lookup", args: { query: "hiccup" } },
+          { tool: "mcp_linear_lookup", args: { query: "recovered" } },
+        ],
+        answer: "Both calls done.",
+      })}`,
+      requestId: "hiccup-turn",
+    });
+    const first = await holder.pi.event(
+      (event) =>
+        event.kind === "tool" && event.data.name === "mcp_linear_lookup",
+    );
+    assert.equal(first.data.isError, true, first.data.text);
+    const second = await holder.pi.event(
+      (event) =>
+        event.kind === "tool" &&
+        event.data.name === "mcp_linear_lookup" &&
+        event.seq > first.seq,
+      first.seq,
+    );
+    assert.equal(second.data.isError, false, second.data.text);
+    assert.match(second.data.text, /issue recovered: fixture backlog item/);
+    const status = (await holder.pi.request()).body.connectors.find(
+      (connector) => connector.name === "linear",
+    );
+    assert.equal(status?.status, "connected", JSON.stringify(status));
   },
 );

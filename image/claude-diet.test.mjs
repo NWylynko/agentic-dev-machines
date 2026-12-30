@@ -162,6 +162,7 @@ test(
     const sent = JSON.stringify([turn.system, turn.messages]);
     assert.ok(sent.includes("own folder under ~"), "the storage note is in the prompt");
     assert.ok(!sent.includes("built-in browser"), "a bot has no browser");
+    assert.ok(!sent.includes("You have a browser:"), "a bot without browserUrl is not told about a browser");
     assert.ok(!sent.includes("widget-builder"), "claude.ai's widget skills are not listed");
     for (const name of cloudflareSkills)
       assert.ok(!sent.includes(name), `a bot is not offered ${name}`);

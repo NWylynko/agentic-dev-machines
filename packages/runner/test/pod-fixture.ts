@@ -252,6 +252,7 @@ export async function startPodRunner(
     harness,
     cwd,
     hiddenTools,
+    browserUrl,
   }: {
     id: string;
     name: string;
@@ -264,6 +265,8 @@ export async function startPodRunner(
     cwd?: string;
     /** CONNECTOR:TOOL, as the lifecycle writes them from a template (ADM-84). */
     hiddenTools?: string[];
+    /** Remote Playwright MCP URL for a bot's browser (ADM-403). */
+    browserUrl?: string;
   },
 ) {
   const directory = join(root, id);
@@ -286,6 +289,7 @@ export async function startPodRunner(
       ...(harness ? { harness } : {}),
       ...(cwd ? { cwd } : {}),
       ...(hiddenTools ? { hiddenTools } : {}),
+      ...(browserUrl ? { browserUrl } : {}),
     }),
     { mode: 0o600 },
   );
