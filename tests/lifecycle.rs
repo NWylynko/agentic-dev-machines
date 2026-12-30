@@ -6360,6 +6360,85 @@ fn adm_update_refuses_while_a_workspace_runs_two_harnesses_or_cannot_be_checked(
     );
 }
 
+/// ADM-337: when Kubernetes didn't list the workspace Pods, `adm update` still
+/// refuses, but advises running `adm update` again instead of destroying the
+/// agents. An agent that really doesn't answer keeps the existing advice.
+#[test]
+fn adm_update_advises_retrying_when_pods_were_not_listed() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.8"));
+    let agent = fixture.ready_workspace(workspace_spec("unread"));
+    let id = agent["id"].as_str().unwrap();
+
+    // An agent whose Pod was read, but whose runtime did not answer, keeps
+    // today's text.
+    fs::write(fixture.file(&format!("runtime-status-down-{id}")), "").unwrap();
+    let output = run_released_adm(
+        &fixture,
+        "v9.9.8",
+        fixture.port,
+        &["update", "--base-url", "http://127.0.0.1:9"],
+    );
+    let report = update_report(&fixture, &output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{report}");
+    assert!(
+        stderr.contains(&format!(
+            "unread ({id}): unknown, its runtime could not be checked ("
+        )),
+        "{report}"
+    );
+    assert!(
+        stderr.contains("wait until it answers, or destroy it"),
+        "{report}"
+    );
+    assert!(stderr.contains("Nothing was changed."), "{report}");
+    fs::remove_file(fixture.file(&format!("runtime-status-down-{id}"))).unwrap();
+
+    // When the Pod list fails, nobody asked the agents: refuse, name the cause,
+    // advise running `adm update` again, and never mention destroying.
+    let raw = "Unable to connect to the server: dial tcp 10.0.0.9:6443: i/o timeout";
+    fs::write(fixture.file("failing-pod-list"), raw).unwrap();
+    let output = run_released_adm(
+        &fixture,
+        "v9.9.8",
+        fixture.port,
+        &["update", "--base-url", "http://127.0.0.1:9"],
+    );
+    let report = update_report(&fixture, &output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{report}");
+    assert!(
+        stderr.contains(&format!(
+            "unread ({id}): unknown, its runtime could not be checked (Kubernetes did not list the workspace Pods"
+        )),
+        "{report}"
+    );
+    assert!(stderr.contains("run `adm update` again"), "{report}");
+    assert!(!stderr.to_ascii_lowercase().contains("destroy"), "{report}");
+    assert!(stderr.contains("Nothing was changed."), "{report}");
+
+    // `__update-services` (an older client's `adm update`) refuses too, and
+    // doesn't tell the user to destroy workspaces either.
+    fs::write(
+        fixture.file("controller-image"),
+        "ghcr.io/example/adm-control:v9.9.8",
+    )
+    .unwrap();
+    let output = run_adm_update_services(&fixture, fixture.port);
+    let report = update_report(&fixture, &output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{report}");
+    assert!(
+        stderr.contains(&format!(
+            "unread ({id}): unknown, its runtime could not be checked (Kubernetes did not list the workspace Pods"
+        )),
+        "{report}"
+    );
+    assert!(stderr.contains("run `adm update` again"), "{report}");
+    assert!(!stderr.to_ascii_lowercase().contains("destroy"), "{report}");
+    assert!(stderr.contains("The cluster was not changed."), "{report}");
+}
+
 /// TASK-92: a controller rollout replaces the lifecycle Pod, which always
 /// breaks existing port-forwards (live: the separate `adm lifecycle-forward`
 /// behind an explicit URL). `adm update` waits for the authenticated API, then

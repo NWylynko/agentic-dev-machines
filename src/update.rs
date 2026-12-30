@@ -152,6 +152,92 @@ pub(crate) fn install_client(
     Ok((managed_command, target_version))
 }
 
+struct BlockingWorkspace {
+    line: String,
+    pods_unread: bool,
+}
+
+/// Whether `status` means nobody read the workspace's Pod (ADM-317, ADM-337),
+/// not that the agent itself failed to answer or waits on a down node.
+fn pods_not_read(status: &Value) -> bool {
+    !status["waitsForNodes"].is_array()
+        && status["podPhase"].is_null()
+        && status["error"].as_str().is_some()
+}
+
+fn blocking_workspace(workspace: &workspaces::Workspace) -> Option<BlockingWorkspace> {
+    // Claude and none (TASK-268) run one harness or none by spec.
+    // A queued agent (ADM-184) has no runtime yet; it starts on
+    // whatever images it was created with.
+    // Nor has a stopped one (ADM-68), whose next start runs one
+    // harness; one stopping or starting counts while it can be read.
+    let pod_missing = workspace
+        .runtime_status
+        .as_ref()
+        .is_some_and(|status| matches!(status["podPhase"].as_str(), Some("Missing" | "Pending")));
+    if workspace.phase == "deleting"
+        || workspace.phase == crate::agent_queue::QUEUED
+        || workspace.phase == crate::workspace_power::STOPPED
+        || (pod_missing
+            && matches!(
+                workspace.phase.as_str(),
+                crate::workspace_power::STOPPING | crate::workspace_power::STARTING
+            ))
+        || matches!(
+            workspace.harness.as_deref(),
+            Some(crate::claude_agents::CLAUDE_HARNESS | crate::claude_agents::NO_AGENT_HARNESS)
+        )
+    {
+        return None;
+    }
+    let label = format!("{} ({})", workspace.name, workspace.id);
+    let status = workspace.runtime_status.as_ref();
+    let activity = status.map(|status| &status["activity"]);
+    if !matches!(
+        workspace.phase.as_str(),
+        "ready" | crate::workspace_power::STOPPING | crate::workspace_power::STARTING
+    ) {
+        Some(BlockingWorkspace {
+            line: format!(
+                "  {label}: unknown, it is {} so its harness can't be checked",
+                workspace.phase
+            ),
+            pods_unread: false,
+        })
+    } else if status.is_some_and(|status| status["claudeCode"] == true) {
+        Some(BlockingWorkspace {
+            line: format!(
+                "  {label}: claude+pi, Claude Code runs next to Pi; copy what you need from it, then adm destroy {} and recreate it with adm create {} --harness claude or pi",
+                workspace.name, workspace.name
+            ),
+            pods_unread: false,
+        })
+    } else if activity.is_none_or(|activity| activity["status"] == "unavailable") {
+        let pods_unread = status.is_some_and(pods_not_read);
+        let reason = activity
+            .and_then(|activity| activity["error"].as_str())
+            .or_else(|| {
+                pods_unread
+                    .then(|| status.and_then(|status| status["error"].as_str()))
+                    .flatten()
+            })
+            .unwrap_or("no runtime status");
+        let advice = if pods_unread {
+            "run `adm update` again"
+        } else {
+            "wait until it answers, or destroy it"
+        };
+        Some(BlockingWorkspace {
+            line: format!(
+                "  {label}: unknown, its runtime could not be checked ({reason}); {advice}"
+            ),
+            pods_unread,
+        })
+    } else {
+        None
+    }
+}
+
 /// One harness per workspace (TASK-255): the workspaces `adm update` must not
 /// run past, one line each with name and ID. A workspace whose runtime reports
 /// `claudeCode` while its spec harness is Pi runs Claude Code next to Pi
@@ -161,72 +247,24 @@ pub(crate) fn install_client(
 /// Code agent runs one harness by its spec, a workspace with no agent (harness
 /// none, TASK-268) runs none, and a workspace being deleted is on its way out,
 /// so none of these needs checking.
-fn workspaces_blocking_update(cli: &Cli) -> Result<Vec<String>> {
+fn workspaces_blocking_update(cli: &Cli) -> Result<Vec<BlockingWorkspace>> {
     let blocking = cli
         .workspaces(false)
         .context("list workspaces to check that each runs one harness before updating")?
         .into_iter()
-        .filter(|workspace| {
-            // Claude and none (TASK-268) run one harness or none by spec.
-            // A queued agent (ADM-184) has no runtime yet; it starts on
-            // whatever images it was created with.
-            // Nor has a stopped one (ADM-68), whose next start runs one
-            // harness; one stopping or starting counts while it can be read.
-            let pod_missing = workspace.runtime_status.as_ref().is_some_and(|status| {
-                matches!(status["podPhase"].as_str(), Some("Missing" | "Pending"))
-            });
-            workspace.phase != "deleting"
-                && workspace.phase != crate::agent_queue::QUEUED
-                && workspace.phase != crate::workspace_power::STOPPED
-                && !(pod_missing
-                    && matches!(
-                        workspace.phase.as_str(),
-                        crate::workspace_power::STOPPING | crate::workspace_power::STARTING
-                    ))
-                && !matches!(
-                    workspace.harness.as_deref(),
-                    Some(
-                        crate::claude_agents::CLAUDE_HARNESS
-                            | crate::claude_agents::NO_AGENT_HARNESS
-                    )
-                )
-        })
-        .filter_map(|workspace| {
-            let label = format!("{} ({})", workspace.name, workspace.id);
-            let status = workspace.runtime_status.as_ref();
-            let activity = status.map(|status| &status["activity"]);
-            if !matches!(
-                workspace.phase.as_str(),
-                "ready" | crate::workspace_power::STOPPING | crate::workspace_power::STARTING
-            ) {
-                Some(format!(
-                    "  {label}: unknown, it is {} so its harness can't be checked",
-                    workspace.phase
-                ))
-            } else if status.is_some_and(|status| status["claudeCode"] == true) {
-                Some(format!(
-                    "  {label}: claude+pi, Claude Code runs next to Pi; copy what you need from it, then adm destroy {} and recreate it with adm create {} --harness claude or pi",
-                    workspace.name, workspace.name
-                ))
-            } else if activity.is_none_or(|activity| activity["status"] == "unavailable") {
-                Some(format!(
-                    "  {label}: unknown, its runtime could not be checked ({}); wait until it answers, or destroy it",
-                    activity
-                        .and_then(|activity| activity["error"].as_str())
-                        .unwrap_or("no runtime status")
-                ))
-            } else {
-                None
-            }
-        })
+        .filter_map(|workspace| blocking_workspace(&workspace))
         .collect();
     Ok(blocking)
 }
 
-fn blocked_update_message(blocking: &[String]) -> String {
+fn blocked_update_message(blocking: &[BlockingWorkspace]) -> String {
+    let lines = blocking
+        .iter()
+        .map(|entry| entry.line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     format!(
-        "adm update is blocked: ADM runs one harness per workspace now, so it can't update while these workspaces remain:\n{}",
-        blocking.join("\n")
+        "adm update is blocked: ADM runs one harness per workspace now, so it can't update while these workspaces remain:\n{lines}"
     )
 }
 
@@ -536,9 +574,22 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
     // that brings it.
     let blocking = workspaces_blocking_update(&connected)?;
     if !blocking.is_empty() {
-        let way_back = put_back_the_clusters_client(&old, "destroy these workspaces first")?;
+        let all_pods_unread = blocking.iter().all(|entry| entry.pods_unread);
+        let way_back = put_back_the_clusters_client(
+            &old,
+            if all_pods_unread {
+                "use ADM until then"
+            } else {
+                "destroy these workspaces first"
+            },
+        )?;
+        let next = if all_pods_unread {
+            "Run `adm update` again."
+        } else {
+            "Destroy these workspaces, then run `adm update` again."
+        };
         anyhow::bail!(
-            "{}\nThe cluster was not changed. {way_back} Destroy these workspaces, then run `adm update` again.",
+            "{}\nThe cluster was not changed. {way_back} {next}",
             blocked_update_message(&blocking)
         );
     }
@@ -1234,7 +1285,94 @@ fn announce_update(
 
 #[cfg(test)]
 mod tests {
-    use super::may_still_acknowledge;
+    use super::{blocking_workspace, may_still_acknowledge};
+    use crate::workspaces::Workspace;
+    use serde_json::{Value, json};
+
+    fn pi_workspace(runtime_status: Option<Value>) -> Workspace {
+        let mut value = json!({
+            "id": "a1a1a1a1a1a14a1a8a1a1a1a1a1a1a1a",
+            "name": "demo",
+            "role": "coding",
+            "namespace": "adm-demo",
+            "phase": "ready",
+            "image": "adm-code:test",
+            "storage_class": "test",
+            "storage_size": "1Gi",
+            "cpu": "1",
+            "memory": "1Gi",
+            "agent_enabled": true,
+            "repositories": false,
+            "catalog": {},
+            "model": null,
+            "created_at": 1
+        });
+        if let Some(status) = runtime_status {
+            value["runtime_status"] = status;
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn blocking_workspace_advises_retry_only_when_pods_were_not_read() {
+        let unread = blocking_workspace(&pi_workspace(Some(json!({
+            "error": "Kubernetes did not list the workspace Pods, so no agent was asked for its status: timeout",
+            "activity": {
+                "status": "unavailable",
+                "error": "Kubernetes did not list the workspace Pods, so no agent was asked for its status: timeout"
+            },
+            "selectedModel": null
+        }))))
+        .unwrap();
+        assert!(unread.pods_unread);
+        assert!(
+            unread.line.ends_with("); run `adm update` again"),
+            "{}",
+            unread.line
+        );
+        assert!(
+            !unread.line.to_ascii_lowercase().contains("destroy"),
+            "{}",
+            unread.line
+        );
+
+        for (label, status) in [
+            (
+                "waitsForNodes",
+                Some(json!({
+                    "podPhase": "Running",
+                    "waitsForNodes": ["node-a"],
+                    "activity": {"status": "unavailable", "error": "its files are on node-a, which is down"}
+                })),
+            ),
+            (
+                "waitsForNodes without podPhase",
+                Some(json!({
+                    "error": "stale",
+                    "waitsForNodes": ["node-a"],
+                    "activity": {"status": "unavailable", "error": "its files are on node-a, which is down"}
+                })),
+            ),
+            ("no runtime status", None),
+            (
+                "unreachable runner",
+                Some(json!({
+                    "podPhase": "Running",
+                    "activity": {"status": "unavailable", "error": "connection refused"}
+                })),
+            ),
+        ] {
+            let blocked = blocking_workspace(&pi_workspace(status)).unwrap();
+            assert!(!blocked.pods_unread, "{label}: {}", blocked.line);
+            assert!(
+                blocked
+                    .line
+                    .ends_with("); wait until it answers, or destroy it"),
+                "{label}: {}",
+                blocked.line
+            );
+        }
+    }
 
     /// What `request_lifecycle` says of each answer to `maintenance/await`.
     #[test]
