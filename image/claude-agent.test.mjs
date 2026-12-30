@@ -72,75 +72,85 @@ function startFakeLifecycle() {
   return { server, messages, nextMessage };
 }
 
+/** Sets up a temp workspace, fake API and lifecycle, tmux server, and cleanup. */
+async function startClaudeWorkspace(t, { prefix = "adm-claude-agent-", home: relativeHome, cwd: relativeCwd, workspace, env: extraEnv = {} }) {
+  const directory = await mkdtemp(join(tmpdir(), prefix));
+  const api = startTuiFake();
+  const lifecycle = startFakeLifecycle();
+  for (const server of [api.server, lifecycle.server])
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const home = relativeHome ? join(directory, relativeHome) : directory;
+  const cwd = relativeCwd ? join(directory, relativeCwd) : home;
+  const state = join(directory, "state");
+  const config = join(state, "config");
+  await mkdir(home, { recursive: true });
+  await mkdir(cwd, { recursive: true });
+  await mkdir(state, { recursive: true });
+  await mkdir(join(directory, "tmux"));
+  const workspaceFile = join(directory, "workspace.json");
+  await writeFile(workspaceFile, JSON.stringify({ ...workspace, cwd }));
+  const identity = join(directory, "identity-token");
+  await writeFile(identity, "pod-identity\n");
+  const env = {
+    // adm-claude, adm-claude-mcp and adm-claude-credentials are in /usr/local/bin in the image.
+    PATH: `${imageDir}:${process.env.PATH}`,
+    HOME: home,
+    ADM_LIFECYCLE_URL: `http://127.0.0.1:${lifecycle.server.address().port}`,
+    ADM_LIFECYCLE_TOKEN_FILE: identity,
+    ADM_CLAUDE_STATE: state,
+    ADM_WORKSPACE_CONFIG: workspaceFile,
+    ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.server.address().port}`,
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    // A private tmux server, as the Pod has its own.
+    TMUX_TMPDIR: join(directory, "tmux"),
+    ...extraEnv,
+  };
+  const tmuxIn = (...args) => run("tmux", args, { env }).then(({ stdout }) => stdout);
+  t.after(async () => {
+    // Claude writes its config on the way out: wait for it before rm.
+    const pid = (await tmuxIn("display-message", "-p", "-t", "=claude:", "#{pane_pid}").catch(() => "")).trim();
+    await tmuxIn("kill-server").catch(() => {});
+    if (pid) await run("tail", ["--pid", pid, "-f", "/dev/null"]);
+    for (const server of [api.server, lifecycle.server]) {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
+    await rm(directory, { recursive: true, maxRetries: 10 });
+  });
+  const admClaude = async (args, input = "") => {
+    const child = spawn(join(imageDir, "adm-claude"), args, { cwd: "/", env, stdio: ["pipe", "pipe", "pipe"] });
+    child.stdin.end(input);
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += chunk));
+    child.stderr.on("data", (chunk) => (output += chunk));
+    const [code] = await once(child, "close");
+    assert.equal(code, 0, `adm-claude ${args.join(" ")}: ${output}`);
+  };
+  const screen = () => tmuxIn("capture-pane", "-p", "-t", "=claude:");
+  return { directory, home, cwd, state, config, env, api, lifecycle, tmuxIn, admClaude, screen };
+}
+
 test(
   "a claude workspace starts Claude Code unattended on its task, reports back with messageManager, and resumes after a restart",
   { skip, timeout: 120000 },
   async (t) => {
-    const directory = await mkdtemp(join(tmpdir(), "adm-claude-agent-"));
-    const api = startTuiFake();
-    const lifecycle = startFakeLifecycle();
-    for (const server of [api.server, lifecycle.server])
-      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const checkout = join(directory, "repos", "octo", "app.web_1");
-    const state = join(directory, "state");
-    const config = join(state, "config");
-    await mkdir(checkout, { recursive: true });
-    await mkdir(join(directory, "tmux"));
-    const workspace = join(directory, "workspace.json");
-    await writeFile(
-      workspace,
-      JSON.stringify({
-        id: agentId,
-        name: "claude-131",
-        role: "coding",
-        cwd: checkout,
-        repositories: false,
-        harness: "claude",
-        manager: botId,
-        model: { provider: "claude", id: "sonnet" },
-        effort: "xhigh",
-      }),
-    );
-    const identity = join(directory, "identity-token");
-    await writeFile(identity, "pod-identity\n");
-    const env = {
-      // adm-claude, adm-claude-mcp and adm-claude-credentials are in /usr/local/bin in the image.
-      PATH: `${imageDir}:${process.env.PATH}`,
-      HOME: directory,
-      ADM_LIFECYCLE_URL: `http://127.0.0.1:${lifecycle.server.address().port}`,
-      ADM_LIFECYCLE_TOKEN_FILE: identity,
-      ADM_CLAUDE_STATE: state,
-      ADM_WORKSPACE_CONFIG: workspace,
-      ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.server.address().port}`,
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-      // Offer MCP tools directly instead of behind ToolSearch, so the fake
-      // model can call messageManager in one step.
-      ENABLE_TOOL_SEARCH: "false",
-      // A private tmux server, as the Pod has its own.
-      TMUX_TMPDIR: join(directory, "tmux"),
-    };
-    const tmuxIn = (...args) => run("tmux", args, { env }).then(({ stdout }) => stdout);
-    t.after(async () => {
-      // Claude writes its config on the way out: wait for it before rm.
-      const pid = (await tmuxIn("display-message", "-p", "-t", "=claude:", "#{pane_pid}").catch(() => "")).trim();
-      await tmuxIn("kill-server").catch(() => {});
-      if (pid) await run("tail", ["--pid", pid, "-f", "/dev/null"]);
-      for (const server of [api.server, lifecycle.server]) {
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
-      }
-      await rm(directory, { recursive: true, maxRetries: 10 });
-    });
-    const admClaude = async (args, input = "") => {
-      const child = spawn(join(imageDir, "adm-claude"), args, { cwd: "/", env, stdio: ["pipe", "pipe", "pipe"] });
-      child.stdin.end(input);
-      let output = "";
-      child.stdout.on("data", (chunk) => (output += chunk));
-      child.stderr.on("data", (chunk) => (output += chunk));
-      const [code] = await once(child, "close");
-      assert.equal(code, 0, `adm-claude ${args.join(" ")}: ${output}`);
-    };
-    const screen = () => tmuxIn("capture-pane", "-p", "-t", "=claude:");
+    const { directory, cwd: checkout, state, config, env, api, lifecycle, tmuxIn, admClaude, screen } =
+      await startClaudeWorkspace(t, {
+        cwd: join("repos", "octo", "app.web_1"),
+        workspace: {
+          id: agentId,
+          name: "claude-131",
+          role: "coding",
+          repositories: false,
+          harness: "claude",
+          manager: botId,
+          model: { provider: "claude", id: "sonnet" },
+          effort: "xhigh",
+        },
+        // Offer MCP tools directly instead of behind ToolSearch, so the fake
+        // model can call messageManager in one step.
+        env: { ENABLE_TOOL_SEARCH: "false" },
+      });
     // Claude's own record of the running session (research/claude-code/tui-driving.md).
     // With sessionId, only a record of that conversation counts: a --continue
     // start first writes a fresh sessionId and switches to the resumed one
@@ -310,68 +320,23 @@ test(
   "a person's adm claude on a bot opens in ~ without a trust screen, and still asks for permissions",
   { skip, timeout: 120000 },
   async (t) => {
-    const directory = await mkdtemp(join(tmpdir(), "adm-claude-person-"));
-    const api = startTuiFake();
-    const lifecycle = startFakeLifecycle();
-    for (const server of [api.server, lifecycle.server])
-      await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const home = join(directory, "home");
-    const state = join(directory, "state");
-    const config = join(state, "config");
+    const { home, config, tmuxIn, admClaude, screen } = await startClaudeWorkspace(t, {
+      prefix: "adm-claude-person-",
+      home: "home",
+      workspace: {
+        id: botId,
+        name: "clubhouse-dev",
+        role: "bot",
+        repositories: false,
+      },
+    });
     await mkdir(config, { recursive: true });
-    await mkdir(home);
-    await mkdir(join(directory, "tmux"));
     // Onboarding was done once on this volume; trust was never answered.
     await writeFile(
       join(config, ".claude.json"),
       JSON.stringify({ hasCompletedOnboarding: true, theme: "dark" }),
     );
-    const workspace = join(directory, "workspace.json");
-    await writeFile(
-      workspace,
-      JSON.stringify({
-        id: botId,
-        name: "clubhouse-dev",
-        role: "bot",
-        cwd: home,
-        repositories: false,
-      }),
-    );
-    const identity = join(directory, "identity-token");
-    await writeFile(identity, "pod-identity\n");
-    const env = {
-      PATH: `${imageDir}:${process.env.PATH}`,
-      HOME: home,
-      ADM_LIFECYCLE_URL: `http://127.0.0.1:${lifecycle.server.address().port}`,
-      ADM_LIFECYCLE_TOKEN_FILE: identity,
-      ADM_CLAUDE_STATE: state,
-      ADM_WORKSPACE_CONFIG: workspace,
-      ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.server.address().port}`,
-      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-      TMUX_TMPDIR: join(directory, "tmux"),
-    };
-    const tmuxIn = (...args) =>
-      run("tmux", args, { env }).then(({ stdout }) => stdout);
-    t.after(async () => {
-      const pid = (
-        await tmuxIn(
-          "display-message",
-          "-p",
-          "-t",
-          "=claude:",
-          "#{pane_pid}",
-        ).catch(() => "")
-      ).trim();
-      await tmuxIn("kill-server").catch(() => {});
-      if (pid) await run("tail", ["--pid", pid, "-f", "/dev/null"]);
-      for (const server of [api.server, lifecycle.server]) {
-        server.closeAllConnections();
-        await new Promise((resolve) => server.close(resolve));
-      }
-      await rm(directory, { recursive: true, maxRetries: 10 });
-    });
-    await run(join(imageDir, "adm-claude"), ["start"], { cwd: "/", env });
-    const screen = () => tmuxIn("capture-pane", "-p", "-t", "=claude:");
+    await admClaude(["start"]);
     // Ready when Claude has written its session record as idle; a trust
     // screen comes before that and would hold it back.
     const pid = (
@@ -401,5 +366,67 @@ test(
       assert.equal(projects[trusted]?.hasTrustDialogAccepted, true, trusted);
     // Import approval stays the person's to give.
     assert.notEqual(projects[home].hasClaudeMdExternalIncludesApproved, true);
+  },
+);
+
+// ADM-344: `adm-claude run` passes the initial task as Claude's positional
+// argument; a task starting with `-` or `--` (such as a bullet list) must not
+// be read as a CLI option and must reach the model unchanged.
+test(
+  "a claude workspace starts on a first task that begins with - or -- unchanged",
+  { skip, timeout: 120000 },
+  async (t) => {
+    for (const task of ["- fix the bug\n- add a test", "-- fix the bug"]) {
+      await t.test(`task ${JSON.stringify(task)}`, async (t) => {
+        const { state, api, admClaude } = await startClaudeWorkspace(t, {
+          prefix: "adm-claude-dash-",
+          cwd: "repo",
+          workspace: {
+            id: agentId,
+            name: "claude-344",
+            role: "coding",
+            repositories: false,
+            harness: "claude",
+            model: { provider: "claude", id: "sonnet" },
+          },
+        });
+        await admClaude(["start", "--task"], task);
+
+        // Fail at once if Claude exits (e.g. "unknown option") instead of
+        // waiting for the timeout.
+        const exitFile = join(state, "exit.json");
+        const watcher = watch(state);
+        const exited = new Promise((_, reject) => {
+          const check = async () => {
+            if (!existsSync(exitFile)) return;
+            const info = JSON.parse(await readFile(exitFile, "utf8"));
+            reject(
+              new Error(
+                `Claude exited with status ${info.status}:\n${info.screen}`,
+              ),
+            );
+          };
+          watcher.on("change", check);
+          check();
+        });
+        let request;
+        try {
+          request = await within(
+            Promise.race([
+              api.waitFor(
+                (line) =>
+                  Boolean(line.text) && !line.text.includes("SUGGESTION MODE"),
+              ),
+              exited,
+            ]),
+            30000,
+            "Claude sends the first task",
+          );
+        } finally {
+          watcher.close();
+        }
+        assert.equal(request.text, task);
+      });
+    }
   },
 );
