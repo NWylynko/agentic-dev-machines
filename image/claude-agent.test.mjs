@@ -403,3 +403,145 @@ test(
     assert.notEqual(projects[home].hasClaudeMdExternalIncludesApproved, true);
   },
 );
+
+// ADM-344: `adm-claude run` passes the initial task as Claude's positional
+// argument; a task starting with `-` or `--` (such as a bullet list) must not
+// be read as a CLI option and must reach the model unchanged.
+test(
+  "a claude workspace starts on a first task that begins with - or -- unchanged",
+  { skip, timeout: 120000 },
+  async (t) => {
+    for (const task of ["- fix the bug\n- add a test", "-- fix the bug"]) {
+      await t.test(`task ${JSON.stringify(task)}`, async (t) => {
+        const directory = await mkdtemp(join(tmpdir(), "adm-claude-dash-"));
+        const api = startTuiFake();
+        const lifecycle = startFakeLifecycle();
+        for (const server of [api.server, lifecycle.server])
+          await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const checkout = join(directory, "repo");
+        const state = join(directory, "state");
+        const config = join(state, "config");
+        await mkdir(checkout, { recursive: true });
+        await mkdir(state, { recursive: true });
+        await mkdir(join(directory, "tmux"));
+        const workspace = join(directory, "workspace.json");
+        await writeFile(
+          workspace,
+          JSON.stringify({
+            id: agentId,
+            name: "claude-344",
+            role: "coding",
+            cwd: checkout,
+            repositories: false,
+            harness: "claude",
+            model: { provider: "claude", id: "sonnet" },
+          }),
+        );
+        const identity = join(directory, "identity-token");
+        await writeFile(identity, "pod-identity\n");
+        const env = {
+          PATH: `${imageDir}:${process.env.PATH}`,
+          HOME: directory,
+          ADM_LIFECYCLE_URL: `http://127.0.0.1:${lifecycle.server.address().port}`,
+          ADM_LIFECYCLE_TOKEN_FILE: identity,
+          ADM_CLAUDE_STATE: state,
+          ADM_WORKSPACE_CONFIG: workspace,
+          ANTHROPIC_BASE_URL: `http://127.0.0.1:${api.server.address().port}`,
+          CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+          TMUX_TMPDIR: join(directory, "tmux"),
+        };
+        const tmuxIn = (...args) =>
+          run("tmux", args, { env }).then(({ stdout }) => stdout);
+        t.after(async () => {
+          const pid = (
+            await tmuxIn(
+              "display-message",
+              "-p",
+              "-t",
+              "=claude:",
+              "#{pane_pid}",
+            ).catch(() => "")
+          ).trim();
+          await tmuxIn("kill-server").catch(() => {});
+          if (pid) await run("tail", ["--pid", pid, "-f", "/dev/null"]);
+          for (const server of [api.server, lifecycle.server]) {
+            server.closeAllConnections();
+            await new Promise((resolve) => server.close(resolve));
+          }
+          await rm(directory, { recursive: true, maxRetries: 10 });
+        });
+
+        const child = spawn(join(imageDir, "adm-claude"), ["start", "--task"], {
+          cwd: "/",
+          env,
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        child.stdin.end(task);
+        let output = "";
+        child.stdout.on("data", (chunk) => (output += chunk));
+        child.stderr.on("data", (chunk) => (output += chunk));
+        const [code] = await once(child, "close");
+        assert.equal(code, 0, `adm-claude start --task: ${output}`);
+
+        // Fail at once if Claude exits (e.g. "unknown option") instead of
+        // waiting for the timeout.
+        const exitFile = join(state, "exit.json");
+        const watcher = watch(state);
+        const exited = new Promise((_, reject) => {
+          const check = async () => {
+            if (!existsSync(exitFile)) return;
+            const info = JSON.parse(await readFile(exitFile, "utf8"));
+            reject(
+              new Error(
+                `Claude exited with status ${info.status}:\n${info.screen}`,
+              ),
+            );
+          };
+          watcher.on("change", check);
+          check();
+        });
+        let request;
+        try {
+          request = await within(
+            Promise.race([
+              api.waitFor(
+                (line) =>
+                  Boolean(line.text) && !line.text.includes("SUGGESTION MODE"),
+              ),
+              exited,
+            ]),
+            30000,
+            "Claude sends the first task",
+          );
+        } finally {
+          watcher.close();
+        }
+        assert.equal(request.text, task);
+
+        const pid = (
+          await tmuxIn("display-message", "-p", "-t", "=claude:", "#{pane_pid}")
+        ).trim();
+        await mkdir(join(config, "sessions"), { recursive: true });
+        const sessions = watch(join(config, "sessions"));
+        try {
+          await within(
+            new Promise((resolve) => {
+              const check = async () => {
+                const record = await claudeSessionRecord(
+                  join(config, "sessions", `${pid}.json`),
+                );
+                if (record?.status === "idle") resolve(record);
+              };
+              sessions.on("change", check);
+              check();
+            }),
+            30000,
+            "Claude idle after its task",
+          );
+        } finally {
+          sessions.close();
+        }
+      });
+    }
+  },
+);
