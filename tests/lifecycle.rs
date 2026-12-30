@@ -1,5 +1,7 @@
 #[path = "lifecycle/agent_states.rs"]
 mod agent_states;
+#[path = "lifecycle/bot_browser.rs"]
+mod bot_browser;
 #[path = "lifecycle/bot_keys.rs"]
 mod bot_keys;
 #[path = "lifecycle/bot_maker.rs"]

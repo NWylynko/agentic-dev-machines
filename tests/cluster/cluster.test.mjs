@@ -172,6 +172,113 @@ test("a workspace reaches the internet and what the owner opened, but no node, n
   await destroyPassed("ci-egress", "ci-egress-api");
 });
 
+// ADM-404: a bot with --browser gets its own isolated browser Pod that opens
+// public pages for the bot over http://browser:8931/mcp, while being kept from
+// ADM's lifecycle, the Kubernetes API, the bot's own runner, node addresses,
+// egress-allowed-cidrs and any public name leading to a private address.
+// Another bot's Pod cannot connect to it.
+test("a bot with --browser opens a public page in its own isolated browser Pod, which is kept from internal and private addresses and other bots", async () => {
+  const botArgs = ["--role", "bot", "--no-attach", "--storage-size", "2Gi", "--cpu", "500m", "--memory", "1Gi"];
+  await adm("create", "ci-browser-bot", "--browser", ...botArgs);
+  await adm("create", "ci-other-bot", ...botArgs);
+  assert.match(await adm("inspect", "ci-browser-bot"), /^ {2}Browser: yes$/m);
+  assert.match(await adm("inspect", "ci-other-bot"), /^ {2}Browser: none$/m);
+
+  const namespace = await namespaceOf("ci-browser-bot");
+  await kubectl("-n", namespace, "rollout", "status", "deploy/browser", "--timeout=300s");
+
+  // From the bot's Pod, a public page opens in the browser through the bridge.
+  const bridgeCall = `
+    const { spawn } = require("node:child_process");
+    const { createInterface } = require("node:readline");
+    const child = spawn("node", ["/opt/adm/browser-bridge.mjs"], { stdio: ["pipe", "pipe", "inherit"] });
+    const lines = createInterface({ input: child.stdout });
+    lines.once("line", (line) => {
+      process.stdout.write(line + "\\n", () => {
+        child.kill();
+        process.exit(0);
+      });
+    });
+    child.on("exit", (code) => { if (code) process.exit(code); });
+    child.stdin.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "browser_navigate", arguments: { url: "https://example.com/" } },
+    }) + "\\n");
+  `;
+  await eventually("the bot opens a public page through its browser Pod", async () => {
+    const output = await adm("exec", "ci-browser-bot", "--", "node", "-e", bridgeCall);
+    const reply = JSON.parse(output.trim().split("\n").at(-1));
+    assert.equal(reply.result?.isError ?? false, false, output);
+    const text = (reply.result?.content ?? []).map((part) => part.text ?? "").join("\n");
+    assert.match(text, /Example Domain/, output);
+  }, 180_000);
+
+  // Collect addresses the browser Pod must never reach.
+  const nodeIp = (await kubectl("get", "nodes", "-o", 'jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}')).trim();
+  const apiIp = (await kubectl("get", "service", "kubernetes", "-n", "default", "-o", "jsonpath={.spec.clusterIP}")).trim();
+  const pods = JSON.parse(await kubectl("-n", namespace, "get", "pods", "-o", "json")).items
+    .filter((pod) => pod.status.phase === "Running" && !pod.metadata.deletionTimestamp);
+  const botPodIp = pods.find((pod) => pod.metadata.labels?.["adm.dev/workspace-id"])?.status?.podIP;
+  const browserPodIp = pods.find((pod) => pod.metadata.labels?.["adm.dev/browser-of"])?.status?.podIP;
+  assert.ok(botPodIp && browserPodIp, JSON.stringify(pods.map((p) => [p.metadata.name, p.status.podIP])));
+
+  const inBrowser = (script) => kubectl("-n", namespace, "exec", "deploy/browser", "-c", "browser", "--", "sh", "-c", script);
+  const browserAnswers = async (url, options = "") =>
+    (await inBrowser(`curl -sk -o /dev/null -m 8 -w '%{http_code}' ${options} '${url}' || true`)).trim() !== "000";
+  const keptFromBrowser = (url, options) =>
+    eventually(`browser Pod is kept from ${url} ${options ?? ""}`, async () => assert.ok(!(await browserAnswers(url, options))), 60_000);
+
+  // Sanity: the browser Pod still reaches public HTTPS, while the bot Pod
+  // reaches the lifecycle and egress-allowed-cidrs (10.99.0.1).
+  await eventually("browser Pod reaches public HTTPS", async () => assert.ok(await browserAnswers("https://example.com/")), 60_000);
+  await eventually("bot Pod reaches the lifecycle", async () =>
+    assert.ok((await inWorkspace("ci-browser-bot", "curl -sk -o /dev/null -m 8 -w '%{http_code}' 'http://adm-lifecycle.adm-system.svc.cluster.local:7433/health' || true")).trim() !== "000"),
+    60_000,
+  );
+  await eventually("bot Pod reaches egress-allowed-cidrs (10.99.0.1)", async () =>
+    assert.ok((await inWorkspace("ci-browser-bot", "curl -sk -o /dev/null -m 8 -w '%{http_code}' 'http://10.99.0.1:8080/requests' || true")).trim() !== "000"),
+    60_000,
+  );
+
+  // Refused from the browser Pod: lifecycle (7433), Kubernetes API, bot's
+  // port 7432, node addresses, and egress-allowed-cidrs (10.99.0.1).
+  for (const url of [
+    "http://adm-lifecycle.adm-system.svc.cluster.local:7433/health",
+    "https://kubernetes.default.svc/version",
+    `http://${botPodIp}:7432/health`,
+    "http://workspace:7432/health",
+    `https://${nodeIp}:6443/version`,
+    `https://${nodeIp}:10250/`,
+    "http://10.99.0.1:8080/requests",
+  ]) {
+    await keptFromBrowser(url);
+  }
+
+  // A public name that leads to a private address, on port 443, which is
+  // allowed for public ones. --resolve needs no outside service.
+  await keptFromBrowser("https://example.com/version", `--resolve example.com:443:${apiIp}`);
+
+  // Another bot's Pod cannot connect to this bot's browser Service or Pod.
+  for (const url of [
+    `http://browser.${namespace}.svc.cluster.local:8931/mcp`,
+    `http://${browserPodIp}:8931/mcp`,
+  ]) {
+    await eventually(`ci-other-bot is kept from ${url}`, async () => {
+      const code = (await inWorkspace("ci-other-bot", `curl -sk -o /dev/null -m 8 -w '%{http_code}' '${url}' || true`)).trim();
+      assert.equal(code, "000", `expected ci-other-bot to be refused ${url}, got HTTP ${code}`);
+    }, 60_000);
+  }
+
+  // Stopping the bot removes its browser Pod.
+  await adm("stop", "ci-browser-bot");
+  const stoppedPods = JSON.parse(await kubectl("-n", namespace, "get", "pods", "-l", "app.kubernetes.io/managed-by=adm", "-o", "json")).items;
+  assert.deepEqual(stoppedPods, [], "a stopped bot leaves no browser Pod running");
+
+  await destroyPassed("ci-browser-bot", "ci-other-bot");
+});
+
 test("adm resize changes a workspace's memory in place, keeps it on a new Pod, and refuses a decrease below use", async () => {
   await adm("create", "ci-resize", "--harness", "none", "--no-attach", "--no-repositories", "--storage-size", "2Gi", "--cpu", "1", "--memory", "1Gi");
   const namespace = await namespaceOf("ci-resize");

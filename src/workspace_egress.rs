@@ -29,7 +29,9 @@ use crate::Cli;
 use crate::cluster::{READ_LIMIT, ask, follow, watch_length};
 use crate::lifecycle::WORKSPACE_PODS;
 use crate::lifecycle_http::{Answer, Api, Call, operator};
-use crate::workspaces::{Workspace, WorkspaceStore, isolation_policy, kubectl};
+use crate::workspaces::{
+    Workspace, WorkspaceStore, browser_isolation_policy, isolation_policy, kubectl,
+};
 use anyhow::{Context, Result, bail, ensure};
 use axum::{Router, http::Method};
 use futures_util::future::try_join4;
@@ -429,32 +431,40 @@ impl EgressPolicy {
         self.cluster.iter().any(|own| own.contains(range))
     }
 
+    fn ip_block_rule(range: Cidr, except: Vec<Cidr>) -> Value {
+        let mut block = json!({"cidr": range.to_string()});
+        if !except.is_empty() {
+            block["except"] = except.iter().map(Cidr::to_string).collect();
+        }
+        json!({"to":[{"ipBlock":block}]})
+    }
+
+    /// Public IPv4 addresses only: `0.0.0.0/0` except private ranges and every
+    /// address of this cluster (nodes, Pods and Services), with neither
+    /// `egress-allowed-cidrs` nor the Kubernetes API.
+    pub(crate) fn public_internet_rule(&self) -> Value {
+        Self::ip_block_rule(
+            Cidr::new([0, 0, 0, 0], 0),
+            collapsed(self.cluster.iter().copied().chain(PRIVATE_RANGES)),
+        )
+    }
+
     /// The workspace's rules for addresses outside its own cluster services.
     pub(crate) fn rules(&self, workspace_id: &str) -> Vec<Value> {
-        let block = |range: Cidr, except: Vec<Cidr>| {
-            let mut block = json!({"cidr": range.to_string()});
-            if !except.is_empty() {
-                block["except"] = except.iter().map(Cidr::to_string).collect();
-            }
-            json!({"to":[{"ipBlock":block}]})
-        };
         let own = || self.cluster.iter().copied();
-        let mut rules = vec![block(
-            Cidr::new([0, 0, 0, 0], 0),
-            collapsed(own().chain(PRIVATE_RANGES)),
-        )];
+        let mut rules = vec![self.public_internet_rule()];
         rules.extend(
             self.allowed
                 .iter()
                 .filter(|range| !self.is_the_clusters(**range))
                 .map(|range| {
                     let inside = own().filter(|own| range.contains(*own)).collect();
-                    block(*range, inside)
+                    Self::ip_block_rule(*range, inside)
                 }),
         );
         if self.api_workspaces.iter().any(|id| id == workspace_id) {
             rules.extend(self.api.iter().map(|(address, port)| {
-                let mut rule = block(Cidr::address(*address), Vec::new());
+                let mut rule = Self::ip_block_rule(Cidr::address(*address), Vec::new());
                 rule["ports"] = json!([{"protocol":"TCP","port":port}]);
                 rule
             }));
@@ -512,10 +522,13 @@ pub(crate) fn apply(
     }
     let mut targets = policy_owners(cli, existing)?;
     let updated = loop {
-        let policies = targets
-            .iter()
-            .map(|workspace| isolation_policy(workspace, &policy))
-            .collect::<Result<Vec<_>>>()?;
+        let mut policies = Vec::with_capacity(targets.len());
+        for workspace in &targets {
+            policies.push(isolation_policy(workspace, &policy)?);
+            if workspace.browser_image.is_some() {
+                policies.push(browser_isolation_policy(workspace, &policy));
+            }
+        }
         if policies.is_empty() {
             break 0;
         }
@@ -525,7 +538,7 @@ pub(crate) fn apply(
             &["apply", "-f", "-"],
             Some(&serde_json::to_vec(&list)?),
         ) else {
-            break policies.len();
+            break targets.len();
         };
         // A workspace destroyed meanwhile took its policy with it.
         let left = policy_owners(cli, existing)?;

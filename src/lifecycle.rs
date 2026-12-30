@@ -199,6 +199,14 @@ pub struct CreateIntent {
     /// A bot without control over agents and other bots (`src/no_control.rs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_control: bool,
+    /// A bot with its own isolated browser Pod (`adm create --role bot --browser`, ADM-404).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub browser: bool,
+    /// The `adm-code` image of that browser Pod, filled in by the lifecycle
+    /// from `ADM_CODE_IMAGE` at admission. Never part of the request: a spec
+    /// that names it is refused as unknown.
+    #[serde(skip)]
+    pub browser_image: Option<String>,
     #[serde(flatten, skip_serializing)]
     pub unknown_fields: serde_json::Map<String, Value>,
 }
@@ -246,6 +254,8 @@ impl CreateIntent {
             ticket: workspace.ticket.clone(),
             skip_queue: workspace.skip_queue,
             no_control: workspace.no_control,
+            browser: workspace.browser_image.is_some(),
+            browser_image: None,
             unknown_fields: serde_json::Map::new(),
         }
     }
@@ -282,6 +292,11 @@ impl CreateIntent {
             "--skip-queue is only for coding workspaces; bots don't wait in the agent queue"
         );
         crate::no_control::require_bot(&self.role, self.no_control)?;
+        crate::workspaces::require_bot_for_browser(&self.role, self.browser)?;
+        ensure!(
+            !self.browser || self.browser_image.is_some(),
+            "create with --browser was not given its browser image at admission"
+        );
         if let Some(repository) = &self.repository {
             ensure!(
                 self.role == "coding",
@@ -420,6 +435,7 @@ impl CreateIntent {
             ticket_url: None,
             skip_queue: self.skip_queue,
             no_control: self.no_control,
+            browser_image: self.browser_image,
             queue: None,
             lost_node: None,
             stopped_at: None,

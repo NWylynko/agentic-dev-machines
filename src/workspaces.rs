@@ -188,6 +188,11 @@ pub struct Workspace {
     /// decides by it for each request of the bot's Pod (`src/no_control.rs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub no_control: bool,
+    /// `adm create --role bot --browser` (ADM-404): the release's `adm-code`
+    /// image of this bot's separate browser Pod, filled in by the lifecycle
+    /// from `ADM_CODE_IMAGE` and never taken from a caller. None means no browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_image: Option<String>,
     /// What the agent asked Kueue for, when the cluster queues coding agents
     /// (`src/agent_queue.rs`); none when it started straight away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -336,6 +341,8 @@ pub struct CreateOptions {
     pub workspace_image: String,
     #[arg(skip = default_repositories_image())]
     pub repositories_image: String,
+    #[arg(skip = default_code_image())]
+    pub browser_image: String,
     /// StorageClass; otherwise use the configured default or adm-replicated.
     #[arg(long, default_value = "adm-replicated", hide_default_value = true)]
     pub storage_class: String,
@@ -412,6 +419,10 @@ pub struct CreateOptions {
     /// reads what strangers write. It can't be changed after create.
     #[arg(long)]
     pub no_control: bool,
+    /// Bot only: give it a headless Chromium browser in a separate, isolated Pod that can reach
+    /// only the public internet. Works with and without --no-control.
+    #[arg(long)]
+    pub browser: bool,
     /// Start straight away, outside the coding-agent queue, even with --ticket or --manager.
     /// The workspace takes no agent slot.
     #[arg(long)]
@@ -453,6 +464,19 @@ pub(crate) fn default_workspace_image() -> String {
 
 pub(crate) fn default_repositories_image() -> String {
     "ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest".into()
+}
+
+fn default_code_image() -> String {
+    "ghcr.io/nwylynko/agentic-dev-machines/adm-code:latest".into()
+}
+
+/// Only a bot gets a separate browser Pod (`--browser`, ADM-404).
+pub(crate) fn require_bot_for_browser(role: &str, browser: bool) -> Result<()> {
+    ensure!(
+        role == "bot" || !browser,
+        "--browser is only for bots: pass --role bot (coding workspaces already have a built-in browser)"
+    );
+    Ok(())
 }
 
 pub fn validate_repository_ref(repository: &str) -> Result<(&str, &str)> {
@@ -561,6 +585,7 @@ impl CreateOptions {
     pub fn workspace(&self) -> Result<Workspace> {
         validate_name(&self.name)?;
         crate::no_control::require_bot(&self.role, self.no_control)?;
+        require_bot_for_browser(&self.role, self.browser)?;
         validate_repository_selection(
             self.selected_repo().map(String::as_str),
             self.branch.as_deref(),
@@ -655,6 +680,7 @@ impl CreateOptions {
             ticket_url: None,
             skip_queue: self.skip_queue,
             no_control: self.no_control,
+            browser_image: self.browser.then(|| self.browser_image.clone()),
             queue: None,
             lost_node: None,
             stopped_at: None,
@@ -2427,6 +2453,129 @@ fn docker_engine_items(w: &Workspace, lifecycle_namespace: &str) -> Vec<Value> {
     vec![ids, deployment, service, ingress, egress]
 }
 
+const BROWSER_PORT: u16 = 8931;
+const BROWSER_URL: &str = "http://browser:8931/mcp";
+
+/// The browser Pod's labels deliberately omit `adm.dev/workspace-id` and
+/// `adm.dev/role`: every workspace Pod lookup keys on those, and the browser
+/// must never be taken for the bot runtime (`docker_engine_labels`).
+fn browser_labels(w: &Workspace) -> Value {
+    json!({"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/browser-of":w.id})
+}
+
+/// What a bot's browser Pod may talk to (ADM-404): ingress only from the bot's
+/// own Pod on port 8931; egress only DNS in kube-system and TCP 80/443 to the
+/// public internet (private ranges and the cluster's own addresses closed,
+/// never `egress-allowed-cidrs` or the Kubernetes API). Re-applied by
+/// `workspace_egress::apply` whenever the cluster's addresses change.
+pub(crate) fn browser_isolation_policy(
+    w: &Workspace,
+    egress_policy: &crate::workspace_egress::EgressPolicy,
+) -> Value {
+    let browser = browser_labels(w);
+    let bot = labels(w);
+    let mut public_web = egress_policy.public_internet_rule();
+    public_web["ports"] = json!([{"protocol":"TCP","port":80},{"protocol":"TCP","port":443}]);
+    json!({
+        "apiVersion":"networking.k8s.io/v1",
+        "kind":"NetworkPolicy",
+        "metadata":{"name":"browser-isolation","namespace":w.namespace,"labels":browser},
+        "spec":{
+            "podSelector":{"matchLabels":browser},
+            "policyTypes":["Ingress","Egress"],
+            "ingress":[{
+                "from":[{"podSelector":{"matchLabels":bot}}],
+                "ports":[{"protocol":"TCP","port":BROWSER_PORT}],
+            }],
+            "egress":[
+                {
+                    "to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}}}],
+                    "ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}],
+                },
+                public_web,
+            ],
+        },
+    })
+}
+
+/// A bot's separate browser Pod (`adm create --role bot --browser`, ADM-404):
+/// unprivileged, user-namespaced, no volumes, no ServiceAccount token, no ADM
+/// environment or Secrets, running `adm-browser-mcp --serve 8931 browser`.
+/// Names its own requests and limits so LimitRange `workspace-size` and
+/// `adm resize` leave it alone.
+fn browser_items(
+    w: &Workspace,
+    browser_image: &str,
+    egress_policy: &crate::workspace_egress::EgressPolicy,
+) -> Vec<Value> {
+    let browser = browser_labels(w);
+    let bot = labels(w);
+    let container = json!({
+        "name":"browser",
+        "image":browser_image,
+        "imagePullPolicy":"IfNotPresent",
+        "command":["/usr/bin/tini","--","/usr/local/bin/adm-browser-mcp","/tmp/browser","--serve","8931","browser"],
+        "ports":[{"name":"http","containerPort":BROWSER_PORT}],
+        "securityContext":{
+            "runAsUser":1000,
+            "runAsGroup":1000,
+            "runAsNonRoot":true,
+            "allowPrivilegeEscalation":false,
+            "capabilities":{"drop":["ALL"]},
+            "seccompProfile":{"type":"RuntimeDefault"},
+        },
+        "resources":{
+            "requests":{"cpu":"50m","memory":"128Mi"},
+            "limits":{"cpu":"1","memory":"1536Mi","ephemeral-storage":"2Gi"},
+        },
+        "readinessProbe":{"tcpSocket":{"port":BROWSER_PORT},"periodSeconds":2},
+    });
+    let deployment = json!({
+        "apiVersion":"apps/v1",
+        "kind":"Deployment",
+        "metadata":{"name":"browser","namespace":w.namespace,"labels":browser},
+        "spec":{
+            "replicas":replicas(w),
+            "strategy":{"type":"Recreate"},
+            "selector":{"matchLabels":browser},
+            "template":{
+                "metadata":{"labels":browser},
+                "spec":{
+                    "hostUsers":false,
+                    "automountServiceAccountToken":false,
+                    "enableServiceLinks":false,
+                    "terminationGracePeriodSeconds":30,
+                    "containers":[container],
+                },
+            },
+        },
+    });
+    let service = json!({
+        "apiVersion":"v1",
+        "kind":"Service",
+        "metadata":{"name":"browser","namespace":w.namespace,"labels":browser},
+        "spec":{
+            "selector":browser,
+            "ports":[{"name":"http","port":BROWSER_PORT,"targetPort":BROWSER_PORT}],
+        },
+    });
+    let isolation = browser_isolation_policy(w, egress_policy);
+    let access = json!({
+        "apiVersion":"networking.k8s.io/v1",
+        "kind":"NetworkPolicy",
+        "metadata":{"name":"browser-access","namespace":w.namespace,"labels":browser},
+        "spec":{
+            "podSelector":{"matchLabels":bot},
+            "policyTypes":["Egress"],
+            "egress":[{
+                "to":[{"podSelector":{"matchLabels":browser}}],
+                "ports":[{"protocol":"TCP","port":BROWSER_PORT}],
+            }],
+        },
+    });
+    vec![isolation, access, deployment, service]
+}
+
 pub(crate) fn labels(w: &Workspace) -> Value {
     json!({"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/workspace-id":w.id,"adm.dev/role":w.role})
 }
@@ -2578,8 +2727,16 @@ pub(crate) fn isolation_policy(
     } else if !w.no_control {
         egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}},"podSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}}}],"ports":[{"protocol":"TCP","port":7432}]}));
     }
+    // NetworkPolicies only add up, so for a bot with a browser Pod, keep
+    // workspace-isolation off the browser Pod (ADM-404); every other workspace
+    // keeps `{}` unchanged.
+    let pod_selector = if w.browser_image.is_some() {
+        json!({"matchExpressions":[{"key":"adm.dev/browser-of","operator":"DoesNotExist"}]})
+    } else {
+        json!({})
+    };
     Ok(
-        json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":metadata(w,"workspace-isolation"),"spec":{"podSelector":{},"policyTypes":["Ingress","Egress"],"ingress":ingress,"egress":egress}}),
+        json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":metadata(w,"workspace-isolation"),"spec":{"podSelector":pod_selector,"policyTypes":["Ingress","Egress"],"ingress":ingress,"egress":egress}}),
     )
 }
 
@@ -2627,6 +2784,9 @@ pub(crate) fn manifest(
     // For what the bot is told and shown; the lifecycle reads the record.
     if w.no_control {
         workspace_config["noControl"] = json!(true);
+    }
+    if w.browser_image.is_some() {
+        workspace_config["browserUrl"] = json!(BROWSER_URL);
     }
     // Its first message says who it is (ADM-386).
     if w.own_connector.is_some() {
@@ -2772,6 +2932,9 @@ pub(crate) fn manifest(
     items.extend([service, deployment, network]);
     if w.role == "coding" {
         items.extend(docker_engine_items(w, &lifecycle_namespace));
+    }
+    if let Some(browser_image) = &w.browser_image {
+        items.extend(browser_items(w, browser_image, egress_policy));
     }
     if let Some(queue) = &w.queue {
         items.extend(crate::agent_queue::manifest_items(w, queue));
@@ -3200,6 +3363,11 @@ impl Workspace {
         }
         if let Some(timezone) = timezone {
             self.timezone = Some(timezone.clone());
+        }
+        if self.browser_image.is_some()
+            && let Some(image) = crate::client_release::browser_image()
+        {
+            self.browser_image = Some(image);
         }
     }
 }
@@ -3680,6 +3848,7 @@ fn same_creation_spec(existing: &Workspace, requested: &Workspace) -> bool {
         && existing.ticket == requested.ticket
         && existing.skip_queue == requested.skip_queue
         && existing.no_control == requested.no_control
+        && existing.browser_image == requested.browser_image
 }
 
 pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {
@@ -3963,19 +4132,27 @@ mod resource_request_tests {
     /// LimitRange is applied before the Deployments whose Pods it sizes.
     #[test]
     fn the_limit_range_sizes_only_the_agent_and_docker_containers() {
-        for (role, governed) in [
-            ("coding", vec![("workspace", "dev"), ("docker", "docker")]),
-            ("bot", vec![("workspace", "bot")]),
+        for (role, browser_image, governed) in [
+            (
+                "coding",
+                None,
+                vec![("workspace", "dev"), ("docker", "docker")],
+            ),
+            ("bot", None, vec![("workspace", "bot")]),
+            ("bot", Some("adm-code:test"), vec![("workspace", "bot")]),
         ] {
-            let workspace: Workspace = serde_json::from_value(json!({
+            let mut spec = json!({
                 "id":"e39f7d2667d64ca8a75c9c926611991d", "name":"sized",
                 "role":role, "namespace":"adm-e39f7d2667d64ca8",
                 "phase":"ready", "image":"adm-code:test", "storage_class":"adm-replicated",
                 "storage_size":"8Gi", "cpu":"3", "memory":"6Gi", "agent_enabled":true,
                 "repositories":role == "coding", "cwd":"/repos", "model":null,
                 "credential_env":[], "herdr_space":null, "created_at":1, "last_error":null
-            }))
-            .unwrap();
+            });
+            if let Some(browser) = browser_image {
+                spec["browser_image"] = json!(browser);
+            }
+            let workspace: Workspace = serde_json::from_value(spec).unwrap();
             let egress = crate::workspace_egress::EgressPolicy::closed();
             let items = manifest(&workspace, &egress).unwrap()["items"]
                 .as_array()

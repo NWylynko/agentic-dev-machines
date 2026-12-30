@@ -1115,6 +1115,8 @@ pub fn stop_persisted(cli: &Cli, workspace_id: &str, force: bool, idle: bool) ->
     lifecycle_stage(cli, "stop", &w.name, "scaling to 0", || {
         let deployments: &[&str] = if w.role == "coding" {
             &["workspace", "docker"]
+        } else if w.browser_image.is_some() {
+            &["workspace", "browser"]
         } else {
             &["workspace"]
         };
