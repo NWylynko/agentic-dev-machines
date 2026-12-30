@@ -1,4 +1,5 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { agyAgentUnsupported } from "../agy-agent.ts";
 import { agentMessageInput } from "../manager-messages.ts";
 import { ApiError } from "../types.ts";
 import {
@@ -6,6 +7,7 @@ import {
   body,
   change,
   claudeAnswer,
+  externalAgentAnswer,
   openedWorkspace,
   reply,
   workspaceId,
@@ -104,7 +106,9 @@ export function inputRoutes(runner: Runner) {
   // UserPromptSubmit hook (TASK-314, image/adm-claude-notes). With any method,
   // a Pi agent is refused first.
   routes.use("/notes", withId, async (c, next) => {
-    if (!runner.workspaces.get(c.get("id"))?.claudeCode)
+    const workspace = runner.workspaces.get(c.get("id"));
+    if (workspace?.agy) throw agyAgentUnsupported("notes");
+    if (!workspace?.claudeCode)
       throw new ApiError(
         409,
         "NOT_A_CLAUDE_AGENT",
@@ -127,14 +131,16 @@ export function inputRoutes(runner: Runner) {
     return change(runner, c, (workspace) => workspace.clearInputQueue());
   });
 
-  const claudeInput = claudeAnswer(runner, async (c, claudeCode) => {
+  const externalInput = externalAgentAnswer(runner, async (c, agent) => {
     const id = c.get("id");
     const data = await body(c.env.incoming);
     if (typeof data.message !== "string" || data.images !== undefined)
       throw new ApiError(
         400,
         "INVALID_MESSAGE",
-        "A Claude Code agent takes text input only",
+        agent.harness === "claude"
+          ? "A Claude Code agent takes text input only"
+          : "An agy agent takes text input only",
       );
     if (data.requestId !== undefined && typeof data.requestId !== "string")
       throw new ApiError(
@@ -147,31 +153,47 @@ export function inputRoutes(runner: Runner) {
       throw new ApiError(400, "INVALID_QUEUE_MODE", "Invalid whenBusy");
     const conversation = conversationChoice(data.conversation);
     const waitMs = turnWaitMs(data.waitMs);
-    const { admitted, before, clearedSession } = await runner.serialized(
-      async () => {
-        await runner.assertActive(id, c.get("signal"));
-        // After /clear the turn is everything in the new conversation.
-        const before =
-          waitMs !== undefined && conversation !== "clear"
-            ? await claudeCode.historyLength()
-            : 0;
-        const { clearedSession, ...admitted } = await claudeCode.input(
-          data.message as string,
-          data.requestId as string | undefined,
-          whenBusy as "steer" | "followUp" | "reject",
+    const { admitted, turn } = await runner.serialized(async () => {
+      await runner.assertActive(id, c.get("signal"));
+      const message = data.message as string,
+        requestId = data.requestId as string | undefined,
+        mode = whenBusy as "steer" | "followUp" | "reject";
+      // agy names the turn it admitted the prompt to; turnId stays here.
+      if (agent.harness === "agy") {
+        const { turnId, ...admitted } = await agent.input(
+          message,
+          requestId,
+          mode,
           conversation,
         );
-        return { admitted, before, clearedSession };
-      },
-    );
+        return {
+          admitted,
+          turn: (waitMs: number) => agent.waitForTurn(turnId, waitMs),
+        };
+      }
+      // Claude's turn is what its history gets after `before`; after /clear
+      // it is everything in the new conversation.
+      const before =
+        waitMs !== undefined && conversation !== "clear"
+          ? await agent.historyLength()
+          : 0;
+      const { clearedSession, ...admitted } = await agent.input(
+        message,
+        requestId,
+        mode,
+        conversation,
+      );
+      return {
+        admitted,
+        turn: (waitMs: number) =>
+          agent.waitForTurn(before, waitMs, clearedSession),
+      };
+    });
     runner.reportPromptTaken(id, c.get("authorization"));
     if (waitMs === undefined) return reply(c, 202, admitted);
-    return reply(c, 200, {
-      ...admitted,
-      turn: await claudeCode.waitForTurn(before, waitMs, clearedSession),
-    });
+    return reply(c, 200, { ...admitted, turn: await turn(waitMs) });
   });
-  routes.post("/input", withId, claudeInput, active, async (c) => {
+  routes.post("/input", withId, externalInput, active, async (c) => {
     const workspace = c.get("workspace");
     const { id } = workspace.config;
     const data = await body(c.env.incoming, 6 * 1024 * 1024);
@@ -311,20 +333,20 @@ export function inputRoutes(runner: Runner) {
     });
   });
 
-  const claudeAbort = claudeAnswer(runner, async (c, claudeCode) => {
+  const externalAbort = externalAgentAnswer(runner, async (c, agent) => {
     const id = c.get("id");
     await body(c.env.incoming);
     return runner.serialized(async () => {
       await runner.assertActive(id, c.get("signal"));
       return reply(c, 200, {
         id,
-        name: claudeCode.config.name,
-        harness: "claude",
-        ...(await claudeCode.abort()),
+        name: agent.config.name,
+        harness: agent.harness,
+        ...(await agent.abort()),
       });
     });
   });
-  routes.post("/abort", withId, claudeAbort, active, async (c) => {
+  routes.post("/abort", withId, externalAbort, active, async (c) => {
     const { background } = await body(c.env.incoming);
     return change(runner, c, async (workspace) => {
       await workspace.conversation.abort(BACKGROUND_CONTEXT, {

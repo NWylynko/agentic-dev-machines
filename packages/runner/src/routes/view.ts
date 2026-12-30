@@ -63,11 +63,11 @@ export function viewRoutes(runner: Runner) {
   routes.get("/history", presentWorkspace(runner), async (c) => {
     const url = new URL(c.req.url);
     const workspace = c.get("workspace");
-    if (workspace.claudeCode)
+    if (workspace.externalAgent)
       return reply(
         c,
         200,
-        await workspace.claudeCode.history(historyPageQuery(url)),
+        await workspace.externalAgent.history(historyPageQuery(url)),
       );
     const diagnostics = url.searchParams.get("diagnostics") === "true";
     const page = historyPageQuery(url);

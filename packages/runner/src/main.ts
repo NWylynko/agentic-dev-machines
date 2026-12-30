@@ -56,7 +56,7 @@ import { viewRoutes } from "./routes/view.ts";
 import {
   activeWorkspace,
   body,
-  claudeAnswer,
+  externalAgentAnswer,
   notImplemented,
   presentWorkspace,
   reply,
@@ -984,12 +984,18 @@ function validateConfig(id: string, input: unknown): WorkspaceConfig {
     );
   if (
     config.harness !== undefined &&
-    (!["claude", "none"].includes(config.harness) || !config.localRoot)
+    (!["claude", "agy", "none"].includes(config.harness) || !config.localRoot)
   )
     throw new ApiError(
       400,
       "INVALID_HARNESS",
-      "harness may only be claude or none, on a workspace with a localRoot",
+      "harness may only be claude, agy or none, on a workspace with a localRoot",
+    );
+  if (config.harness === "agy" && config.role !== "coding")
+    throw new ApiError(
+      400,
+      "INVALID_HARNESS",
+      "harness agy is only for coding workspaces; agy bots are not supported yet",
     );
   if (
     config.harness === "none" &&
@@ -1204,23 +1210,33 @@ async function runtimeScheduleReport(workspace: Workspace) {
 }
 
 async function runtimeActivityReport(workspace: Workspace) {
-  // A Claude Code agent's activity is Claude's, not Pi's (TASK-141).
-  if (workspace.claudeCode) {
-    const claude = await workspace.claudeCode.status();
-    const waitsFor = await workspace.claudeCode.waitsFor(claude);
+  // A non-Pi agent's activity is its own, not Pi's (TASK-141, ADM-393).
+  const agent = workspace.externalAgent;
+  if (agent) {
+    const status = await agent.status();
+    const waitsFor =
+      agent.harness === "claude"
+        ? await agent.waitsFor(
+            status as Awaited<ReturnType<typeof agent.status>>,
+          )
+        : await agent.waitsFor(
+            status as Awaited<ReturnType<typeof agent.status>>,
+          );
+    const pendingQuestionsError =
+      "pendingQuestionsError" in status
+        ? status.pendingQuestionsError
+        : undefined;
     return {
       // Beside `activity`, whose status scripts read (ADM-307).
       ...(waitsFor ? { waitsFor } : {}),
       activity: {
-        status: claude.status,
-        ...(claude.error ? { error: claude.error.slice(0, 2000) } : {}),
-        // What a waiting Claude asks (TASK-161), for listAgents and adm status.
-        ...(claude.pendingQuestions
-          ? { pendingQuestions: claude.pendingQuestions }
+        status: status.status,
+        ...(status.error ? { error: status.error.slice(0, 2000) } : {}),
+        // What a waiting agent asks (TASK-161), for listAgents and adm status.
+        ...(status.pendingQuestions
+          ? { pendingQuestions: status.pendingQuestions }
           : {}),
-        ...(claude.pendingQuestionsError
-          ? { error: claude.pendingQuestionsError }
-          : {}),
+        ...(pendingQuestionsError ? { error: pendingQuestionsError } : {}),
       },
     };
   }
@@ -1495,20 +1511,24 @@ const registryRoutes = workspaceRoutes();
 registryRoutes.get(
   "/",
   workspaceId(runner),
-  // A Claude Code agent (TASK-141/142): Claude in tmux answers status.
-  claudeAnswer(runner, async (c, claudeCode) =>
+  // A non-Pi agent (Claude Code, TASK-141/142; agy, ADM-393) answers status.
+  externalAgentAnswer(runner, async (c, agent) =>
     reply(c, 200, {
       id: c.get("id"),
-      name: claudeCode.config.name,
-      harness: "claude",
-      ...(await claudeCode.status()),
-      promptCache: await claudeCode.promptCache(),
-      // A Claude bot's own next check-in (TASK-225) and loops (ADM-202).
-      ...(claudeCode.config.role === "bot"
-        ? await workspaces
-            .get(c.get("id"))!
-            .schedule()
-            .then(({ loops, wakeup }) => ({ loops, wakeup }))
+      name: agent.config.name,
+      harness: agent.harness,
+      ...(await agent.status()),
+      ...(agent.harness === "claude"
+        ? {
+            promptCache: await agent.promptCache(),
+            // A Claude bot's own next check-in (TASK-225) and loops (ADM-202).
+            ...(agent.config.role === "bot"
+              ? await workspaces
+                  .get(c.get("id"))!
+                  .schedule()
+                  .then(({ loops, wakeup }) => ({ loops, wakeup }))
+              : {}),
+          }
         : {}),
     }),
   ),

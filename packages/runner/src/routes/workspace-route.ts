@@ -2,6 +2,10 @@ import type { ServerResponse } from "node:http";
 import type { Context, MiddlewareHandler } from "hono";
 import type { HttpBindings } from "@hono/node-server";
 import {
+  agyAgentUnsupported,
+  agyAgentUnsupportedActions,
+} from "../agy-agent.ts";
+import {
   claudeAgentUnsupported,
   claudeAgentUnsupportedActions,
 } from "../claude-agent.ts";
@@ -104,8 +108,8 @@ export function agentWorkspaceId(
   return id;
 }
 
-/** Refuses what a Claude agent can't do. Its bots have loops and wakeups. */
-export function refuseClaudeUnsupported(
+/** Refuses what a non-Pi agent can't do. Claude bots keep loops and wakeups. */
+export function refuseUnsupported(
   workspace: Workspace | undefined,
   action: string,
 ) {
@@ -117,6 +121,8 @@ export function refuseClaudeUnsupported(
     claude?.config.role === "bot";
   if (claude && claudeAgentUnsupportedActions.has(action) && !botSchedule)
     throw claudeAgentUnsupported(action);
+  if (workspace?.agy && agyAgentUnsupportedActions.has(action))
+    throw agyAgentUnsupported(action);
 }
 
 /** For a known path, with a method that it has no route for. */
@@ -173,9 +179,27 @@ export const activeWorkspace =
     const [, , , segment, ...action] = c.req.path.split("/");
     const id = agentWorkspaceId(segment!, runner.configs);
     const workspace = runner.workspaces.get(id);
-    refuseClaudeUnsupported(workspace, action.join("/"));
+    refuseUnsupported(workspace, action.join("/"));
     await runner.assertActive(id, c.get("signal"));
     c.set("workspace", openedWorkspace(runner, id));
+    await next();
+  };
+
+/**
+ * After `workspaceId`: a non-Pi agent's (Claude Code or agy) own answer, before
+ * the checks of a Pi agent's.
+ */
+export const externalAgentAnswer =
+  (
+    runner: Runner,
+    answer: (
+      c: WorkspaceContext,
+      agent: NonNullable<Workspace["externalAgent"]>,
+    ) => Promise<Response>,
+  ): MiddlewareHandler<WorkspaceEnvironment> =>
+  async (c, next) => {
+    const agent = runner.workspaces.get(c.get("id"))?.externalAgent;
+    if (agent) return answer(c, agent);
     await next();
   };
 

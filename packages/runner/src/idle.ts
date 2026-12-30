@@ -204,6 +204,8 @@ export class IdleWatch {
     const claude = await workspace.claudeCode?.presence();
     if (claude?.attached) reasons.push("someone attached to Claude Code");
     touched = Math.max(touched, claude?.lastSeenAt ?? 0);
+    const agy = workspace.agy?.presence();
+    touched = Math.max(touched, agy?.lastSeenAt ?? 0);
     if (workspace.config.environment === "pod") {
       const shell = await shellAttachedAt();
       if (Date.now() - shell.beat < SHELL_BEAT_MS)
@@ -211,7 +213,7 @@ export class IdleWatch {
       touched = Math.max(touched, shell.beat, shell.opened);
       const running = await backgroundProcesses(
         process.env.ADM_PROC_DIR ?? "/proc",
-        [process.pid, claude?.pid],
+        [process.pid, claude?.pid, agy?.pid],
       );
       if (running.length)
         reasons.push(`a process running in the background: ${some(running)}`);

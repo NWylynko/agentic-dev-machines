@@ -30,10 +30,11 @@ export type WorkspaceConfig = {
    */
   browserUrl?: string;
   /**
-   * Claude Code works here instead of Pi (TASK-141, claude-agent.ts), or no
-   * agent at all (`none`, TASK-268): the runner holds the lease and opens no Pi.
+   * Claude Code works here instead of Pi (TASK-141, claude-agent.ts), agy over
+   * ACP (`agy`, ADM-393, agy-agent.ts), or no agent at all (`none`, TASK-268):
+   * the runner holds the lease and opens no Pi.
    */
-  harness?: "claude" | "none";
+  harness?: "claude" | "agy" | "none";
   /** Runner-managed flag persisted only for newly registered bot conversations. */
   onboardingRequired?: boolean;
 };

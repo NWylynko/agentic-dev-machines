@@ -614,23 +614,30 @@ test("fault 3: prompt is not lost when agy dies during save or runner crashes be
   await s1.start();
   const pid1 = await fx1.fakePid();
 
-  // Kill agy immediately before input() so it dies while inputs.json is being fsynced.
-  process.kill(pid1, "SIGKILL");
-  let admitted;
-  try {
-    admitted = await s1.input("must-not-be-lost", "req-lost", "steer");
-  } catch (err) {
-    assert.ok(err instanceof ApiError);
-    // Saved ID must have been removed so a retry actually sends the prompt!
-    const saved = JSON.parse(
-      await readFile(join(fx1.stateDirectory, "inputs.json"), "utf8"),
-    );
-    assert.equal(
-      saved.some((item) => item.requestId === "req-lost"),
-      false,
-    );
-    admitted = await s1.input("must-not-be-lost", "req-lost", "steer");
-  }
+  // agy dies inside the save, and the session has seen it before the save ends.
+  // Killing it just before input() left that to chance: a fast disk finished
+  // first, and the prompt went to a dead agy as a failed turn.
+  const { proc } = s1;
+  const save = s1.noteInput.bind(s1);
+  s1.noteInput = async (entry) => {
+    s1.noteInput = save;
+    await save(entry);
+    process.kill(pid1, "SIGKILL");
+    await proc.closedPromise;
+  };
+  await assert.rejects(
+    s1.input("must-not-be-lost", "req-lost", "steer"),
+    ApiError,
+  );
+  // Saved ID must have been removed so a retry actually sends the prompt!
+  const saved = JSON.parse(
+    await readFile(join(fx1.stateDirectory, "inputs.json"), "utf8"),
+  );
+  assert.equal(
+    saved.some((item) => item.requestId === "req-lost"),
+    false,
+  );
+  const admitted = await s1.input("must-not-be-lost", "req-lost", "steer");
   const outcome = await s1.waitForTurn(admitted.turnId, 5000);
   assert.equal(outcome.status, "completed");
   assert.equal(outcome.reply, "echo: must-not-be-lost");
@@ -784,4 +791,106 @@ test("fault 7: abort() serializes with input() so a prompt during abort neither 
   assert.equal(o2.status, "completed");
   assert.equal(o2.reply, "echo: after-abort");
   assert.equal((await session.status()).status, "idle");
+});
+
+// --- Piece 2 review: hangs on exit, cut-off turns, final shutdown ---
+
+test("a turn ends when agy exits although a command it started keeps stdout open", async (t) => {
+  const fx = await makeFixture(t);
+  const session = fx.createSession({ exitGraceMs: 50, killGraceMs: 200 });
+  await session.start();
+  const held = await session.input("hold-stdout", "req-holder", "steer");
+  await waitForFile(fx.store, async () =>
+    (await fx.readLog()).find((e) => e.event === "prompt_held"),
+  );
+  const holder = Number(
+    await readFile(join(fx.store, "holder-pid"), "utf8"),
+  );
+  t.after(() => {
+    try {
+      process.kill(holder, "SIGKILL");
+    } catch {
+      // already gone
+    }
+  });
+
+  // agy dies; its grandchild still holds the pipe, so "close" never comes.
+  process.kill(await fx.fakePid(), "SIGKILL");
+  const outcome = await session.waitForTurn(held.turnId, 3000);
+  assert.equal(outcome.status, "failed");
+  assert.match(outcome.error, /agy exited on signal SIGKILL/);
+  const status = await session.status();
+  assert.equal(status.status, "error");
+
+  // close() doesn't wait for the grandchild either.
+  await Promise.race([
+    session.close(),
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("test guard: close hung")), 3000),
+    ),
+  ]);
+});
+
+test("after a restart, a retried requestId of a turn that was cut off fails as cut off", async (t) => {
+  const fx = await makeFixture(t);
+  const first = fx.createSession();
+  await first.start();
+  const done = await first.input("hello", "req-done", "steer");
+  await first.waitForTurn(done.turnId, 5000);
+  await first.input("hold", "req-cut", "steer");
+  await waitForFile(fx.store, async () =>
+    (await fx.readLog()).find((e) => e.event === "prompt_held"),
+  );
+  // The runner stops in the middle of the turn: agy goes with it.
+  await first.close();
+
+  const prompts = async () =>
+    (await fx.readLog()).filter(
+      (e) => e.event === "rpc" && e.method === "session/prompt",
+    ).length;
+  const sent = await prompts();
+  const restarted = fx.createSession();
+  await restarted.start();
+
+  // The finished turn still answers with its reply.
+  const doneAgain = await restarted.input("hello", "req-done", "steer");
+  assert.deepEqual(await restarted.waitForTurn(doneAgain.turnId, 5000), {
+    status: "completed",
+    seq: 2,
+    reply: "echo: hello",
+  });
+
+  // The cut-off one is not sent again, and says it was cut off.
+  const cutAgain = await restarted.input("hold", "req-cut", "steer");
+  const outcome = await restarted.waitForTurn(cutAgain.turnId, 5000);
+  assert.equal(outcome.status, "failed");
+  assert.match(outcome.error, /cut off/);
+  assert.equal(await prompts(), sent);
+});
+
+test("lastWorkedAt is in session.json before a waiting caller hears the turn ended", async (t) => {
+  const fx = await makeFixture(t);
+  const session = fx.createSession();
+  await session.start();
+  const admitted = await session.input("hello", "req-lw", "steer");
+  await session.waitForTurn(admitted.turnId, 5000);
+  const saved = JSON.parse(
+    await readFile(join(fx.stateDirectory, "session.json"), "utf8"),
+  );
+  assert.equal(typeof saved.lastWorkedAt, "number");
+  assert.equal(saved.lastWorkedAt, await session.lastWorkedAt());
+});
+
+test("status is idle before the first start; after shutdown() nothing starts agy again", async (t) => {
+  const fx = await makeFixture(t);
+  const session = fx.createSession();
+  assert.equal((await session.status()).status, "idle");
+  await session.start();
+  await session.shutdown();
+  const closedForGood = (err) =>
+    err instanceof ApiError && err.status === 410;
+  await assert.rejects(() => session.start(), closedForGood);
+  await assert.rejects(() => session.input("again", "req-x"), closedForGood);
+  const spawns = (await fx.readLog()).filter((e) => e.event === "spawn");
+  assert.equal(spawns.length, 1);
 });
