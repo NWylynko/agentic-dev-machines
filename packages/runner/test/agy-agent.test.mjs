@@ -1,7 +1,14 @@
 import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { watch } from "node:fs";
-import { chmod, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
+import {
+  chmod,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -23,7 +30,21 @@ async function makeFixture(t, extra = {}) {
   /** @type {AgySession[]} */
   const sessions = [];
   t.after(async () => {
-    for (const session of sessions) await session.close();
+    // Bound cleanup so a failing pre-fix test with an ignored SIGTERM can't hang the file.
+    for (const session of sessions)
+      await Promise.race([
+        session.close(),
+        new Promise((resolve) => setTimeout(resolve, 400).unref()),
+      ]);
+    for (const name of await readdir(store).catch(() => [])) {
+      if (name.startsWith("alive-")) {
+        try {
+          process.kill(Number(name.slice("alive-".length)), "SIGKILL");
+        } catch {
+          // already dead
+        }
+      }
+    }
     await rm(root, { recursive: true, force: true });
   });
   const config = {
@@ -178,10 +199,11 @@ test("2. input sends prompts, steers while running, and dedupes requestIds acros
   await session.start();
 
   // Simple prompt with requestId deduplication in memory.
-  const before1 = await session.historyLength();
   const admitted1 = await session.input("hello", "req-1", "steer");
-  assert.deepEqual(admitted1, { status: "admitted", queued: false });
-  const turn1 = await session.waitForTurn(before1, 5000);
+  assert.equal(admitted1.status, "admitted");
+  assert.equal(admitted1.queued, false);
+  assert.equal(typeof admitted1.turnId, "number");
+  const turn1 = await session.waitForTurn(admitted1.turnId, 5000);
   assert.deepEqual(turn1, {
     status: "completed",
     seq: 2,
@@ -190,13 +212,13 @@ test("2. input sends prompts, steers while running, and dedupes requestIds acros
 
   // Same requestId again: not sent twice.
   const dup1 = await session.input("hello", "req-1", "steer");
-  assert.deepEqual(dup1, { status: "admitted", queued: false });
+  assert.deepEqual(dup1, admitted1);
   assert.equal(await session.historyLength(), 2);
 
   // Steering: hold prompt 1, refuse with whenBusy=reject, then steer with prompt 2.
-  const beforeHold = await session.historyLength();
   const held = await session.input("hold", "req-hold", "steer");
-  assert.deepEqual(held, { status: "admitted", queued: false });
+  assert.equal(held.status, "admitted");
+  assert.equal(held.queued, false);
   assert.equal((await session.status()).status, "running");
 
   await assert.rejects(
@@ -210,19 +232,21 @@ test("2. input sends prompts, steers while running, and dedupes requestIds acros
   // Steer with a second prompt that itself stays held: prompt 1 answers end_turn
   // at once, yet status MUST remain running until prompt 2 also answers!
   const steered = await session.input("steer-hold", "req-steer", "steer");
-  assert.deepEqual(steered, { status: "admitted", queued: true });
+  assert.equal(steered.status, "admitted");
+  assert.equal(steered.queued, true);
+  assert.equal(steered.turnId, held.turnId);
 
   await waitForFile(fx.store, async () =>
     (await fx.readLog()).some((e) => e.event === "steered_first_answered"),
   );
   // Prompt 1 has answered end_turn, yet prompt 2 is still open: stay running.
-  const stillRunning = await session.waitForTurn(beforeHold, 30);
+  const stillRunning = await session.waitForTurn(held.turnId, 30);
   assert.deepEqual(stillRunning, { status: "running" });
   assert.equal((await session.status()).status, "running");
 
   // Release prompt 2 via SIGUSR1 and confirm waitForTurn finishes with the steered reply.
   process.kill(await fx.fakePid(), "SIGUSR1");
-  const turnSteered = await session.waitForTurn(beforeHold, 5000);
+  const turnSteered = await session.waitForTurn(held.turnId, 5000);
   assert.deepEqual(turnSteered, {
     status: "completed",
     seq: 5,
@@ -240,7 +264,13 @@ test("2. input sends prompts, steers while running, and dedupes requestIds acros
   const restarted = fx.createSession();
   await restarted.start();
   const dupAfterRestart = await restarted.input("hello", "req-1", "steer");
-  assert.deepEqual(dupAfterRestart, { status: "admitted", queued: false });
+  assert.equal(dupAfterRestart.status, "admitted");
+  assert.equal(dupAfterRestart.queued, false);
+  assert.deepEqual(await restarted.waitForTurn(dupAfterRestart.turnId, 5000), {
+    status: "completed",
+    seq: 2,
+    reply: "echo: hello",
+  });
 
   const promptCountAfter = (await fx.readLog()).filter(
     (e) => e.event === "rpc" && e.method === "session/prompt",
@@ -267,9 +297,8 @@ test("3. status reports starting, idle, running, waiting, and error", async (t) 
   assert.equal((await session.status()).status, "idle");
 
   // Waiting via ask_question.
-  const beforeAsk = await session.historyLength();
-  await session.input("ask", "req-ask", "steer");
-  const askOutcome = await session.waitForTurn(beforeAsk, 5000);
+  const askInput = await session.input("ask", "req-ask", "steer");
+  const askOutcome = await session.waitForTurn(askInput.turnId, 5000);
   assert.equal(askOutcome.status, "waiting");
   assert.deepEqual(askOutcome.pendingQuestions, [
     {
@@ -283,16 +312,14 @@ test("3. status reports starting, idle, running, waiting, and error", async (t) 
   assert.equal(waitingStatus.waitingFor, "ask_question");
 
   // Answering the question clears waiting and runs a normal turn.
-  const beforeAns = await session.historyLength();
-  await session.input("A", "req-ans", "steer");
-  const ansOutcome = await session.waitForTurn(beforeAns, 5000);
+  const ansInput = await session.input("A", "req-ans", "steer");
+  const ansOutcome = await session.waitForTurn(ansInput.turnId, 5000);
   assert.equal(ansOutcome.status, "completed");
   assert.equal((await session.status()).status, "idle");
 
   // Failed turn reports error with reason.
-  const beforeFail = await session.historyLength();
-  await session.input("fail", "req-fail", "steer");
-  const failOutcome = await session.waitForTurn(beforeFail, 5000);
+  const failInput = await session.input("fail", "req-fail", "steer");
+  const failOutcome = await session.waitForTurn(failInput.turnId, 5000);
   assert.equal(failOutcome.status, "failed");
   assert.match(failOutcome.error, /model quota exceeded/);
   const errStatus = await session.status();
@@ -305,14 +332,13 @@ test("4. abort sends session/cancel notification, returns when idle, and records
   const session = fx.createSession();
   await session.start();
 
-  const before = await session.historyLength();
-  await session.input("hold", "req-abort-hold", "steer");
+  const held = await session.input("hold", "req-abort-hold", "steer");
   await waitForFile(fx.store, async () =>
     (await fx.readLog()).some((e) => e.event === "prompt_held"),
   );
   assert.equal((await session.status()).status, "running");
 
-  const waitPromise = session.waitForTurn(before, 5000);
+  const waitPromise = session.waitForTurn(held.turnId, 5000);
   const afterAbort = await session.abort();
   assert.equal(afterAbort.status, "idle");
 
@@ -347,13 +373,11 @@ test("5. history shapes, pagination, chunk coalescing, and session/load replay w
   const session = fx.createSession();
   await session.start();
 
-  let before = await session.historyLength();
-  await session.input("first", "req-h1", "steer");
-  await session.waitForTurn(before, 5000);
+  const first = await session.input("first", "req-h1", "steer");
+  await session.waitForTurn(first.turnId, 5000);
 
-  before = await session.historyLength();
-  await session.input("multi-step: done!", "req-h2", "steer");
-  await session.waitForTurn(before, 5000);
+  const second = await session.input("multi-step: done!", "req-h2", "steer");
+  await session.waitForTurn(second.turnId, 5000);
 
   const full = await session.history({ after: 0, limit: 10 });
   assert.deepEqual(full, {
@@ -415,16 +439,15 @@ test("6. waitForTurn returns completed reply, running on timeout, waiting, or fa
   await session.start();
 
   // Held turn: running before release, completed after release.
-  const before = await session.historyLength();
-  await session.input("hold", "req-w1", "steer");
+  const held = await session.input("hold", "req-w1", "steer");
   await waitForFile(fx.store, async () =>
     (await fx.readLog()).some((e) => e.event === "prompt_held"),
   );
-  assert.deepEqual(await session.waitForTurn(before, 20), {
+  assert.deepEqual(await session.waitForTurn(held.turnId, 20), {
     status: "running",
   });
 
-  const waiting = session.waitForTurn(before, 5000);
+  const waiting = session.waitForTurn(held.turnId, 5000);
   process.kill(await fx.fakePid(), "SIGUSR1");
   assert.deepEqual(await waiting, {
     status: "completed",
@@ -433,9 +456,8 @@ test("6. waitForTurn returns completed reply, running on timeout, waiting, or fa
   });
 
   // Failed turn returns the error.
-  const beforeFail = await session.historyLength();
-  await session.input("fail", "req-w2", "steer");
-  const failed = await session.waitForTurn(beforeFail, 5000);
+  const failInput = await session.input("fail", "req-w2", "steer");
+  const failed = await session.waitForTurn(failInput.turnId, 5000);
   assert.equal(failed.status, "failed");
   assert.match(failed.error, /model quota exceeded/);
 });
@@ -446,14 +468,12 @@ test("7. agy exit reports exit code and stderr, never loops, and next input rest
   await session.start();
   const initialSessionId = (await session.status()).sessionId;
 
-  const before1 = await session.historyLength();
-  await session.input("hello", "req-e1", "steer");
-  await session.waitForTurn(before1, 5000);
+  const first = await session.input("hello", "req-e1", "steer");
+  await session.waitForTurn(first.turnId, 5000);
 
   // Trigger crash.
-  const beforeCrash = await session.historyLength();
-  await session.input("crash", "req-crash", "steer");
-  const crashOutcome = await session.waitForTurn(beforeCrash, 5000);
+  const crashInput = await session.input("crash", "req-crash", "steer");
+  const crashOutcome = await session.waitForTurn(crashInput.turnId, 5000);
   assert.equal(crashOutcome.status, "failed");
   assert.match(crashOutcome.error, /42/);
   assert.match(crashOutcome.error, /fatal: fake agy crashed/);
@@ -470,10 +490,10 @@ test("7. agy exit reports exit code and stderr, never loops, and next input rest
   assert.equal(spawnsAfterCrash.length, 1);
 
   // Next input restarts agy on the SAME conversation via session/load.
-  const beforeResume = await session.historyLength();
   const admitted = await session.input("back again", "req-e2", "steer");
-  assert.deepEqual(admitted, { status: "admitted", queued: false });
-  const resumedOutcome = await session.waitForTurn(beforeResume, 5000);
+  assert.equal(admitted.status, "admitted");
+  assert.equal(admitted.queued, false);
+  const resumedOutcome = await session.waitForTurn(admitted.turnId, 5000);
   assert.equal(resumedOutcome.status, "completed");
   assert.equal(resumedOutcome.reply, "echo: back again");
 
@@ -492,9 +512,8 @@ test("8. unknown request from agy gets JSON-RPC method not found error so agy ne
   const session = fx.createSession();
   await session.start();
 
-  const before = await session.historyLength();
-  await session.input("unknown-request", "req-unk", "steer");
-  const outcome = await session.waitForTurn(before, 5000);
+  const unk = await session.input("unknown-request", "req-unk", "steer");
+  const outcome = await session.waitForTurn(unk.turnId, 5000);
   assert.deepEqual(outcome, {
     status: "completed",
     seq: 2,
@@ -507,4 +526,262 @@ test("8. unknown request from agy gets JSON-RPC method not found error so agy ne
   assert.equal(replies.length, 1);
   assert.equal(replies[0].id, "srv-1");
   assert.equal(replies[0].error.code, -32601);
+});
+
+// --- Regression tests for review faults 1..7 ---
+
+test("fault 1: start() during slow close() and after failed start() waits for the old agy to exit", async (t) => {
+  // 1a: start() called while close() is waiting on a slow SIGTERM exit.
+  const fx1 = await makeFixture(t, { env: { FAKE_AGY_HOLD_SIGTERM: "1" } });
+  const s1 = fx1.createSession();
+  await s1.start();
+  const pid1 = await fx1.fakePid();
+
+  const closing = s1.close();
+  await waitForFile(fx1.store, async () =>
+    (await readdir(fx1.store)).includes(`sigterm-received-${pid1}`),
+  );
+
+  // Start a new agy while pid1 is still shutting down.
+  const restarting = s1.start();
+  // Give a brief event-loop turn, then release pid1.
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  process.kill(pid1, "SIGUSR2");
+  await closing;
+  await restarting;
+
+  const spawns1 = (await fx1.readLog()).filter((e) => e.event === "spawn");
+  assert.equal(spawns1.length, 2);
+  assert.deepEqual(spawns1[1].concurrentAlive, []);
+  const pid2 = await fx1.fakePid();
+  const close2 = s1.close();
+  await waitForFile(fx1.store, async () =>
+    (await readdir(fx1.store)).includes(`sigterm-received-${pid2}`),
+  );
+  process.kill(pid2, "SIGUSR2");
+  await close2;
+
+  // 1b: failed start() followed immediately by input().
+  const fx2 = await makeFixture(t, {
+    env: { FAKE_AGY_HOLD_SIGTERM: "1", FAKE_AGY_FAIL_MODEL_ONCE: "1" },
+  });
+  const s2 = fx2.createSession();
+  await assert.rejects(() => s2.start(), /Unknown model ID/);
+  const failedPid = await fx2.fakePid();
+  await waitForFile(fx2.store, async () =>
+    (await readdir(fx2.store)).includes(`sigterm-received-${failedPid}`),
+  );
+
+  const retrying = s2.input("hello after failed start", "req-f1b", "steer");
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  process.kill(failedPid, "SIGUSR2");
+  const admitted = await retrying;
+  assert.equal(admitted.status, "admitted");
+
+  const spawns2 = (await fx2.readLog()).filter((e) => e.event === "spawn");
+  assert.equal(spawns2.length, 2);
+  assert.deepEqual(spawns2[1].concurrentAlive, []);
+  const livePid = await fx2.fakePid();
+  const closeLive = s2.close();
+  await waitForFile(fx2.store, async () =>
+    (await readdir(fx2.store)).includes(`sigterm-received-${livePid}`),
+  );
+  process.kill(livePid, "SIGUSR2");
+  await closeLive;
+});
+
+test("fault 2: close() called right after start() stops the in-flight start and leaves no agy running", async (t) => {
+  const fx = await makeFixture(t);
+  const session = fx.createSession();
+
+  // Call close() in the same tick as start(), before spawnProcess() has even run.
+  const starting = session.start();
+  await session.close();
+  await starting.catch(() => {});
+
+  // Wait briefly in case a rogue start() was still progressing past mkdir.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const alive = (await readdir(fx.store)).filter((name) =>
+    name.startsWith("alive-"),
+  );
+  assert.deepEqual(alive, []);
+});
+
+test("fault 3: prompt is not lost when agy dies during save or runner crashes before send (including duplicate text)", async (t) => {
+  // 3a: agy dies while requestId is being saved to inputs.json.
+  const fx1 = await makeFixture(t);
+  const s1 = fx1.createSession();
+  await s1.start();
+  const pid1 = await fx1.fakePid();
+
+  // Kill agy immediately before input() so it dies while inputs.json is being fsynced.
+  process.kill(pid1, "SIGKILL");
+  let admitted;
+  try {
+    admitted = await s1.input("must-not-be-lost", "req-lost", "steer");
+  } catch (err) {
+    assert.ok(err instanceof ApiError);
+    // Saved ID must have been removed so a retry actually sends the prompt!
+    const saved = JSON.parse(
+      await readFile(join(fx1.stateDirectory, "inputs.json"), "utf8"),
+    );
+    assert.equal(
+      saved.some((item) => item.requestId === "req-lost"),
+      false,
+    );
+    admitted = await s1.input("must-not-be-lost", "req-lost", "steer");
+  }
+  const outcome = await s1.waitForTurn(admitted.turnId, 5000);
+  assert.equal(outcome.status, "completed");
+  assert.equal(outcome.reply, "echo: must-not-be-lost");
+
+  // 3b: runner crashes between saving inputs.json and sending to agy, with two prompts of identical text.
+  const fx2 = await makeFixture(t);
+  const s2 = fx2.createSession();
+  await s2.start();
+  const r1 = await s2.input("same-text", "req-same-1", "steer");
+  const o1 = await s2.waitForTurn(r1.turnId, 5000);
+  assert.equal(o1.status, "completed");
+  await s2.close();
+
+  // Simulate runner dying right after writing req-same-2 (same text as req-same-1) to inputs.json,
+  // BEFORE sending session/prompt to agy.
+  const inputsPath = join(fx2.stateDirectory, "inputs.json");
+  const existing = JSON.parse(await readFile(inputsPath, "utf8"));
+  assert.equal(existing.length, 1);
+  existing.push({
+    ...existing[0],
+    requestId: "req-same-2",
+    userOffset: 1,
+  });
+  await writeFile(inputsPath, JSON.stringify(existing));
+
+  const promptsBefore = (await fx2.readLog()).filter(
+    (e) => e.event === "rpc" && e.method === "session/prompt",
+  ).length;
+
+  const s2Restarted = fx2.createSession();
+  await s2Restarted.start();
+
+  // Retrying req-same-1 must NOT send again (it IS in the replay at offset 0).
+  await s2Restarted.input("same-text", "req-same-1", "steer");
+  const promptsAfter1 = (await fx2.readLog()).filter(
+    (e) => e.event === "rpc" && e.method === "session/prompt",
+  ).length;
+  assert.equal(promptsAfter1, promptsBefore);
+
+  // Retrying req-same-2 MUST send (it is NOT in the replay at offset 1, despite identical text).
+  const r2 = await s2Restarted.input("same-text", "req-same-2", "steer");
+  const o2 = await s2Restarted.waitForTurn(r2.turnId, 5000);
+  assert.equal(o2.status, "completed");
+  assert.equal(o2.reply, "echo: same-text");
+  const promptsAfter2 = (await fx2.readLog()).filter(
+    (e) => e.event === "rpc" && e.method === "session/prompt",
+  ).length;
+  assert.equal(promptsAfter2, promptsBefore + 1);
+});
+
+test("fault 4: waitForTurn does not miss a finished turn when replay after restart drops interruptions", async (t) => {
+  const fx = await makeFixture(t);
+  const session = fx.createSession();
+  await session.start();
+
+  // Turn 1: length 2.
+  const r1 = await session.input("first", "req-f4-1", "steer");
+  await session.waitForTurn(r1.turnId, 5000);
+
+  // Turn 2: interrupted -> in-memory length 4 (fake agy does NOT replay interruptions).
+  const r2 = await session.input("hold", "req-f4-2", "steer");
+  await waitForFile(fx.store, async () =>
+    (await fx.readLog()).some((e) => e.event === "prompt_held"),
+  );
+  await session.abort();
+  await session.waitForTurn(r2.turnId, 5000);
+
+  // Turn 3: crash -> in-memory length 5 (crash prompt not saved in fake agy).
+  const r3 = await session.input("crash", "req-f4-3", "steer");
+  await session.waitForTurn(r3.turnId, 5000);
+  const lengthBeforeRestart = await session.historyLength();
+  assert.equal(lengthBeforeRestart, 5);
+
+  // Next prompt restarts agy: session/load replays only [first, echo: first, hold] (3),
+  // then adds [after, echo: after] -> length 5 (would have been <= 5 before the fix).
+  const r4 = await session.input("after", "req-f4-4", "steer");
+  const outcome = await session.waitForTurn(r4.turnId, 1000);
+  assert.equal(outcome.status, "completed");
+  assert.equal(outcome.reply, "echo: after");
+});
+
+test("fault 5: start() times out when agy hangs on initialize and sets error status", async (t) => {
+  const fx = await makeFixture(t, { env: { FAKE_AGY_HANG_INIT: "1" } });
+  const session = fx.createSession({ startDeadlineMs: 150, killGraceMs: 100 });
+
+  await assert.rejects(
+    () =>
+      Promise.race([
+        session.start(),
+        new Promise((_, reject) =>
+          setTimeout(() => reject(new Error("test guard: start hung")), 1000),
+        ),
+      ]),
+    (err) => err instanceof ApiError && err.code === "AGY_START_TIMEOUT",
+  );
+
+  const status = await session.status();
+  assert.equal(status.status, "error");
+  assert.match(status.error, /ready/i);
+});
+
+test("fault 6: close() escalates to SIGKILL when agy ignores SIGTERM", async (t) => {
+  const fx = await makeFixture(t, { env: { FAKE_AGY_IGNORE_SIGTERM: "1" } });
+  const session = fx.createSession({ killGraceMs: 150 });
+  await session.start();
+  const pid = await fx.fakePid();
+
+  await Promise.race([
+    session.close(),
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("test guard: close hung")), 1500),
+    ),
+  ]);
+
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+});
+
+test("fault 7: abort() serializes with input() so a prompt during abort neither breaks abort nor is marked interrupted", async (t) => {
+  const fx = await makeFixture(t, { env: { FAKE_AGY_HOLD_CANCEL: "1" } });
+  const session = fx.createSession({ abortDeadlineMs: 1000 });
+  await session.start();
+
+  const r1 = await session.input("hold", "req-f7-1", "steer");
+  await waitForFile(fx.store, async () =>
+    (await fx.readLog()).some((e) => e.event === "prompt_held"),
+  );
+
+  // Start abort, wait until fake-agy received session/cancel and is holding it.
+  const aborting = session.abort();
+  await waitForFile(fx.store, async () =>
+    (await readdir(fx.store)).includes("cancel-held"),
+  );
+
+  // Send a new prompt while abort is still in progress.
+  const nextInput = session.input("after-abort", "req-f7-2", "steer");
+  // Give a brief tick so an unserialized input() would race ahead into the open turn.
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  // Now release the cancel response.
+  process.kill(await fx.fakePid(), "SIGUSR2");
+
+  const abortStatus = await aborting;
+  assert.equal(abortStatus.status, "idle");
+
+  const r2 = await nextInput;
+  const o1 = await session.waitForTurn(r1.turnId, 5000);
+  assert.equal(o1.status, "failed");
+  assert.match(o1.error, /interrupted/i);
+
+  const o2 = await session.waitForTurn(r2.turnId, 5000);
+  assert.equal(o2.status, "completed");
+  assert.equal(o2.reply, "echo: after-abort");
+  assert.equal((await session.status()).status, "idle");
 });

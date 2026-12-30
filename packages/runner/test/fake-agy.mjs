@@ -1,14 +1,18 @@
 #!/usr/bin/env node
 // Small fake `agy acp` server for packages/runner/test/agy-agent.test.mjs.
 // Speaks newline-delimited JSON-RPC 2.0 over stdin/stdout, persists sessions
-// under FAKE_AGY_STORE so session/load replays them, and supports deterministic
-// steering, cancel, ask_question, error, crash, and server-to-client requests.
+// under FAKE_AGY_STORE so session/load replays them (leaving out interruptions
+// like real agy 1.6.6), and supports deterministic steering, cancel, slow
+// SIGTERM/ignored SIGTERM, hung init, ask_question, error, crash, and
+// server-to-client requests.
 import { randomUUID } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
@@ -48,11 +52,30 @@ function writeSession(sessionId, data) {
   writeFileSync(sessionFile(sessionId), JSON.stringify(data));
 }
 
+// Track live fake-agy processes so tests can assert zero overlap.
+const aliveFile = join(store, `alive-${process.pid}`);
+const concurrentAlive = readdirSync(store)
+  .filter((name) => name.startsWith("alive-"))
+  .map((name) => Number(name.slice("alive-".length)));
+writeFileSync(aliveFile, String(process.pid));
+function cleanupAlive() {
+  try {
+    rmSync(aliveFile, { force: true });
+  } catch {
+    // ignore
+  }
+}
+process.on("exit", () => {
+  cleanupAlive();
+  record({ event: "exit", pid: process.pid });
+});
+
 record({
   event: "spawn",
   pid: process.pid,
   argv: process.argv.slice(2),
   cwd: process.cwd(),
+  concurrentAlive,
 });
 writeFileSync(join(store, "pid"), String(process.pid));
 
@@ -60,6 +83,54 @@ let heldInit = null;
 /** @type {{ id: number | string; sessionId: string; text: string }[]} */
 let openPrompts = [];
 let pendingClientRequest = null;
+let heldCancel = null;
+let holdingSigterm = false;
+
+if (
+  process.env.FAKE_AGY_HOLD_SIGTERM === "1" ||
+  process.env.FAKE_AGY_IGNORE_SIGTERM === "1"
+) {
+  // Keep the process alive after stdin EOF so slow/ignored SIGTERM is real.
+  setInterval(() => {}, 60_000);
+  process.on("SIGTERM", () => {
+    if (process.env.FAKE_AGY_IGNORE_SIGTERM === "1") {
+      writeFileSync(join(store, `sigterm-ignored-${process.pid}`), "1");
+      record({ event: "sigterm_ignored", pid: process.pid });
+      return;
+    }
+    holdingSigterm = true;
+    writeFileSync(join(store, `sigterm-received-${process.pid}`), "1");
+    record({ event: "sigterm_held", pid: process.pid });
+  });
+}
+
+function finishCancel(cancelled) {
+  for (const prompt of cancelled) {
+    notify(prompt.sessionId, {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "tc-1",
+      name: "run_command",
+      status: "failed",
+    });
+    send({
+      jsonrpc: "2.0",
+      id: prompt.id,
+      result: { stopReason: "cancelled" },
+    });
+  }
+}
+
+process.on("SIGUSR2", () => {
+  if (heldCancel) {
+    const cancelled = heldCancel;
+    heldCancel = null;
+    finishCancel(cancelled);
+    return;
+  }
+  if (holdingSigterm) {
+    process.exit(0);
+  }
+});
 
 process.on("SIGUSR1", () => {
   if (heldInit) {
@@ -141,6 +212,10 @@ rl.on("line", (line) => {
   });
 
   if (msg.method === "initialize") {
+    if (process.env.FAKE_AGY_HANG_INIT === "1") {
+      writeFileSync(join(store, "init-hung"), "1");
+      return;
+    }
     if (process.env.FAKE_AGY_HOLD_INIT === "1") {
       heldInit = msg;
       writeFileSync(join(store, "init-held"), "1");
@@ -217,11 +292,21 @@ rl.on("line", (line) => {
       });
       return;
     }
-    if (msg.params.modelId === "bad-model") {
+    const failOnceFlag = join(store, "fail-model-once-done");
+    if (
+      msg.params.modelId === "bad-model" ||
+      (process.env.FAKE_AGY_FAIL_MODEL_ONCE === "1" &&
+        !existsSync(failOnceFlag))
+    ) {
+      if (process.env.FAKE_AGY_FAIL_MODEL_ONCE === "1")
+        writeFileSync(failOnceFlag, "1");
       send({
         jsonrpc: "2.0",
         id: msg.id,
-        error: { code: -32602, message: "Unknown model ID: bad-model" },
+        error: {
+          code: -32602,
+          message: `Unknown model ID: ${msg.params.modelId}`,
+        },
       });
       return;
     }
@@ -233,19 +318,12 @@ rl.on("line", (line) => {
 
   if (msg.method === "session/cancel") {
     const cancelled = openPrompts.splice(0);
-    for (const prompt of cancelled) {
-      notify(prompt.sessionId, {
-        sessionUpdate: "tool_call_update",
-        toolCallId: "tc-1",
-        name: "run_command",
-        status: "failed",
-      });
-      send({
-        jsonrpc: "2.0",
-        id: prompt.id,
-        result: { stopReason: "cancelled" },
-      });
+    if (process.env.FAKE_AGY_HOLD_CANCEL === "1") {
+      heldCancel = cancelled;
+      writeFileSync(join(store, "cancel-held"), "1");
+      return;
     }
+    finishCancel(cancelled);
     return;
   }
 
@@ -277,16 +355,16 @@ rl.on("line", (line) => {
       });
     }
 
+    if (text === "crash") {
+      process.stderr.write("line one before crash\nfatal: fake agy crashed\n");
+      process.exit(42);
+    }
+
     session.updates.push({
       sessionUpdate: "user_message_chunk",
       content: { type: "text", text },
     });
     writeSession(sessionId, session);
-
-    if (text === "crash") {
-      process.stderr.write("line one before crash\nfatal: fake agy crashed\n");
-      process.exit(42);
-    }
 
     if (text === "fail") {
       send({
