@@ -7209,6 +7209,17 @@ fn a_bot_with_browser_gets_its_own_isolated_browser_pod_and_others_are_unchanged
             json!({"matchExpressions": [{"key": "adm.dev/browser-of", "operator": "DoesNotExist"}]})
         );
 
+        // The browser's policies come first, so its Pod never runs without them.
+        let position = |kind: &str, name: &str| {
+            items
+                .iter()
+                .position(|item| item["kind"] == kind && item["metadata"]["name"] == name)
+                .unwrap()
+        };
+        for policy in ["browser-isolation", "browser-access"] {
+            assert!(position("NetworkPolicy", policy) < position("Deployment", "browser"));
+        }
+
         // NetworkPolicy "browser-isolation": Ingress only from bot's Pod on 8931;
         // Egress only DNS in kube-system and TCP 80/443 to public addresses.
         let browser_isolation = find("NetworkPolicy", "browser-isolation");

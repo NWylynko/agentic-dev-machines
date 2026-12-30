@@ -2573,7 +2573,7 @@ fn browser_items(
             }],
         },
     });
-    vec![deployment, service, isolation, access]
+    vec![isolation, access, deployment, service]
 }
 
 pub(crate) fn labels(w: &Workspace) -> Value {

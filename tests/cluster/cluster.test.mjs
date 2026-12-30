@@ -225,10 +225,10 @@ test("a bot with --browser opens a public page in its own isolated browser Pod, 
   assert.ok(botPodIp && browserPodIp, JSON.stringify(pods.map((p) => [p.metadata.name, p.status.podIP])));
 
   const inBrowser = (script) => kubectl("-n", namespace, "exec", "deploy/browser", "-c", "browser", "--", "sh", "-c", script);
-  const browserAnswers = async (url) =>
-    (await inBrowser(`curl -sk -o /dev/null -m 8 -w '%{http_code}' '${url}' || true`)).trim() !== "000";
-  const keptFromBrowser = (url) =>
-    eventually(`browser Pod is kept from ${url}`, async () => assert.ok(!(await browserAnswers(url))), 60_000);
+  const browserAnswers = async (url, options = "") =>
+    (await inBrowser(`curl -sk -o /dev/null -m 8 -w '%{http_code}' ${options} '${url}' || true`)).trim() !== "000";
+  const keptFromBrowser = (url, options) =>
+    eventually(`browser Pod is kept from ${url} ${options ?? ""}`, async () => assert.ok(!(await browserAnswers(url, options))), 60_000);
 
   // Sanity: the browser Pod still reaches public HTTPS, while the bot Pod
   // reaches the lifecycle and egress-allowed-cidrs (10.99.0.1).
@@ -256,15 +256,9 @@ test("a bot with --browser opens a public page in its own isolated browser Pod, 
     await keptFromBrowser(url);
   }
 
-  // A public DNS name resolving to a private/cluster address (port 443, which
-  // is allowed for public IPs) is still refused at the network layer.
-  const privateHost = `${apiIp.replace(/\./g, "-")}.sslip.io`;
-  assert.equal(
-    (await inBrowser(`node -e "require('node:dns').promises.lookup('${privateHost}').then((r) => console.log(r.address))"`)).trim(),
-    apiIp,
-    `${privateHost} should resolve to ${apiIp}`,
-  );
-  await keptFromBrowser(`https://${privateHost}/version`);
+  // A public name that leads to a private address, on port 443, which is
+  // allowed for public ones. --resolve needs no outside service.
+  await keptFromBrowser("https://example.com/version", `--resolve example.com:443:${apiIp}`);
 
   // Another bot's Pod cannot connect to this bot's browser Service or Pod.
   for (const url of [
