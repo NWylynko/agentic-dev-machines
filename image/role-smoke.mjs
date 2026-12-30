@@ -96,6 +96,15 @@ const smokeClaudeCodeRunsAsTheWorkspaceUser = async () => {
   if (!/^tmux \d/m.test(stdout)) throw new Error(`tmux -V printed ${JSON.stringify(stdout)}`);
 };
 
+// Google's Antigravity CLI (ADM-392) runs as UID 1000 in coding images, at the pinned version.
+const smokeAgyRunsAsTheWorkspaceUser = async () => {
+  const dockerfile = await readFile(new URL("./Dockerfile", import.meta.url), "utf8");
+  const pinned = /^ARG AGY_VERSION=(\S+)$/m.exec(dockerfile)?.[1];
+  if (!pinned) throw new Error("image/Dockerfile has no ARG AGY_VERSION");
+  const { stdout } = await execute("docker", ["run", "--rm", "--user", "1000:1000", "--entrypoint", "/bin/sh", image, "-ec", "agy --version"]);
+  if (stdout.trim() !== pinned) throw new Error(`agy --version as UID 1000 printed ${JSON.stringify(stdout)}, expected ${JSON.stringify(pinned)}`);
+};
+
 // The session outlives its client and comes back on the next container start
 // (kill-server stands in for the Pod restart; /workspace is the kept volume).
 const smokeClaudeSessionSurvivesDetachAndRestart = async () => {
@@ -431,6 +440,7 @@ if (role === "adm-dev") {
   await smokeKubernetesApiStarts();
   await smokeAgentShellEnvironment("/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:/opt/dejavu/bin:");
   await smokeHasEveryTimezoneAdmTakes();
+  await smokeAgyRunsAsTheWorkspaceUser();
 } else if (role === "adm-repositories") {
   await smokeImageShipsMtab();
   await run(["test -x /usr/local/bin/adm-repositories", "test -x /usr/local/bin/artifact-fs", "getent passwd 1000 >/dev/null", ...["sudo", "node", "chromium", "gh"].map(absent)].join(" && "));
@@ -464,6 +474,7 @@ if (role === "adm-dev") {
   await smokeInfisicalTokenInEveryShell();
   await smokeInfisicalRunReadsSecrets();
   await smokeClaudeCodeRunsAsTheWorkspaceUser();
+  await smokeAgyRunsAsTheWorkspaceUser();
   await smokeClaudeSessionSurvivesDetachAndRestart();
   await smokeClaudeAgentOnThePinnedClaude();
   await smokeBrowserMcp();
@@ -472,7 +483,7 @@ if (role === "adm-dev") {
   await smokeInitLeavesDockerDataAlone();
   await smokeCachesGoToScratch();
 } else if (role === "adm-bot") {
-  await run(["test -x /usr/local/bin/adm-dev-entrypoint", 'test "$(locale charmap)" = UTF-8', "! command -v gh >/dev/null 2>&1", "! command -v chromium >/dev/null 2>&1", "test -x /usr/bin/zsh", "test -f /opt/adm/runner.mjs", 'test "$(node --version)" = "v$ADM_NODE_VERSION"', "fnm --version >/dev/null", "claude --version >/dev/null", "command -v tmux >/dev/null", "curl --version >/dev/null", "test -x /usr/local/bin/adm-claude", "! command -v adm-browser-mcp >/dev/null 2>&1", `printf '%s' '{"id":"b","name":"b","role":"bot","environment":"pod","localRoot":"/workspace"}' > /tmp/bot.json && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ADM_WORKSPACE_CONFIG=/tmp/bot.json ADM_LIFECYCLE_URL=http://127.0.0.1:1 node /opt/adm/bot-mcp.mjs | grep -q promptAgent`].join(" && "));
+  await run(["test -x /usr/local/bin/adm-dev-entrypoint", 'test "$(locale charmap)" = UTF-8', "! command -v gh >/dev/null 2>&1", "! command -v chromium >/dev/null 2>&1", absent("agy"), "test -x /usr/bin/zsh", "test -f /opt/adm/runner.mjs", 'test "$(node --version)" = "v$ADM_NODE_VERSION"', "fnm --version >/dev/null", "claude --version >/dev/null", "command -v tmux >/dev/null", "curl --version >/dev/null", "test -x /usr/local/bin/adm-claude", "! command -v adm-browser-mcp >/dev/null 2>&1", `printf '%s' '{"id":"b","name":"b","role":"bot","environment":"pod","localRoot":"/workspace"}' > /tmp/bot.json && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ADM_WORKSPACE_CONFIG=/tmp/bot.json ADM_LIFECYCLE_URL=http://127.0.0.1:1 node /opt/adm/bot-mcp.mjs | grep -q promptAgent`].join(" && "));
   await smokeAgentShellEnvironment();
   await smokeHasEveryTimezoneAdmTakes();
   await smokeCachesGoToScratch();

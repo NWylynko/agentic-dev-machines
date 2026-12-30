@@ -88,3 +88,43 @@ test("CI works out the week once, for both builds of the images", async () => {
   assert.ok(steps.indexOf(sets[0]) < steps.indexOf(bakes[0]));
   for (const { env, with: options } of bakes) assert.doesNotMatch(JSON.stringify([env, options]), /ADM_PACKAGES_WEEK/);
 });
+
+// ADM-392: agy is pinned with both checksums and goes only into the coding images.
+const stagesOf = (name) => {
+  const found = stages.get(name);
+  if (!found) return [];
+  return [name, ...stagesOf(found.base), ...copies(found.lines).flatMap(({ from }) => (from ? stagesOf(from) : []))];
+};
+
+test("agy is pinned with both checksums and lives only in the coding images", () => {
+  const build = stages.get("agy-build");
+  assert.ok(build, "image/Dockerfile has no agy-build stage");
+  const args = new Map(
+    build.lines
+      .map((line) => /^ARG ([A-Z0-9_]+)=(.+)$/.exec(line))
+      .filter(Boolean)
+      .map(([, key, value]) => [key, value]),
+  );
+  assert.ok(args.get("AGY_VERSION"), "agy-build must pin AGY_VERSION");
+  assert.ok(args.get("AGY_BUILD"), "agy-build must pin AGY_BUILD");
+  assert.match(args.get("AGY_SHA512_AMD64") ?? "", /^[0-9a-f]{128}$/, "agy-build must pin a sha512 for amd64");
+  assert.match(args.get("AGY_SHA512_ARM64") ?? "", /^[0-9a-f]{128}$/, "agy-build must pin a sha512 for arm64");
+  const run = build.lines.filter((line) => line.startsWith("RUN ")).join("\n");
+  assert.match(run, /AGY_SHA512_AMD64/, "agy-build must check the amd64 checksum");
+  assert.match(run, /AGY_SHA512_ARM64/, "agy-build must check the arm64 checksum");
+  assert.match(run, /sha512sum --check/, "agy-build must verify the archive checksum");
+  assert.match(run, /\*\).*exit 1/, "agy-build must fail on an unknown architecture");
+  assert.match(run, /agy --version/, "agy-build must run agy --version");
+  assert.ok(
+    copies(stages.get("code-tools").lines).some(({ from, link }) => from === "agy-build" && link),
+    "code-tools must copy agy from agy-build with --link",
+  );
+  for (const role of ["adm-code", "adm-dev"])
+    assert.ok(stagesOf(role).includes("agy-build"), `${role} must copy agy from agy-build`);
+  for (const role of ["adm-bot", "adm-workspace", "adm-control", "adm-repositories"]) {
+    const used = stagesOf(role);
+    assert.ok(!used.includes("agy-build"), `${role} must not include agy-build`);
+    const leaked = used.flatMap((name) => stages.get(name).lines.filter((line) => /\bagy\b|antigravity-cli/.test(line)));
+    assert.deepEqual(leaked, [], `${role} must not install agy`);
+  }
+});

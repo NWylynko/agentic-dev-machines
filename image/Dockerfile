@@ -150,6 +150,25 @@ RUN set -eux; arch="${TARGETARCH:-amd64}"; case "$arch" in \
     echo "$sha  /tmp/infisical.tar.gz" | sha256sum --check; \
     tar -xzf /tmp/infisical.tar.gz -C /usr/local/bin --no-same-owner infisical; infisical --version
 
+# Google's Antigravity CLI, only in adm-code and adm-dev (ADM-392).
+FROM debian:bookworm-slim AS agy-build
+ARG TARGETARCH
+ARG AGY_VERSION=1.6.6
+ARG AGY_BUILD=5246849309868032
+ARG AGY_SHA512_AMD64=c094bc26f28e5fe1808ad9dc68362cb1e3d3baa02ddbc7431da85aee76a240887556cb34f412810cc953851b32e5cb9667013795d574b1bcfbb637c89f49c96a
+ARG AGY_SHA512_ARM64=cadbc20a94043e7fd7d0c5441bdb98f8545171e8f9aa4f6cd68656278e12d6a9b1853928e26e334133bd6f0ecf25aaa74622f2f76960ee92f308c342e648e900
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && rm -rf /var/lib/apt/lists/*
+RUN set -eux; arch="${TARGETARCH:-amd64}"; case "$arch" in \
+      amd64) asset=linux-x64/cli_linux_x64.tar.gz; sha="$AGY_SHA512_AMD64" ;; \
+      arm64) asset=linux-arm/cli_linux_arm64.tar.gz; sha="$AGY_SHA512_ARM64" ;; \
+      *) echo "no agy build for ${arch}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSLo /tmp/agy.tar.gz "https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_VERSION}-${AGY_BUILD}/${asset}"; \
+    echo "$sha  /tmp/agy.tar.gz" | sha512sum --check; \
+    tar -xzf /tmp/agy.tar.gz -C /tmp --no-same-owner antigravity; \
+    mv /tmp/antigravity /usr/local/bin/agy; chmod 0755 /usr/local/bin/agy; rm /tmp/agy.tar.gz; \
+    test "$(/usr/local/bin/agy --version)" = "$AGY_VERSION"
+
 # Déjà vu's command, only in adm-dev, so that the tests an agent passed are left out in CI (ADM-318).
 # The release that scripts/dejavu names (tests/dejavu.test.mjs). It has no ARM build: there the
 # folder is empty, and scripts/dejavu runs every test.
@@ -278,6 +297,7 @@ COPY --link --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194
 COPY --link --from=docker.io/library/docker:29.9.3-cli@sha256:2357639ad1ea7d0194134bf3292622fd4e562483966ed674e5d7c945b5f3b28d /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
 # In /usr/bin: in /usr/local/bin it would make `npm install -g @infisical/cli` fail (EEXIST).
 COPY --link --from=infisical-build /usr/local/bin/infisical /usr/bin/infisical
+COPY --link --from=agy-build /usr/local/bin/agy /usr/local/bin/agy
 # These name files that the role copies in last. Every new zsh and bash exports a fresh
 # INFISICAL_TOKEN from `adm infisical login` (TASK-138).
 RUN printf '\n# ADM: INFISICAL_TOKEN from the cluster login (TASK-138).\n. /usr/local/share/adm/infisical-env.sh\n' | tee -a /etc/zsh/zshenv >> /etc/bash.bashrc \
