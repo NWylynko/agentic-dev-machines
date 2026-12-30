@@ -88,3 +88,29 @@ test("CI works out the week once, for both builds of the images", async () => {
   assert.ok(steps.indexOf(sets[0]) < steps.indexOf(bakes[0]));
   for (const { env, with: options } of bakes) assert.doesNotMatch(JSON.stringify([env, options]), /ADM_PACKAGES_WEEK/);
 });
+
+// ADM-392: agy is pinned with both checksums and goes only into the coding images.
+const stagesOf = (name) => {
+  const found = stages.get(name);
+  if (!found) return [];
+  return [name, ...stagesOf(found.base), ...copies(found.lines).flatMap(({ from }) => (from ? stagesOf(from) : []))];
+};
+
+test("agy is pinned with both checksums and lives only in the coding images", () => {
+  const build = stages.get("agy-build");
+  assert.ok(build, "image/Dockerfile has no agy-build stage");
+  const body = build.lines.join("\n");
+  for (const name of ["AGY_SHA512_AMD64", "AGY_SHA512_ARM64"]) {
+    assert.match(body, new RegExp(`^ARG ${name}=[0-9a-f]{128}$`, "m"), `agy-build must pin ${name}`);
+    assert.match(body, new RegExp(`\\$${name}\\b`), `agy-build must use ${name}`);
+  }
+  assert.match(body, /sha512sum --check/, "agy-build must check the archive checksum");
+  assert.ok(
+    copies(stages.get("code-tools").lines).some(({ from, link }) => from === "agy-build" && link),
+    "code-tools must copy agy from agy-build with --link",
+  );
+  for (const role of ["adm-code", "adm-dev"])
+    assert.ok(stagesOf(role).includes("agy-build"), `${role} must include agy-build`);
+  for (const role of ["adm-bot", "adm-workspace", "adm-control", "adm-repositories"])
+    assert.ok(!stagesOf(role).includes("agy-build"), `${role} must not include agy-build`);
+});
