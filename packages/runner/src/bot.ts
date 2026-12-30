@@ -604,9 +604,9 @@ export function botExtension(
             }),
           ),
           harness: opt(
-            oneOf(["pi", "claude"], {
+            oneOf(["pi", "claude", "agy"], {
               description:
-                "Agent to run: pi or claude (Claude Code on the installation's adm login claude). Omitted, the installation's default-harness setting (adm settings) picks it; when that is none (a shell with no agent) createAgent is refused, so name pi or claude. A claude agent starts on prompt at once and reports back with messageManager; it has no goals, loops or model changes, and model.id picks its Claude model (opus, sonnet, haiku or a claude-* id).",
+                "Agent to run: pi, claude (Claude Code on the installation's adm login claude), or agy (Antigravity CLI over ACP on adm login agy). Omitted, the installation's default-harness setting (adm settings) picks it; when that is none (a shell with no agent) createAgent is refused, so name pi, claude or agy. A claude or agy agent starts on prompt at once and reports back with messageManager; it has no goals, loops or model changes.",
             }),
           ),
           prompt: opt(
@@ -614,14 +614,14 @@ export function botExtension(
               minLength: 1,
               maxLength: 100000,
               description:
-                "The initial task; required for a claude agent (named, or from default-harness), not taken for pi (use promptAgent).",
+                "The initial task; required for a claude or agy agent (named, or from default-harness), not taken for pi (use promptAgent).",
             }),
           ),
           effort: opt(
             str({
               minLength: 1,
               description:
-                "A claude agent's Claude Code effort level: low, medium, high, xhigh or max. Omit it for the installation's default-claude-effort (adm settings, medium unless set). Refused for a pi agent.",
+                "A claude agent's Claude Code effort level: low, medium, high, xhigh or max. Omit it for the installation's default-claude-effort (adm settings, medium unless set). Refused for pi and agy agents.",
             }),
           ),
           image: opt(

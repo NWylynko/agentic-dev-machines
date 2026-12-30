@@ -9608,11 +9608,11 @@ fn adm_name_opens_a_shell_in_a_workspace_with_no_agent() {
     let (status, screen) = dialogue_cli(
         root.path(),
         &project,
-        json!([["Harness?", "3\r"], ["Image?", "\r"]]),
+        json!([["Harness?", "4\r"], ["Image?", "\r"]]),
         &["create", "shell-two", "--no-repositories"],
     );
     assert!(status.success(), "{screen}");
-    assert!(screen.contains("3. none"), "{screen}");
+    assert!(screen.contains("4. none"), "{screen}");
     assert!(!screen.contains("Model?"), "{screen}");
     assert_eq!(
         listed_workspace(root.path(), "shell-two")["harness"],

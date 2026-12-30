@@ -16,17 +16,20 @@ use crate::workspaces::Workspace;
 use anyhow::{Result, bail, ensure};
 
 pub const CLAUDE_HARNESS: &str = "claude";
+/// Antigravity CLI over ACP (ADM-393): a coding workspace whose `harness` is
+/// `agy` runs `agy acp` in the runner instead of Pi.
+pub const AGY_HARNESS: &str = "agy";
 /// A coding workspace with no agent, just a shell (TASK-268): the runner holds
 /// the lease and opens no Pi, and nothing agent-related starts.
 pub const NO_AGENT_HARNESS: &str = "none";
 const MAX_CLAUDE_TASK_CHARS: usize = 100_000;
 
 /// Validates a create's harness and task, and returns the harness to store:
-/// `None` for Pi, `Some("claude")` for Claude Code. One harness per workspace
-/// (TASK-255): a coding agent or a bot runs either Pi or Claude Code. A
-/// Claude create may come without a task when a person attaches to it; the
-/// callers that nobody types to require one (`require_claude_task`, and the
-/// CLI without a terminal).
+/// `None` for Pi, `Some("claude")` for Claude Code, `Some("agy")` for agy,
+/// `Some("none")` for no agent. One harness per workspace (TASK-255). A Claude
+/// create may come without a task when a person attaches to it; an agy create
+/// without a task starts idle. A bot's createAgent requires a task for both
+/// (`require_initial_task`).
 pub(crate) fn admit_harness(
     harness: Option<String>,
     prompt: &Option<String>,
@@ -39,16 +42,16 @@ pub(crate) fn admit_harness(
             );
             Ok(None)
         }
-        Some(CLAUDE_HARNESS) => {
+        Some(kind @ (CLAUDE_HARNESS | AGY_HARNESS)) => {
             ensure!(
                 prompt
                     .as_deref()
                     .is_none_or(|prompt| !prompt.trim().is_empty()
                         && prompt.chars().count() <= MAX_CLAUDE_TASK_CHARS),
                 "{}",
-                missing_claude_task()
+                missing_task(kind)
             );
-            Ok(harness.filter(|harness| harness == CLAUDE_HARNESS))
+            Ok(Some(kind.to_owned()))
         }
         Some(NO_AGENT_HARNESS) => {
             ensure!(
@@ -57,30 +60,55 @@ pub(crate) fn admit_harness(
             );
             Ok(harness)
         }
-        Some(other) => bail!("harness must be pi, claude or none, not {other}"),
+        Some(other) => bail!("harness must be pi, claude, agy or none, not {other}"),
+    }
+}
+
+pub(crate) fn missing_task(harness: &str) -> String {
+    match harness {
+        AGY_HARNESS => format!(
+            "an agy agent (harness agy) needs its task as prompt (1-{MAX_CLAUDE_TASK_CHARS} characters)"
+        ),
+        _ => format!(
+            "a Claude Code agent (harness claude) needs its task as prompt (1-{MAX_CLAUDE_TASK_CHARS} characters)"
+        ),
     }
 }
 
 pub(crate) fn missing_claude_task() -> String {
-    format!(
-        "a Claude Code agent (harness claude) needs its task as prompt (1-{MAX_CLAUDE_TASK_CHARS} characters)"
-    )
+    missing_task(CLAUDE_HARNESS)
 }
 
-/// Refuses what only an agent uses on a workspace with no agent (TASK-268):
-/// a model, connectors, a manager bot, and the bot role itself. `defaulted`
-/// says the harness came from the installation's default-harness.
+/// Refuses harness/option combinations that are not allowed:
+/// - for `none`: a model, connectors, a manager bot, and the bot role itself (TASK-268);
+/// - for `agy`: the bot role (bots cannot run on agy yet, ADM-393).
+///
+/// `defaulted` says the harness came from the installation's default-harness.
 pub(crate) fn require_no_agent_options(
     spec: &crate::lifecycle::CreateIntent,
     defaulted: bool,
 ) -> Result<()> {
-    if spec.harness.as_deref() != Some(NO_AGENT_HARNESS) {
-        return Ok(());
+    match spec.harness.as_deref() {
+        Some(NO_AGENT_HARNESS) => crate::templates::explain(
+            spec.template.as_deref(),
+            refuse_agent_options(spec, defaulted),
+        ),
+        Some(AGY_HARNESS) if spec.role != "coding" => {
+            crate::templates::explain(spec.template.as_deref(), refuse_agy_bot(defaulted))
+        }
+        _ => Ok(()),
     }
-    crate::templates::explain(
-        spec.template.as_deref(),
-        refuse_agent_options(spec, defaulted),
-    )
+}
+
+fn refuse_agy_bot(defaulted: bool) -> Result<()> {
+    if defaulted {
+        bail!(
+            "the installation's default-harness is agy, and bots cannot run on agy yet: pass --harness pi or claude"
+        );
+    }
+    bail!(
+        "harness agy is only for coding workspaces; bots cannot run on agy yet: pass --harness pi or claude"
+    );
 }
 
 fn refuse_agent_options(spec: &crate::lifecycle::CreateIntent, defaulted: bool) -> Result<()> {
@@ -122,21 +150,20 @@ pub(crate) fn refuse_no_agent_from_bot(
     }
     if defaulted {
         bail!(
-            "the installation's default-harness is none, which runs no agent; createAgent makes agents: pass harness pi or claude"
+            "the installation's default-harness is none, which runs no agent; createAgent makes agents: pass harness pi, claude or agy"
         );
     }
-    bail!("createAgent makes agents, and harness none runs no agent: pass harness pi or claude");
+    bail!(
+        "createAgent makes agents, and harness none runs no agent: pass harness pi, claude or agy"
+    );
 }
 
-/// A bot's createAgent has nobody to type to the agent, so a Claude agent
-/// must start on its task.
-pub(crate) fn require_claude_task(spec: &crate::lifecycle::CreateIntent) -> Result<()> {
-    let harness = spec.harness.as_deref();
-    ensure!(
-        harness != Some(CLAUDE_HARNESS) || spec.prompt.is_some(),
-        "{}",
-        missing_claude_task()
-    );
+/// A bot's createAgent has nobody to type to the agent, so a Claude or agy
+/// agent must start on its task.
+pub(crate) fn require_initial_task(spec: &crate::lifecycle::CreateIntent) -> Result<()> {
+    if let Some(harness @ (CLAUDE_HARNESS | AGY_HARNESS)) = spec.harness.as_deref() {
+        ensure!(spec.prompt.is_some(), "{}", missing_task(harness));
+    }
     Ok(())
 }
 
@@ -154,23 +181,34 @@ fn provider_logins() -> Result<Vec<serde_json::Value>> {
     Ok(providers.as_array().cloned().unwrap_or_default())
 }
 
-/// Refuses a Claude Code agent while the installation's `adm login claude`
-/// is missing or expired, so the create fails before any Pod exists.
-pub(crate) fn require_claude_login(harness: Option<&str>) -> Result<()> {
-    if harness != Some(CLAUDE_HARNESS) {
+/// Refuses a Claude Code or agy agent while the installation's login for that
+/// harness is missing, unknown, or expired, so the create fails before any Pod
+/// exists.
+pub(crate) fn require_harness_login(harness: Option<&str>) -> Result<()> {
+    let Some(provider @ (CLAUDE_HARNESS | AGY_HARNESS)) = harness else {
         return Ok(());
-    }
+    };
     let providers = provider_logins()?;
-    let claude = providers.iter().find(|p| p["provider"] == CLAUDE_HARNESS);
-    match claude.and_then(|claude| claude["status"].as_str()) {
+    let login = providers.iter().find(|p| p["provider"] == provider);
+    match login.and_then(|entry| entry["status"].as_str()) {
         Some("authenticated") => Ok(()),
-        Some("login_expired") => bail!(
-            "the installation's Claude Code login expired ({}): run adm login claude",
-            claude
-                .and_then(|c| c["cause"].as_str())
-                .unwrap_or("refresh refused")
-        ),
-        _ => bail!("Claude Code is not logged in to this installation: run adm login claude"),
+        Some("login_expired") => {
+            let cause = login
+                .and_then(|entry| entry["cause"].as_str())
+                .unwrap_or("refresh refused");
+            match provider {
+                CLAUDE_HARNESS => bail!(
+                    "the installation's Claude Code login expired ({cause}): run adm login claude"
+                ),
+                _ => bail!("the installation's agy login expired ({cause}): run adm login agy"),
+            }
+        }
+        _ => match provider {
+            CLAUDE_HARNESS => {
+                bail!("Claude Code is not logged in to this installation: run adm login claude")
+            }
+            _ => bail!("agy is not signed in to this installation: run adm login agy"),
+        },
     }
 }
 
@@ -179,9 +217,9 @@ const FAUX_PROVIDER: &str = "faux";
 
 /// Refuses a Pi workspace whose model's provider is not logged in (TASK-242),
 /// so the create fails at admission instead of at the first prompt. A Claude
-/// Code agent's model goes to Claude, which `require_claude_login` covers;
-/// a workspace with its own `--credential-env` brings credentials ADM cannot
-/// check.
+/// Code or agy agent's model goes through its harness login, which
+/// `require_harness_login` covers; a workspace with its own `--credential-env`
+/// brings credentials ADM cannot check.
 pub(crate) fn require_model_login(spec: &crate::lifecycle::CreateIntent) -> Result<()> {
     // A malformed model is refused by admission's own validation, without
     // asking provider auth.
@@ -195,7 +233,9 @@ pub(crate) fn require_model_login(spec: &crate::lifecycle::CreateIntent) -> Resu
     else {
         return Ok(());
     };
-    if spec.harness.as_deref() == Some(CLAUDE_HARNESS) || !spec.credential_env.is_empty() {
+    if matches!(spec.harness.as_deref(), Some(CLAUDE_HARNESS | AGY_HARNESS))
+        || !spec.credential_env.is_empty()
+    {
         return Ok(());
     }
     require_provider_login(provider)
@@ -225,18 +265,26 @@ pub(crate) fn require_provider_login(provider: &str) -> Result<()> {
     }
 }
 
-/// The first prompt Claude gets: how to report back, then the bot's task.
-pub(crate) fn initial_claude_prompt(workspace: &Workspace) -> Option<String> {
+/// The first prompt an external-harness coding agent (Claude Code or agy) gets:
+/// how to report back to its managing bot (naming `message_manager_tool`), then
+/// the task.
+pub(crate) fn initial_prompt(workspace: &Workspace, message_manager_tool: &str) -> Option<String> {
     let task = workspace.prompt.as_deref()?;
     Some(match &workspace.manager {
         Some(manager) => format!(
             "You are a coding agent started by the ADM bot that manages you (bot workspace {manager}). \
 The bot does not watch this conversation: when you finish the task, get blocked, or need a decision, \
-tell it with the mcp__manager__messageManager tool, in a short message with the result (a PR link, say), \
+tell it with the {message_manager_tool} tool, in a short message with the result (a PR link, say), \
 the blocker or the question.\n\nYour task:\n\n{task}"
         ),
         None => task.to_owned(),
     })
+}
+
+/// Deterministic `/input` request ID for an agy workspace's initial task, so
+/// that a retried create never sends the first task twice.
+pub(crate) fn agy_initial_task_request_id(workspace_id: &str) -> String {
+    format!("initial-task:{workspace_id}")
 }
 
 /// Starts Claude Code in a ready Claude workspace (coding agent or bot), with
@@ -248,7 +296,7 @@ pub(crate) fn start_claude_agent(cli: &Cli, workspace: &Workspace) -> Result<()>
     if workspace.harness.as_deref() != Some(CLAUDE_HARNESS) {
         return Ok(());
     }
-    let task = initial_claude_prompt(workspace);
+    let task = initial_prompt(workspace, "mcp__manager__messageManager");
     let mut arguments = vec![
         "exec",
         "-i",
@@ -270,4 +318,111 @@ pub(crate) fn start_claude_agent(cli: &Cli, workspace: &Workspace) -> Result<()>
         Some(task.as_deref().unwrap_or("").as_bytes()),
     )
     .map(|_| ())
+}
+
+/// Sends an agy coding workspace's first task to the runner's `/input` route
+/// with a request ID derived from the workspace's immutable ID, so that a
+/// retried create never sends it twice. Without a task, nothing is sent and
+/// the agent starts idle.
+pub(crate) fn start_agy_agent(cli: &Cli, workspace: &Workspace) -> Result<()> {
+    if workspace.harness.as_deref() != Some(AGY_HARNESS) {
+        return Ok(());
+    }
+    let Some(message) = initial_prompt(workspace, "messageManager") else {
+        return Ok(());
+    };
+    let request_id = agy_initial_task_request_id(&workspace.id);
+    let (status, answer) = crate::workspace_power::call_runner(
+        cli,
+        workspace,
+        "input",
+        &serde_json::json!({
+            "message": message,
+            "requestId": request_id,
+        }),
+        crate::workspace_power::PROMPT_TIMEOUT,
+    )?;
+    ensure!(
+        (200..300).contains(&status),
+        "send initial task to agy in {}: HTTP {status} {}",
+        workspace.name,
+        answer["error"]["message"].as_str().unwrap_or("no reason")
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn admit_harness_accepts_agy_with_optional_prompt() {
+        assert_eq!(
+            admit_harness(Some("agy".into()), &None).unwrap(),
+            Some("agy".into())
+        );
+        assert_eq!(
+            admit_harness(Some("agy".into()), &Some("Ship ADM-393".into())).unwrap(),
+            Some("agy".into())
+        );
+        let empty = admit_harness(Some("agy".into()), &Some("   ".into())).unwrap_err();
+        assert!(empty.to_string().contains("agy"), "{empty}");
+        let unknown = admit_harness(Some("codex".into()), &None).unwrap_err();
+        assert!(
+            unknown.to_string().contains("pi, claude, agy or none"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn initial_prompt_uses_the_harness_message_manager_tool_name() {
+        let mut workspace: Workspace = serde_json::from_value(serde_json::json!({
+            "id": "ws-123",
+            "name": "agent",
+            "role": "coding",
+            "phase": "ready",
+            "namespace": "adm-ws-123",
+            "image": "img",
+            "storage_class": "sc",
+            "storage_size": "8Gi",
+            "cpu": "2",
+            "memory": "4Gi",
+            "agent_enabled": true,
+            "allow_node_local_storage": false,
+            "repositories": false,
+            "cwd": "/workspace",
+            "created_at": 1,
+            "harness": "agy",
+            "manager": "bot-999",
+            "prompt": "Fix the bug."
+        }))
+        .unwrap();
+        let claude = initial_prompt(&workspace, "mcp__manager__messageManager").unwrap();
+        assert!(claude.contains("bot workspace bot-999"), "{claude}");
+        assert!(claude.contains("mcp__manager__messageManager"), "{claude}");
+        assert!(claude.ends_with("Fix the bug."), "{claude}");
+
+        let agy = initial_prompt(&workspace, "messageManager").unwrap();
+        assert!(agy.contains("bot workspace bot-999"), "{agy}");
+        assert!(agy.contains("the messageManager tool"), "{agy}");
+        assert!(!agy.contains("mcp__manager__messageManager"), "{agy}");
+        assert!(agy.ends_with("Fix the bug."), "{agy}");
+
+        workspace.manager = None;
+        assert_eq!(
+            initial_prompt(&workspace, "messageManager").as_deref(),
+            Some("Fix the bug.")
+        );
+        workspace.prompt = None;
+        assert_eq!(initial_prompt(&workspace, "messageManager"), None);
+        assert_eq!(agy_initial_task_request_id("ws-123"), "initial-task:ws-123");
+    }
+
+    #[test]
+    fn bots_cannot_run_on_agy() {
+        let explicit = refuse_agy_bot(false).unwrap_err();
+        assert!(explicit.to_string().contains("agy") && explicit.to_string().contains("bot"));
+        let defaulted = refuse_agy_bot(true).unwrap_err();
+        assert!(defaulted.to_string().contains("default-harness is agy"));
+    }
 }

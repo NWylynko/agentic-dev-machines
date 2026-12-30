@@ -408,7 +408,9 @@ fn pi_models(logins: &[String]) -> Result<Vec<String>> {
     }
     Ok(logins
         .iter()
-        .filter(|login| *login != CLAUDE_MODEL_PROVIDER)
+        .filter(|login| {
+            *login != CLAUDE_MODEL_PROVIDER && *login != crate::claude_agents::AGY_HARNESS
+        })
         .flat_map(|provider| {
             catalog[provider]["models"]
                 .as_array()

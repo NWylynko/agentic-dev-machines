@@ -42,7 +42,7 @@ const SETTINGS: &[Setting] = &[
     Setting {
         key: DEFAULT_HARNESS,
         description: "the agent of every adm create, bot createAgent and external MCP create that names no --harness; none makes a shell with no agent (bots' createAgent refuses it)",
-        choices: &["pi", "claude", "none"],
+        choices: &["pi", "claude", "agy", "none"],
         default: Some("pi"),
     },
     Setting {
@@ -56,6 +56,12 @@ const SETTINGS: &[Setting] = &[
         description: "the model of every Claude Code agent created without --model: opus, sonnet, haiku or a claude-* model id; unset, Claude picks its own",
         choices: &[],
         default: None,
+    },
+    Setting {
+        key: crate::models::DEFAULT_MODEL_AGY,
+        description: "the model of every agy agent created without --model: a bare gemini-* or claude-* model id (lowercase letters, digits, dots and dashes)",
+        choices: &[],
+        default: Some(crate::models::DEFAULT_AGY_MODEL),
     },
     Setting {
         key: crate::models::DEFAULT_CLAUDE_EFFORT,
@@ -602,7 +608,7 @@ fn edit_interactively(cli: &Cli, document: &Value) -> Result<()> {
                 "IPv4 ranges, separated by commas"
             } else if key == crate::workspace_egress::KUBERNETES_API_WORKSPACES {
                 "workspace names, separated by commas"
-            } else if setting["default"].is_null() {
+            } else if key == crate::models::DEFAULT_MODEL_AGY || setting["default"].is_null() {
                 "a model"
             } else {
                 "a name"
