@@ -10,7 +10,7 @@ A note says what changed and why, the gotchas found, and what is still to verify
 Waiting for the Pod is 18 of 19.5 s of a create, and nothing showed why.
 ```
 
-What is true now goes in [`AGENTS.md`](../../AGENTS.md); a note is the history behind it, and a later note supersedes an earlier one. To correct a note, edit its own file.
+What is true now goes in the doc of its area, [`docs/areas/`](../areas), or in [`AGENTS.md`](../../AGENTS.md) if every change needs it (its "What goes where" says which); a note is the history behind it, and a later note supersedes an earlier one. To correct a note, edit its own file.
 
 [`docs/implementation-notes.md`](../implementation-notes.md) has the notes from before 2026-12-24. Nothing new goes there. Search both:
 
