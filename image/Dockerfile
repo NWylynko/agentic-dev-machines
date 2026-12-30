@@ -303,7 +303,8 @@ COPY --link --from=agy-build /usr/local/bin/agy /usr/local/bin/agy
 RUN printf '\n# ADM: INFISICAL_TOKEN from the cluster login (TASK-138).\n. /usr/local/share/adm/infisical-env.sh\n' | tee -a /etc/zsh/zshenv >> /etc/bash.bashrc \
  && git config --system --add credential.https://github.com.helper '!/usr/local/bin/adm-git-credential' \
  && git config --system include.path /workspace/.adm/gitconfig
-ENV BASH_ENV=/usr/local/share/adm/infisical-env.sh
+ENV BASH_ENV=/usr/local/share/adm/infisical-env.sh \
+    AGY_CLI_DISABLE_AUTO_UPDATE=true
 
 FROM agent-files AS code-files
 COPY --chmod=755 image/adm-git-credential image/adm-github-token image/adm-git-identity image/adm-infisical-token /usr/local/bin/

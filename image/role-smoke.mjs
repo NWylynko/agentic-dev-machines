@@ -96,12 +96,12 @@ const smokeClaudeCodeRunsAsTheWorkspaceUser = async () => {
   if (!/^tmux \d/m.test(stdout)) throw new Error(`tmux -V printed ${JSON.stringify(stdout)}`);
 };
 
-// Google's Antigravity CLI (ADM-392) runs as UID 1000 in coding images, at the pinned version.
+// Google's Antigravity CLI (ADM-392) runs as UID 1000 in coding images, at the pinned version, with auto-updates off.
 const smokeAgyRunsAsTheWorkspaceUser = async () => {
   const dockerfile = await readFile(new URL("./Dockerfile", import.meta.url), "utf8");
   const pinned = /^ARG AGY_VERSION=(\S+)$/m.exec(dockerfile)?.[1];
   if (!pinned) throw new Error("image/Dockerfile has no ARG AGY_VERSION");
-  const { stdout } = await execute("docker", ["run", "--rm", "--user", "1000:1000", "--entrypoint", "/bin/sh", image, "-ec", "agy --version"]);
+  const { stdout } = await execute("docker", ["run", "--rm", "--user", "1000:1000", "--entrypoint", "/bin/sh", image, "-ec", 'test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true && agy --version']);
   if (stdout.trim() !== pinned) throw new Error(`agy --version as UID 1000 printed ${JSON.stringify(stdout)}, expected ${JSON.stringify(pinned)}`);
 };
 
