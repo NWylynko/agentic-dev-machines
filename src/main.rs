@@ -1793,6 +1793,7 @@ fn print_inspect(status: &Value) -> Result<()> {
         ("Herdr space", "herdr_space"),
         ("Manager", "manager"),
         ("Control", "no_control"),
+        ("Browser", "browser_image"),
         ("Harness", "harness"),
         ("Effort", "effort"),
         ("MCP connectors", "connectors"),
@@ -1838,6 +1839,10 @@ fn print_inspect(status: &Value) -> Result<()> {
             Value::Bool(true) if key == "no_control" => "none (--no-control)".to_owned(),
             Value::Null if key == "no_control" && workspace["role"] == "bot" => {
                 "coding agents and other bots".to_owned()
+            }
+            Value::String(_) if key == "browser_image" => "yes".to_owned(),
+            Value::Null if key == "browser_image" && workspace["role"] == "bot" => {
+                "none".to_owned()
             }
             Value::Null => "—".to_owned(),
             Value::String(text) => text.clone(),
@@ -3366,6 +3371,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
     let bot_default = setup::create_image(cli, &config, "bot")?;
     let workspace_default = setup::default_role_image(cli, "WORKSPACE_IMAGE")?;
     let repositories_default = setup::default_role_image(cli, "REPOSITORIES_IMAGE")?;
+    let browser_default = setup::default_role_image(cli, "CODE_IMAGE")?;
     let renders_manifest = matches!(cli.command, Action::Manifest(_));
     match &mut cli.command {
         Action::Create(options) | Action::Manifest(options) => {
@@ -3394,6 +3400,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
             }
             options.workspace_image = workspace_default;
             options.repositories_image = repositories_default;
+            options.browser_image = browser_default;
             if arguments.value_source("storage_class") == Some(ValueSource::DefaultValue)
                 && let Some(storage_class) = config.storage_class
             {

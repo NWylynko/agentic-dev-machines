@@ -126,6 +126,27 @@ fn release_image_from_env(variable: &str) -> Option<String> {
         .filter(|image| !image.is_empty())
 }
 
+/// This release's `adm-code` image for a bot's browser Pod (ADM-404).
+pub(crate) fn browser_image() -> Option<String> {
+    release_image_from_env("ADM_CODE_IMAGE")
+}
+
+/// Gives a bot created with `--browser` this release's `adm-code` image
+/// (ADM-404), never taking one from the caller.
+pub(crate) fn apply_browser_image(spec: &mut crate::lifecycle::CreateIntent) -> Result<()> {
+    if !spec.browser {
+        return Ok(());
+    }
+    crate::workspaces::require_bot_for_browser(&spec.role, spec.browser)?;
+    let image = browser_image().ok_or_else(|| {
+        eprintln!("adm lifecycle: no ADM_CODE_IMAGE, so no bot browser can be made; it comes from adm setup and adm update of a release");
+        crate::lifecycle_http::Refusal::new(503, "NO_RELEASE_IMAGES")
+            .because("this ADM installation has no release adm-code image (ADM_CODE_IMAGE) for a bot browser".into())
+    })?;
+    spec.browser_image = Some(image);
+    Ok(())
+}
+
 /// A bot creating a coding agent cannot know which images the cluster's
 /// release ships, so its create runs the lifecycle's release: the coding image
 /// unless the bot names one, and always the init and repositories images.

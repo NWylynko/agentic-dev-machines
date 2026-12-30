@@ -236,6 +236,7 @@ fn admit_operation(call: &Call) -> Answer<Admitted> {
         crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
         crate::claude_agents::require_model_login(spec)?;
         crate::connectors::admit_create_connectors(spec)?;
+        crate::client_release::apply_browser_image(spec)?;
     }
     admit_and_wake(call, &mut store, &request, prepared.warnings)
 }

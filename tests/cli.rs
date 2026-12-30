@@ -7077,6 +7077,250 @@ fn bots_get_no_docker_engine() {
     }));
 }
 
+/// ADM-404: a bot with `--browser` gets its own tightly isolated browser Pod
+/// (running `adm-browser-mcp --serve 8931 browser`), Service, `browserUrl` in
+/// `workspace.json`, and three NetworkPolicies that keep the browser Pod from
+/// ADM's lifecycle, private/cluster addresses and everything else. Bots without
+/// `--browser` and coding agents keep the exact manifest they had before.
+#[test]
+fn a_bot_with_browser_gets_its_own_isolated_browser_pod_and_others_are_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+
+    // --browser is only for bots.
+    let refused = adm(root.path(), &["manifest", "coder", "--browser"]);
+    assert!(!refused.status.success(), "coding --browser must fail");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--browser is only for bots"), "{stderr}");
+
+    // Both ordinary bots and --no-control bots can have a browser.
+    for extra in [&[][..], &["--no-control"][..]] {
+        let mut args = vec!["manifest", "helper", "--role", "bot", "--browser"];
+        args.extend_from_slice(extra);
+        let manifest = assert_ok(adm(root.path(), &args));
+        let items = manifest["items"].as_array().unwrap();
+        let find = |kind: &str, name: &str| {
+            items
+                .iter()
+                .find(|item| item["kind"] == kind && item["metadata"]["name"] == name)
+                .unwrap_or_else(|| panic!("missing {kind} {name} for {extra:?}"))
+        };
+
+        let workspace = find("Deployment", "workspace");
+        let id = workspace["metadata"]["labels"]["adm.dev/workspace-id"]
+            .as_str()
+            .unwrap();
+        let namespace = workspace["metadata"]["namespace"].as_str().unwrap();
+        let bot_labels = json!({
+            "app.kubernetes.io/managed-by": "adm",
+            "adm.dev/workspace-id": id,
+            "adm.dev/role": "bot",
+        });
+        let browser_labels = json!({
+            "app.kubernetes.io/managed-by": "adm",
+            "adm.dev/browser-of": id,
+        });
+
+        // Deployment "browser".
+        let browser = find("Deployment", "browser");
+        assert_eq!(browser["metadata"]["namespace"], namespace);
+        assert_eq!(browser["metadata"]["labels"], browser_labels);
+        assert_eq!(browser["spec"]["replicas"], 1);
+        assert_eq!(browser["spec"]["strategy"]["type"], "Recreate");
+        assert_eq!(browser["spec"]["selector"]["matchLabels"], browser_labels);
+        let template_labels = &browser["spec"]["template"]["metadata"]["labels"];
+        assert_eq!(*template_labels, browser_labels);
+        assert!(template_labels.get("adm.dev/workspace-id").is_none());
+        assert!(template_labels.get("adm.dev/role").is_none());
+
+        let pod = &browser["spec"]["template"]["spec"];
+        assert_eq!(pod["hostUsers"], false);
+        assert_eq!(pod["automountServiceAccountToken"], false);
+        assert_eq!(pod["enableServiceLinks"], false);
+        assert!(pod.get("volumes").is_none(), "{pod}");
+        assert!(pod.get("initContainers").is_none(), "{pod}");
+        assert!(pod.get("serviceAccountName").is_none(), "{pod}");
+        assert!(pod.get("imagePullSecrets").is_none(), "{pod}");
+        assert!(!browser.to_string().contains("emptyDir"), "{browser}");
+
+        let containers = pod["containers"].as_array().unwrap();
+        assert_eq!(containers.len(), 1, "{containers:?}");
+        let container = &containers[0];
+        assert_eq!(container["name"], "browser");
+        let command = container["command"].as_array().unwrap();
+        let joined = command
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            joined.ends_with("adm-browser-mcp /tmp/browser --serve 8931 browser"),
+            "{command:?}"
+        );
+        assert!(container.get("env").is_none(), "{container}");
+        assert!(container.get("envFrom").is_none(), "{container}");
+        assert!(container.get("volumeMounts").is_none(), "{container}");
+        assert!(!browser.to_string().contains("ADM_LIFECYCLE_URL"));
+        assert!(!browser.to_string().contains("adm-lifecycle"));
+
+        let security = &container["securityContext"];
+        assert_eq!(security["runAsUser"], 1000);
+        assert_eq!(security["runAsGroup"], 1000);
+        assert_eq!(security["runAsNonRoot"], true);
+        assert_eq!(security["allowPrivilegeEscalation"], false);
+        assert_eq!(security["capabilities"], json!({"drop": ["ALL"]}));
+        assert_eq!(
+            security["seccompProfile"],
+            json!({"type": "RuntimeDefault"})
+        );
+
+        let resources = &container["resources"];
+        assert_eq!(
+            resources["requests"],
+            json!({"cpu": "50m", "memory": "128Mi"})
+        );
+        assert_eq!(
+            resources["limits"],
+            json!({"cpu": "1", "memory": "1536Mi", "ephemeral-storage": "2Gi"})
+        );
+
+        // Service "browser", port 8931.
+        let service = find("Service", "browser");
+        assert_eq!(service["metadata"]["namespace"], namespace);
+        assert_eq!(service["metadata"]["labels"], browser_labels);
+        assert_eq!(service["spec"]["selector"], browser_labels);
+        let ports = service["spec"]["ports"].as_array().unwrap();
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0]["port"], 8931);
+        assert_eq!(ports[0]["targetPort"], 8931);
+
+        // browserUrl in workspace.json.
+        let config: Value = serde_json::from_str(
+            find("ConfigMap", "workspace-runtime")["data"]["workspace.json"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["browserUrl"], "http://browser:8931/mcp");
+
+        // NetworkPolicy "workspace-isolation" excludes the browser Pod.
+        let isolation = find("NetworkPolicy", "workspace-isolation");
+        assert_eq!(
+            isolation["spec"]["podSelector"],
+            json!({"matchExpressions": [{"key": "adm.dev/browser-of", "operator": "DoesNotExist"}]})
+        );
+
+        // NetworkPolicy "browser-isolation": Ingress only from bot's Pod on 8931;
+        // Egress only DNS in kube-system and TCP 80/443 to public addresses.
+        let browser_isolation = find("NetworkPolicy", "browser-isolation");
+        assert_eq!(browser_isolation["metadata"]["namespace"], namespace);
+        assert_eq!(browser_isolation["metadata"]["labels"], browser_labels);
+        assert_eq!(
+            browser_isolation["spec"]["podSelector"],
+            json!({"matchLabels": browser_labels})
+        );
+        assert_eq!(
+            browser_isolation["spec"]["policyTypes"],
+            json!(["Ingress", "Egress"])
+        );
+        assert_eq!(
+            browser_isolation["spec"]["ingress"],
+            json!([{
+                "from": [{"podSelector": {"matchLabels": bot_labels}}],
+                "ports": [{"protocol": "TCP", "port": 8931}]
+            }])
+        );
+        let browser_egress = browser_isolation["spec"]["egress"].as_array().unwrap();
+        assert_eq!(browser_egress.len(), 2, "{browser_isolation}");
+        assert_eq!(
+            browser_egress[0],
+            json!({
+                "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}],
+                "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]
+            })
+        );
+        assert_eq!(browser_egress[1]["to"][0]["ipBlock"]["cidr"], "0.0.0.0/0");
+        assert_eq!(
+            browser_egress[1]["ports"],
+            json!([{"protocol": "TCP", "port": 80}, {"protocol": "TCP", "port": 443}])
+        );
+        let excepted = browser_egress[1]["to"][0]["ipBlock"]["except"]
+            .as_array()
+            .unwrap();
+        for private in [
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+        ] {
+            assert!(
+                excepted.iter().any(|range| range == private),
+                "missing {private} in {excepted:?}"
+            );
+        }
+        // Same excepted ranges as workspace-isolation's first ipBlock rule.
+        let workspace_public = isolation["spec"]["egress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["to"][0]["ipBlock"]["cidr"] == "0.0.0.0/0")
+            .unwrap();
+        assert_eq!(
+            browser_egress[1]["to"], workspace_public["to"],
+            "browser-isolation must except the exact same private and cluster ranges"
+        );
+
+        // NetworkPolicy "browser-access": bot's Pod may connect to browser on 8931.
+        let browser_access = find("NetworkPolicy", "browser-access");
+        assert_eq!(browser_access["metadata"]["namespace"], namespace);
+        assert_eq!(browser_access["metadata"]["labels"], browser_labels);
+        assert_eq!(
+            browser_access["spec"]["podSelector"],
+            json!({"matchLabels": bot_labels})
+        );
+        assert_eq!(browser_access["spec"]["policyTypes"], json!(["Egress"]));
+        assert_eq!(
+            browser_access["spec"]["egress"],
+            json!([{
+                "to": [{"podSelector": {"matchLabels": browser_labels}}],
+                "ports": [{"protocol": "TCP", "port": 8931}]
+            }])
+        );
+    }
+
+    // Bots without --browser and coding agents are completely unchanged.
+    for args in [
+        &["manifest", "plain-bot", "--role", "bot"][..],
+        &["manifest", "plain-coder"][..],
+    ] {
+        let manifest = assert_ok(adm(root.path(), args));
+        let items = manifest["items"].as_array().unwrap();
+        assert!(
+            items.iter().all(|item| {
+                let name = item["metadata"]["name"].as_str().unwrap_or_default();
+                !matches!(name, "browser" | "browser-isolation" | "browser-access")
+            }),
+            "{args:?}: {manifest}"
+        );
+        let isolation = items
+            .iter()
+            .find(|item| {
+                item["kind"] == "NetworkPolicy" && item["metadata"]["name"] == "workspace-isolation"
+            })
+            .unwrap();
+        assert_eq!(isolation["spec"]["podSelector"], json!({}), "{args:?}");
+        let runtime = items
+            .iter()
+            .find(|item| {
+                item["kind"] == "ConfigMap" && item["metadata"]["name"] == "workspace-runtime"
+            })
+            .unwrap();
+        let config: Value =
+            serde_json::from_str(runtime["data"]["workspace.json"].as_str().unwrap()).unwrap();
+        assert!(config.get("browserUrl").is_none(), "{args:?}: {config}");
+    }
+}
+
 #[test]
 fn sudo_is_the_standard_workspace_policy_and_has_no_opt_in_flag() {
     let root = tempfile::tempdir().unwrap();
@@ -7125,6 +7369,7 @@ fn zsh_completions_load_and_complete_cli_commands_and_flags_offline() {
     assert!(script.contains("_adm"), "{script}");
     assert!(script.contains("herdr"), "{script}");
     assert!(script.contains("--branch"), "{script}");
+    assert!(script.contains("--browser"), "{script}");
     assert!(script.contains("--base"), "{script}");
     assert!(!root.path().join("data/adm").exists());
     assert!(!root.path().join("state").exists());
@@ -7147,7 +7392,7 @@ zpty adm-completion zsh -f -i
 zpty -w adm-completion $'stty -echo\nfpath=("$ADM_TEST_INSECURE_COMPLETIONS" $fpath)\nautoload -Uz compinit\ncompinit -D -i\nsource "$ADM_TEST_COMPLETION_SCRIPT"\ncompdef _adm adm\nfunction adm() { print -r -- "__ADM_RESULT__:$*"; }\nprint __ADM_READY__\n'
 zpty -r -m adm-completion output '*__ADM_READY__*'
 print -r -- "$output"
-for input in $'adm li\t' $'adm herdr b\t' $'adm list --j\t' $'adm --state-d\t' $'adm create complete --br\t' $'adm create complete --ba\t' $'adm system-l\t' $'adm system-log --fo\t'; do
+for input in $'adm li\t' $'adm herdr b\t' $'adm list --j\t' $'adm --state-d\t' $'adm create complete --bra\t' $'adm create complete --bro\t' $'adm create complete --ba\t' $'adm system-l\t' $'adm system-log --fo\t'; do
   zpty -w adm-completion "$input"
   zpty -r -m adm-completion output '*__ADM_RESULT__*'
   print -r -- "$output"
@@ -7177,6 +7422,7 @@ zpty -d adm-completion
         "adm list --json",
         "adm --state-dir",
         "adm create complete --branch",
+        "adm create complete --browser",
         "adm create complete --base",
         "adm system-log",
         "adm system-log --follow",
