@@ -26,6 +26,7 @@ Docs: `README.md` (quick start; its images are in `docs/images/` — diagrams ar
 | [Creating workspaces, and settings](docs/areas/create-and-settings.md) | Installation defaults; Claude effort; Default model per harness; Shared agents file; Templates; Settings; No agent: `--harness none`; Names; Interactive `adm create` |
 | [Bots](docs/areas/bots.md) | Bots (control, reports, messages, adopt); A bot without control; A bot's key; A bot maker's key; Fresh conversation on a cold cache; Emptying a bot's chat; Self-paced wakeups; A schedule is a loop; A bot clears its own chat; Bots know the time |
 | [Claude Code](docs/areas/claude-code.md) | A draft in Claude's input box; Claude Code; Claude carries on after its Pod dies; Never read a Claude transcript whole; Claude login refresh mid-turn |
+| [Antigravity CLI (`agy`)](docs/areas/agy.md) | `AgySession` over ACP; session persistence and model selection; steering, cancel, waiting and unknown requests; process exit |
 | [Connectors, the browser and the external MCP](docs/areas/connectors.md) | MCP connectors; Built-in browser; External MCP for Claude |
 | [Repositories](docs/areas/repositories.md) | Repositories |
 | [Size, stop and start, and the agent queue](docs/areas/power-and-queue.md) | Workspace size and resize; Stop and start; A refused prompt; Idle stop; Scheduling; Waiting for a Pod; Agent queue; Slots per live node |

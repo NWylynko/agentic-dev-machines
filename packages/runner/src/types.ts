@@ -66,3 +66,26 @@ export type TurnOutcome =
   | { status: "failed"; seq: number; error: string }
   | { status: "running" }
   | { status: "waiting"; pendingQuestions?: unknown };
+
+export type HistoryEvent =
+  | { kind: "user"; text: string; midTurn?: true }
+  | { kind: "assistant"; text: string }
+  | { kind: "interrupted" };
+
+export type HistoryPage = { after: number; limit: number } | { last: number };
+
+export type WhenBusy = "steer" | "followUp" | "reject";
+
+export type InputResult = {
+  status: string;
+  queued: boolean;
+  clearedSession?: string;
+};
+
+/** One question an agent waits on a person or manager to answer. */
+export type PendingQuestion = {
+  header?: string;
+  question: string;
+  multiSelect?: boolean;
+  options: { label: string; description?: string }[];
+};

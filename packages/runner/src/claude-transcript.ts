@@ -18,7 +18,9 @@ import {
 import { CLAUDE_LOGIN_RESUME_PROMPT } from "./claude-login.ts";
 import { carriedOwnerRequestIds, ownerRequestId } from "./owner-messages.ts";
 import type { ReadMark } from "./token-use.ts";
-import { ApiError } from "./types.ts";
+import { ApiError, type HistoryEvent } from "./types.ts";
+
+export type { HistoryEvent };
 
 const PIECE_BYTES = 256 * 1024;
 /** Far above what Claude writes. A longer line is passed over, not read. */
@@ -141,11 +143,6 @@ export async function readAppended(
     await handle.close();
   }
 }
-
-export type HistoryEvent =
-  | { kind: "user"; text: string; midTurn?: true }
-  | { kind: "assistant"; text: string }
-  | { kind: "interrupted" };
 
 /**
  * The prompt, reply or interruption an entry shows

@@ -61,7 +61,10 @@ import { diskFullNote } from "./disk-full.ts";
 import { dockerResetNote } from "./docker-reset.ts";
 import {
   ApiError,
+  type InputResult,
+  type PendingQuestion,
   type TurnOutcome,
+  type WhenBusy,
   type WorkspaceConfig,
   workspaceIdPattern,
 } from "./types.ts";
@@ -167,12 +170,7 @@ export type ClaudeAgentStatus = {
 };
 
 /** One question of an AskUserQuestion call, as Claude shows it. */
-export type ClaudePendingQuestion = {
-  header?: string;
-  question: string;
-  multiSelect?: boolean;
-  options: { label: string; description?: string }[];
-};
+export type ClaudePendingQuestion = PendingQuestion;
 
 /** What an agent with no turn going waits for (ADM-307), for `adm list`. */
 export type ClaudeWaitsFor = {
@@ -631,7 +629,7 @@ export class ClaudeCodeSession {
   async input(
     text: string,
     requestId: string | undefined,
-    whenBusy: "steer" | "followUp" | "reject",
+    whenBusy: WhenBusy,
     conversation?: ClaudeConversationChoice,
   ) {
     const message = textForClaudesTerminal(text);
@@ -1829,8 +1827,6 @@ export class ClaudeCodeSession {
   private deliveredInputs = new Map<string, InputResult>();
   private transcripts = new Map<string, ClaudeTranscript>();
 }
-
-type InputResult = { status: string; queued: boolean; clearedSession?: string };
 
 /** A prompt about to be typed, and where the transcript will have it. */
 type NotedInput = {
