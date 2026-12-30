@@ -25,6 +25,11 @@ export type WorkspaceConfig = {
   /** The bot (immutable ID) this coding agent reports to with messageManager. */
   manager?: string;
   /**
+   * Remote Playwright MCP server URL for a bot's browser on another machine
+   * (ADM-403), e.g. `http://browser:8931/mcp`. Only bots have it.
+   */
+  browserUrl?: string;
+  /**
    * Claude Code works here instead of Pi (TASK-141, claude-agent.ts), or no
    * agent at all (`none`, TASK-268): the runner holds the lease and opens no Pi.
    */

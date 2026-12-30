@@ -12,8 +12,11 @@
 // UserPromptSubmit hook delivers (`/notes`, image/adm-claude-notes).
 import { readFile } from "node:fs/promises";
 import {
+  JSON_RPC_ERROR_CODES,
   McpClient,
   McpConnectionClosedError,
+  McpError,
+  McpHttpError,
   McpSessionExpiredError,
   StreamableHttpTransport,
   toLlmContent,
@@ -73,6 +76,40 @@ export type ConnectorStatus = {
   error?: string;
 };
 
+/** Whether an MCP call error means the transport or server session is gone. */
+export function isMcpConnectionLost(error: unknown): boolean {
+  if (
+    error instanceof McpSessionExpiredError ||
+    error instanceof McpConnectionClosedError ||
+    error instanceof TypeError ||
+    (error instanceof McpHttpError && error.status === 404)
+  )
+    return true;
+  return (
+    error instanceof McpError &&
+    error.code === JSON_RPC_ERROR_CODES.internalError &&
+    error.message.startsWith("MCP response stream failed:")
+  );
+}
+
+/** Readable single-line error text, including Node fetch's cause when present. */
+export function describeMcpError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error).slice(0, 2000);
+  const cause =
+    error.cause instanceof Error
+      ? error.cause.message
+      : typeof error.cause === "object" &&
+          error.cause !== null &&
+          "code" in error.cause
+        ? String((error.cause as { code?: unknown }).code)
+        : undefined;
+  return (
+    cause && !error.message.includes(cause)
+      ? `${error.message}: ${cause}`
+      : error.message
+  ).slice(0, 2000);
+}
+
 /** One MCP server tool as an agent tool; shared by connectors and the browser. */
 export function defineMcpTool(options: {
   tool: Tool;
@@ -109,8 +146,7 @@ export function defineMcpTool(options: {
           isError: result.isError === true,
         };
       } catch (error) {
-        throw error instanceof McpSessionExpiredError ||
-          error instanceof McpConnectionClosedError
+        throw isMcpConnectionLost(error)
           ? options.onLost(client, error)
           : error;
       }

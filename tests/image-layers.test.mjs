@@ -114,3 +114,17 @@ test("agy is pinned with both checksums and lives only in the coding images", ()
   for (const role of ["adm-bot", "adm-workspace", "adm-control", "adm-repositories"])
     assert.ok(!stagesOf(role).includes("agy-build"), `${role} must not include agy-build`);
 });
+
+// ADM-403: the bot image has browser-bridge.mjs (with browser-tools.json
+// bundled in) and neither Chromium nor @playwright/mcp.
+test("adm-bot ships browser-bridge.mjs without Chromium or @playwright/mcp", () => {
+  const jsBuild = stages.get("js-build").lines.join("\n");
+  assert.match(jsBuild, /packages\/runner\/src\/browser-bridge\.ts.*--outfile=\/out\/browser-bridge\.mjs/);
+  assert.match(stages.get("workspace-files").lines.join("\n"), /\/out\/browser-bridge\.mjs/);
+  assert.ok(stages.get("browser-modules"), "image/Dockerfile has a browser-modules stage for @playwright/mcp");
+  assert.match(stages.get("runtime-modules").lines.join("\n"), /rm -r.*node_modules\/@playwright/);
+  for (const role of ["adm-code", "adm-dev"])
+    assert.ok(stagesOf(role).includes("browser-modules"), `${role} must include browser-modules`);
+  for (const role of ["adm-bot", "adm-workspace", "adm-control", "adm-repositories"])
+    assert.ok(!stagesOf(role).includes("browser-modules"), `${role} must not include browser-modules`);
+});

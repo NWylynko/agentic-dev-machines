@@ -674,19 +674,27 @@ export class Workspace {
         await connectors.reconcile();
       }
       if (
-        config.role === "coding" &&
         config.environment === "pod" &&
-        !passive
+        !passive &&
+        (config.role === "coding" ||
+          (config.role === "bot" && Boolean(config.browserUrl)))
       ) {
-        // Pod coding workspaces only: bots never get a browser.
         browser = new WorkspaceBrowser(
-          config.localRoot!,
+          config.role === "bot"
+            ? { url: config.browserUrl! }
+            : { workspaceRoot: config.localRoot! },
           registry,
           assertActive,
         );
         browser.open();
-        if (config.repositories) registry.install(ignoredFilesExtension);
       }
+      if (
+        config.role === "coding" &&
+        config.environment === "pod" &&
+        !passive &&
+        config.repositories
+      )
+        registry.install(ignoredFilesExtension);
       if (config.environment === "pod" && !passive)
         registry.install(workspaceStorageExtension(config.role));
       if (config.environment === "pod" && !passive)
