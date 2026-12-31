@@ -3,13 +3,24 @@
 // minimal environment; never calls Google directly, never logs tokens or
 // pasted codes, and never passes agy's output on except the sign-in URL.
 import { spawn, type ChildProcess } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash, timingSafeEqual } from "node:crypto";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import type { OAuthAuth, ProviderAuthInteraction } from "@earendil-works/pi-ai";
 
 export const AGY_PROVIDER_ID = "agy";
 export const AGY_PROVIDER_NAME = "Google Antigravity";
 export const AGY_ACCESS_TOKEN_MIN_VALIDITY_MS = 10 * 60 * 1000;
+export const AGY_FORCED_RENEWAL_COOLDOWN_MS = 60_000;
+export const AGY_HOME_PREFIX = "agy-home-";
 
 const AGY_DEFAULT_REFRESH_TIMEOUT_MS = 60_000;
 const AGY_KILL_GRACE_MS = 2_000;
@@ -189,12 +200,58 @@ async function readAgyTokenFile(
   };
 }
 
+const HEX_SHA256 = /^[0-9a-fA-F]{64}$/;
+
+export function isHexSha256(value: unknown): value is string {
+  return typeof value === "string" && HEX_SHA256.test(value);
+}
+
+export function matchesAccessTokenSha256(token: string, hex: string): boolean {
+  const actual = createHash("sha256").update(token, "utf8").digest();
+  const expected = Buffer.from(hex, "hex");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+/**
+ * Deletes leftover `agy-home-*` folders from a previous crash, only while this
+ * provider-auth holds the owner fence so a non-owner cannot remove a running
+ * renewal's HOME.
+ */
+export async function removeStaleAgyHomes(
+  homeParent: string,
+  canRemove: () => Promise<boolean>,
+): Promise<number> {
+  let entries: string[];
+  try {
+    entries = await readdir(homeParent);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
+    throw error;
+  }
+  const stale = entries.filter((name) => name.startsWith(AGY_HOME_PREFIX));
+  if (stale.length === 0) return 0;
+  const holdsFence = async () => {
+    try {
+      return await canRemove();
+    } catch {
+      return false;
+    }
+  };
+  let removed = 0;
+  for (const name of stale) {
+    if (!(await holdsFence())) break;
+    await rm(join(homeParent, name), { recursive: true, force: true });
+    removed += 1;
+  }
+  return removed;
+}
+
 async function withTempAgyHome<T>(
   homeParent: string,
   trackCleanup: (cleanup: Promise<void>) => void,
   fn: (home: string) => Promise<T>,
 ): Promise<T> {
-  const home = await mkdtemp(join(homeParent, "agy-home-"));
+  const home = await mkdtemp(join(homeParent, AGY_HOME_PREFIX));
   await chmod(home, 0o700);
   let finish!: () => void;
   const done = new Promise<void>((resolve) => {

@@ -4,7 +4,9 @@
 import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { createServer } from "node:http";
 import {
   chmod,
   mkdir,
@@ -104,8 +106,8 @@ async function createFakeAgy(directory) {
   await mkdir(stateDir, { recursive: true });
   const scriptPath = join(directory, "fake-agy");
   const script = `#!/usr/bin/env node
-import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 const STATE_DIR = ${JSON.stringify(stateDir)};
 const SIGN_IN_URL = ${JSON.stringify(SIGN_IN_URL)};
@@ -209,6 +211,7 @@ if (args[0] === "login" && args[1] === "--no-browser") {
     tokenMode,
     sessionExists,
     sessionSize,
+    siblingHomes: readdirSync(dirname(home)).filter((name) => name.startsWith("agy-home-")),
   });
   const finish = () => {
     const mode = readConfig().usageMode ?? "renew";
@@ -791,5 +794,363 @@ test(
       "fenced authority must never start agy usage",
     );
     assert.deepEqual(await remainingAgyHomes(authPath), []);
+  },
+);
+
+function sha256Hex(value) {
+  return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+function agySeed(access, refresh, expires) {
+  return {
+    type: "oauth",
+    access,
+    refresh,
+    expires,
+    agyTokenFile: {
+      token: {
+        access_token: access,
+        token_type: "Bearer",
+        refresh_token: refresh,
+        expiry: new Date(expires).toISOString(),
+      },
+      auth_method: "oauth",
+      unified: true,
+    },
+  };
+}
+
+test(
+  "a hung agy renewal does not block Claude credentials, and logout or a new login during renewal is kept",
+  { timeout: 30_000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "adm-agy-lock-"));
+    const fake = await createFakeAgy(directory);
+    const scheduler = createManualRefreshScheduler();
+    const authPath = join(directory, "authority", "auth.json");
+    await mkdir(dirname(authPath), { recursive: true });
+    const expiring = Date.now() + 5 * MINUTE;
+    await writeFile(
+      authPath,
+      JSON.stringify({
+        claude: {
+          type: "oauth",
+          access: "claude-access-1",
+          refresh: "claude-refresh-1",
+          expires: Date.now() + 5 * MINUTE,
+        },
+        agy: agySeed("agy-access-1-secret", "agy-refresh-1-secret", expiring),
+      }),
+    );
+    const profile = createServer((_request, response) => {
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(
+        JSON.stringify({
+          account: { uuid: "account-uuid", email: "owner@example.com" },
+          organization: { uuid: "org-uuid", organization_type: "claude_max" },
+        }),
+      );
+    });
+    await new Promise((resolve) => profile.listen(0, "127.0.0.1", resolve));
+
+    let claudeRefreshes = 0;
+    const authority = await createProviderAuthAuthority({
+      authPath,
+      agyBin: fake.scriptPath,
+      refreshScheduler: scheduler,
+      claudeProfileUrl: `http://127.0.0.1:${profile.address().port}/api/oauth/profile`,
+      claudeOAuth: {
+        name: "Claude Code",
+        login: async () => {
+          throw new Error("not used");
+        },
+        refresh: async () => {
+          claudeRefreshes += 1;
+          return {
+            type: "oauth",
+            access: `claude-access-refreshed-${claudeRefreshes}`,
+            refresh: `claude-refresh-refreshed-${claudeRefreshes}`,
+            expires: Date.now() + 60 * MINUTE,
+          };
+        },
+        toAuth: async (credential) => ({ apiKey: credential.access }),
+      },
+      log: () => {},
+    });
+    const gate1 = join(directory, "gate-1");
+    const gate2 = join(directory, "gate-2");
+    t.after(async () => {
+      await writeFile(gate1, "go").catch(() => {});
+      await writeFile(gate2, "go").catch(() => {});
+      await authority.close();
+      profile.closeAllConnections();
+      await new Promise((resolve) => profile.close(resolve));
+      await rm(directory, { recursive: true, force: true });
+    });
+    await new Promise((resolve) =>
+      authority.server.listen(0, "127.0.0.1", resolve),
+    );
+    const url = `http://127.0.0.1:${authority.server.address().port}`;
+
+    // 1. Start a hung agy renewal; Claude's credentials (including refresh) answer at once.
+    await fake.setConfig({ usageMode: "renew", usageGateFile: gate1 });
+    const agyPending = fetch(`${url}/v1/agy/access-token`, { method: "POST" });
+    await waitFor(
+      async () =>
+        (await readdir(fake.stateDir)).includes("usage-started-1"),
+      "first agy usage to block on gate1",
+    );
+    const claudeStarted = Date.now();
+    const claudeRes = await fetch(`${url}/v1/runtime/claude/credentials`, {
+      method: "POST",
+      signal: AbortSignal.timeout(2_000),
+    });
+    assert.equal(claudeRes.status, 200);
+    const claudeBody = await claudeRes.json();
+    assert.equal(claudeBody.accessToken, "claude-access-refreshed-1");
+    assert.ok(Date.now() - claudeStarted < 2_000);
+
+    // 2. While that renewal is still running, log out of agy; releasing the stale renewal keeps logout.
+    const logoutRes = await fetch(`${url}/v1/provider-auth/logout`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "agy" }),
+      signal: AbortSignal.timeout(2_000),
+    });
+    assert.equal(logoutRes.status, 200);
+    await writeFile(gate1, "go");
+    const agyAfterLogout = await agyPending;
+    assert.equal(agyAfterLogout.status, 401);
+    const storedAfterLogout = JSON.parse(await readFile(authPath, "utf8"));
+    assert.equal(storedAfterLogout.agy, undefined);
+
+    // 3. Re-seed an expiring login, start another gated renewal, then complete a new login during it.
+    storedAfterLogout.agy = agySeed(
+      "agy-access-before-relogin-secret",
+      "agy-refresh-before-relogin-secret",
+      Date.now() + 5 * MINUTE,
+    );
+    await writeFile(authPath, JSON.stringify(storedAfterLogout));
+    await fake.setConfig({ usageMode: "renew", usageGateFile: gate2 });
+    const agyPending2 = fetch(`${url}/v1/agy/access-token`, { method: "POST" });
+    await waitFor(
+      async () =>
+        (await readdir(fake.stateDir)).includes("usage-started-2"),
+      "second agy usage to block on gate2",
+    );
+
+    const relogin = await fetch(`${url}/v1/provider-auth/login`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ provider: "agy", type: "oauth" }),
+    });
+    const { operationId } = await relogin.json();
+    await fetch(`${url}/v1/provider-auth/login/${operationId}/events`); // auth_url
+    const prompt = await (
+      await fetch(`${url}/v1/provider-auth/login/${operationId}/events`)
+    ).json();
+    await fetch(`${url}/v1/provider-auth/login/${operationId}/reply`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        promptId: prompt.event.promptId,
+        value: "relogin-code-secret",
+      }),
+    });
+    const done = await (
+      await fetch(`${url}/v1/provider-auth/login/${operationId}/events`)
+    ).json();
+    assert.equal(done.event.type, "complete");
+    const newLoginAccess = JSON.parse(await readFile(authPath, "utf8")).agy.access;
+    assert.match(newLoginAccess, /^agy-access-\d+-secret$/);
+
+    // Release the stale renewal: it must drop its result and keep the new login.
+    await writeFile(gate2, "go");
+    const pending2Res = await agyPending2;
+    assert.equal(pending2Res.status, 200);
+    assert.equal((await pending2Res.json()).accessToken, newLoginAccess);
+    const storedFinal = JSON.parse(await readFile(authPath, "utf8")).agy;
+    assert.equal(storedFinal.access, newLoginAccess);
+    assert.deepEqual(await remainingAgyHomes(authPath), []);
+  },
+);
+
+test(
+  "startup removes stale agy-home-* folders before renewal, only when holding the owner fence",
+  { timeout: 30_000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "adm-agy-stale-"));
+    const fake = await createFakeAgy(directory);
+    const authPath = join(directory, "authority", "auth.json");
+    const authDir = dirname(authPath);
+    const staleHome = join(authDir, "agy-home-crashed123");
+    await mkdir(join(staleHome, ".gemini", "antigravity-cli"), {
+      recursive: true,
+      mode: 0o700,
+    });
+    await writeFile(
+      join(
+        staleHome,
+        ".gemini",
+        "antigravity-cli",
+        "antigravity-oauth-token-unified",
+      ),
+      JSON.stringify({
+        token: {
+          access_token: "leaked-access",
+          refresh_token: "leaked-refresh",
+          expiry: "2000-01-01T00:00:00Z",
+        },
+      }),
+      { mode: 0o600 },
+    );
+    await writeFile(
+      authPath,
+      JSON.stringify({
+        agy: agySeed(
+          "agy-access-stale-secret",
+          "agy-refresh-stale-secret",
+          Date.now() - MINUTE,
+        ),
+      }),
+    );
+
+    // Without the owner fence, startup must leave agy-home-* alone.
+    const unfenced = await createProviderAuthAuthority({
+      authPath,
+      agyBin: fake.scriptPath,
+      ownerGuard: async () => false,
+      refreshScheduler: createManualRefreshScheduler(),
+      log: () => {},
+    });
+    await unfenced.close();
+    assert.deepEqual(await remainingAgyHomes(authPath), ["agy-home-crashed123"]);
+
+    // With the owner fence, startup deletes agy-home-* before any renewal starts.
+    const scheduler = createManualRefreshScheduler();
+    const fenced = await createProviderAuthAuthority({
+      authPath,
+      agyBin: fake.scriptPath,
+      ownerGuard: async () => true,
+      refreshScheduler: scheduler,
+      log: () => {},
+    });
+    t.after(async () => {
+      await fenced.close();
+      await rm(directory, { recursive: true, force: true });
+    });
+    assert.deepEqual(await remainingAgyHomes(authPath), []);
+    await scheduler.fireNext();
+    const [usageCall] = await fake.calls();
+    assert.ok(
+      !usageCall.siblingHomes.includes("agy-home-crashed123"),
+      `stale home was still present during renewal: ${JSON.stringify(usageCall.siblingHomes)}`,
+    );
+  },
+);
+
+test(
+  "POST /v1/agy/access-token supports refusedSha256 forced renewal with deduplication, 60s cooldown, and never logs the hash",
+  { timeout: 30_000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "adm-agy-refused-"));
+    const fake = await createFakeAgy(directory);
+    const scheduler = createManualRefreshScheduler();
+    const logs = [];
+    const authPath = join(directory, "authority", "auth.json");
+    await mkdir(dirname(authPath), { recursive: true });
+    await writeFile(
+      authPath,
+      JSON.stringify({
+        agy: agySeed(
+          "agy-access-valid-1-secret",
+          "agy-refresh-1-secret",
+          Date.now() + 50 * MINUTE,
+        ),
+      }),
+    );
+
+    const authority = await createProviderAuthAuthority({
+      authPath,
+      agyBin: fake.scriptPath,
+      refreshScheduler: scheduler,
+      log: (line) => logs.push(line),
+    });
+    const gate = join(directory, "forced-gate");
+    t.after(async () => {
+      await writeFile(gate, "go").catch(() => {});
+      await authority.close();
+      await rm(directory, { recursive: true, force: true });
+    });
+    await new Promise((resolve) =>
+      authority.server.listen(0, "127.0.0.1", resolve),
+    );
+    const url = `http://127.0.0.1:${authority.server.address().port}`;
+    const postToken = (body) =>
+      fetch(`${url}/v1/agy/access-token`, {
+        method: "POST",
+        ...(body === undefined
+          ? {}
+          : {
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(body),
+            }),
+      });
+
+    // Invalid refusedSha256 is refused with 400 and never echoed or logged.
+    const badSentinel = "not-a-valid-sha256-sentinel";
+    const bad = await postToken({ refusedSha256: badSentinel });
+    assert.equal(bad.status, 400);
+    assert.ok(!(await bad.text()).includes(badSentinel));
+
+    // Two concurrent requests with the same matching hash force strictly ONE renewal.
+    const hash1 = sha256Hex("agy-access-valid-1-secret");
+    await fake.setConfig({ usageMode: "renew", usageGateFile: gate });
+    const req1 = postToken({ refusedSha256: hash1 });
+    const req2 = postToken({ refusedSha256: hash1 });
+    await waitFor(
+      async () =>
+        (await readdir(fake.stateDir)).includes("usage-started-1"),
+      "forced agy usage to start",
+    );
+    await writeFile(gate, "go");
+    const [res1, res2] = await Promise.all([req1, req2]);
+    assert.equal(res1.status, 200);
+    assert.equal(res2.status, 200);
+    const [body1, body2] = await Promise.all([res1.json(), res2.json()]);
+    assert.equal(body1.accessToken, "agy-access-renewed-1-secret");
+    assert.equal(body2.accessToken, "agy-access-renewed-1-secret");
+    assert.equal((await fake.calls()).length, 1);
+
+    // A non-matching (already superseded) hash returns the stored token without renewing or hitting cooldown.
+    const staleHashRes = await postToken({ refusedSha256: hash1 });
+    assert.equal(staleHashRes.status, 200);
+    assert.equal((await staleHashRes.json()).accessToken, "agy-access-renewed-1-secret");
+    assert.equal((await fake.calls()).length, 1);
+
+    // Matching the current token within 60s answers 503 with a plain message and does not renew.
+    const hash2 = sha256Hex("agy-access-renewed-1-secret");
+    await fake.setConfig({ usageMode: "renew" });
+    const throttled = await postToken({ refusedSha256: hash2 });
+    assert.equal(throttled.status, 503);
+    const throttledText = await throttled.text();
+    assert.ok(!throttledText.includes(hash2));
+    assert.equal((await fake.calls()).length, 1);
+
+    // After 60s, another forced renewal is allowed.
+    scheduler.time += 60_000;
+    const afterCooldown = await postToken({ refusedSha256: hash2 });
+    assert.equal(afterCooldown.status, 200);
+    assert.equal(
+      (await afterCooldown.json()).accessToken,
+      "agy-access-renewed-2-secret",
+    );
+    assert.equal((await fake.calls()).length, 2);
+
+    // Neither hash nor bad sentinel ever appeared in any log line.
+    const allLogs = logs.join("\n");
+    assert.ok(!allLogs.includes(hash1), "hash1 must not be logged");
+    assert.ok(!allLogs.includes(hash2), "hash2 must not be logged");
+    assert.ok(!allLogs.includes(badSentinel), "bad sentinel must not be logged");
   },
 );

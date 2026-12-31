@@ -7,10 +7,14 @@ import type { AuthCheck, AuthEvent, AuthPrompt } from "@earendil-works/pi-ai";
 import { createAgentsFileAuthority } from "./agents-file-authority.ts";
 import {
   AGY_ACCESS_TOKEN_MIN_VALIDITY_MS,
+  AGY_FORCED_RENEWAL_COOLDOWN_MS,
   AGY_PROVIDER_ID,
   AGY_PROVIDER_NAME,
   AgyPermanentRefreshError,
   createAgyOAuth,
+  isHexSha256,
+  matchesAccessTokenSha256,
+  removeStaleAgyHomes,
 } from "./agy-oauth.ts";
 import { createConnectorAuthority } from "./connector-authority.ts";
 import { createGithubAuthority } from "./github-authority.ts";
@@ -317,6 +321,24 @@ const body = jsonBodyReader(
   },
   64 * 1024,
 );
+
+const optionalBody = jsonBodyReader(
+  {
+    tooLarge: () => new BodyTooLargeError("request body too large"),
+    notJson: () => new Error("request body must be JSON"),
+    notAnObject: () => new Error("request body must be a JSON object"),
+    emptyIsObject: true,
+  },
+  64 * 1024,
+);
+
+function sameStoredCredential(a: unknown, b: unknown): boolean {
+  return (
+    a !== undefined &&
+    b !== undefined &&
+    JSON.stringify(a) === JSON.stringify(b)
+  );
+}
 
 function cleanPrompt(prompt: AuthPrompt): Omit<AuthPrompt, "signal"> {
   const { signal: _signal, ...safe } = prompt;
@@ -671,16 +693,14 @@ export async function createProviderAuthAuthority({
     void cleanup.finally(() => agyCleanups.delete(cleanup));
   };
   registerClaudeCodeProvider(runtime, claudeOAuth);
-  registerAgyProvider(
-    runtime,
-    createAgyOAuth({
-      homeParent: authDirectory,
-      agyBin,
-      refreshTimeoutMs: agyRefreshTimeoutMs,
-      permanentFailurePattern: PERMANENT_REFRESH_FAILURE,
-      trackCleanup: trackAgyCleanup,
-    }),
-  );
+  const agyOAuth = createAgyOAuth({
+    homeParent: authDirectory,
+    agyBin,
+    refreshTimeoutMs: agyRefreshTimeoutMs,
+    permanentFailurePattern: PERMANENT_REFRESH_FAILURE,
+    trackCleanup: trackAgyCleanup,
+  });
+  registerAgyProvider(runtime, agyOAuth);
   configure?.(runtime);
   const connectors = await createConnectorAuthority({
     statePath: join(authDirectory, "connectors.json"),
@@ -711,30 +731,85 @@ export async function createProviderAuthAuthority({
     { cause: string; since: string }
   >();
   const providerRefreshAttempts = new Map<string, number>();
+  let lastForcedAgyRenewalAt: number | undefined;
 
   const readStoredCredential = (providerId: string): Promise<any> =>
     credentialStore.credentials.read(providerId);
 
   // Every refresh, from a request or the schedule, goes through Pi's normal
-  // path (`getAuth`, under the credential lock) and is logged here. One
-  // refresh per provider runs at a time; concurrent callers share it.
+  // path (`getAuth`, under the credential lock) except `agy`, which runs
+  // `agy usage` outside the shared credential lock so a slow renewal never
+  // blocks Claude or Pi, then saves under the lock only if the stored login
+  // is still the one it started from. One refresh per provider runs at a time;
+  // concurrent callers share it.
   function refreshProviderCredential(
     providerId: string,
     trigger: "request" | "scheduled",
     minOAuthValidityMs?: number,
     signal?: AbortSignal,
+    { force = false }: { force?: boolean } = {},
   ) {
     const pending = providerRefreshesInFlight.get(providerId);
     if (pending) return pending;
     const refresh = (async () => {
       const startedAt = Date.now();
+      let agyBefore: any;
       log("info", "refresh_started", { provider: providerId, trigger });
       try {
-        await runtime.getAuth(providerId, {
-          ...(minOAuthValidityMs === undefined ? {} : { minOAuthValidityMs }),
-          ...(signal ? { signal } : {}),
-        });
-        const credential = await readStoredCredential(providerId);
+        let credential: any;
+        if (providerId === AGY_PROVIDER_ID) {
+          if (ownerGuard && !(await ownerGuard())) {
+            log("warn", "fence_rejected", {
+              operation: "credential update",
+              provider: AGY_PROVIDER_ID,
+            });
+            throw new ProviderAuthFenceError();
+          }
+          agyBefore = await readStoredCredential(AGY_PROVIDER_ID);
+          if (agyBefore?.type !== "oauth") return undefined;
+          const minimumValidityMs = Math.max(
+            PI_OAUTH_REFRESH_WINDOW_MS,
+            minOAuthValidityMs ?? 0,
+          );
+          if (!force && agyBefore.expires > Date.now() + minimumValidityMs)
+            return agyBefore;
+          const renewed = await agyOAuth.refresh(
+            agyBefore,
+            new AbortController().signal,
+          );
+          let saved = false;
+          credential = await credentialStore.credentials.modify(
+            AGY_PROVIDER_ID,
+            async (current: unknown) => {
+              if (!sameStoredCredential(current, agyBefore)) return undefined;
+              saved = true;
+              return renewed;
+            },
+          );
+          if (!saved) {
+            log("info", "refresh_dropped", {
+              provider: AGY_PROVIDER_ID,
+              trigger,
+              reason:
+                credential === undefined ? "logged_out" : "credential_changed",
+              durationMs: Date.now() - startedAt,
+            });
+            return credential;
+          }
+          if (
+            minOAuthValidityMs !== undefined &&
+            Date.now() + minimumValidityMs >= renewed.expires
+          )
+            throw new Error(
+              `OAuth refresh returned a token that expires too soon for ${AGY_PROVIDER_ID}`,
+            );
+        } else {
+          await runtime.getAuth(providerId, {
+            ...(minOAuthValidityMs === undefined ? {} : { minOAuthValidityMs }),
+            ...(signal ? { signal } : {}),
+          });
+          credential = await readStoredCredential(providerId);
+        }
         log("info", "refresh_succeeded", {
           provider: providerId,
           trigger,
@@ -754,11 +829,19 @@ export async function createProviderAuthAuthority({
         const message =
           `${providerId}: token refresh failed (${cause})` +
           (kind === "permanent" ? `: run adm login ${providerId}` : "");
-        if (kind === "permanent")
-          providerLoginsExpired.set(providerId, {
-            cause,
-            since: new Date().toISOString(),
-          });
+        if (kind === "permanent") {
+          const stillSame =
+            providerId !== AGY_PROVIDER_ID ||
+            sameStoredCredential(
+              await readStoredCredential(AGY_PROVIDER_ID).catch(() => undefined),
+              agyBefore,
+            );
+          if (stillSame)
+            providerLoginsExpired.set(providerId, {
+              cause,
+              since: new Date().toISOString(),
+            });
+        }
         log("error", "refresh_failed", {
           provider: providerId,
           trigger,
@@ -948,18 +1031,53 @@ export async function createProviderAuthAuthority({
 
   // The access token for the agy gateway (ADM-393, piece 5a): loopback-only
   // on provider-auth, valid for at least 10 minutes (renews first if needed).
-  async function agyAccessToken() {
+  // With `refusedSha256`, forces renewal if it matches the stored token, at
+  // most once per 60 seconds; concurrent matching callers share the renewal.
+  async function agyAccessToken(
+    refusedSha256?: string,
+  ): Promise<
+    | { status: "ok"; token: { accessToken: string; expires: number } }
+    | { status: "unauthenticated" }
+    | { status: "cooldown" }
+  > {
     const stored = await readStoredCredential(AGY_PROVIDER_ID);
-    if (stored?.type !== "oauth") return undefined;
-    const credential =
-      stored.expires <= Date.now() + AGY_ACCESS_TOKEN_MIN_VALIDITY_MS
-        ? await refreshProviderCredential(
-            AGY_PROVIDER_ID,
-            "request",
-            AGY_ACCESS_TOKEN_MIN_VALIDITY_MS,
-          )
-        : stored;
-    if (credential?.type !== "oauth") return undefined;
+    if (stored?.type !== "oauth") return { status: "unauthenticated" };
+    const refusedCurrent =
+      refusedSha256 !== undefined &&
+      matchesAccessTokenSha256(stored.access, refusedSha256);
+    const needsExpiryRenewal =
+      stored.expires <= Date.now() + AGY_ACCESS_TOKEN_MIN_VALIDITY_MS;
+    let credential = stored;
+    if (refusedCurrent) {
+      if (!providerRefreshesInFlight.has(AGY_PROVIDER_ID)) {
+        const now = refreshScheduler.now();
+        if (
+          lastForcedAgyRenewalAt !== undefined &&
+          now - lastForcedAgyRenewalAt < AGY_FORCED_RENEWAL_COOLDOWN_MS
+        ) {
+          log("warn", "agy_forced_renewal_throttled", {
+            retryAfterMs:
+              AGY_FORCED_RENEWAL_COOLDOWN_MS - (now - lastForcedAgyRenewalAt),
+          });
+          return { status: "cooldown" };
+        }
+        lastForcedAgyRenewalAt = now;
+      }
+      credential = await refreshProviderCredential(
+        AGY_PROVIDER_ID,
+        "request",
+        AGY_ACCESS_TOKEN_MIN_VALIDITY_MS,
+        undefined,
+        { force: true },
+      );
+    } else if (needsExpiryRenewal) {
+      credential = await refreshProviderCredential(
+        AGY_PROVIDER_ID,
+        "request",
+        AGY_ACCESS_TOKEN_MIN_VALIDITY_MS,
+      );
+    }
+    if (credential?.type !== "oauth") return { status: "unauthenticated" };
     if (credential.expires <= Date.now() + AGY_ACCESS_TOKEN_MIN_VALIDITY_MS)
       throw new ProviderAuthRequestError(
         "agy: renewed access token expires too soon; run adm login agy",
@@ -968,8 +1086,11 @@ export async function createProviderAuthAuthority({
       expires: new Date(credential.expires).toISOString(),
     });
     return {
-      accessToken: credential.access as string,
-      expires: credential.expires as number,
+      status: "ok",
+      token: {
+        accessToken: credential.access as string,
+        expires: credential.expires as number,
+      },
     };
   }
 
@@ -1181,16 +1302,36 @@ export async function createProviderAuthAuthority({
     answer(c, 200, await claudePodCredentials()),
   );
   app.post("/v1/agy/access-token", async (c) => {
-    const token = await agyAccessToken();
-    return token
-      ? answer(c, 200, token)
-      : answer(c, 401, {
+    const value = await optionalBody(c.env.incoming);
+    let refusedSha256: string | undefined;
+    if (value.refusedSha256 !== undefined) {
+      if (!isHexSha256(value.refusedSha256))
+        return answer(c, 400, {
           error: {
-            code: "PROVIDER_AUTH_REQUIRED",
-            message:
-              "Google Antigravity is not logged in to this installation: run adm login agy",
+            code: "INVALID_REQUEST",
+            message: "refusedSha256 must be a 64-character hex SHA-256",
           },
         });
+      refusedSha256 = value.refusedSha256;
+    }
+    const result = await agyAccessToken(refusedSha256);
+    if (result.status === "unauthenticated")
+      return answer(c, 401, {
+        error: {
+          code: "PROVIDER_AUTH_REQUIRED",
+          message:
+            "Google Antigravity is not logged in to this installation: run adm login agy",
+        },
+      });
+    if (result.status === "cooldown")
+      return answer(c, 503, {
+        error: {
+          code: "AGY_RENEWAL_COOLDOWN",
+          message:
+            "Google Antigravity access token was already renewed recently; try again shortly",
+        },
+      });
+    return answer(c, 200, result.token);
   });
   // Providers that do not need a refresh finish before any refresh
   // takes the credential lock, and each call is bounded, so one hung
@@ -1245,6 +1386,7 @@ export async function createProviderAuthAuthority({
     cancelProviderCredentialRefresh(provider);
     providerRefreshAttempts.delete(provider);
     providerLoginsExpired.delete(provider);
+    if (provider === AGY_PROVIDER_ID) lastForcedAgyRenewalAt = undefined;
     log("info", "logout", { provider });
     return answer(c, 200, {});
   });
@@ -1304,6 +1446,7 @@ export async function createProviderAuthAuthority({
             durationMs: Date.now() - loginStartedAt,
           });
           providerLoginsExpired.delete(provider);
+          if (provider === AGY_PROVIDER_ID) lastForcedAgyRenewalAt = undefined;
           pushLoginToClaudeWorkspaces(provider);
           await scheduleProviderCredentialRefresh(provider);
           publish(operation, { type: "complete" });
@@ -1408,6 +1551,12 @@ export async function createProviderAuthAuthority({
       );
     }),
   );
+  const removedAgyHomes = await removeStaleAgyHomes(
+    authDirectory,
+    ownerGuard ?? (async () => true),
+  );
+  if (removedAgyHomes > 0)
+    log("info", "agy_stale_homes_removed", { count: removedAgyHomes });
   await scheduleStoredProviderCredentialRefreshes();
   return {
     server,
