@@ -320,6 +320,11 @@ pub(crate) fn start_claude_agent(cli: &Cli, workspace: &Workspace) -> Result<()>
     .map(|_| ())
 }
 
+/// `AgySession.start()` itself waits up to 60 s (`ADM_AGY_START_DEADLINE_MS`),
+/// so give the first `/input` 90 s (like `AGENT_READY_TIMEOUT` for Claude Code)
+/// to avoid marking a slow create failed while agy is still starting.
+const AGY_INITIAL_TASK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 /// Sends an agy coding workspace's first task to the runner's `/input` route
 /// with a request ID derived from the workspace's immutable ID, so that a
 /// retried create never sends it twice. Without a task, nothing is sent and
@@ -340,7 +345,7 @@ pub(crate) fn start_agy_agent(cli: &Cli, workspace: &Workspace) -> Result<()> {
             "message": message,
             "requestId": request_id,
         }),
-        crate::workspace_power::PROMPT_TIMEOUT,
+        AGY_INITIAL_TASK_TIMEOUT,
     )?;
     ensure!(
         (200..300).contains(&status),

@@ -99,10 +99,16 @@ fn claude_model_id(provider: Option<&str>, id: &str) -> Result<String> {
     }
 }
 
-fn agy_refusal(model: &str) -> anyhow::Error {
-    anyhow::anyhow!(
-        "model {model} can't run on harness agy; agy takes a bare gemini-* or claude-* model id (lowercase letters, digits, dots and dashes)"
-    )
+fn agy_refusal(model: &str, allow_agy_provider: bool) -> anyhow::Error {
+    if allow_agy_provider {
+        anyhow::anyhow!(
+            "model {model} can't run on harness agy; agy takes a gemini-* or claude-* model id (bare or with provider agy; lowercase letters, digits, dots and dashes)"
+        )
+    } else {
+        anyhow::anyhow!(
+            "model {model} can't run on harness agy; agy takes a bare gemini-* or claude-* model id (lowercase letters, digits, dots and dashes)"
+        )
+    }
 }
 
 /// An agy model id: starts with `gemini-` or `claude-` and uses only lowercase
@@ -129,7 +135,7 @@ fn agy_model_id(provider: Option<&str>, id: &str, allow_agy_provider: bool) -> R
     if runs {
         Ok(id.to_owned())
     } else {
-        Err(agy_refusal(&shown(provider, id)))
+        Err(agy_refusal(&shown(provider, id), allow_agy_provider))
     }
 }
 
@@ -497,6 +503,23 @@ mod tests {
         assert_eq!(
             fit_to_harness("agy", &typed_model(id)).unwrap(),
             json!({"provider": "agy", "id": id})
+        );
+    }
+
+    #[test]
+    fn agy_refusal_for_wrong_provider_names_provider_agy() {
+        let error = fit_to_harness(
+            "agy",
+            &json!({"provider": "google", "id": "gemini-4-neon-high"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("provider agy")
+                && error.contains("harness agy")
+                && error.contains("gemini-*")
+                && error.contains("claude-*"),
+            "{error}"
         );
     }
 }

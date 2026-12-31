@@ -57,7 +57,7 @@ const DRAIN_SILENCE: Duration = Duration::from_secs(45);
 const FORCED_DRAIN: Duration = Duration::from_secs(30);
 /// The runner itself waits up to 60 s for Claude Code.
 const AGENT_READY_TIMEOUT: Duration = Duration::from_secs(90);
-pub(crate) const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
+const PROMPT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A prompt carried by a `start`, as the runner's `/input` takes it.
 #[derive(Clone, Debug, Deserialize, Serialize)]

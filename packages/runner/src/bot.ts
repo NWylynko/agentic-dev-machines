@@ -606,7 +606,7 @@ export function botExtension(
           harness: opt(
             oneOf(["pi", "claude", "agy"], {
               description:
-                "Agent to run: pi, claude (Claude Code on the installation's adm login claude), or agy (Antigravity CLI over ACP on adm login agy). Omitted, the installation's default-harness setting (adm settings) picks it; when that is none (a shell with no agent) createAgent is refused, so name pi, claude or agy. A claude or agy agent starts on prompt at once and reports back with messageManager; it has no goals, loops or model changes.",
+                "Agent to run: pi, claude (Claude Code on the installation's adm login claude), or agy (Antigravity CLI over ACP on adm login agy). Omitted, the installation's default-harness setting (adm settings) picks it; when that is none (a shell with no agent) createAgent is refused, so name pi, claude or agy. A claude or agy agent starts on prompt at once and reports back with messageManager; it has no goals, loops or model changes, and model.id picks its model (for claude: opus, sonnet, haiku or a claude-* id; for agy: a gemini-* or claude-* id with provider agy).",
             }),
           ),
           prompt: opt(
@@ -663,7 +663,7 @@ export function botExtension(
               },
               {
                 description:
-                  "Omit it for the installation's default model of the agent's harness (adm settings default-model-pi or default-model-claude). A model the harness can't run is refused: Pi takes a logged-in provider's model, Claude takes opus, sonnet, haiku or a claude-* id (provider claude or anthropic).",
+                  "Omit it for the installation's default model of the agent's harness (adm settings default-model-pi, default-model-claude or default-model-agy). A model the harness can't run is refused: Pi takes a logged-in provider's model, Claude takes opus, sonnet, haiku or a claude-* id (provider claude or anthropic), and agy takes a gemini-* or claude-* id (provider agy).",
               },
             ),
           ),
