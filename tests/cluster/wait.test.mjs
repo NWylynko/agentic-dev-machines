@@ -12,8 +12,9 @@ import test from "node:test";
 
 const waitScript = new URL("./wait.sh", import.meta.url).pathname;
 
-// A kubectl that has no node for its first `emptyCalls` calls, then one Ready node.
-function fakeKubectl(emptyCalls) {
+// A kubectl that has no node for its first `emptyCalls` calls, then one Ready node,
+// which has its Pod range after `rangeAfter` calls.
+function fakeKubectl(emptyCalls, rangeAfter = emptyCalls) {
   const dir = mkdtempSync(join(tmpdir(), "adm-wait-"));
   writeFileSync(
     join(dir, "kubectl"),
@@ -22,6 +23,7 @@ n=$(cat "${dir}/calls" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "${dir}
 registered=$([ "$n" -gt ${emptyCalls} ] && echo yes)
 case "$*" in
   "get nodes -o name") [ -n "$registered" ] && echo node/runner; exit 0 ;;
+  *podCIDR*) [ "$n" -gt ${rangeAfter} ] && echo "10.42.0.0/24"; exit 0 ;;
   "wait --for=condition=Ready node --all"*)
     [ -n "$registered" ] && { echo "node/runner condition met"; exit 0; }
     echo "error: no matching resources found" >&2; exit 1 ;;
@@ -52,4 +54,14 @@ test("up.sh's node wait gives up with a clear message when no node ever register
   const run = sh(fakeKubectl(1000), `. "${waitScript}"; wait_for_node_ready 2`);
   assert.equal(run.status, 1);
   assert.match(run.stderr, /no k3s node registered within 2 s/);
+});
+
+test("up.sh's node wait also waits for the node's Pod range, which adm setup needs", () => {
+  const run = sh(fakeKubectl(1, 6), `. "${waitScript}"; wait_for_node_ready 120; kubectl get nodes -o podCIDR`);
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /10\.42\.0\.0\/24/);
+
+  const never = sh(fakeKubectl(1, 1000), `. "${waitScript}"; wait_for_node_ready 2`);
+  assert.equal(never.status, 1);
+  assert.match(never.stderr, /k3s gave its node no Pod range within 2 s/);
 });
