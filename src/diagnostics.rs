@@ -149,9 +149,10 @@ fn inspect(cli: &Cli, storage_class: &str) -> Value {
     };
     let external_mcp = external_mcp_report(cli, &lifecycle);
     let failover = failover_report(cli, nodes.as_array().map(Vec::len));
+    let agy_gateway = agy_gateway_report(cli, &providers);
     let agent_slots = crate::agent_slots::report(cli);
     let helm = crate::helm_install::report(cli);
-    json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"workspaces":health,"lifecycle":lifecycle,"externalMcp":external_mcp,"failover":failover,"agentSlots":agent_slots,"helm":helm,"providers":providers,"github":github,"infisical":infisical,"state":cli.state_path()})
+    json!({"tools":tools,"cluster":nodes,"clusterError":cluster_error,"storage":storage,"disk":disk,"caches":caches,"models":models,"workspaces":health,"lifecycle":lifecycle,"externalMcp":external_mcp,"failover":failover,"agyGateway":agy_gateway,"agentSlots":agent_slots,"helm":helm,"providers":providers,"github":github,"infisical":infisical,"state":cli.state_path()})
 }
 
 /// Workspaces that should run and don't (ADM-82), from the lifecycle's own
@@ -565,6 +566,121 @@ fn print_failover_report(report: &Value) {
     }
 }
 
+fn agy_signed_in(providers: &Value) -> bool {
+    providers.as_array().is_some_and(|list| {
+        list.iter()
+            .any(|provider| provider["provider"] == "agy" && provider["status"] == "authenticated")
+    })
+}
+
+/// ADM-393 (piece 5e): `adm update` does not wait for `adm-agy-gateway`
+/// rollout (open calls get 25 min), so `adm doctor` warns when `agy` is signed
+/// in and no gateway replica is ready. Silent when `agy` isn't signed in.
+fn agy_gateway_report(cli: &Cli, providers: &Value) -> Value {
+    if !agy_signed_in(providers) {
+        return json!({"status":"not_signed_in"});
+    }
+    match inspect_agy_gateway(cli) {
+        Ok(report) => report,
+        Err(error) => json!({"status":"unavailable","error":format!("{error:#}")}),
+    }
+}
+
+fn inspect_agy_gateway(cli: &Cli) -> Result<Value> {
+    let namespace = &cli.lifecycle_namespace;
+    let output = workspaces::kubectl(
+        cli,
+        &[
+            "-n",
+            namespace,
+            "get",
+            "deployment",
+            "adm-agy-gateway",
+            "--ignore-not-found",
+            "-o",
+            "json",
+        ],
+        None,
+    )?;
+    if output.trim_ascii().is_empty() {
+        return Ok(json!({
+            "status":"warning",
+            "wanted":0,
+            "ready":0,
+            "replicas":[],
+            "problems":[format!("adm-agy-gateway is not installed in namespace {namespace}, so agy workspaces can't reach Google. Run adm update to install it")],
+        }));
+    }
+    let deployment: Value =
+        serde_json::from_slice(&output).context("kubectl returned invalid Deployment JSON")?;
+    let wanted = deployment["spec"]["replicas"].as_u64().unwrap_or(1);
+    let pods = live_pods(cli, "adm-agy-gateway")?;
+    let mut replicas = Vec::new();
+    let mut problems = Vec::new();
+    let mut ready_replicas = 0;
+    for pod in &pods {
+        let name = pod["metadata"]["name"].as_str().unwrap_or("?");
+        let ready = pod_ready(pod);
+        ready_replicas += u64::from(ready);
+        let reason = unscheduled_reason(pod).or_else(|| waiting_reason(pod));
+        replicas.push(json!({
+            "name":name,
+            "node":pod["spec"]["nodeName"],
+            "phase":pod["status"]["phase"],
+            "ready":ready,
+            "reason":reason,
+        }));
+    }
+    if ready_replicas == 0 {
+        for replica in &replicas {
+            if replica["ready"] != true {
+                problems.push(format!(
+                    "{} is not ready ({}){}",
+                    replica["name"].as_str().unwrap_or("?"),
+                    replica["phase"].as_str().unwrap_or("unknown phase"),
+                    replica["reason"]
+                        .as_str()
+                        .map(|reason| format!(": {reason}"))
+                        .unwrap_or_default()
+                ));
+            }
+        }
+        let subject = if pods.is_empty() {
+            "deployment adm-agy-gateway"
+        } else {
+            "pods -l app.kubernetes.io/name=adm-agy-gateway"
+        };
+        problems.push(format!(
+            "no replica is ready, so agy workspaces can't reach Google: see kubectl -n {namespace} describe {subject}"
+        ));
+    }
+    Ok(json!({
+        "status": if problems.is_empty() { "ok" } else { "warning" },
+        "wanted": wanted,
+        "ready": ready_replicas,
+        "replicas": replicas,
+        "problems": problems,
+    }))
+}
+
+fn print_agy_gateway_report(report: &Value) {
+    if report["status"] == "not_signed_in" {
+        return;
+    }
+    println!("Agy gateway:");
+    if report["status"] == "unavailable" {
+        println!(
+            "  couldn't check: {}",
+            report["error"].as_str().unwrap_or("unknown error")
+        );
+        return;
+    }
+    println!("  {} of {} replicas ready", report["ready"], report["wanted"]);
+    for problem in report["problems"].as_array().into_iter().flatten() {
+        println!("  Warning: {}", problem.as_str().unwrap_or(""));
+    }
+}
+
 fn print_external_mcp_report(report: &Value) {
     println!("External MCP:");
     match report["status"].as_str() {
@@ -778,6 +894,7 @@ fn print_doctor_report(report: &Value) {
     }
     print_workspace_health(&report["workspaces"]);
     print_failover_report(&report["failover"]);
+    print_agy_gateway_report(&report["agyGateway"]);
     crate::agent_slots::print_report(&report["agentSlots"]);
     print_external_mcp_report(&report["externalMcp"]);
     println!("Providers:");

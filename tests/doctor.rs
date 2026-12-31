@@ -1007,3 +1007,150 @@ fn doctor_never_calls_failover_healthy_when_it_could_not_check() {
         assert_eq!(report["status"], "unavailable", "{report}");
     }
 }
+
+/// ADM-393 (piece 5e): `adm doctor` warns when `agy` is signed in and no
+/// `adm-agy-gateway` replica is ready, reports ok when one is ready, and prints
+/// nothing when `agy` is not signed in.
+#[test]
+fn doctor_reports_agy_gateway_only_when_agy_is_signed_in() {
+    let run = |providers: Value, deployment: Value, pods: Value| -> (String, Value) {
+        let root = tempfile::tempdir().unwrap();
+        let kubectl = root.path().join("kubectl");
+        for (file, answer) in [("deployment", deployment), ("pods", pods)] {
+            fs::write(root.path().join(file), answer.to_string()).unwrap();
+        }
+        fs::write(
+            &kubectl,
+            r#"#!/usr/bin/python3
+import json,os,sys
+args=sys.argv[1:]
+def answer(name):
+ value=json.load(open(os.path.join(os.path.dirname(__file__),name)))
+ if value is None: sys.exit('Error from server (Forbidden): '+name+' is forbidden')
+ if value!='': print(json.dumps(value))
+if args[:2]==['get','nodes']:
+ print(json.dumps({'items':[{'metadata':{'name':'node-a'},'status':{'conditions':[{'type':'Ready','status':'True'}]}}]}))
+elif args[:2]==['get','storageclass']:
+ print(json.dumps({'metadata':{'name':'adm-replicated'},'provisioner':'driver.longhorn.io'}))
+elif args[:5]==['-n','adm-system','get','deployment','adm-agy-gateway']:
+ answer('deployment')
+elif args[:4]==['-n','adm-system','get','pods'] and 'app.kubernetes.io/name=adm-agy-gateway' in args:
+ answer('pods')
+else: sys.exit(2)
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let providers_body = providers.to_string();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut request = [0u8; 8192];
+                let Ok(received) = stream.read(&mut request) else {
+                    continue;
+                };
+                if received == 0 {
+                    continue;
+                }
+                let headers = String::from_utf8_lossy(&request[..received]).into_owned();
+                let body = if headers.starts_with("GET /health ") {
+                    json!({"status":"ok","service":"adm-lifecycle","release":"sha-new"}).to_string()
+                } else if headers.starts_with("GET /v1/provider-auth/providers ") {
+                    providers_body.clone()
+                } else if headers.starts_with("GET /v1/infisical/status ") {
+                    json!({"infisical":{"status":"not_configured"}}).to_string()
+                } else {
+                    json!([]).to_string()
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        let invoke = |arguments: &[&str]| {
+            let output = adm_command()
+                .env("XDG_CONFIG_HOME", root.path().join("config"))
+                .args(["--state-dir"])
+                .arg(root.path().join("state"))
+                .args(["--kubectl"])
+                .arg(&kubectl)
+                .args(["--lifecycle-url", &url])
+                .args(arguments)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            String::from_utf8(output.stdout).unwrap()
+        };
+        let text = invoke(&["doctor"]);
+        let report: Value = serde_json::from_str(&invoke(&["doctor", "--json"])).unwrap();
+        (text, report["agyGateway"].clone())
+    };
+
+    let signed_in = json!([{"provider":"agy","name":"Google Antigravity","status":"authenticated"}]);
+    let signed_out = json!([{"provider":"agy","name":"Google Antigravity","status":"unauthenticated"}]);
+    let gateway_dep = json!({"metadata":{"name":"adm-agy-gateway"},"spec":{"replicas":2}});
+    let ready_pod = |name: &str| {
+        json!({"metadata":{"name":name},"spec":{"nodeName":"node-a"},"status":{"phase":"Running","conditions":[{"type":"PodScheduled","status":"True"},{"type":"Ready","status":"True"}]}})
+    };
+    let unready_pod = json!({"metadata":{"name":"adm-agy-gateway-a"},"spec":{"nodeName":"node-a"},"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"True"},{"type":"Ready","status":"False"}],"containerStatuses":[{"name":"agy-gateway","state":{"waiting":{"reason":"ImagePullBackOff","message":"Back-off pulling image"}}}]}});
+
+    // 1. Not signed in: prints nothing about the gateway (even when gateway has no pods).
+    let (text, report) = run(signed_out, json!(""), json!({"items":[]}));
+    assert!(!text.contains("Agy gateway"), "unexpected gateway section when signed out:\n{text}");
+    assert_eq!(report["status"], "not_signed_in", "{report}");
+
+    // 2. Signed in, Deployment missing: warns.
+    let (text, report) = run(signed_in.clone(), json!(""), json!({"items":[]}));
+    assert!(
+        text.contains("Agy gateway:\n")
+            && text.contains("Warning: adm-agy-gateway is not installed in namespace adm-system"),
+        "{text}"
+    );
+    assert_eq!(report["status"], "warning", "{report}");
+    assert_eq!(report["ready"], 0);
+
+    // 3. Signed in, 0 replicas ready: warns and names the pod reason.
+    let (text, report) = run(
+        signed_in.clone(),
+        gateway_dep.clone(),
+        json!({"items":[unready_pod]}),
+    );
+    assert!(
+        text.contains("Agy gateway:\n  0 of 2 replicas ready\n")
+            && text.contains("Warning: adm-agy-gateway-a is not ready (Pending): ImagePullBackOff: Back-off pulling image")
+            && text.contains("Warning: no replica is ready, so agy workspaces can't reach Google"),
+        "{text}"
+    );
+    assert_eq!(report["status"], "warning", "{report}");
+    assert_eq!(report["ready"], 0);
+
+    // 4. Signed in, 1 or 2 replicas ready: ok, no warning.
+    let (text, report) = run(
+        signed_in.clone(),
+        gateway_dep.clone(),
+        json!({"items":[ready_pod("adm-agy-gateway-a")]}),
+    );
+    assert!(
+        text.contains("Agy gateway:\n  1 of 2 replicas ready\n")
+            && !text.contains("Warning: no replica is ready, so agy workspaces"),
+        "{text}"
+    );
+    assert_eq!(report["status"], "ok", "{report}");
+    assert_eq!(report["ready"], 1);
+
+    // 5. Signed in, kubectl fails: unavailable, never calls it ok.
+    let (text, report) = run(signed_in, Value::Null, json!({"items":[]}));
+    assert!(
+        text.contains("Agy gateway:\n  couldn't check: ") && text.contains("deployment is forbidden"),
+        "{text}"
+    );
+    assert_eq!(report["status"], "unavailable", "{report}");
+}

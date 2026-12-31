@@ -653,6 +653,191 @@ spec:
       port: 5000
       targetPort: registry
 ---
+# Agy Google gateway (ADM-393): holds no Kubernetes RBAC and no Secret; signs
+# outbound calls to Google for admitted agy coding workspaces using short-lived
+# tokens fetched per workspace from the lifecycle over its own projected token.
+# Two replicas on different nodes when there is room, 25-minute graceful drain.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: adm-agy-gateway
+  namespace: adm-system
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: adm-agy-gateway
+  namespace: adm-system
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: adm-agy-gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: adm-agy-gateway
+    spec:
+      serviceAccountName: adm-agy-gateway
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # Open streaming calls get 25 minutes to finish on shutdown.
+      terminationGracePeriodSeconds: 1560
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: adm-agy-gateway
+      containers:
+        - name: agy-gateway
+          image: ghcr.io/nwylynko/agentic-dev-machines:latest
+          imagePullPolicy: IfNotPresent
+          command: ["node", "/opt/adm/agy-gateway.mjs"]
+          args:
+            - --port
+            - "7436"
+            - --probe-port
+            - "7437"
+            - --control-port
+            - "7438"
+            - --lifecycle-url
+            - http://adm-lifecycle.adm-system.svc.cluster.local:7433
+            - --identity-token-file
+            - /var/run/adm-identity/token
+          ports:
+            - name: http
+              containerPort: 7436
+            - name: probe
+              containerPort: 7437
+            - name: control
+              containerPort: 7438
+          readinessProbe:
+            httpGet:
+              path: /ready
+              port: probe
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: probe
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              memory: 768Mi
+          securityContext:
+            runAsUser: 1000
+            runAsGroup: 1000
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: identity
+              mountPath: /var/run/adm-identity
+              readOnly: true
+      volumes:
+        - name: identity
+          projected:
+            sources:
+              - serviceAccountToken:
+                  audience: adm-lifecycle
+                  expirationSeconds: 3600
+                  path: token
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: adm-agy-gateway
+  namespace: adm-system
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: adm-agy-gateway
+  ports:
+    - name: http
+      port: 7436
+      targetPort: http
+---
+# Ingress: main port 7436 only from agy workspace Pods; control port 7438 only
+# from the lifecycle Pod. Kubelet probes from the local node reach probe port
+# 7437 without a Pod ingress rule, just as for workspace-isolation and
+# browser-isolation. Egress: DNS, lifecycle 7433, and public TCP 443.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: adm-agy-gateway
+  namespace: adm-system
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: adm-agy-gateway
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              app.kubernetes.io/managed-by: adm
+          podSelector:
+            matchLabels:
+              adm.dev/harness: agy
+      ports:
+        - protocol: TCP
+          port: 7436
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: adm-lifecycle
+      ports:
+        - protocol: TCP
+          port: 7438
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: adm-lifecycle
+      ports:
+        - protocol: TCP
+          port: 7433
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+      ports:
+        - protocol: TCP
+          port: 443
+---
 # External MCP (TASK-238): Claude on any device runs the real adm CLI here
 # through one Code Mode tool. It acts as the operator's CLI, so it is bound to
 # cluster-admin; only clients the operator approved with

@@ -1163,3 +1163,51 @@ fn an_update_starts_the_controller_that_a_cut_off_one_left_stopped() {
     assert_eq!(cluster.controller()["replicas"], 1);
     assert_eq!(controller.images(), [NEW, NEW]);
 }
+
+/// ADM-393 (piece 5e): an installation from before adm-agy-gateway gets it on
+/// its next `adm update` with the release's image, and the update returns
+/// without waiting for gateway Pods to finish their 25-minute drain.
+#[test]
+fn an_update_installs_adm_agy_gateway_without_waiting_for_its_rollout() {
+    let mut cluster = Cluster::start().without_longhorn();
+    let kubeconfig = cluster.api.kubeconfig();
+    // Simulate an installation from before adm-agy-gateway existed.
+    for kind in ["deployment", "service", "networkpolicy", "serviceaccount"] {
+        done(kubectl(
+            &kubeconfig,
+            &[
+                "-n",
+                "adm-system",
+                "delete",
+                kind,
+                "adm-agy-gateway",
+                "--ignore-not-found",
+            ],
+            None,
+        ));
+    }
+    assert_eq!(cluster.get(&["deployment", "adm-agy-gateway"]), Value::Null);
+
+    // Controller only makes Pods for adm-lifecycle; adm-agy-gateway stays at
+    // 0 ready replicas, so an update that waited on it would time out.
+    let _controller = Controller::start(&mut cluster, Runs::Works, Runs::Works);
+    let kubelet = Kubelet::start(&cluster, Pulls::Work);
+    let output = cluster.start_adm(&["__update-services"]).wait_with_output().unwrap();
+    kubelet.stop();
+    let told = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "{told}");
+
+    let gateway = cluster.get(&["deployment", "adm-agy-gateway"]);
+    assert_eq!(
+        gateway["spec"]["template"]["spec"]["containers"][0]["image"],
+        NEW,
+        "{gateway}"
+    );
+    assert_ne!(cluster.get(&["serviceaccount", "adm-agy-gateway"]), Value::Null);
+    assert_ne!(cluster.get(&["service", "adm-agy-gateway"]), Value::Null);
+    assert_ne!(cluster.get(&["networkpolicy", "adm-agy-gateway"]), Value::Null);
+}

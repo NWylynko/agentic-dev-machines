@@ -279,6 +279,96 @@ test("a bot with --browser opens a public page in its own isolated browser Pod, 
   await destroyPassed("ci-browser-bot", "ci-other-bot");
 });
 
+// ADM-393 (piece 5e): an agy coding workspace reaches adm-agy-gateway's main
+// port (7436), a Pi workspace does not, and neither can reach the gateway's
+// control port (7438) or probe port (7437). Tests the real NetworkPolicies and
+// gateway listener without calling Google (no upstream-override flag exists on
+// the gateway).
+test("an agy workspace reaches adm-agy-gateway on its main port, a Pi workspace does not, and neither reaches its control port", async () => {
+  await kubectl("-n", "adm-system", "rollout", "status", "deploy/adm-agy-gateway", "--timeout=180s");
+  const gatewayPods = JSON.parse(
+    await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-agy-gateway", "-o", "json"),
+  ).items.filter((pod) => pod.status.phase === "Running" && !pod.metadata.deletionTimestamp);
+  assert.equal(gatewayPods.length, 2, JSON.stringify(gatewayPods.map((p) => [p.metadata.name, p.status.phase])));
+  const gatewayPodIp = gatewayPods[0].status.podIP;
+  assert.ok(gatewayPodIp, "gateway Pod has an IP");
+
+  // Seed a synthetic agy login in provider-auth (just as up.sh seeds claude)
+  // so `adm create --harness agy` passes login admission, and clean up via
+  // `adm logout agy` in finally.
+  await kubectl(
+    "-n", "adm-system", "exec", "deploy/adm-lifecycle", "-c", "provider-auth", "--",
+    "node", "--input-type=module", "-e",
+    `import { readFileSync, writeFileSync } from "node:fs";
+     const path = "/var/lib/adm/provider-auth/auth.json";
+     const auth = JSON.parse(readFileSync(path, "utf8"));
+     auth.agy = { type: "oauth", access: "adm-ci-agy-access", refresh: "adm-ci-agy-refresh", expires: Date.now() + 30 * 86400000 };
+     writeFileSync(path, JSON.stringify(auth), { mode: 0o600 });`,
+  );
+  await kubectl("-n", "adm-system", "exec", "deploy/adm-lifecycle", "-c", "provider-auth", "--", "node", "-e", 'process.kill(1, "SIGTERM")');
+
+  try {
+    await eventually("provider-auth reports agy authenticated and doctor sees ready gateway replicas", async () => {
+      const doctor = await adm("doctor");
+      assert.match(doctor, /agy: authenticated/, doctor);
+      assert.match(doctor, /Agy gateway:\n {2}2 of 2 replicas ready/, doctor);
+    }, 120_000);
+
+    await adm("create", "ci-agy", "--harness", "agy", ...small);
+    await adm("create", "ci-pi", "--harness", "pi", ...small);
+
+    // Only the agy workspace gets the gateway env vars and projected token.
+    const agyEnv = (await inWorkspace("ci-agy", 'printf "%s\\n%s\\n" "$ADM_AGY_GATEWAY_URL" "$ADM_AGY_GATEWAY_TOKEN_FILE" && test -s "$ADM_AGY_GATEWAY_TOKEN_FILE" && echo token-ok')).trim();
+    assert.equal(
+      agyEnv,
+      "http://adm-agy-gateway.adm-system.svc.cluster.local:7436\n/var/run/adm-agy-gateway/token\ntoken-ok",
+    );
+    const piEnv = (await inWorkspace("ci-pi", 'printf "%s|%s" "${ADM_AGY_GATEWAY_URL:-}" "${ADM_AGY_GATEWAY_TOKEN_FILE:-}"')).trim();
+    assert.equal(piEnv, "|");
+
+    const httpCode = async (name, url, method = "GET") =>
+      (await inWorkspace(name, `curl -s -X ${method} -o /dev/null -m 8 -w '%{http_code}' '${url}' || true`)).trim();
+
+    // Non-allowlisted path returns 403 AGY_CALL_REFUSED from the gateway itself
+    // without making any call to Google.
+    const serviceUrl = "http://adm-agy-gateway.adm-system.svc.cluster.local:7436/google/www.googleapis.com/not-allowed";
+    const podMainUrl = `http://${gatewayPodIp}:7436/google/www.googleapis.com/not-allowed`;
+    const controlUrl = `http://${gatewayPodIp}:7438/v1/recheck`;
+    const probeUrl = `http://${gatewayPodIp}:7437/ready`;
+
+    await eventually("ci-agy reaches gateway Service on port 7436", async () =>
+      assert.equal(await httpCode("ci-agy", serviceUrl), "403"), 60_000);
+    await eventually("ci-agy reaches gateway Pod on port 7436", async () =>
+      assert.equal(await httpCode("ci-agy", podMainUrl), "403"), 60_000);
+
+    // Pi workspace cannot reach the gateway's main port (Service or Pod IP).
+    for (const url of [serviceUrl, podMainUrl]) {
+      await eventually(`ci-pi is kept from ${url}`, async () =>
+        assert.equal(await httpCode("ci-pi", url), "000"), 60_000);
+    }
+
+    // Neither agy nor Pi can reach the gateway's control port (7438) or probe port (7437).
+    for (const name of ["ci-agy", "ci-pi"]) {
+      for (const [url, method] of [[controlUrl, "POST"], [probeUrl, "GET"]]) {
+        await eventually(`${name} is kept from ${url}`, async () =>
+          assert.equal(await httpCode(name, url, method), "000"), 60_000);
+      }
+    }
+
+    // The lifecycle Pod can reach the gateway's control port (7438).
+    const recheck = await kubectl(
+      "-n", "adm-system", "exec", "deploy/adm-lifecycle", "-c", "provider-auth", "--",
+      "node", "-e",
+      `fetch(${JSON.stringify(controlUrl)}, { method: "POST" }).then((r) => console.log(r.status))`,
+    );
+    assert.equal(recheck.trim(), "200", recheck);
+
+    await destroyPassed("ci-agy", "ci-pi");
+  } finally {
+    await adm("logout", "agy").catch(() => {});
+  }
+});
+
 test("adm resize changes a workspace's memory in place, keeps it on a new Pod, and refuses a decrease below use", async () => {
   await adm("create", "ci-resize", "--harness", "none", "--no-attach", "--no-repositories", "--storage-size", "2Gi", "--cpu", "1", "--memory", "1Gi");
   const namespace = await namespaceOf("ci-resize");
