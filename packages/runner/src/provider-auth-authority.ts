@@ -688,6 +688,7 @@ export async function createProviderAuthAuthority({
     refreshOnCreate: false,
   });
   const agyCleanups = new Set<Promise<void>>();
+  const agyClosing = new AbortController();
   const trackAgyCleanup = (cleanup: Promise<void>) => {
     agyCleanups.add(cleanup);
     void cleanup.finally(() => agyCleanups.delete(cleanup));
@@ -699,6 +700,7 @@ export async function createProviderAuthAuthority({
     refreshTimeoutMs: agyRefreshTimeoutMs,
     permanentFailurePattern: PERMANENT_REFRESH_FAILURE,
     trackCleanup: trackAgyCleanup,
+    closing: agyClosing.signal,
   });
   registerAgyProvider(runtime, agyOAuth);
   configure?.(runtime);
@@ -833,7 +835,9 @@ export async function createProviderAuthAuthority({
           const stillSame =
             providerId !== AGY_PROVIDER_ID ||
             sameStoredCredential(
-              await readStoredCredential(AGY_PROVIDER_ID).catch(() => undefined),
+              await readStoredCredential(AGY_PROVIDER_ID).catch(
+                () => undefined,
+              ),
               agyBefore,
             );
           if (stillSame)
@@ -1565,6 +1569,8 @@ export async function createProviderAuthAuthority({
       refreshSchedulingClosed = true;
       for (const providerId of [...providerRefreshTimers.keys()])
         cancelProviderCredentialRefresh(providerId);
+      // The next owner's authority waits for this one to close.
+      agyClosing.abort();
       await Promise.allSettled(providerRefreshesInFlight.values());
       for (const operation of operations.values())
         operation.controller.abort(reason);

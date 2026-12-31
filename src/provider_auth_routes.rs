@@ -167,10 +167,7 @@ fn model_login(call: &Call) -> Answer<Value> {
             .into());
     }
     if caller.no_control {
-        crate::no_control::refuse_other_login(
-            &caller,
-            provider == crate::claude_agents::CLAUDE_HARNESS,
-        )?;
+        crate::no_control::refuse_other_login(&caller, &provider)?;
     }
     pass_on(call)
 }
@@ -178,7 +175,7 @@ fn model_login(call: &Call) -> Answer<Value> {
 fn claude_login(call: &Call) -> Answer<Value> {
     call.cli().check_lifecycle_fence()?;
     let caller = running_caller(call, &call.cli().store()?)?;
-    crate::no_control::refuse_other_login(&caller, true)?;
+    crate::no_control::refuse_other_login(&caller, crate::claude_agents::CLAUDE_HARNESS)?;
     pass_on_for_boot(call, &caller)
 }
 

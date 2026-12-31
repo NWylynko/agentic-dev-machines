@@ -1154,3 +1154,51 @@ test(
     assert.ok(!allLogs.includes(badSentinel), "bad sentinel must not be logged");
   },
 );
+
+test(
+  "closing provider-auth ends a hung agy renewal at once, and keeps the stored login",
+  { timeout: 30_000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "adm-agy-close-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    const fake = await createFakeAgy(directory);
+    const authPath = join(directory, "authority", "auth.json");
+    await mkdir(dirname(authPath), { recursive: true });
+    const agy = agySeed(
+      "agy-access-close-secret",
+      "agy-refresh-close-secret",
+      Date.now() + 5 * MINUTE,
+    );
+    await writeFile(authPath, JSON.stringify({ agy }));
+    const authority = await createProviderAuthAuthority({
+      authPath,
+      agyBin: fake.scriptPath,
+      refreshScheduler: createManualRefreshScheduler(),
+      log: () => {},
+    });
+    await new Promise((resolve) =>
+      authority.server.listen(0, "127.0.0.1", resolve),
+    );
+    const gate = join(directory, "never");
+    await fake.setConfig({ usageMode: "renew", usageGateFile: gate });
+    const pending = fetch(
+      `http://127.0.0.1:${authority.server.address().port}/v1/agy/access-token`,
+      { method: "POST" },
+    ).catch(() => {});
+    await waitFor(
+      async () => (await readdir(fake.stateDir)).includes("usage-started-1"),
+      "agy usage to hang",
+    );
+    const started = Date.now();
+    await authority.close();
+    assert.ok(Date.now() - started < 5_000, `${Date.now() - started} ms`);
+    await pending;
+    assert.deepEqual(JSON.parse(await readFile(authPath, "utf8")).agy, agy);
+    assert.deepEqual(
+      (await readdir(dirname(authPath))).filter((name) =>
+        name.startsWith("agy-home-"),
+      ),
+      [],
+    );
+  },
+);

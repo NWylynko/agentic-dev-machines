@@ -51,8 +51,21 @@ pub(crate) fn refuse_other(caller: &Workspace, target: &Workspace) -> Result<()>
 }
 
 /// Of the installation's model logins, it gets those of the harness it runs.
-pub(crate) fn refuse_other_login(caller: &Workspace, for_claude: bool) -> Result<()> {
-    if caller.no_control && for_claude != crate::is_claude(caller) {
+pub(crate) fn refuse_other_login(caller: &Workspace, provider: &str) -> Result<()> {
+    if !caller.no_control {
+        return Ok(());
+    }
+    let allowed = match caller.harness.as_deref() {
+        Some(crate::claude_agents::CLAUDE_HARNESS) => {
+            provider == crate::claude_agents::CLAUDE_HARNESS
+        }
+        Some(crate::claude_agents::AGY_HARNESS) => provider == crate::claude_agents::AGY_HARNESS,
+        _ => !matches!(
+            provider,
+            crate::claude_agents::CLAUDE_HARNESS | crate::claude_agents::AGY_HARNESS
+        ),
+    };
+    if !allowed {
         return Err(Refusal::new(403, "BOT_WITHOUT_CONTROL")
             .because(format!(
                 "bot {} was created without control, so it gets only the logins of its own harness",

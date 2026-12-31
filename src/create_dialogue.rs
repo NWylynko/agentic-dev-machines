@@ -116,6 +116,7 @@ fn ask_harness(cli: &Cli, role: &str) -> Result<String> {
         &[
             "pi",
             claude_agents::CLAUDE_HARNESS,
+            claude_agents::AGY_HARNESS,
             claude_agents::NO_AGENT_HARNESS,
         ]
     } else {
@@ -147,13 +148,13 @@ fn ask_harness(cli: &Cli, role: &str) -> Result<String> {
 
 /// Enter leaves the model to admission, which fills the harness's default.
 fn ask_model(cli: &Cli, harness: &str) -> Result<Option<String>> {
-    let (key, form) = if harness == claude_agents::CLAUDE_HARNESS {
-        (
+    let (key, form) = match harness {
+        claude_agents::CLAUDE_HARNESS => (
             models::DEFAULT_MODEL_CLAUDE,
             "opus, sonnet, haiku or a claude-* id",
-        )
-    } else {
-        (models::DEFAULT_MODEL_PI, "PROVIDER/MODEL_ID")
+        ),
+        claude_agents::AGY_HARNESS => (models::DEFAULT_MODEL_AGY, "a gemini-* or claude-* id"),
+        _ => (models::DEFAULT_MODEL_PI, "PROVIDER/MODEL_ID"),
     };
     let default = match settings::client_value(cli, key)? {
         Some(model) => format!("{model}, the {key}"),

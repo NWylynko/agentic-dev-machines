@@ -233,7 +233,7 @@ fn admit_operation(call: &Call) -> Answer<Admitted> {
     let mut request = request_from_json(&prepared.request).map_err(BadBody::from)?;
     if let OperationRequest::Create { spec, .. } = &mut request {
         crate::claude_agents::require_no_agent_options(spec, prepared.default_harness)?;
-        crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
+        crate::claude_agents::require_harness_login(spec.harness.as_deref())?;
         crate::claude_agents::require_model_login(spec)?;
         crate::connectors::admit_create_connectors(spec)?;
         crate::client_release::apply_browser_image(spec)?;
@@ -541,9 +541,9 @@ fn admit_bot_operation(call: &Call) -> Answer<Admitted> {
             );
             spec.created_by_bot = Some(bot.id);
             crate::claude_agents::refuse_no_agent_from_bot(spec, prepared.default_harness)?;
-            // Nobody types to a bot's agent: its Claude starts on the task.
-            crate::claude_agents::require_claude_task(spec)?;
-            crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
+            // Nobody types to a bot's agent: Claude and agy start on the task.
+            crate::claude_agents::require_initial_task(spec)?;
+            crate::claude_agents::require_harness_login(spec.harness.as_deref())?;
             crate::claude_agents::require_model_login(spec)?;
             crate::connectors::admit_create_connectors(spec)?;
         }

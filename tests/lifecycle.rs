@@ -8588,15 +8588,23 @@ fn start_claude_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
                     .unwrap_or_else(|_| "unauthenticated".into());
                 let xai = fs::read_to_string(root.join("xai-login"))
                     .unwrap_or_else(|_| "unauthenticated".into());
-                (
-                    "200 OK",
-                    json!([
-                        {"provider":"anthropic","name":"Anthropic","authTypes":["oauth"],"authenticated":"oauth","status":"authenticated"},
-                        {"provider":"claude","name":"Claude Code","authTypes":["oauth"],"authenticated":null,"status":login.trim()},
-                        {"provider":"openai","name":"OpenAI","authTypes":["oauth"],"authenticated":null,"status":openai.trim(),"cause":"invalid_grant"},
-                        {"provider":"xai","name":"xAI","authTypes":["api_key"],"authenticated":null,"status":xai.trim()}
-                    ]),
-                )
+                let mut providers = vec![
+                    json!({"provider":"anthropic","name":"Anthropic","authTypes":["oauth"],"authenticated":"oauth","status":"authenticated"}),
+                    json!({"provider":"claude","name":"Claude Code","authTypes":["oauth"],"authenticated":null,"status":login.trim()}),
+                    json!({"provider":"openai","name":"OpenAI","authTypes":["oauth"],"authenticated":null,"status":openai.trim(),"cause":"invalid_grant"}),
+                    json!({"provider":"xai","name":"xAI","authTypes":["api_key"],"authenticated":null,"status":xai.trim()}),
+                ];
+                if let Ok(agy) = fs::read_to_string(root.join("agy-login")) {
+                    providers.push(json!({
+                        "provider":"agy",
+                        "name":"Antigravity",
+                        "authTypes":["oauth"],
+                        "authenticated": if agy.trim() == "authenticated" { json!("oauth") } else { Value::Null },
+                        "status": agy.trim(),
+                        "cause": "token_revoked"
+                    }));
+                }
+                ("200 OK", Value::Array(providers))
             } else if first_line.starts_with("GET /v1/connectors ") {
                 let connectors = fs::read_to_string(root.join("connector-records.json"));
                 (
@@ -9151,6 +9159,525 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
         updated_bot["image"],
         "ghcr.io/example/adm-bot:explicit-update"
     );
+
+    stop_http_stub(runner_port, runner);
+    stop_http_stub(authority_port, authority);
+}
+
+// ADM-393: harness agy coding workspaces require an authenticated agy login,
+// refuse bots and --effort, default to default-model-agy (gemini-4-neon-high),
+// send the first task once to the runner's /input with a requestId from the
+// workspace ID (also on a retried create, and for a bot's createAgent using
+// messageManager), work with list/status/history/prompt/abort, and refuse
+// adm NAME and adm attach NAME with the no-screen message.
+#[test]
+fn agy_coding_agents_require_login_send_initial_task_once_and_refuse_bots_and_attach() {
+    use std::sync::{Arc, Mutex};
+    let root = tempfile::tempdir().unwrap();
+    let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
+    fs::write(root.path().join("claude-login"), "unauthenticated").unwrap();
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+
+    // Fake workspace runner serving /runtime-status, /input, /history and /abort.
+    let runner_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let runner_port = runner_listener.local_addr().unwrap().port();
+    let runner_url = format!("http://127.0.0.1:{runner_port}");
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(
+        root.path().join("runtime-status-port"),
+        runner_port.to_string(),
+    )
+    .unwrap();
+    fs::write(root.path().join("runtime-ip"), "127.0.0.1").unwrap();
+    let inputs: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let aborts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_next_input = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inputs_server = Arc::clone(&inputs);
+    let aborts_server = Arc::clone(&aborts);
+    let fail_next_server = Arc::clone(&fail_next_input);
+    let runner = thread::spawn(move || {
+        for mut stream in runner_listener.incoming().flatten() {
+            let Some(FakeServerRequest {
+                first_line, body, ..
+            }) = read_fake_server_request(&mut stream)
+            else {
+                continue;
+            };
+            if first_line.starts_with("GET /shutdown ") {
+                break;
+            }
+            let path = first_line.split_whitespace().nth(1).unwrap_or("");
+            let (status, answer) = if first_line.starts_with("GET /health ") {
+                ("200 OK", json!({"status":"ok"}))
+            } else if path.ends_with("/runtime-status") {
+                (
+                    "200 OK",
+                    json!({"activity":{"status":"idle"},"selectedModel":null}),
+                )
+            } else if first_line.starts_with("POST ") && path.ends_with("/input") {
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+                inputs_server
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), parsed.clone()));
+                if fail_next_server.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    (
+                        "500 Internal Server Error",
+                        json!({"error":{"code":"TEMP_FAIL","message":"simulated failure after input"}}),
+                    )
+                } else if parsed.get("waitMs").is_some() {
+                    (
+                        "200 OK",
+                        json!({"status":"accepted","queued":false,"turn":{"status":"completed","reply":"done from agy"}}),
+                    )
+                } else {
+                    ("202 Accepted", json!({"status":"accepted","queued":false}))
+                }
+            } else if first_line.starts_with("GET ") && path.contains("/history") {
+                (
+                    "200 OK",
+                    json!({"harness":"agy","events":[{"kind":"assistant","text":"hello"}],"nextAfter":1,"hasMore":false}),
+                )
+            } else if first_line.starts_with("POST ") && path.ends_with("/abort") {
+                aborts_server.lock().unwrap().push(path.to_owned());
+                ("200 OK", json!({"status":"aborted"}))
+            } else if first_line.starts_with("PUT /v1/workspaces/")
+                || first_line.starts_with("DELETE /v1/workspaces/")
+            {
+                ("200 OK", json!({"ok":true}))
+            } else {
+                ("404 Not Found", json!({"error":{"code":"NOT_FOUND"}}))
+            };
+            answer_fake_server_request(&mut stream, status, answer.to_string());
+        }
+    });
+
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+
+    let adm = |arguments: &[&str]| {
+        adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let operator = |method: &str, path: &str, body: Option<&Value>| {
+        request_with_token(&url, method, path, body, Some("synthetic-lifecycle-token")).unwrap()
+    };
+    let completed = |operation_id: &str| -> Value {
+        let receipt: Value = wait_for(|| {
+            operator("GET", &format!("/v1/operations/{operation_id}"), None)
+                .json::<Value>()
+                .ok()
+                .filter(|receipt| receipt["status"] == "completed")
+        });
+        operator(
+            "GET",
+            &format!(
+                "/v1/workspaces/{}",
+                receipt["workspaceId"].as_str().unwrap()
+            ),
+            None,
+        )
+        .json()
+        .unwrap()
+    };
+
+    // Default model for agy is gemini-4-neon-high.
+    let default_model = adm(&["settings", "get", "default-model-agy"]);
+    assert!(
+        default_model.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default_model.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&default_model.stdout).trim(),
+        "gemini-4-neon-high"
+    );
+
+    // 1. Unknown agy provider counts as not signed in; refused before anything is made.
+    let unknown_provider = adm(&["create", "agy-no-login", "--harness", "agy", "--json"]);
+    assert!(!unknown_provider.status.success());
+    let stderr = String::from_utf8_lossy(&unknown_provider.stderr);
+    assert!(
+        stderr.contains("agy is not signed in to this installation: run adm login agy"),
+        "{stderr}"
+    );
+    // Unauthenticated agy provider: same refusal.
+    fs::write(root.path().join("agy-login"), "unauthenticated").unwrap();
+    let unauth = adm(&["create", "agy-no-login", "--harness", "agy", "--json"]);
+    assert!(!unauth.status.success());
+    let stderr = String::from_utf8_lossy(&unauth.stderr);
+    assert!(
+        stderr.contains("agy is not signed in to this installation: run adm login agy"),
+        "{stderr}"
+    );
+    // Expired agy login: its own message.
+    fs::write(root.path().join("agy-login"), "login_expired").unwrap();
+    let expired = adm(&["create", "agy-no-login", "--harness", "agy", "--json"]);
+    assert!(!expired.status.success());
+    let stderr = String::from_utf8_lossy(&expired.stderr);
+    assert!(
+        stderr.contains("expired") && stderr.contains("run adm login agy"),
+        "{stderr}"
+    );
+    let listed: Value = operator("GET", "/v1/workspaces", None).json().unwrap();
+    assert!(
+        !listed.to_string().contains("agy-no-login"),
+        "refused creates leave no workspace: {listed}"
+    );
+
+    // Authenticate agy now.
+    fs::write(root.path().join("agy-login"), "authenticated").unwrap();
+
+    // 2. A bot on agy is refused, and --effort and bad models are refused.
+    let bot_agy = adm(&["create", "agy-bot", "--role", "bot", "--harness", "agy"]);
+    assert!(!bot_agy.status.success());
+    let stderr = String::from_utf8_lossy(&bot_agy.stderr);
+    assert!(stderr.contains("agy") && stderr.contains("bot"), "{stderr}");
+    let bad_effort = adm(&["create", "agy-eff", "--harness", "agy", "--effort", "high"]);
+    assert!(!bad_effort.status.success());
+    let stderr = String::from_utf8_lossy(&bad_effort.stderr);
+    assert!(
+        stderr.contains("agy") && stderr.contains("--effort"),
+        "{stderr}"
+    );
+    let bad_model = adm(&[
+        "create",
+        "agy-bad-model",
+        "--harness",
+        "agy",
+        "--model",
+        "xai/grok-4.7",
+    ]);
+    assert!(!bad_model.status.success());
+    let stderr = String::from_utf8_lossy(&bad_model.stderr);
+    assert!(
+        stderr.contains("harness agy")
+            && stderr.contains("gemini-*")
+            && stderr.contains("claude-*"),
+        "{stderr}"
+    );
+
+    // Setting default-model-agy to a bare claude-* id works (and unsetting resets to gemini-4-neon-high).
+    let set_claude_agy = adm(&[
+        "settings",
+        "set",
+        "default-model-agy",
+        "claude-sonnet-5-5-high",
+    ]);
+    assert!(
+        set_claude_agy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_claude_agy.stderr)
+    );
+    let unset_agy = adm(&["settings", "unset", "default-model-agy"]);
+    assert!(
+        unset_agy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unset_agy.stderr)
+    );
+    let reset_model = adm(&["settings", "get", "default-model-agy"]);
+    assert_eq!(
+        String::from_utf8_lossy(&reset_model.stdout).trim(),
+        "gemini-4-neon-high"
+    );
+
+    // 3. Create idle agy agent without --prompt (even without a TTY): uses default-model-agy
+    // and sends no /input.
+    let idle_out = adm(&["create", "agy-idle", "--harness", "agy", "--json"]);
+    assert!(
+        idle_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&idle_out.stderr)
+    );
+    let idle_ws: Value = serde_json::from_slice(&idle_out.stdout).unwrap();
+    assert_eq!(idle_ws["harness"], "agy", "{idle_ws}");
+    assert_eq!(
+        idle_ws["model"],
+        json!({"provider":"agy","id":"gemini-4-neon-high"}),
+        "{idle_ws}"
+    );
+    assert!(
+        inputs.lock().unwrap().is_empty(),
+        "idle agy agent gets no /input: {:?}",
+        inputs.lock().unwrap()
+    );
+
+    // 4. Create agy agent with --prompt and --model; fail first /input once, then retry
+    // the same operationId -> same requestId made from workspace ID, no exec, task not in
+    // workspace.json, and retrying after completion sends nothing more.
+    fail_next_input.store(true, std::sync::atomic::Ordering::SeqCst);
+    let retry_op = "0b5c2a41-58f4-4a39-9d55-0b7f4a393001";
+    let first_try = adm(&[
+        "create",
+        "agy-task",
+        "--harness",
+        "agy",
+        "--model",
+        "gemini-2.5-pro",
+        "--prompt",
+        "Implement piece 3.",
+        "--operation-id",
+        retry_op,
+        "--json",
+    ]);
+    assert!(
+        !first_try.status.success(),
+        "first try should fail on simulated 500"
+    );
+    let second_try = adm(&[
+        "create",
+        "agy-task",
+        "--harness",
+        "agy",
+        "--model",
+        "gemini-2.5-pro",
+        "--prompt",
+        "Implement piece 3.",
+        "--operation-id",
+        retry_op,
+        "--json",
+    ]);
+    assert!(
+        second_try.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second_try.stderr)
+    );
+    let task_ws: Value = serde_json::from_slice(&second_try.stdout).unwrap();
+    let task_id = task_ws["id"].as_str().unwrap().to_owned();
+    assert_eq!(task_ws["harness"], "agy");
+    assert_eq!(
+        task_ws["model"],
+        json!({"provider":"agy","id":"gemini-2.5-pro"})
+    );
+    // Retrying an already-completed create sends no third /input.
+    let third_try = adm(&[
+        "create",
+        "agy-task",
+        "--harness",
+        "agy",
+        "--model",
+        "gemini-2.5-pro",
+        "--prompt",
+        "Implement piece 3.",
+        "--operation-id",
+        retry_op,
+        "--json",
+    ]);
+    assert!(
+        third_try.status.success(),
+        "{}",
+        String::from_utf8_lossy(&third_try.stderr)
+    );
+    {
+        let recorded = inputs.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "failed attempt + retry only: {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, format!("/v1/workspaces/{task_id}/input"));
+        assert_eq!(recorded[1].0, format!("/v1/workspaces/{task_id}/input"));
+        let req_id_0 = recorded[0].1["requestId"].as_str().unwrap();
+        let req_id_1 = recorded[1].1["requestId"].as_str().unwrap();
+        assert_eq!(
+            req_id_0, req_id_1,
+            "retried create reuses the same requestId"
+        );
+        assert!(
+            req_id_0.contains(&task_id),
+            "requestId is derived from workspace ID: {req_id_0}"
+        );
+        assert_eq!(recorded[1].1["message"], "Implement piece 3.");
+    }
+    // Task is never written to workspace.json, and no kubectl exec ran for agy.
+    let applied: Value =
+        serde_json::from_str(&fs::read_to_string(root.path().join("applied")).unwrap()).unwrap();
+    let workspace_json: Value = applied["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "ConfigMap" && item["metadata"]["name"] == "workspace-runtime")
+        .map(|item| serde_json::from_str(item["data"]["workspace.json"].as_str().unwrap()).unwrap())
+        .unwrap();
+    assert_eq!(workspace_json["harness"], json!("agy"), "{workspace_json}");
+    assert!(
+        !workspace_json.to_string().contains("Implement piece 3."),
+        "task must not be in workspace.json: {workspace_json}"
+    );
+    let exec_log = fs::read_to_string(root.path().join("exec-log")).unwrap_or_default();
+    assert!(
+        !exec_log.contains("agy-task"),
+        "no kubectl exec for agy task delivery: {exec_log}"
+    );
+
+    // 5. Bot's createAgent with agy: needs a prompt, and sends intro using messageManager.
+    let mut bot_spec = workspace_spec("boss-bot");
+    bot_spec["role"] = "bot".into();
+    let admitted = operator(
+        "POST",
+        "/v1/operations",
+        Some(
+            &json!({"operationId":"0b5c2a41-58f4-4a39-9d55-0b7f4a393002","kind":"create","spec":bot_spec}),
+        ),
+    );
+    assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+    let bot = completed("0b5c2a41-58f4-4a39-9d55-0b7f4a393002");
+    let bot_id = bot["id"].as_str().unwrap().to_owned();
+    let bot_uid = "7a2b3c4d-1e2f-4a5b-8c6d-9e0f1a2b3930";
+    fs::write(
+        root.path().join("expected-bot-namespace"),
+        bot["namespace"].as_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(root.path().join("expected-bot-token-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-bot-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-namespace"), "adm-none").unwrap();
+    assert_eq!(
+        request_with_token(
+            &url,
+            "POST",
+            &format!("/v1/workspaces/{bot_id}/runtime/lease"),
+            Some(&json!({"holder":bot_uid})),
+            Some("bot-token"),
+        )
+        .unwrap()
+        .status(),
+        200
+    );
+    let bot_create = |operation_id: &str, spec: &Value| {
+        request_with_token(
+            &url,
+            "POST",
+            "/v1/runtime/operations",
+            Some(&json!({"operationId":operation_id,"kind":"create","spec":spec})),
+            Some("bot-token"),
+        )
+        .unwrap()
+    };
+    let mut bot_agy_spec = workspace_spec("agy-from-bot");
+    bot_agy_spec["harness"] = json!("agy");
+    let no_prompt = bot_create("0b5c2a41-58f4-4a39-9d55-0b7f4a393003", &bot_agy_spec);
+    assert_eq!(no_prompt.status(), 400);
+    let no_prompt_body = no_prompt.text().unwrap();
+    assert!(
+        no_prompt_body.contains("prompt") && no_prompt_body.contains("agy"),
+        "{no_prompt_body}"
+    );
+    bot_agy_spec["prompt"] = json!("Fix issue #393.");
+    let admitted = bot_create("0b5c2a41-58f4-4a39-9d55-0b7f4a393004", &bot_agy_spec);
+    assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+    let bot_agent = completed("0b5c2a41-58f4-4a39-9d55-0b7f4a393004");
+    let bot_agent_id = bot_agent["id"].as_str().unwrap().to_owned();
+    assert_eq!(bot_agent["harness"], "agy");
+    assert_eq!(bot_agent["manager"], bot_id);
+    {
+        let recorded = inputs.lock().unwrap();
+        let (path, payload) = recorded
+            .iter()
+            .find(|(path, _)| path == &format!("/v1/workspaces/{bot_agent_id}/input"))
+            .expect("bot-created agy agent got /input");
+        assert_eq!(path, &format!("/v1/workspaces/{bot_agent_id}/input"));
+        let msg = payload["message"].as_str().unwrap();
+        assert!(msg.ends_with("Fix issue #393."), "{msg}");
+        assert!(msg.contains("messageManager"), "{msg}");
+        assert!(!msg.contains("mcp__manager__messageManager"), "{msg}");
+        assert!(
+            payload["requestId"]
+                .as_str()
+                .unwrap()
+                .contains(&bot_agent_id),
+            "{payload}"
+        );
+    }
+
+    // 6. adm list, status, history, prompt (--wait), abort work and say agy;
+    // adm NAME and adm attach NAME refuse with the exact no-screen message;
+    // adm loops is refused.
+    let list_json: Value = serde_json::from_slice(&adm(&["list", "--json"]).stdout).unwrap();
+    let entry = list_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "agy-task")
+        .unwrap();
+    assert_eq!(entry["harness"], "agy", "{entry}");
+
+    let status_out = adm(&["status", "agy-task"]);
+    assert!(
+        status_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    assert!(status_text.contains("Harness: agy"), "{status_text}");
+
+    let history_out = adm(&["history", "agy-task"]);
+    assert!(
+        history_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&history_out.stderr)
+    );
+    let history_json: Value = serde_json::from_slice(&history_out.stdout).unwrap();
+    assert_eq!(history_json["harness"], "agy", "{history_json}");
+
+    let prompt_out = adm(&["prompt", "agy-task", "Follow up", "--wait"]);
+    assert!(
+        prompt_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prompt_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&prompt_out.stdout).contains("done from agy"),
+        "{}",
+        String::from_utf8_lossy(&prompt_out.stdout)
+    );
+
+    let abort_out = adm(&["abort", "agy-task"]);
+    assert!(
+        abort_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&abort_out.stderr)
+    );
+    assert!(
+        aborts
+            .lock()
+            .unwrap()
+            .contains(&format!("/v1/workspaces/{task_id}/abort"))
+    );
+
+    let expected_attach = "agy-task runs agy, which has no screen in ADM yet: use adm prompt agy-task, adm history agy-task and adm status agy-task, or adm shell agy-task";
+    for args in [&["agy-task"][..], &["attach", "agy-task"][..]] {
+        let refused = adm(args);
+        assert!(!refused.status.success(), "{args:?} must be refused");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains(expected_attach), "{args:?}: {stderr}");
+    }
+
+    let loops_refused = adm(&["loops", "list", "agy-task"]);
+    assert!(!loops_refused.status.success());
+    let stderr = String::from_utf8_lossy(&loops_refused.stderr);
+    assert!(stderr.contains("agy"), "{stderr}");
 
     stop_http_stub(runner_port, runner);
     stop_http_stub(authority_port, authority);
@@ -12072,7 +12599,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     assert_eq!(refused.status(), 400);
     let message = refused.text().unwrap();
     assert!(
-        message.contains("createAgent makes agents") && message.contains("pi or claude"),
+        message.contains("createAgent makes agents") && message.contains("pi, claude or agy"),
         "{message}"
     );
     let refused = bot_create(
@@ -12082,7 +12609,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     assert_eq!(refused.status(), 400);
     let message = refused.text().unwrap();
     assert!(
-        message.contains("default-harness is none") && message.contains("pi or claude"),
+        message.contains("default-harness is none") && message.contains("pi, claude or agy"),
         "{message}"
     );
     let mut pi_spec = workspace_spec("bot-made-pi");

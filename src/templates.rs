@@ -483,7 +483,7 @@ pub struct SetOptions {
     pub name: String,
     #[arg(long, value_parser = ["coding", "bot"])]
     pub role: Option<String>,
-    #[arg(long, value_parser = ["pi", "claude", "none"])]
+    #[arg(long, value_parser = ["pi", "claude", "agy", "none"])]
     pub harness: Option<String>,
     /// Workspace image for the template's role (coding unless set).
     #[arg(long)]

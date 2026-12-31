@@ -275,12 +275,15 @@ export function createAgyOAuth({
   refreshTimeoutMs = AGY_DEFAULT_REFRESH_TIMEOUT_MS,
   permanentFailurePattern,
   trackCleanup,
+  closing,
 }: {
   homeParent: string;
   agyBin?: string;
   refreshTimeoutMs?: number;
   permanentFailurePattern: RegExp;
   trackCleanup: (cleanup: Promise<void>) => void;
+  /** Aborted when provider-auth closes: ends a running renewal at once. */
+  closing?: AbortSignal;
 }): OAuthAuth {
   return {
     name: AGY_PROVIDER_NAME,
@@ -406,6 +409,7 @@ export function createAgyOAuth({
         await writeFile(sessionFilePath(home), "", { mode: 0o600 });
         await chmod(sessionFilePath(home), 0o600);
 
+        if (closing?.aborted) throw new Error("provider-auth is closing");
         const child = spawn(agyBin, ["usage"], {
           env: agyEnv(home),
           stdio: ["ignore", "pipe", "pipe"],
@@ -430,8 +434,11 @@ export function createAgyOAuth({
           void stopChild(child, exited);
         }, refreshTimeoutMs);
         timer.unref();
+        const onClosing = () => void stopChild(child, exited);
+        closing?.addEventListener("abort", onClosing, { once: true });
         try {
           const result = await exited;
+          if (closing?.aborted) throw new Error("provider-auth is closing");
           if (timedOut)
             throw new Error(
               `agy usage timed out after ${Math.round(refreshTimeoutMs / 1000)} s; run adm login agy`,
@@ -446,6 +453,7 @@ export function createAgyOAuth({
           return updated;
         } finally {
           clearTimeout(timer);
+          closing?.removeEventListener("abort", onClosing);
           tail = "";
           await stopChild(child, exited);
         }
