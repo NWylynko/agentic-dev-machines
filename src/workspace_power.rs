@@ -774,7 +774,7 @@ pub(crate) fn authorize_lifecycle_call(
 /// agent's work, and a start with a waiting prompt fails.
 const RUNNER_ADDRESS_LIMIT: Duration = Duration::from_secs(30);
 
-fn call_runner(
+pub(crate) fn call_runner(
     cli: &Cli,
     w: &Workspace,
     endpoint: &str,

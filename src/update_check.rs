@@ -112,6 +112,7 @@ fn check(
     let OperationRequest::Update {
         workspace_id,
         image,
+        browser,
         ..
     } = update
     else {
@@ -125,6 +126,7 @@ fn check(
         "workspace {} is not ready for an image update",
         workspace.name
     );
+    crate::workspaces::require_bot_for_browser(&workspace.role, *browser)?;
     let not_current = |reason: String| UpdateCheck {
         reason,
         ..Default::default()
@@ -138,7 +140,7 @@ fn check(
         // An update of a stopped workspace only records them, so it is cheap
         // where this can't tell (a re-pushed tag).
         let mut updated = workspace.clone();
-        updated.apply_update(update);
+        updated.apply_update(update)?;
         return Ok(UpdateCheck {
             current: serde_json::to_value(&updated)? == serde_json::to_value(&workspace)?,
             same_build: *image == workspace.image,
@@ -186,7 +188,7 @@ fn check(
         });
     }
     let mut updated = workspace.clone();
-    updated.apply_update(update);
+    updated.apply_update(update)?;
     // The same build under another name is no change.
     updated.image = workspace.image;
     let differing = differing_resources(cli, &updated)?;

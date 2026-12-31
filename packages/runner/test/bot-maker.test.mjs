@@ -146,6 +146,7 @@ async function madeBot(t, harness, firstPrompt) {
   const cluster = (holder.cluster = await startCluster(t, {
     lifecycleEnv: {
       ADM_PROVIDER_AUTH_URL: `http://127.0.0.1:${loginsPort}`,
+      ADM_CODE_IMAGE: image("adm-code"),
       ADM_BOT_IMAGE: image("adm-bot"),
       ADM_WORKSPACE_IMAGE: image("adm-workspace"),
       ADM_REPOSITORIES_IMAGE: image("adm-repositories"),

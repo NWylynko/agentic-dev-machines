@@ -39,6 +39,7 @@ const requests = [
   "POST /v1/provider-auth/catalog",
   "GET /v1/provider-auth/catalog",
   "GET /v1/provider-auth/resolve/fixture",
+  "GET /v1/provider-auth/resolve/agy",
   "GET /v1/provider-auth/resolve/a%20b%2Fc",
   "GET /v1/provider-auth/resolve/%ZZ",
   "GET /v1/provider-auth/resolve/",
@@ -47,6 +48,7 @@ const requests = [
   "DELETE /v1/provider-auth/resolve/fixture",
   "POST /v1/provider-auth/resolve {}",
   'POST /v1/provider-auth/resolve {"provider":"fixture"}',
+  'POST /v1/provider-auth/resolve {"provider":"agy"}',
   'POST /v1/provider-auth/resolve {"provider":"unknown"}',
   "POST /v1/provider-auth/resolve",
   "POST /v1/provider-auth/logout {}",
@@ -71,6 +73,7 @@ const requests = [
   "GET /v1/provider-auth/login/{login}/events",
   "GET /v1/provider-auth/providers",
   "GET /v1/provider-auth/resolve/fixture",
+  "GET /v1/provider-auth/resolve/agy",
   'POST /v1/provider-auth/login {"provider":"fixture","type":"api_key"}',
   "DELETE /v1/provider-auth/login/{login}/events",
   "DELETE /v1/provider-auth/login/{login}",
@@ -81,6 +84,8 @@ const requests = [
 
   "POST /v1/runtime/claude/credentials",
   "GET /v1/runtime/claude/credentials",
+  "POST /v1/agy/access-token",
+  "GET /v1/agy/access-token",
   "GET /v1/runtime/nothing",
 
   "GET /v1/agents-file",

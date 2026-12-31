@@ -336,3 +336,301 @@ fn browser_isolation_closes_a_new_nodes_address_and_ignores_allowed_cidrs_and_ap
             .then_some(())
     });
 }
+
+#[test]
+fn update_workspace_browser_adds_browser_to_bots_and_refuses_coding_agents() {
+    let installation = BrowserInstallation::start();
+    let make_bot = |name: &str| {
+        installation.adm(&[
+            "create",
+            name,
+            "--role",
+            "bot",
+            "--harness",
+            "pi",
+            "--no-attach",
+        ]);
+        installation.created(name)
+    };
+    let first = make_bot("first");
+    let second = make_bot("second");
+    let plain = make_bot("plain");
+    let coder = installation
+        .fixture
+        .ready_workspace(workspace_spec("coder"));
+
+    let op_count = || -> i64 {
+        installation
+            .fixture
+            .database()
+            .query_row("SELECT COUNT(*) FROM lifecycle_operations", [], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+
+    // Refused for a coding agent — also when mixed with a bot — before anything changes.
+    let ops_before = op_count();
+    installation.adm_refused(
+        &["update-workspace", "coder", "--browser"],
+        "--browser is only for bots",
+    );
+    installation.adm_refused(
+        &["update-workspace", "plain", "coder", "--browser"],
+        "--browser is only for bots",
+    );
+    assert_eq!(op_count(), ops_before);
+    assert!(
+        installation
+            .fixture
+            .record(plain["id"].as_str().unwrap())
+            .get("browser_image")
+            .is_none()
+    );
+    assert_eq!(installation.browser_replicas(&plain), None);
+
+    // Direct API also refuses browser: true on an update of a coding workspace.
+    let (status, answer) = installation.fixture.admin(
+        "POST",
+        "/v1/operations",
+        Some(&json!({
+            "operationId": uuid::Uuid::new_v4().to_string(),
+            "kind": "update",
+            "workspaceId": coder["id"],
+            "image": CODE_IMAGE,
+            "browser": true,
+        })),
+    );
+    assert_eq!(status, 400, "{answer}");
+    assert!(
+        answer.to_string().contains("--browser is only for bots"),
+        "{answer}"
+    );
+    assert_eq!(op_count(), ops_before);
+
+    // Updating several bots in one command with --browser gives each a browser
+    // while keeping its identity, volume/namespace and connectors.
+    installation.adm(&["update-workspace", "first", "second", "--browser"]);
+    for bot in [&first, &second] {
+        let id = bot["id"].as_str().unwrap();
+        let namespace = bot["namespace"].as_str().unwrap();
+        let record = installation.fixture.record(id);
+        assert_eq!(record["browser_image"], CODE_IMAGE, "{record}");
+        assert_eq!(record["namespace"], namespace);
+        assert_eq!(record["connectors"], bot["connectors"]);
+        assert_eq!(installation.browser_replicas(bot), Some(1));
+        let live = installation.live();
+        assert_eq!(
+            live[format!("apps.v1.Deployment.{namespace}.browser")]["spec"]["template"]["spec"]["containers"]
+                [0]["image"],
+            CODE_IMAGE
+        );
+        assert!(
+            live.get(format!("v1.Service.{namespace}.browser"))
+                .is_some()
+        );
+        assert!(
+            live.get(format!(
+                "networking.k8s.io.v1.NetworkPolicy.{namespace}.browser-isolation"
+            ))
+            .is_some()
+        );
+        assert!(
+            live.get(format!(
+                "networking.k8s.io.v1.NetworkPolicy.{namespace}.browser-access"
+            ))
+            .is_some()
+        );
+        let runtime: Value = serde_json::from_str(
+            live[format!("v1.ConfigMap.{namespace}.workspace-runtime")]["data"]["workspace.json"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            runtime["browserUrl"], "http://browser:8931/mcp",
+            "{runtime}"
+        );
+        let inspected = installation.adm(&["inspect", bot["name"].as_str().unwrap()]);
+        assert!(inspected.contains("  Browser: yes"), "{inspected}");
+    }
+
+    // Repeating the command changes nothing more.
+    let ops_after_browser = op_count();
+    let repeated = installation.adm(&["update-workspace", "first", "second", "--browser"]);
+    assert!(repeated.contains("already current"), "{repeated}");
+    assert_eq!(op_count(), ops_after_browser);
+
+    // An update without --browser on a bot without a browser updates it and gives it no browser.
+    let plain_id = plain["id"].as_str().unwrap();
+    installation
+        .fixture
+        .database()
+        .execute(
+            "UPDATE workspaces SET spec=json_set(spec,'$.image','ghcr.io/example/adm-bot:v9.9.8') WHERE id=?1",
+            [plain_id],
+        )
+        .unwrap();
+    installation.adm(&["update-workspace", "plain"]);
+    let updated_plain = installation.fixture.record(plain_id);
+    assert_eq!(updated_plain["image"], "ghcr.io/example/adm-bot:v9.9.9");
+    assert!(
+        updated_plain.get("browser_image").is_none(),
+        "{updated_plain}"
+    );
+    assert_eq!(installation.browser_replicas(&plain), None);
+}
+
+#[test]
+fn update_workspace_moves_browser_image_for_custom_role_image_bot() {
+    let registry = FakeRegistry::start();
+    let path = "nwylynko/custom-bot";
+    let custom_repo = format!("ghcr.io/{path}");
+    let authority = TcpListener::bind("127.0.0.1:0").unwrap();
+    let authority_url = format!("http://{}", authority.local_addr().unwrap());
+    support::serve_github_login(
+        authority,
+        Some(json!({"account":"octo","token":SYNTHETIC_GITHUB_TOKEN})),
+    );
+    let fixture = with_power_runner(start_maintenance_fixture_with_env(
+        Some(RELEASE),
+        &[
+            ("ADM_PROVIDER_AUTH_URL", &authority_url),
+            ("ADM_GHCR_URL", &registry.url),
+            ("ADM_CODE_IMAGE", CODE_IMAGE),
+        ],
+    ));
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let digest = registry.publish(path, &["latest"], json!({"build":"custom-1"}));
+    let pinned = format!("{custom_repo}@{digest}");
+
+    let mut spec = custom_workspace_spec("custom-bot", &pinned);
+    spec["role"] = json!("bot");
+    spec["browser"] = json!(true);
+    let bot = fixture.ready_workspace(spec);
+    let id = bot["id"].as_str().unwrap();
+    let namespace = bot["namespace"].as_str().unwrap();
+
+    // Put the live browser Deployment and stored record on an older release while
+    // keeping the custom role image already on the current digest.
+    let old_browser = "ghcr.io/example/adm-code:v9.9.8";
+    fixture
+        .database()
+        .execute(
+            "UPDATE workspaces SET spec=json_set(spec,'$.browser_image',?2) WHERE id=?1",
+            rusqlite::params![id, old_browser],
+        )
+        .unwrap();
+    let live_path = fixture.file("live.json");
+    let mut live: Value = serde_json::from_slice(&fs::read(&live_path).unwrap()).unwrap();
+    live[format!("apps.v1.Deployment.{namespace}.browser")]["spec"]["template"]["spec"]["containers"]
+        [0]["image"] = json!(old_browser);
+    fs::write(&live_path, serde_json::to_vec(&live).unwrap()).unwrap();
+
+    // Plain `adm update-workspace` keeps the custom role image and moves the browser to CODE_IMAGE.
+    let output = run_released_adm(
+        &fixture,
+        RELEASE,
+        proxy,
+        &["update-workspace", "custom-bot"],
+    );
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    let updated = fixture.record(id);
+    assert_eq!(updated["image"], pinned, "{updated}");
+    assert_eq!(updated["browser_image"], CODE_IMAGE, "{updated}");
+    let live: Value = serde_json::from_slice(&fs::read(&live_path).unwrap()).unwrap();
+    assert_eq!(
+        live[format!("apps.v1.Deployment.{namespace}.browser")]["spec"]["template"]["spec"]["containers"]
+            [0]["image"],
+        CODE_IMAGE
+    );
+
+    // Repeating leaves it running (already current).
+    let repeated = run_released_adm(
+        &fixture,
+        RELEASE,
+        proxy,
+        &["update-workspace", "custom-bot"],
+    );
+    let stdout = String::from_utf8_lossy(&repeated.stdout);
+    assert!(
+        repeated.status.success() && stdout.contains("already current"),
+        "{}",
+        update_report(&fixture, &repeated)
+    );
+}
+
+#[test]
+fn resumed_browser_update_applies_browser_after_failure_and_lifecycle_restart() {
+    let mut installation = BrowserInstallation::start();
+    installation.adm(&[
+        "create",
+        "scout",
+        "--role",
+        "bot",
+        "--harness",
+        "pi",
+        "--no-attach",
+    ]);
+    let scout = installation.created("scout");
+    let id = scout["id"].as_str().unwrap();
+    let namespace = scout["namespace"].as_str().unwrap();
+
+    // Fail the rollout on the first attempt with --browser.
+    fs::write(installation.fixture.file("fail-wait"), "yes").unwrap();
+    let failed = run_released_adm(
+        &installation.fixture,
+        RELEASE,
+        installation.proxy,
+        &["update-workspace", "scout", "--browser"],
+    );
+    fs::remove_file(installation.fixture.file("fail-wait")).unwrap();
+    assert!(!failed.status.success());
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("--browser --operation-id "),
+        "resume hint should include --browser: {stderr}"
+    );
+    let operation_id = stderr
+        .split("--operation-id ")
+        .nth(1)
+        .unwrap_or_else(|| panic!("{stderr}"))
+        .split('`')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // Restart the lifecycle halfway, then verify mismatched replay is refused
+    // and resuming with --browser --operation-id finishes with the browser.
+    installation.fixture.restart();
+    installation.adm_refused(
+        &["update-workspace", id, "--operation-id", &operation_id],
+        "different request",
+    );
+    installation.adm(&[
+        "update-workspace",
+        id,
+        "--browser",
+        "--operation-id",
+        &operation_id,
+    ]);
+    assert_eq!(installation.fixture.record(id)["browser_image"], CODE_IMAGE);
+    assert_eq!(installation.browser_replicas(&scout), Some(1));
+    let live = installation.live();
+    assert_eq!(
+        live[format!("apps.v1.Deployment.{namespace}.browser")]["spec"]["template"]["spec"]["containers"]
+            [0]["image"],
+        CODE_IMAGE
+    );
+    let runtime: Value = serde_json::from_str(
+        live[format!("v1.ConfigMap.{namespace}.workspace-runtime")]["data"]["workspace.json"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        runtime["browserUrl"], "http://browser:8931/mcp",
+        "{runtime}"
+    );
+}

@@ -346,6 +346,7 @@ fn a_bot_makers_key_makes_lists_and_deletes_bots_with_their_own_connector() {
     for (field, expected) in [
         ("role", json!("bot")),
         ("no_control", json!(true)),
+        ("browser_image", json!("ghcr.io/example/adm-code:v9.9.9")),
         ("image", json!("ghcr.io/example/adm-bot:v9.9.9")),
         (
             "workspace_image",
@@ -380,15 +381,37 @@ fn a_bot_makers_key_makes_lists_and_deletes_bots_with_their_own_connector() {
     );
     let live: Value =
         serde_json::from_slice(&fs::read(site.fixture.file("live.json")).unwrap()).unwrap();
-    let runtime = &live[format!(
-        "v1.ConfigMap.{}.workspace-runtime",
-        film_record["namespace"].as_str().unwrap()
-    )]["data"]["workspace.json"];
+    let film_namespace = film_record["namespace"].as_str().unwrap();
+    let runtime =
+        &live[format!("v1.ConfigMap.{film_namespace}.workspace-runtime")]["data"]["workspace.json"];
     let runtime: Value = serde_json::from_str(runtime.as_str().unwrap()).unwrap();
     assert_eq!(
-        (&runtime["noControl"], &runtime["onboarding"]),
-        (&json!(true), &json!(false)),
+        (
+            &runtime["noControl"],
+            &runtime["onboarding"],
+            &runtime["browserUrl"]
+        ),
+        (
+            &json!(true),
+            &json!(false),
+            &json!("http://browser:8931/mcp")
+        ),
         "{runtime}"
+    );
+    assert_eq!(
+        live[format!("apps.v1.Deployment.{film_namespace}.browser")]["spec"]["template"]["spec"]["containers"]
+            [0]["image"],
+        "ghcr.io/example/adm-code:v9.9.9"
+    );
+    assert!(
+        live.get(format!("v1.Service.{film_namespace}.browser"))
+            .is_some()
+    );
+    assert!(
+        live.get(format!(
+            "networking.k8s.io.v1.NetworkPolicy.{film_namespace}.browser-isolation"
+        ))
+        .is_some()
     );
 
     let bots = site.bots(&key);
@@ -628,11 +651,15 @@ fn a_refused_create_leaves_nothing_behind() {
         bodies.push(without(field));
         bodies.push(set(&format!("/{field}"), Value::Null));
     }
-    // What the key can't choose: role, control, image, size, connectors, more.
+    // What the key can't choose: role, control, browser, image, size, connectors, more.
     for (field, value) in [
         ("role", json!("coding")),
         ("noControl", json!(false)),
         ("no_control", json!(false)),
+        ("browser", json!(true)),
+        ("browser", json!(false)),
+        ("browserImage", json!("evil.example/image")),
+        ("browser_image", json!("evil.example/image")),
         ("image", json!("evil.example/image")),
         ("workspace_image", json!("evil.example/image")),
         ("cpu", json!("8")),
@@ -883,6 +910,57 @@ fn a_made_bots_connector_and_token_are_only_its_own_pods() {
     assert_eq!(
         site.token(&pod, of_nobody).1["accessToken"],
         connector_token("recipes")
+    );
+
+    // A bot made by a maker's key before ADM-405 (no browser_image) keeps having
+    // no browser on a plain update, and keeps its own connector when given one
+    // with `adm update-workspace --browser`.
+    let film_id = made[1]["id"].as_str().unwrap();
+    let film_ns = made[1]["namespace"].as_str().unwrap();
+    site.fixture
+        .database()
+        .execute(
+            "UPDATE workspaces SET spec=json_remove(spec,'$.browser_image') WHERE id=?1",
+            [film_id],
+        )
+        .unwrap();
+    let plain_update = site.fixture.admitted(
+        "update",
+        film_id,
+        json!({"image":"ghcr.io/example/adm-bot:v9.9.9"}),
+    );
+    site.fixture.operation_reaches(&plain_update, "completed");
+    assert!(
+        site.fixture.record(film_id).get("browser_image").is_none(),
+        "pre-existing maker bot must keep no browser on plain update"
+    );
+    site.adm_ok(&["update-workspace", "film", "--browser"]);
+    let film_after = site.fixture.record(film_id);
+    assert_eq!(
+        film_after["browser_image"],
+        "ghcr.io/example/adm-code:v9.9.9"
+    );
+    assert_eq!(film_after["own_connector"], made[1]["own_connector"]);
+    let live: Value =
+        serde_json::from_slice(&fs::read(site.fixture.file("live.json")).unwrap()).unwrap();
+    assert_eq!(
+        live[format!("apps.v1.Deployment.{film_ns}.browser")]["spec"]["replicas"],
+        1
+    );
+    let film_uid = uuid::Uuid::new_v4().to_string();
+    fs::write(site.fixture.file("expected-pod-uid"), &film_uid).unwrap();
+    let film_pod = format!("target-token:{film_ns}:{film_uid}");
+    let (status, answer) = site.call(
+        &film_pod,
+        "POST",
+        &format!("/v1/workspaces/{film_id}/runtime/lease"),
+        &json!({"holder":film_uid}),
+    );
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(site.catalog(&film_pod), own("film"));
+    assert_eq!(
+        site.token(&film_pod, json!({"name":"bots"})).1["accessToken"],
+        connector_token("film")
     );
 
     // Deleted with `adm`, not with the key: the token goes at once, before the
