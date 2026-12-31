@@ -33,14 +33,14 @@
     "runner": "node --import tsx packages/runner/src/main.ts"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.5.0",
-    "@earendil-works/pi-ai": "1.5.0",
-    "@earendil-works/pi-codemode": "1.5.0",
-    "@earendil-works/pi-coding-agent": "1.5.0",
-    "@earendil-works/pi-durable": "1.5.0",
-    "@earendil-works/pi-mcp": "1.5.0",
-    "@earendil-works/pi-schema": "1.5.0",
-    "@earendil-works/pi-tui": "1.5.0",
+    "@earendil-works/chord": "1.12.0",
+    "@earendil-works/pi-ai": "1.12.0",
+    "@earendil-works/pi-codemode": "1.12.0",
+    "@earendil-works/pi-coding-agent": "1.12.0",
+    "@earendil-works/pi-durable": "1.12.0",
+    "@earendil-works/pi-mcp": "1.12.0",
+    "@earendil-works/pi-schema": "1.12.0",
+    "@earendil-works/pi-tui": "1.12.0",
     "@playwright/mcp": "0.0.88"
   },
   "devDependencies": {
