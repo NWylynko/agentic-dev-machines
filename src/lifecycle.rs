@@ -267,6 +267,10 @@ impl CreateIntent {
     pub(crate) fn allocate(self, operation_id: &str) -> Result<Workspace> {
         crate::workspaces::validate_name(&self.name)?;
         let harness = crate::claude_agents::admit_harness(self.harness, &self.prompt)?;
+        ensure!(
+            self.role == "coding" || harness.as_deref() != Some(crate::claude_agents::AGY_HARNESS),
+            "harness agy is only for coding workspaces; bots cannot run on agy yet: pass --harness pi or claude"
+        );
         let agent_enabled = harness.as_deref() != Some(crate::claude_agents::NO_AGENT_HARNESS);
         // None on a workspace means every connector, so never store it here.
         let connectors = self

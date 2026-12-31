@@ -16,13 +16,15 @@
 //! else setting `default-claude-effort` (medium unless set), one of the levels
 //! the pinned Claude Code takes. Other harnesses take none.
 
-use crate::claude_agents::{CLAUDE_HARNESS, NO_AGENT_HARNESS};
+use crate::claude_agents::{AGY_HARNESS, CLAUDE_HARNESS, NO_AGENT_HARNESS};
 use crate::workspaces::WorkspaceStore;
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 pub const DEFAULT_MODEL_PI: &str = "default-model-pi";
 pub const DEFAULT_MODEL_CLAUDE: &str = "default-model-claude";
+pub const DEFAULT_MODEL_AGY: &str = "default-model-agy";
+pub const DEFAULT_AGY_MODEL: &str = "gemini-4-neon-high";
 pub const DEFAULT_CLAUDE_EFFORT: &str = "default-claude-effort";
 
 /// The effort levels the pinned Claude Code takes (`claude --effort`):
@@ -37,6 +39,8 @@ pub(crate) const CLAUDE_ALIASES: [&str; 3] = ["opus", "sonnet", "haiku"];
 
 /// The provider a Claude Code model is stored under.
 pub const CLAUDE_MODEL_PROVIDER: &str = "claude";
+/// The provider an agy model is stored under.
+pub const AGY_MODEL_PROVIDER: &str = "agy";
 
 /// A model as text: `PROVIDER/ID`, or a bare `ID`.
 fn shown(provider: Option<&str>, id: &str) -> String {
@@ -95,6 +99,46 @@ fn claude_model_id(provider: Option<&str>, id: &str) -> Result<String> {
     }
 }
 
+fn agy_refusal(model: &str, allow_agy_provider: bool) -> anyhow::Error {
+    if allow_agy_provider {
+        anyhow::anyhow!(
+            "model {model} can't run on harness agy; agy takes a gemini-* or claude-* model id (bare or with provider agy; lowercase letters, digits, dots and dashes)"
+        )
+    } else {
+        anyhow::anyhow!(
+            "model {model} can't run on harness agy; agy takes a bare gemini-* or claude-* model id (lowercase letters, digits, dots and dashes)"
+        )
+    }
+}
+
+/// An agy model id: starts with `gemini-` or `claude-` and uses only lowercase
+/// ASCII letters, digits, dots and dashes.
+fn is_agy_id(id: &str) -> bool {
+    id.len() <= 100
+        && (id
+            .strip_prefix("gemini-")
+            .is_some_and(|rest| !rest.is_empty())
+            || id
+                .strip_prefix("claude-")
+                .is_some_and(|rest| !rest.is_empty()))
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || b".-".contains(&byte))
+}
+
+fn agy_model_id(provider: Option<&str>, id: &str, allow_agy_provider: bool) -> Result<String> {
+    let runs = match provider {
+        None => is_agy_id(id),
+        Some(AGY_MODEL_PROVIDER) if allow_agy_provider => is_agy_id(id),
+        _ => false,
+    };
+    if runs {
+        Ok(id.to_owned())
+    } else {
+        Err(agy_refusal(&shown(provider, id), allow_agy_provider))
+    }
+}
+
 fn pi_model(provider: Option<&str>, id: &str) -> Result<(String, String)> {
     match provider {
         Some(provider) if !provider.is_empty() && !id.is_empty() && !id.contains('/') => {
@@ -108,7 +152,7 @@ fn pi_model(provider: Option<&str>, id: &str) -> Result<(String, String)> {
 }
 
 /// Validates a value for a default-model setting and returns the form it is
-/// stored in: Pi's `PROVIDER/MODEL_ID`, Claude's bare id.
+/// stored in: Pi's `PROVIDER/MODEL_ID`, Claude's or agy's bare id.
 pub fn setting_value(key: &str, value: &str) -> Result<String> {
     let value = value.trim();
     ensure!(
@@ -122,6 +166,7 @@ pub fn setting_value(key: &str, value: &str) -> Result<String> {
             Ok(format!("{provider}/{id}"))
         }
         DEFAULT_MODEL_CLAUDE => claude_model_id(provider, id),
+        DEFAULT_MODEL_AGY => agy_model_id(provider, id, false),
         _ => bail!("{key} is not a model setting"),
     }
 }
@@ -131,6 +176,7 @@ fn default_key(harness: &str) -> Option<&'static str> {
     match harness {
         "pi" => Some(DEFAULT_MODEL_PI),
         CLAUDE_HARNESS => Some(DEFAULT_MODEL_CLAUDE),
+        AGY_HARNESS => Some(DEFAULT_MODEL_AGY),
         _ => None,
     }
 }
@@ -249,15 +295,21 @@ pub fn admit_create_effort(store: &WorkspaceStore, request: &mut Value) -> Resul
     Ok(())
 }
 
-/// A model in the one form `harness` (`pi` or `claude`) stores it, or why
-/// that harness can't run it.
+/// A model in the one form `harness` (`pi`, `claude` or `agy`) stores it, or
+/// why that harness can't run it.
 pub fn fit_to_harness(harness: &str, model: &Value) -> Result<Value> {
     let (provider, id) = spec_model(model)?;
-    Ok(if harness == CLAUDE_HARNESS {
-        json!({"provider": CLAUDE_MODEL_PROVIDER, "id": claude_model_id(provider.as_deref(), &id)?})
-    } else {
-        let (provider, id) = pi_model(provider.as_deref(), &id)?;
-        json!({"provider": provider, "id": id})
+    Ok(match harness {
+        CLAUDE_HARNESS => {
+            json!({"provider": CLAUDE_MODEL_PROVIDER, "id": claude_model_id(provider.as_deref(), &id)?})
+        }
+        AGY_HARNESS => {
+            json!({"provider": AGY_MODEL_PROVIDER, "id": agy_model_id(provider.as_deref(), &id, true)?})
+        }
+        _ => {
+            let (provider, id) = pi_model(provider.as_deref(), &id)?;
+            json!({"provider": provider, "id": id})
+        }
     })
 }
 
@@ -357,5 +409,117 @@ mod tests {
             .is_none()
         );
         assert!(stored_model_problem(&workspace(json!("claude"), Value::Null)).is_none());
+    }
+
+    #[test]
+    fn agy_models_are_gemini_or_claude_ids_stored_under_provider_agy() {
+        for given in [
+            "gemini-4-neon-high",
+            "gemini-2.5-pro",
+            "gemini-3.0-flash-lite",
+            "claude-sonnet-5-5-high",
+            "claude-opus-4.6",
+        ] {
+            assert_eq!(
+                setting_value("default-model-agy", given).unwrap(),
+                given,
+                "{given}"
+            );
+            assert_eq!(
+                fit_to_harness("agy", &json!({"id": given})).unwrap(),
+                json!({"provider": "agy", "id": given}),
+                "{given}"
+            );
+            assert_eq!(
+                fit_to_harness("agy", &json!({"provider": "agy", "id": given})).unwrap(),
+                json!({"provider": "agy", "id": given}),
+                "stored {given}"
+            );
+        }
+        for refused in [
+            "gemini-",
+            "claude-",
+            "Gemini-4-neon-high",
+            "Claude-sonnet-5-5-high",
+            "claude-sonnet-5-5[1m]",
+            "gemini-4_neon",
+            "gemini-4[1m]",
+            "gemini-4/high",
+            "google/gemini-2.5-pro",
+            "anthropic/claude-opus-5-5",
+            "claude/claude-sonnet-5-5-high",
+            "sonnet",
+            "xai/grok-4.7",
+        ] {
+            let setting_error = setting_value("default-model-agy", refused).unwrap_err();
+            let setting_msg = setting_error.to_string();
+            assert!(
+                setting_msg.contains("harness agy")
+                    && setting_msg.contains("gemini-*")
+                    && setting_msg.contains("claude-*"),
+                "setting {refused}: {setting_msg}"
+            );
+            let fit_error = fit_to_harness("agy", &typed_model(refused)).unwrap_err();
+            let fit_msg = fit_error.to_string();
+            assert!(
+                fit_msg.contains("harness agy")
+                    && fit_msg.contains("gemini-*")
+                    && fit_msg.contains("claude-*"),
+                "fit {refused}: {fit_msg}"
+            );
+        }
+        // `agy/gemini-...` as a typed setting is refused because agy takes a bare model ID.
+        assert!(
+            setting_value("default-model-agy", "agy/gemini-4-neon-high")
+                .unwrap_err()
+                .to_string()
+                .contains("harness agy")
+        );
+    }
+
+    #[test]
+    fn claude_prefixed_models_keep_their_existing_meaning_for_claude_and_pi() {
+        let id = "claude-sonnet-5-5-high";
+        assert_eq!(
+            fit_to_harness("claude", &typed_model(id)).unwrap(),
+            json!({"provider": "claude", "id": id})
+        );
+        assert_eq!(
+            fit_to_harness("claude", &typed_model(&format!("anthropic/{id}"))).unwrap(),
+            json!({"provider": "claude", "id": id})
+        );
+        assert_eq!(setting_value(DEFAULT_MODEL_CLAUDE, id).unwrap(), id);
+
+        assert!(
+            fit_to_harness("pi", &typed_model(id))
+                .unwrap_err()
+                .to_string()
+                .contains("PROVIDER/MODEL_ID")
+        );
+        assert_eq!(
+            fit_to_harness("pi", &typed_model(&format!("anthropic/{id}"))).unwrap(),
+            json!({"provider": "anthropic", "id": id})
+        );
+        assert_eq!(
+            fit_to_harness("agy", &typed_model(id)).unwrap(),
+            json!({"provider": "agy", "id": id})
+        );
+    }
+
+    #[test]
+    fn agy_refusal_for_wrong_provider_names_provider_agy() {
+        let error = fit_to_harness(
+            "agy",
+            &json!({"provider": "google", "id": "gemini-4-neon-high"}),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("provider agy")
+                && error.contains("harness agy")
+                && error.contains("gemini-*")
+                && error.contains("claude-*"),
+            "{error}"
+        );
     }
 }

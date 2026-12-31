@@ -185,7 +185,11 @@ fn blocking_workspace(workspace: &workspaces::Workspace) -> Option<BlockingWorks
             ))
         || matches!(
             workspace.harness.as_deref(),
-            Some(crate::claude_agents::CLAUDE_HARNESS | crate::claude_agents::NO_AGENT_HARNESS)
+            Some(
+                crate::claude_agents::CLAUDE_HARNESS
+                    | crate::claude_agents::AGY_HARNESS
+                    | crate::claude_agents::NO_AGENT_HARNESS
+            )
         )
     {
         return None;

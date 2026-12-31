@@ -1197,8 +1197,10 @@ fn workspace_list_value(
 /// `claude+pi` workspace exists (TASK-255). `none` is a workspace with no
 /// agent, just a shell (TASK-268).
 fn workspace_harness(workspace: &Value) -> &'static str {
-    if workspace["harness"] == "claude" {
-        "claude"
+    if workspace["harness"] == claude_agents::CLAUDE_HARNESS {
+        claude_agents::CLAUDE_HARNESS
+    } else if workspace["harness"] == claude_agents::AGY_HARNESS {
+        claude_agents::AGY_HARNESS
     } else if workspace["harness"] == claude_agents::NO_AGENT_HARNESS {
         claude_agents::NO_AGENT_HARNESS
     } else if workspace["runtime_status"]["claudeCode"] == true {
@@ -1487,6 +1489,9 @@ fn print_status(status: &Value) {
     match status["workspace"]["harness"].as_str() {
         Some("claude") => println!(
             "Harness: claude (Claude Code in tmux session claude, not Pi; open it with adm {name})"
+        ),
+        Some(claude_agents::AGY_HARNESS) => println!(
+            "Harness: agy (Antigravity CLI over ACP, not Pi; use adm prompt {name}, adm history {name} and adm status {name})"
         ),
         Some(claude_agents::NO_AGENT_HARNESS) => {
             println!("Harness: none (no agent; open a shell with adm {name})")
@@ -1805,8 +1810,12 @@ fn print_inspect(status: &Value) -> Result<()> {
         ("Created at", "created_at"),
         ("Last error", "last_error"),
     ] {
-        // A Claude Code agent's model is Claude's.
-        let label = if key == "model" && workspace["harness"] == "claude" {
+        // A Claude Code or agy agent's model is its own harness's.
+        let label = if key == "model"
+            && matches!(
+                workspace["harness"].as_str(),
+                Some(claude_agents::CLAUDE_HARNESS | claude_agents::AGY_HARNESS)
+            ) {
             "Model"
         } else {
             label
@@ -1936,6 +1945,10 @@ fn require_task_without_terminal(cli: &Cli, options: &CreateOptions) -> Result<(
 
 fn is_claude(workspace: &workspaces::Workspace) -> bool {
     workspace.harness.as_deref() == Some(claude_agents::CLAUDE_HARNESS)
+}
+
+fn is_agy(workspace: &workspaces::Workspace) -> bool {
+    workspace.harness.as_deref() == Some(claude_agents::AGY_HARNESS)
 }
 
 fn has_no_agent(workspace: &workspaces::Workspace) -> bool {
@@ -2159,6 +2172,12 @@ fn open_agent(
         }
         return open_no_agent_shell(cli, &workspace_power::awake(cli, workspace.clone())?);
     }
+    if is_agy(workspace) {
+        bail!(
+            "{0} runs agy, which has no screen in ADM yet: use adm prompt {0}, adm history {0} and adm status {0}, or adm shell {0}",
+            workspace.name
+        );
+    }
     if !is_claude(workspace) {
         let workspace = workspace_power::awake(cli, workspace.clone())?;
         return runtime_access::attach(cli, &workspace, options);
@@ -2246,6 +2265,10 @@ fn run(cli: &Cli) -> Result<()> {
                     return print_created(&workspace, options.json);
                 }
                 return attach_claude(cli, &workspace);
+            }
+            // An agy agent has no screen in ADM yet, so never attach to Pi.
+            if is_agy(&workspace) {
+                return print_created(&workspace, options.json);
             }
             // No agent (TASK-268): a terminal gets the workspace's shell.
             if has_no_agent(&workspace) {
@@ -2586,6 +2609,11 @@ fn run(cli: &Cli) -> Result<()> {
                         !is_claude(&workspace),
                         "{} runs Claude Code, which changes its own model: use /model in it (adm {})",
                         workspace.name,
+                        workspace.name
+                    );
+                    anyhow::ensure!(
+                        !is_agy(&workspace),
+                        "{} runs agy, whose model is fixed at create (adm create --harness agy --model ID)",
                         workspace.name
                     );
                     models::fit_to_harness("pi", &models::typed_model(model))

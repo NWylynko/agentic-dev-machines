@@ -372,7 +372,7 @@ pub struct CreateOptions {
     /// Starting Git ref for a new branch; defaults to the remote default branch.
     #[arg(long, requires_all = ["repo", "branch"])]
     pub base: Option<String>,
-    /// The agent's model, one its harness can run; otherwise the installation's default-model-pi or default-model-claude (adm settings).
+    /// The agent's model, one its harness can run; otherwise the installation's default-model-pi, default-model-claude or default-model-agy (adm settings).
     #[arg(long)]
     pub model: Option<String>,
     /// IANA timezone for the workspace clock; otherwise the installation's default-timezone (adm settings), else UTC.
@@ -399,13 +399,13 @@ pub struct CreateOptions {
         conflicts_with = "mcp"
     )]
     pub with_mcp: Option<Vec<String>>,
-    /// Which agent works here: pi, or claude for a Claude Code agent that takes adm prompt
-    /// instead of Pi (needs adm login claude; --prompt unless you attach), or none for a
-    /// coding workspace with no agent, just a shell. Default: the installation's
-    /// default-harness (adm settings).
-    #[arg(long, value_parser = ["pi", "claude", "none"], conflicts_with = "herdr")]
+    /// Which agent works here: pi, claude for Claude Code (needs adm login claude; --prompt
+    /// unless you attach), agy for Antigravity CLI over ACP (coding workspaces only; needs
+    /// adm login agy), or none for a coding workspace with no agent, just a shell. Default:
+    /// the installation's default-harness (adm settings).
+    #[arg(long, value_parser = ["pi", "claude", "agy", "none"], conflicts_with = "herdr")]
     pub harness: Option<String>,
-    /// A Claude Code agent's first task (harness claude, named or from default-harness).
+    /// The first task of a Claude Code or agy coding agent (named or from default-harness).
     #[arg(long, value_name = "TEXT")]
     pub prompt: Option<String>,
     /// The Tracker ticket this coding agent works on (e.g. ADM-184). When the cluster
@@ -2773,7 +2773,9 @@ pub(crate) fn manifest(
     // runner's default and is never written. With none (TASK-268) the runner
     // opens no agent.
     if let Some(
-        harness @ (crate::claude_agents::CLAUDE_HARNESS | crate::claude_agents::NO_AGENT_HARNESS),
+        harness @ (crate::claude_agents::CLAUDE_HARNESS
+        | crate::claude_agents::AGY_HARNESS
+        | crate::claude_agents::NO_AGENT_HARNESS),
     ) = w.harness.as_deref()
     {
         workspace_config["harness"] = json!(harness);
@@ -3296,6 +3298,16 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
             lifecycle_stage(cli, "create", &w.name, "starting Claude Code", || {
                 crate::claude_agents::start_claude_agent(cli, &w)
             })?;
+        }
+        // An agy agent takes its first task over the runner's /input route (ADM-393).
+        if w.harness.as_deref() == Some(crate::claude_agents::AGY_HARNESS) && w.prompt.is_some() {
+            lifecycle_stage(
+                cli,
+                "create",
+                &w.name,
+                "sending initial task to agy",
+                || crate::claude_agents::start_agy_agent(cli, &w),
+            )?;
         }
         w = crate::workspace_power::ready_after_first_prompts(cli, &w)?;
         Ok(false)
