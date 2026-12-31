@@ -540,3 +540,73 @@ test(
     assert.ok(texts.includes("a:echo: after-crash"), JSON.stringify(texts));
   },
 );
+
+test(
+  "ask_question renders every question in full with choices and descriptions as assistant text, live and after reload",
+  { timeout: 30_000 },
+  async (t) => {
+    const fx = await agyFixture(t);
+    const runner1 = await fx.start();
+
+    const asked = await runner1.request(`${fx.base}/input`, "POST", {
+      message: "ask-two",
+      requestId: "ask-two-req",
+      waitMs: 5000,
+    });
+    assert.equal(asked.status, 200);
+    assert.equal(asked.body.turn.status, "waiting");
+
+    const longQuestion =
+      "Which deployment strategy should we use for the workspace rollout when multiple nodes are under heavy memory pressure and Longhorn replicas are still rebuilding across availability zones?";
+    assert.ok(longQuestion.length > 120);
+
+    const checkQuestionsView = (view, label) => {
+      const summary = summarizeEntries(view.entries);
+      // Must NOT render ask_question as a toolCall or finished toolResult.
+      for (const entry of summary) {
+        if (entry.role === "assistant") {
+          assert.equal(
+            entry.tools.filter((tool) => tool.name === "ask_question").length,
+            0,
+            `${label}: ask_question must not be a tool call: ${JSON.stringify(summary)}`,
+          );
+        }
+        assert.notEqual(
+          entry.toolName,
+          "ask_question",
+          `${label}: ask_question must not be a toolResult: ${JSON.stringify(summary)}`,
+        );
+      }
+      const assistantText = summary
+        .filter((e) => e.role === "assistant")
+        .map((e) => e.text)
+        .join("\n");
+      for (const expected of [
+        longQuestion,
+        "Rolling update",
+        "Replace one Pod at a time with zero downtime",
+        "Recreate",
+        "Stop the old Pod before starting the replacement",
+        "Which checks should run afterwards?",
+        "Smoke suite",
+        "Fast health and readiness verification",
+        "Full cluster tests",
+        "Run workspaces, queue, and storage suites",
+      ]) {
+        assert.ok(
+          assistantText.includes(expected),
+          `${label}: missing ${JSON.stringify(expected)} in:\n${assistantText}`,
+        );
+      }
+    };
+
+    const liveView = await followView(runner1.url, fx.base, (view) => view);
+    checkQuestionsView(liveView, "live");
+
+    // Reload via runner restart: identical full questions/choices/descriptions as assistant text.
+    await runner1.stop();
+    const runner2 = await fx.start();
+    const reloadedView = await followView(runner2.url, fx.base, (view) => view);
+    checkQuestionsView(reloadedView, "reloaded");
+  },
+);

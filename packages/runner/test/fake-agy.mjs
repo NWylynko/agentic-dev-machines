@@ -760,6 +760,62 @@ rl.on("line", (line) => {
       return;
     }
 
+    if (text === "ask-two") {
+      const longQuestion =
+        "Which deployment strategy should we use for the workspace rollout when multiple nodes are under heavy memory pressure and Longhorn replicas are still rebuilding across availability zones?";
+      const questions = [
+        {
+          header: "Rollout",
+          question: longQuestion,
+          options: [
+            {
+              label: "Rolling update",
+              description: "Replace one Pod at a time with zero downtime",
+            },
+            {
+              label: "Recreate",
+              description: "Stop the old Pod before starting the replacement",
+            },
+          ],
+          is_multi_select: false,
+        },
+        {
+          header: "Verification",
+          question: "Which checks should run afterwards?",
+          options: [
+            {
+              label: "Smoke suite",
+              description: "Fast health and readiness verification",
+            },
+            {
+              label: "Full cluster tests",
+              description: "Run workspaces, queue, and storage suites",
+            },
+          ],
+          is_multi_select: true,
+        },
+      ];
+      const tc = {
+        sessionUpdate: "tool_call",
+        toolCallId: "ask-two-1",
+        name: "ask_question",
+        args: { questions },
+        rawInput: { questions },
+        status: "in_progress",
+      };
+      const tcu = {
+        ...tc,
+        sessionUpdate: "tool_call_update",
+        status: "pending",
+      };
+      session.updates.push(tcu);
+      writeSession(sessionId, session);
+      notify(sessionId, tc);
+      notify(sessionId, tcu);
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
     if (text === "ask") {
       const questions = [
         {

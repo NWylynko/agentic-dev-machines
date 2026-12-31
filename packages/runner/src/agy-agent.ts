@@ -24,6 +24,7 @@ import { AgyMcpProxy, type AgyMcpServerConfig } from "./agy-mcp-proxy.ts";
 import {
   AgyViewTracker,
   nextAgyConversationId,
+  parsePendingQuestions,
   type AgySessionUpdate,
 } from "./agy-view.ts";
 import { CODING_BROWSER_NOTE } from "./browser.ts";
@@ -2104,57 +2105,6 @@ class HistoryAccumulator {
     }
     return false;
   }
-}
-
-function parsePendingQuestions(
-  input: Record<string, unknown> | undefined,
-): PendingQuestion[] | undefined {
-  const raw = input?.questions;
-  if (!Array.isArray(raw)) return undefined;
-  const parsed: PendingQuestion[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object") continue;
-    const candidate = item as Record<string, unknown>;
-    if (
-      typeof candidate.question !== "string" ||
-      !Array.isArray(candidate.options)
-    )
-      continue;
-    const options = candidate.options.flatMap((option) => {
-      if (typeof option === "string") return [{ label: option }];
-      if (
-        option &&
-        typeof option === "object" &&
-        typeof (option as { label?: unknown }).label === "string"
-      ) {
-        const obj = option as { label: string; description?: unknown };
-        return [
-          {
-            label: obj.label,
-            ...(typeof obj.description === "string"
-              ? { description: obj.description }
-              : {}),
-          },
-        ];
-      }
-      return [];
-    });
-    const multiSelect =
-      typeof candidate.multiSelect === "boolean"
-        ? candidate.multiSelect
-        : typeof candidate.is_multi_select === "boolean"
-          ? candidate.is_multi_select
-          : undefined;
-    parsed.push({
-      ...(typeof candidate.header === "string"
-        ? { header: candidate.header }
-        : {}),
-      question: candidate.question,
-      ...(multiSelect !== undefined ? { multiSelect } : {}),
-      options,
-    });
-  }
-  return parsed.length ? parsed : undefined;
 }
 
 function pushStderrLine(proc: AgyProcess, raw: string) {

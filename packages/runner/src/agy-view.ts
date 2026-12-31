@@ -18,6 +18,7 @@ import type {
   ToolSlot,
 } from "@earendil-works/pi-durable";
 import { windowedEntries } from "./attach-view.ts";
+import type { PendingQuestion } from "./types.ts";
 
 /**
  * Allocates a safe positive integer conversation ID for one agy entry list,
@@ -108,6 +109,8 @@ export class AgyViewTracker {
   private pendingAssistantMessageId?: string;
   private pendingUserMessageId?: string;
   private openTools = new Map<string, OpenToolCall>();
+  private questionToolCallIds = new Set<string>();
+  private renderedQuestions = new Set<string>();
   private running = false;
   private turnTaskId = 1;
   private runFailure?: RunFailure;
@@ -195,6 +198,26 @@ export class AgyViewTracker {
         typeof update.toolCallId === "string" && update.toolCallId
           ? update.toolCallId
           : `tool-${this.entries.length + 1}`;
+      if (
+        update.name === "ask_question" ||
+        this.questionToolCallIds.has(callId)
+      ) {
+        this.questionToolCallIds.add(callId);
+        const questions = parsePendingQuestions(update.rawInput ?? update.args);
+        if (questions?.length && !this.renderedQuestions.has(callId)) {
+          this.renderedQuestions.add(callId);
+          this.flushAssistantText();
+          this.appendEntry(
+            this.makeAssistantEntry(
+              this.nextId(),
+              [{ type: "text", text: formatPendingQuestions(questions) }],
+              "stop",
+            ),
+          );
+          return { changed: true, streamingOnly: false };
+        }
+        return { changed: false, streamingOnly: false };
+      }
       const existing = this.openTools.get(callId);
       const name =
         (typeof update.name === "string" && update.name) ||
@@ -474,19 +497,6 @@ function shortToolArguments(
       if (typeof value === "number" || typeof value === "boolean")
         return { [key]: value };
     }
-    const questions = input.questions;
-    if (
-      Array.isArray(questions) &&
-      questions.length > 0 &&
-      typeof (questions[0] as { question?: unknown })?.question === "string"
-    ) {
-      return {
-        question: truncateShort(
-          (questions[0] as { question: string }).question,
-          MAX_TOOL_ARG_CHARS,
-        ),
-      };
-    }
     for (const [key, value] of Object.entries(input)) {
       if (typeof value === "string" && value.trim())
         return { [key]: truncateShort(value, MAX_TOOL_ARG_CHARS) };
@@ -502,6 +512,77 @@ function shortToolArguments(
     return { target: truncateShort(update.title, MAX_TOOL_ARG_CHARS) };
   }
   return {};
+}
+
+export function parsePendingQuestions(
+  input: Record<string, unknown> | undefined,
+): PendingQuestion[] | undefined {
+  const raw = input?.questions;
+  if (!Array.isArray(raw)) return undefined;
+  const parsed: PendingQuestion[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const candidate = item as Record<string, unknown>;
+    if (
+      typeof candidate.question !== "string" ||
+      !Array.isArray(candidate.options)
+    )
+      continue;
+    const options = candidate.options.flatMap((option) => {
+      if (typeof option === "string") return [{ label: option }];
+      if (
+        option &&
+        typeof option === "object" &&
+        typeof (option as { label?: unknown }).label === "string"
+      ) {
+        const obj = option as { label: string; description?: unknown };
+        return [
+          {
+            label: obj.label,
+            ...(typeof obj.description === "string"
+              ? { description: obj.description }
+              : {}),
+          },
+        ];
+      }
+      return [];
+    });
+    const multiSelect =
+      typeof candidate.multiSelect === "boolean"
+        ? candidate.multiSelect
+        : typeof candidate.is_multi_select === "boolean"
+          ? candidate.is_multi_select
+          : undefined;
+    parsed.push({
+      ...(typeof candidate.header === "string"
+        ? { header: candidate.header }
+        : {}),
+      question: candidate.question,
+      ...(multiSelect !== undefined ? { multiSelect } : {}),
+      options,
+    });
+  }
+  return parsed.length ? parsed : undefined;
+}
+
+function formatPendingQuestions(questions: PendingQuestion[]): string {
+  return questions
+    .map((q) => {
+      const lines: string[] = [];
+      if (q.header) lines.push(`**${q.header}**`);
+      lines.push(q.question);
+      if (q.multiSelect) lines.push("(Select one or more)");
+      for (let i = 0; i < q.options.length; i++) {
+        const option = q.options[i]!;
+        lines.push(
+          option.description
+            ? `${i + 1}. ${option.label} — ${option.description}`
+            : `${i + 1}. ${option.label}`,
+        );
+      }
+      return lines.join("\n");
+    })
+    .join("\n\n");
 }
 
 function extractToolError(update: AgySessionUpdate): string {
