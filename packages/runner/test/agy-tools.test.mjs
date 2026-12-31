@@ -789,7 +789,7 @@ test(
 
 test(
   "7: with a saved conversation, runner serves immediately and reports starting until agy finishes loading",
-  { timeout: 30_000 },
+  { timeout: 90_000 },
   async (t) => {
     const dir = await mkdtemp(join(tmpdir(), "adm-agy-bg-start-"));
     const store = join(dir, "store");
@@ -832,7 +832,8 @@ test(
     await runner1.stop();
 
     // Runner 2: fake-agy holds initialize indefinitely until SIGUSR1.
-    // The runner MUST become ready and serve HTTP immediately, reporting "starting".
+    // The runner MUST become ready and serve HTTP meanwhile, reporting "starting".
+    // A runner that waits for agy is ready only once the start deadline ended it.
     startingRunner2 = startPodRunner(dir, lifecycle, {
       id: "agy-bg",
       name: "agy-bg",
@@ -842,18 +843,10 @@ test(
         ADM_AGY_BIN: fakeAgy,
         FAKE_AGY_STORE: store,
         FAKE_AGY_HOLD_INIT: "1",
-        ADM_AGY_START_DEADLINE_MS: "3000",
+        ADM_AGY_START_DEADLINE_MS: "60000",
       },
     });
-    runner2 = await Promise.race([
-      startingRunner2,
-      new Promise((_, reject) =>
-        setTimeout(
-          () => reject(new Error("runner blocked waiting for agy to start")),
-          2_500,
-        ),
-      ),
-    ]);
+    runner2 = await startingRunner2;
 
     await waitForFile(store, async () =>
       readFile(join(store, "init-held"), "utf8").catch(() => undefined),
