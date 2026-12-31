@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -184,6 +185,11 @@ async function madeBot(t, harness, firstPrompt) {
   });
   assert.equal(created.status, 202, JSON.stringify(created.body));
   const { id } = created.body;
+  // The creation refuses a stored bot that differs from the one asked for.
+  await until(
+    () => existsSync(join(cluster.root, "waiting")),
+    "the creation waits for the Pod",
+  );
   // No test can listen at the service's https address: its server is here.
   const { stdout } = await run("python3", [
     "-c",
