@@ -4253,7 +4253,12 @@ mod resource_request_tests {
         }
     }
 
-    fn test_workspace(role: &str, harness: Option<&str>, no_control: bool, browser: bool) -> Workspace {
+    fn test_workspace(
+        role: &str,
+        harness: Option<&str>,
+        no_control: bool,
+        browser: bool,
+    ) -> Workspace {
         let mut spec = json!({
             "id": "e39f7d2667d64ca8a75c9c926611991d",
             "name": "worker",
@@ -4428,8 +4433,14 @@ mod resource_request_tests {
             .clone();
         for (label, other) in [
             ("pi default", test_workspace("coding", None, false, false)),
-            ("pi explicit", test_workspace("coding", Some("pi"), false, false)),
-            ("claude", test_workspace("coding", Some("claude"), false, false)),
+            (
+                "pi explicit",
+                test_workspace("coding", Some("pi"), false, false),
+            ),
+            (
+                "claude",
+                test_workspace("coding", Some("claude"), false, false),
+            ),
             ("none", test_workspace("coding", Some("none"), false, false)),
             ("bot", test_workspace("bot", None, false, false)),
             ("bot no-control", test_workspace("bot", None, true, false)),

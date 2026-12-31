@@ -1192,7 +1192,10 @@ fn an_update_installs_adm_agy_gateway_without_waiting_for_its_rollout() {
     // 0 ready replicas, so an update that waited on it would time out.
     let _controller = Controller::start(&mut cluster, Runs::Works, Runs::Works);
     let kubelet = Kubelet::start(&cluster, Pulls::Work);
-    let output = cluster.start_adm(&["__update-services"]).wait_with_output().unwrap();
+    let output = cluster
+        .start_adm(&["__update-services"])
+        .wait_with_output()
+        .unwrap();
     kubelet.stop();
     let told = format!(
         "{}{}",
@@ -1203,11 +1206,16 @@ fn an_update_installs_adm_agy_gateway_without_waiting_for_its_rollout() {
 
     let gateway = cluster.get(&["deployment", "adm-agy-gateway"]);
     assert_eq!(
-        gateway["spec"]["template"]["spec"]["containers"][0]["image"],
-        NEW,
+        gateway["spec"]["template"]["spec"]["containers"][0]["image"], NEW,
         "{gateway}"
     );
-    assert_ne!(cluster.get(&["serviceaccount", "adm-agy-gateway"]), Value::Null);
+    assert_ne!(
+        cluster.get(&["serviceaccount", "adm-agy-gateway"]),
+        Value::Null
+    );
     assert_ne!(cluster.get(&["service", "adm-agy-gateway"]), Value::Null);
-    assert_ne!(cluster.get(&["networkpolicy", "adm-agy-gateway"]), Value::Null);
+    assert_ne!(
+        cluster.get(&["networkpolicy", "adm-agy-gateway"]),
+        Value::Null
+    );
 }

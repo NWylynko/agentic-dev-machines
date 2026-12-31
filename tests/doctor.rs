@@ -1094,17 +1094,20 @@ else: sys.exit(2)
         (text, report["agyGateway"].clone())
     };
 
-    let signed_in = json!([{"provider":"agy","name":"Google Antigravity","status":"authenticated"}]);
-    let signed_out = json!([{"provider":"agy","name":"Google Antigravity","status":"unauthenticated"}]);
+    let signed_in =
+        json!([{"provider":"agy","name":"Google Antigravity","status":"authenticated"}]);
+    let signed_out =
+        json!([{"provider":"agy","name":"Google Antigravity","status":"unauthenticated"}]);
     let gateway_dep = json!({"metadata":{"name":"adm-agy-gateway"},"spec":{"replicas":2}});
-    let ready_pod = |name: &str| {
-        json!({"metadata":{"name":name},"spec":{"nodeName":"node-a"},"status":{"phase":"Running","conditions":[{"type":"PodScheduled","status":"True"},{"type":"Ready","status":"True"}]}})
-    };
+    let ready_pod = |name: &str| json!({"metadata":{"name":name},"spec":{"nodeName":"node-a"},"status":{"phase":"Running","conditions":[{"type":"PodScheduled","status":"True"},{"type":"Ready","status":"True"}]}});
     let unready_pod = json!({"metadata":{"name":"adm-agy-gateway-a"},"spec":{"nodeName":"node-a"},"status":{"phase":"Pending","conditions":[{"type":"PodScheduled","status":"True"},{"type":"Ready","status":"False"}],"containerStatuses":[{"name":"agy-gateway","state":{"waiting":{"reason":"ImagePullBackOff","message":"Back-off pulling image"}}}]}});
 
     // 1. Not signed in: prints nothing about the gateway (even when gateway has no pods).
     let (text, report) = run(signed_out, json!(""), json!({"items":[]}));
-    assert!(!text.contains("Agy gateway"), "unexpected gateway section when signed out:\n{text}");
+    assert!(
+        !text.contains("Agy gateway"),
+        "unexpected gateway section when signed out:\n{text}"
+    );
     assert_eq!(report["status"], "not_signed_in", "{report}");
 
     // 2. Signed in, Deployment missing: warns.
@@ -1149,7 +1152,8 @@ else: sys.exit(2)
     // 5. Signed in, kubectl fails: unavailable, never calls it ok.
     let (text, report) = run(signed_in, Value::Null, json!({"items":[]}));
     assert!(
-        text.contains("Agy gateway:\n  couldn't check: ") && text.contains("deployment is forbidden"),
+        text.contains("Agy gateway:\n  couldn't check: ")
+            && text.contains("deployment is forbidden"),
         "{text}"
     );
     assert_eq!(report["status"], "unavailable", "{report}");

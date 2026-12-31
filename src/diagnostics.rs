@@ -675,7 +675,10 @@ fn print_agy_gateway_report(report: &Value) {
         );
         return;
     }
-    println!("  {} of {} replicas ready", report["ready"], report["wanted"]);
+    println!(
+        "  {} of {} replicas ready",
+        report["ready"], report["wanted"]
+    );
     for problem in report["problems"].as_array().into_iter().flatten() {
         println!("  Warning: {}", problem.as_str().unwrap_or(""));
     }

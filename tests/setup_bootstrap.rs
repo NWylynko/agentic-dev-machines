@@ -315,7 +315,8 @@ else: print('unexpected kubectl args: '+repr(args),file=sys.stderr);sys.exit(2)
     assert_eq!(
         items
             .iter()
-            .find(|item| item["kind"] == "Deployment" && item["metadata"]["name"] == "adm-agy-gateway")
+            .find(|item| item["kind"] == "Deployment"
+                && item["metadata"]["name"] == "adm-agy-gateway")
             .unwrap()["spec"]["template"]["spec"]["containers"][0]["image"],
         "ghcr.io/nwylynko/agentic-dev-machines/adm-control:latest"
     );
