@@ -1112,6 +1112,9 @@ pub fn stop_persisted(cli: &Cli, workspace_id: &str, force: bool, idle: bool) ->
         w.stop_scaling = true;
         Ok(())
     })?;
+    if crate::is_agy(&w) {
+        crate::agy_gateway::recheck(cli, "agy workspace stopped");
+    }
     lifecycle_stage(cli, "stop", &w.name, "scaling to 0", || {
         let deployments: &[&str] = if w.role == "coding" {
             &["workspace", "docker"]

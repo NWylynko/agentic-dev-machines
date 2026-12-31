@@ -806,10 +806,17 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
               done({ kind: "unavailable" });
               return;
             }
-            if (status === 401 || status === 403) {
+            if (status === 403) {
               const nestedError = parsed?.error as
                 | Record<string, unknown>
                 | undefined;
+              // 403 AGY_GATEWAY_FORBIDDEN (and 401 below) are about the
+              // gateway's own identity, not the workspace: treat them as
+              // unavailable so new calls get 503 and open calls keep grace.
+              if (nestedError?.code === "AGY_GATEWAY_FORBIDDEN") {
+                done({ kind: "unavailable" });
+                return;
+              }
               const message =
                 typeof nestedError?.message === "string" &&
                 nestedError.message.length > 0

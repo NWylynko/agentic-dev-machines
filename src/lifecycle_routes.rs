@@ -204,15 +204,12 @@ fn admit_and_wake(
     warnings: Vec<String>,
 ) -> Answer<Admitted> {
     let receipt = admit(store, request)?;
-    if let Some(reason) = match request {
-        OperationRequest::Stop { .. } => Some("agy workspace stopped"),
-        OperationRequest::Delete { .. } => Some("agy workspace destroyed"),
-        _ => None,
-    } && store
-        .find(&receipt.workspace_id)
-        .is_ok_and(|workspace| crate::is_agy(&workspace))
+    if matches!(request, OperationRequest::Delete { .. })
+        && store
+            .find(&receipt.workspace_id)
+            .is_ok_and(|workspace| crate::is_agy(&workspace))
     {
-        crate::agy_gateway::recheck(call.cli(), reason);
+        crate::agy_gateway::recheck(call.cli(), "agy workspace destroyed");
     }
     crate::workspace_power::end_superseded_drain(store, &receipt.workspace_id)?;
     if receipt.status != "completed" {
@@ -916,12 +913,6 @@ fn stop_idle_agent(call: &Call) -> Answer<IdleStop> {
         crate::workspace_power::admit_idle_stop(&mut store, id, idle_seconds)?
     };
     if let Some(operation_id) = &operation_id {
-        if store
-            .find(id)
-            .is_ok_and(|workspace| crate::is_agy(&workspace))
-        {
-            crate::agy_gateway::recheck(call.cli(), "agy workspace idle stop");
-        }
         call.wake(operation_id);
     }
     Ok((200, IdleStop { operation_id }))

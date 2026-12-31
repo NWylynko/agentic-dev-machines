@@ -100,11 +100,14 @@ fn is_hex_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn is_running(phase: &str) -> bool {
-    matches!(
-        phase,
-        "provisioning" | "ready" | crate::workspace_power::STARTING
-    )
+fn is_running(workspace: &crate::workspaces::Workspace) -> bool {
+    match workspace.phase.as_str() {
+        "provisioning" | "ready" | crate::workspace_power::STARTING => true,
+        // While a stop is draining a turn (or verifying idleness), keep
+        // admitting until `stop_persisted` commits `stop_scaling = true`.
+        crate::workspace_power::STOPPING => !workspace.stop_scaling,
+        _ => false,
+    }
 }
 
 fn admit(call: &Call) -> Answer<AdmitAnswer> {
@@ -131,7 +134,7 @@ fn admit(call: &Call) -> Answer<AdmitAnswer> {
             }
             Err(_) => return Err(not_admitted()),
         };
-    if !crate::is_agy(&workspace) || workspace.role != "coding" || !is_running(&workspace.phase) {
+    if !crate::is_agy(&workspace) || workspace.role != "coding" || !is_running(&workspace) {
         return Err(not_admitted());
     }
     cli.check_lifecycle_fence()?;

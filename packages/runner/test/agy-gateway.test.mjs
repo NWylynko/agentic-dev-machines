@@ -594,15 +594,15 @@ test("admission: reads identity token file each time, caches yes up to 2 min or 
   );
   assert.equal(admitCount, 3);
 
-  // 3. 401 and 403 from lifecycle -> 403 AGY_NOT_ADMITTED with lifecycle message, never cached
-  for (const status of [401, 403]) {
+  // 3. 403 from lifecycle -> 403 AGY_NOT_ADMITTED with lifecycle message, never cached
+  {
     let calls = 0;
     fx.setLifecycleHandler(async (_req, res) => {
       calls += 1;
-      res.writeHead(status, { "content-type": "application/json" });
+      res.writeHead(403, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
-          error: { code: "DENIED", message: `lifecycle said no (${status})` },
+          error: { code: "DENIED", message: "lifecycle said no (403)" },
         }),
       );
     });
@@ -615,7 +615,7 @@ test("admission: reads identity token file each time, caches yes up to 2 min or 
     assert.deepEqual(JSON.parse(denied1.text), {
       error: {
         code: "AGY_NOT_ADMITTED",
-        message: `lifecycle said no (${status})`,
+        message: "lifecycle said no (403)",
       },
     });
     // Second call asks lifecycle again (no is not remembered)
@@ -2599,3 +2599,125 @@ test("periodic recheck: an open stream is asked about every 2 minutes without /v
   });
   assert.equal(followUp.status, 403);
 });
+
+for (const rejection of [
+  {
+    label: "plain 401",
+    status: 401,
+    body: {
+      error: {
+        code: "UNAUTHORIZED",
+        message: "valid lifecycle bearer token required",
+      },
+    },
+  },
+  {
+    label: "403 AGY_GATEWAY_FORBIDDEN",
+    status: 403,
+    body: {
+      error: {
+        code: "AGY_GATEWAY_FORBIDDEN",
+        message: "caller is not the agy gateway",
+      },
+    },
+  },
+]) {
+  test(`gateway identity refusal (${rejection.label}) is treated as unavailable (503) and gives open calls grace`, async (t) => {
+    const jwt = makeJwt({ sub: `ws-gw-refused-${rejection.status}` });
+    let refuseGateway = true;
+    const fx = await setupFixture(t, {
+      gatewayOptions: { recheckGraceMs: 250 },
+      lifecycleHandler: async (_req, res) => {
+        if (refuseGateway) {
+          res.writeHead(rejection.status, {
+            "content-type": "application/json",
+          });
+          res.end(JSON.stringify(rejection.body));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            workspace: `ws-gw-refused-${rejection.status}`,
+            accessToken: "test-tok-gw-refused",
+            expires: Date.now() + 10 * 60 * 1000,
+          }),
+        );
+      },
+    });
+
+    // 1. A new call gets 503 AGY_LIFECYCLE_UNAVAILABLE, not 403 AGY_NOT_ADMITTED.
+    const refusedNew = await sendRequest(fx.port, {
+      method: "GET",
+      path: "/google/www.googleapis.com/oauth2/v2/userinfo",
+      headers: { authorization: `Bearer ${jwt}` },
+    });
+    assert.equal(refusedNew.status, 503);
+    assert.equal(
+      JSON.parse(refusedNew.text).error.code,
+      "AGY_LIFECYCLE_UNAVAILABLE",
+    );
+
+    // 2. Open a stream once the gateway's identity works again.
+    refuseGateway = false;
+    let googleResRef = null;
+    const googleEnded = deferred();
+    fx.setGoogleHandler(async (req, res) => {
+      googleResRef = res;
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.write("data: first\n\n");
+      req.on("close", () => googleEnded.resolve());
+      res.on("close", () => googleEnded.resolve());
+    });
+
+    const req = httpRequest({
+      host: "127.0.0.1",
+      port: fx.port,
+      method: "POST",
+      path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+      headers: { authorization: `Bearer ${jwt}` },
+      agent: false,
+    });
+    req.end("{}");
+    const [res] = await once(req, "response");
+    assert.equal(res.statusCode, 200);
+    await once(res, "data");
+
+    const callerEnded = deferred();
+    res.on("close", () => callerEnded.resolve());
+    res.on("error", () => callerEnded.resolve());
+
+    // 3. Gateway identity starts being refused again: /v1/recheck answers 503
+    // and the open stream stays alive during the grace period.
+    refuseGateway = true;
+    const recheckRes = await sendRequest(fx.controlPort, {
+      method: "POST",
+      path: "/v1/recheck",
+    });
+    assert.equal(recheckRes.status, 503);
+    assert.equal(res.destroyed, false, "open stream must not end immediately");
+    assert.equal(
+      googleResRef.destroyed,
+      false,
+      "upstream must not end immediately",
+    );
+
+    // Stream still delivers bytes while within grace.
+    const nextChunk = once(res, "data");
+    googleResRef.write("data: still-open\n\n");
+    const [chunk] = await nextChunk;
+    assert.match(chunk.toString("utf8"), /still-open/);
+    res.resume();
+
+    // 4. If the refusal persists past recheckGraceMs, the open stream ends.
+    await Promise.race([
+      Promise.all([googleEnded.promise, callerEnded.promise]),
+      new Promise((_, rej) =>
+        setTimeout(
+          () => rej(new Error("open stream did not end after grace period")),
+          3_000,
+        ),
+      ),
+    ]);
+  });
+}

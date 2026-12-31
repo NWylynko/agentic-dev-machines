@@ -369,12 +369,36 @@ fn agy_gateway_admits_running_agy_coding_workspace_and_checks_every_condition() 
         &other_names,
     );
 
-    // 3h. Workspace phase: stopping, stopped, deleting, failed (each tested on its own).
-    for phase in ["stopping", "stopped", "deleting", "failed"] {
+    // 3h. Workspace phase: stopping without stop_scaling is still admitted while
+    // draining a turn; stopping with stop_scaling, stopped, deleting, and failed are refused.
+    fixture
+        .database()
+        .execute(
+            "UPDATE workspaces SET phase='stopping', spec=json_set(spec,'$.phase','stopping','$.stop_scaling',json('false')) WHERE id=?1",
+            [&agy_id],
+        )
+        .unwrap();
+    let (status, answer) = admit(&fixture, GATEWAY_TOKEN, &json!({"token": agy_gw_pod_token}));
+    assert_eq!(status, 200, "stopping while draining: {answer}");
+
+    fixture
+        .database()
+        .execute(
+            "UPDATE workspaces SET phase='stopping', spec=json_set(spec,'$.phase','stopping','$.stop_scaling',json('true')) WHERE id=?1",
+            [&agy_id],
+        )
+        .unwrap();
+    assert_plain_403(
+        "stopping with stop_scaling",
+        admit(&fixture, GATEWAY_TOKEN, &json!({"token": agy_gw_pod_token})),
+        &other_names,
+    );
+
+    for phase in ["stopped", "deleting", "failed"] {
         fixture
             .database()
             .execute(
-                "UPDATE workspaces SET phase=?1, spec=json_set(spec,'$.phase',?1) WHERE id=?2",
+                "UPDATE workspaces SET phase=?1, spec=json_set(spec,'$.phase',?1,'$.stop_scaling',json('false')) WHERE id=?2",
                 rusqlite::params![phase, agy_id],
             )
             .unwrap();
@@ -388,7 +412,7 @@ fn agy_gateway_admits_running_agy_coding_workspace_and_checks_every_condition() 
     fixture
         .database()
         .execute(
-            "UPDATE workspaces SET phase='ready', spec=json_set(spec,'$.phase','ready') WHERE id=?1",
+            "UPDATE workspaces SET phase='ready', spec=json_set(spec,'$.phase','ready','$.stop_scaling',json('false')) WHERE id=?1",
             [&agy_id],
         )
         .unwrap();
@@ -1066,6 +1090,206 @@ fn agy_gateway_rechecks_all_gateway_pods_on_logout_login_stop_destroy_and_update
     );
 
     // Shut down fake servers cleanly.
+    let _ = reqwest::blocking::get(format!("http://127.0.0.2:{gw_port}/shutdown"));
+    let _ = reqwest::blocking::get(format!("http://127.0.0.3:{gw_port}/shutdown"));
+    live_server.join().unwrap();
+    deleting_server.join().unwrap();
+    stop_http_stub(authority_port, authority_server);
+}
+
+#[test]
+fn agy_gateway_keeps_admitting_while_stop_drains_and_on_cancelled_idle_stop() {
+    let provider_state = Arc::new(ProviderAuthState::default());
+    let (authority, authority_port, authority_server) =
+        start_agy_provider_auth(Arc::clone(&provider_state));
+
+    let (listener_live, listener_deleting, gw_port) = bind_gateway_pair();
+    let gw_port_str = gw_port.to_string();
+
+    let live_mode = Arc::new(Mutex::new(GatewayMode::Ok));
+    let deleting_mode = Arc::new(Mutex::new(GatewayMode::Ok));
+    let live_hits = Arc::new(AtomicUsize::new(0));
+    let deleting_hits = Arc::new(AtomicUsize::new(0));
+    let admit_on_recheck = Arc::new(Mutex::new(None));
+    let admit_statuses = Arc::new(Mutex::new(Vec::new()));
+
+    let live_server = start_fake_gateway(
+        listener_live,
+        Arc::clone(&live_mode),
+        Arc::clone(&live_hits),
+        Arc::clone(&admit_on_recheck),
+        Arc::clone(&admit_statuses),
+    );
+    let deleting_server = start_fake_gateway(
+        listener_deleting,
+        Arc::clone(&deleting_mode),
+        Arc::clone(&deleting_hits),
+        Arc::clone(&admit_on_recheck),
+        Arc::clone(&admit_statuses),
+    );
+
+    let fixture = with_power_runner(start_maintenance_fixture_with_env(
+        Some(RELEASE),
+        &[
+            ("ADM_PROVIDER_AUTH_URL", &authority),
+            ("ADM_CODE_IMAGE", "ghcr.io/example/adm-code:v9.9.9"),
+            ("ADM_AGY_GATEWAY_CONTROL_PORT", &gw_port_str),
+        ],
+    ));
+
+    fs::write(
+        fixture.file("gateway-pods.json"),
+        json!([
+            {
+                "kind": "Pod",
+                "metadata": {
+                    "name": "adm-agy-gateway-live",
+                    "namespace": "adm-system",
+                    "uid": "22222222-2222-4222-8222-222222222201",
+                    "labels": {"app.kubernetes.io/name": "adm-agy-gateway"}
+                },
+                "status": {"phase": "Running", "podIP": "127.0.0.2"}
+            },
+            {
+                "kind": "Pod",
+                "metadata": {
+                    "name": "adm-agy-gateway-terminating",
+                    "namespace": "adm-system",
+                    "uid": "22222222-2222-4222-8222-222222222202",
+                    "deletionTimestamp": "2026-12-31T00:00:00Z",
+                    "labels": {"app.kubernetes.io/name": "adm-agy-gateway"}
+                },
+                "status": {"phase": "Running", "podIP": "127.0.0.3"}
+            }
+        ])
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Normal stop during a turn: admission keeps saying 200 and no recheck goes out
+    // while draining; once scaling down starts, recheck goes out and admission says 403.
+    let ws = fixture.ready_workspace(agy_spec("agy-draining"));
+    let ws_id = ws["id"].as_str().unwrap().to_owned();
+    let _ws_lifecycle_token = fixture.leased_pod_token(&ws);
+    let ws_gw_token = agy_pod_token(&ws, AGY_POD_UID);
+    assert_eq!(
+        admit(&fixture, GATEWAY_TOKEN, &json!({"token": ws_gw_token})).0,
+        200
+    );
+
+    fs::write(fixture.file(&format!("busy-{ws_id}")), "running turn").unwrap();
+    let stop_op = fixture.admitted("stop", &ws_id, json!({"force": false}));
+    wait_for(|| {
+        fixture
+            .lines("drains")
+            .iter()
+            .any(|line| line == &format!("{ws_id} begin"))
+            .then_some(())
+    });
+
+    // While draining: workspace is in phase `stopping`, no recheck has fired, and calls still succeed.
+    assert_eq!(fixture.record(&ws_id)["phase"], "stopping");
+    assert_eq!(
+        live_hits.load(Ordering::SeqCst),
+        0,
+        "stop must not recheck gateway while a turn is draining"
+    );
+    assert_eq!(
+        deleting_hits.load(Ordering::SeqCst),
+        0,
+        "stop must not recheck deleting gateway while a turn is draining"
+    );
+    let (status, answer) = admit(&fixture, GATEWAY_TOKEN, &json!({"token": ws_gw_token}));
+    assert_eq!(
+        status, 200,
+        "gateway must keep admitting while stop drains a turn: {answer}"
+    );
+
+    // Finish the turn: stop enters scaling down, sends recheck, and refuses new/rechecked calls.
+    *admit_on_recheck.lock().unwrap() = Some((fixture.url.clone(), ws_gw_token.clone()));
+    admit_statuses.lock().unwrap().clear();
+    fs::remove_file(fixture.file(&format!("busy-{ws_id}"))).unwrap();
+    fixture.operation_reaches(&stop_op, "completed");
+    wait_for(|| {
+        (live_hits.load(Ordering::SeqCst) >= 1 && deleting_hits.load(Ordering::SeqCst) >= 1)
+            .then_some(())
+    });
+    let seen = admit_statuses.lock().unwrap().clone();
+    assert!(
+        seen.len() >= 2 && seen.iter().all(|&s| s == 403),
+        "when stop enters scaling down, recheck must see 403, got {seen:?}"
+    );
+    assert_eq!(
+        admit(&fixture, GATEWAY_TOKEN, &json!({"token": ws_gw_token})).0,
+        403
+    );
+    *admit_on_recheck.lock().unwrap() = None;
+
+    // 2. Idle stop that is called off because the agent turns out to be busy:
+    // no recheck goes out and admission stays 200 throughout.
+    let ws_idle = fixture.ready_workspace(agy_spec("agy-idle-busy"));
+    let ws_idle_id = ws_idle["id"].as_str().unwrap().to_owned();
+    let ws_idle_lifecycle_token = fixture.leased_pod_token(&ws_idle);
+    let ws_idle_gw_token = agy_pod_token(&ws_idle, AGY_POD_UID);
+    assert_eq!(
+        admit(&fixture, GATEWAY_TOKEN, &json!({"token": ws_idle_gw_token})).0,
+        200
+    );
+
+    let before_live = live_hits.load(Ordering::SeqCst);
+    let before_del = deleting_hits.load(Ordering::SeqCst);
+    fs::write(fixture.file(&format!("busy-{ws_idle_id}")), "new turn").unwrap();
+    fs::write(fixture.file("hold-idle-drain"), "1").unwrap();
+
+    let (status, idle_resp) = fixture.with_token(
+        &ws_idle_lifecycle_token,
+        "POST",
+        &format!("/v1/workspaces/{ws_idle_id}/runtime/idle-stop"),
+        &json!({"holder": AGY_POD_UID, "fencingToken": 1, "idleSeconds": 7200}),
+    );
+    assert_eq!(status, 200, "idle-stop: {idle_resp}");
+    let idle_op = idle_resp["operationId"]
+        .as_str()
+        .expect("idle-stop admitted an operation")
+        .to_owned();
+    wait_for(|| {
+        fixture
+            .lines("idle-drains")
+            .iter()
+            .any(|line| line.starts_with(&format!("{ws_idle_id} ")))
+            .then_some(())
+    });
+
+    // During idle drain: phase is `stopping`, no recheck fired, and calls still succeed.
+    assert_eq!(fixture.record(&ws_idle_id)["phase"], "stopping");
+    assert_eq!(live_hits.load(Ordering::SeqCst), before_live);
+    assert_eq!(deleting_hits.load(Ordering::SeqCst), before_del);
+    let (status, answer) = admit(&fixture, GATEWAY_TOKEN, &json!({"token": ws_idle_gw_token}));
+    assert_eq!(
+        status, 200,
+        "gateway must keep admitting during idle-stop check: {answer}"
+    );
+
+    // Runner reports `notIdle`: idle stop is called off, workspace returns to `ready`, no recheck!
+    fs::remove_file(fixture.file("hold-idle-drain")).unwrap();
+    fixture.operation_reaches(&idle_op, "completed");
+    assert_eq!(fixture.record(&ws_idle_id)["phase"], "ready");
+    assert_eq!(
+        live_hits.load(Ordering::SeqCst),
+        before_live,
+        "cancelled idle stop must not trigger a gateway recheck"
+    );
+    assert_eq!(
+        deleting_hits.load(Ordering::SeqCst),
+        before_del,
+        "cancelled idle stop must not trigger a gateway recheck"
+    );
+    let (status, answer) = admit(&fixture, GATEWAY_TOKEN, &json!({"token": ws_idle_gw_token}));
+    assert_eq!(
+        status, 200,
+        "gateway must keep admitting after cancelled idle stop: {answer}"
+    );
+
     let _ = reqwest::blocking::get(format!("http://127.0.0.2:{gw_port}/shutdown"));
     let _ = reqwest::blocking::get(format!("http://127.0.0.3:{gw_port}/shutdown"));
     live_server.join().unwrap();
