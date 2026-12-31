@@ -58,6 +58,7 @@ RUN npx esbuild packages/runner/src/main.ts --bundle --platform=node --format=es
  && npx esbuild packages/runner/src/bot-mcp.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/bot-mcp.mjs \
  && npx esbuild packages/runner/src/browser-bridge.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/browser-bridge.mjs \
  && npx esbuild packages/runner/src/provider-auth-main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/provider-auth.mjs \
+ && npx esbuild packages/runner/src/agy-gateway-main.ts --bundle --platform=node --format=esm --packages=external --outfile=/out/agy-gateway.mjs \
  && npx esbuild packages/runner/src/remote-env-server.ts --bundle --platform=node --format=esm --outfile=/out/workspace-env.mjs \
  && npx esbuild packages/external-mcp/src/main.ts --bundle --platform=node --format=esm --external:@earendil-works/pi-codemode --outfile=/out/external-mcp.mjs
 
@@ -401,6 +402,7 @@ COPY --from=kubectl-build /usr/local/bin/kubectl /usr/local/bin/kubectl
 # gh runs `gh auth login --web` for `adm repos login github` (TASK-111).
 COPY --from=gh-build /usr/local/bin/gh /usr/bin/gh
 COPY --from=js-build /out/provider-auth.mjs /opt/adm/provider-auth.mjs
+COPY --from=js-build /out/agy-gateway.mjs /opt/adm/agy-gateway.mjs
 # The external MCP for Claude (TASK-238): runs this image's adm for approved connectors.
 COPY --from=js-build /out/external-mcp.mjs /opt/adm/external-mcp.mjs
 COPY --from=runtime-modules /src/node_modules /opt/adm/node_modules

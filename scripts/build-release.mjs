@@ -109,6 +109,10 @@ try {
         project,
         "packages/runner/src/provider-auth-main.ts",
       ),
+      "agy-gateway": join(
+        project,
+        "packages/runner/src/agy-gateway-main.ts",
+      ),
       terminal: join(project, "packages/terminal/src/main.ts"),
       "shell-management": join(
         project,
