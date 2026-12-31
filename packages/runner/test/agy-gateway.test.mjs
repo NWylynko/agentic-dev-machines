@@ -27,6 +27,7 @@ import {
   MAX_REQUEST_BODY_BYTES,
   MAX_WAITING_ADMISSIONS_PER_IP,
   OPEN_CALL_RECHECK_GRACE_MS,
+  OPEN_CALL_RECHECK_INTERVAL_MS,
   UPLOAD_STALL_TIMEOUT_MS,
 } from "../src/agy-gateway.ts";
 import { unusedFixedPort } from "./fixed-port.mjs";
@@ -254,6 +255,7 @@ test("limit constants match specification", () => {
   assert.equal(MAX_WAITING_ADMISSIONS_PER_IP, 4);
   assert.equal(MAX_POD_TOKEN_BYTES, 8 * 1024);
   assert.equal(OPEN_CALL_RECHECK_GRACE_MS, 2 * 60 * 1000);
+  assert.equal(OPEN_CALL_RECHECK_INTERVAL_MS, 2 * 60 * 1000);
 });
 
 test("allowlist permits every specified Google RPC and userinfo endpoint with allowed queries", async (t) => {
@@ -2500,4 +2502,100 @@ test("review3: the gateway closes a refused CONNECT and Upgrade although the cli
     if (!gatewaySide.destroyed)
       await once(gatewaySide, "close", { signal: AbortSignal.timeout(5_000) });
   }
+});
+
+test("periodic recheck: an open stream is asked about every 2 minutes without /v1/recheck and ends if lifecycle says no", async (t) => {
+  const jwt = makeJwt({ sub: "ws-periodic" });
+  let allow = true;
+  let admitCount = 0;
+  const secondAsk = deferred();
+  const fx = await setupFixture(t, {
+    gatewayOptions: { openCallRecheckIntervalMs: 80 },
+    lifecycleHandler: async (_req, res) => {
+      admitCount += 1;
+      if (admitCount === 2) secondAsk.resolve();
+      if (!allow) {
+        res.writeHead(403, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            error: {
+              code: "AGY_NOT_ADMITTED",
+              message: "workspace is not admitted to the agy gateway",
+            },
+          }),
+        );
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          workspace: "ws-periodic",
+          accessToken: "test-tok-periodic",
+          expires: Date.now() + 10 * 60 * 1000,
+        }),
+      );
+    },
+  });
+
+  const googleEnded = deferred();
+  let googleResRef = null;
+  fx.setGoogleHandler(async (req, res) => {
+    googleResRef = res;
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write("data: open\n\n");
+    req.on("close", () => googleEnded.resolve());
+    res.on("close", () => googleEnded.resolve());
+  });
+
+  const req = httpRequest({
+    host: "127.0.0.1",
+    port: fx.port,
+    method: "POST",
+    path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+    headers: { authorization: `Bearer ${jwt}` },
+    agent: false,
+  });
+  req.end("{}");
+  const [res] = await once(req, "response");
+  assert.equal(res.statusCode, 200);
+  await once(res, "data");
+
+  const callerEnded = deferred();
+  res.on("close", () => callerEnded.resolve());
+  res.on("error", () => callerEnded.resolve());
+  res.resume();
+
+  // First periodic question still says yes: stream must stay open.
+  await Promise.race([
+    secondAsk.promise,
+    new Promise((_, rej) =>
+      setTimeout(
+        () => rej(new Error("periodic recheck did not ask lifecycle")),
+        2_000,
+      ),
+    ),
+  ]);
+  assert.equal(googleResRef.destroyed, false);
+  assert.equal(res.destroyed, false);
+
+  // Lifecycle now says no, with NO /v1/recheck call: next periodic question ends the stream.
+  allow = false;
+  await Promise.race([
+    Promise.all([googleEnded.promise, callerEnded.promise]),
+    new Promise((_, rej) =>
+      setTimeout(
+        () => rej(new Error("open stream did not end at periodic recheck")),
+        2_000,
+      ),
+    ),
+  ]);
+  assert.ok(admitCount >= 3, `expected >= 3 admit calls, got ${admitCount}`);
+
+  // Cache was evicted on periodic denial: next call gets 403 right away.
+  const followUp = await sendRequest(fx.port, {
+    method: "GET",
+    path: "/google/www.googleapis.com/oauth2/v2/userinfo",
+    headers: { authorization: `Bearer ${jwt}` },
+  });
+  assert.equal(followUp.status, 403);
 });

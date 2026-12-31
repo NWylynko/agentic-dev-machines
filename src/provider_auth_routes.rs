@@ -13,16 +13,35 @@ use anyhow::{Context, Result, ensure};
 use axum::{Router, http::Method};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+/// Active `adm login agy` operation IDs so completion triggers a gateway recheck.
+static AGY_LOGIN_OPERATIONS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 pub(crate) fn routes() -> Router<Arc<Api>> {
     let (get, post, put, delete) = (Method::GET, Method::POST, Method::PUT, Method::DELETE);
     Router::new()
         .route("/v1/provider-auth/providers", operator(&get, proxy))
-        .route("/v1/provider-auth/login", operator(&post, proxy))
-        .route("/v1/provider-auth/logout", operator(&post, proxy))
-        .route("/v1/provider-auth/login/{id}", operator(&delete, login))
-        .route("/v1/provider-auth/login/{id}/events", operator(&get, login))
+        .route(
+            "/v1/provider-auth/login",
+            operator(&post, start_provider_login),
+        )
+        .route(
+            "/v1/provider-auth/logout",
+            operator(&post, log_out_of_provider),
+        )
+        .route(
+            "/v1/provider-auth/login/{id}",
+            operator(&delete, cancel_provider_login),
+        )
+        .route(
+            "/v1/provider-auth/login/{id}/events",
+            operator(&get, provider_login_events),
+        )
         .route("/v1/provider-auth/login/{id}/reply", operator(&post, login))
         .route("/v1/repos/status", operator(&get, proxy))
         .route("/v1/repos/login", operator(&post, proxy))
@@ -98,6 +117,66 @@ fn login(call: &Call) -> Answer<Value> {
         return Err(NoSuchPath.into());
     }
     proxy(call)
+}
+
+fn start_provider_login(call: &Call) -> Answer<Value> {
+    let is_agy = serde_json::from_slice::<Value>(call.body_as_sent())
+        .ok()
+        .is_some_and(|body| body["provider"] == AGY_PROVIDER);
+    let (status, answer) = proxy(call)?;
+    if is_agy
+        && status == 202
+        && let Some(op_id) = answer["operationId"].as_str()
+    {
+        AGY_LOGIN_OPERATIONS
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(op_id.to_owned());
+    }
+    Ok((status, answer))
+}
+
+fn cancel_provider_login(call: &Call) -> Answer<Value> {
+    if uuid::Uuid::parse_str(call.id()).is_err() {
+        return Err(NoSuchPath.into());
+    }
+    AGY_LOGIN_OPERATIONS
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(call.id());
+    proxy(call)
+}
+
+fn provider_login_events(call: &Call) -> Answer<Value> {
+    if uuid::Uuid::parse_str(call.id()).is_err() {
+        return Err(NoSuchPath.into());
+    }
+    let (status, answer) = proxy(call)?;
+    if status == 200 {
+        let event_type = answer["event"]["type"].as_str();
+        let done = answer["done"] == true || matches!(event_type, Some("complete" | "error"));
+        if done {
+            let was_agy = AGY_LOGIN_OPERATIONS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(call.id());
+            if was_agy && event_type == Some("complete") {
+                crate::agy_gateway::recheck(call.cli(), "agy login");
+            }
+        }
+    }
+    Ok((status, answer))
+}
+
+fn log_out_of_provider(call: &Call) -> Answer<Value> {
+    let is_agy = serde_json::from_slice::<Value>(call.body_as_sent())
+        .ok()
+        .is_some_and(|body| body["provider"] == AGY_PROVIDER);
+    let (status, answer) = proxy(call)?;
+    if status == 200 && is_agy {
+        crate::agy_gateway::recheck(call.cli(), "agy logout");
+    }
+    Ok((status, answer))
 }
 
 /// One connector: only a connector's name may reach provider-auth's URL.
@@ -344,4 +423,73 @@ pub(crate) fn proxy_provider_auth(method: &Method, path: &str, body: &[u8]) -> A
         serde_json::from_slice(&bytes).context("decode provider authentication response")?
     };
     Ok((status, value))
+}
+
+/// Asks provider-auth for a Google access token for the `agy` gateway (ADM-393).
+/// Never logs or quotes the access token or the raw response body in any error.
+pub(crate) fn agy_access_token(refused_sha256: Option<&str>) -> Result<(String, u64)> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TokenPayload {
+        access_token: String,
+        expires: u64,
+    }
+    let body = match refused_sha256 {
+        Some(hash) => json!({ "refusedSha256": hash }),
+        None => json!({}),
+    };
+    let no_answer = |_error: reqwest::Error| -> anyhow::Error { ProviderAuthUnavailable.into() };
+    let response = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(65))
+        .build()?
+        .post(format!("{}/v1/agy/access-token", provider_auth_url()))
+        .json(&body)
+        .send()
+        .map_err(no_answer)?;
+    let status = response.status().as_u16();
+    let bytes = response.bytes().map_err(no_answer)?;
+    if status == 200 {
+        let payload: TokenPayload = serde_json::from_slice(&bytes).map_err(|_| {
+            Refusal::new(503, "AGY_TOKEN_UNAVAILABLE")
+                .because("provider authentication returned an invalid response".into())
+        })?;
+        if payload.access_token.is_empty() || payload.expires == 0 {
+            return Err(Refusal::new(503, "AGY_TOKEN_UNAVAILABLE")
+                .because("provider authentication returned an empty Google access token".into())
+                .into());
+        }
+        return Ok((payload.access_token, payload.expires));
+    }
+    if status == 401 {
+        return Err(Refusal::new(403, "AGY_NOT_SIGNED_IN")
+            .because("ADM is not signed in to Google: run adm login agy".into())
+            .into());
+    }
+    if status == 503 {
+        let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        if answer["status"] == "unavailable" {
+            return Err(ProviderAuthUnavailable.into());
+        }
+        let message = answer["error"]["message"]
+            .as_str()
+            .unwrap_or("Google access token renewal is paused; try again shortly")
+            .to_owned();
+        return Err(Refusal::new(503, "PROVIDER_AUTH_FAILED")
+            .because(message)
+            .into());
+    }
+    if status == 400 {
+        let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        if answer["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("adm login agy"))
+        {
+            return Err(Refusal::new(403, "AGY_NOT_SIGNED_IN")
+                .because("ADM is not signed in to Google: run adm login agy".into())
+                .into());
+        }
+    }
+    Err(Refusal::new(503, "AGY_TOKEN_UNAVAILABLE")
+        .because(format!("provider authentication failed with HTTP {status}"))
+        .into())
 }

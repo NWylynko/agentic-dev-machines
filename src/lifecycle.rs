@@ -2094,7 +2094,11 @@ fn revoke_lease_if_holder_pod_gone(
     if holder_pod_exists {
         return Ok(false);
     }
-    store.revoke_runtime_lease_of_holder(workspace_id, holder, reason)
+    let revoked = store.revoke_runtime_lease_of_holder(workspace_id, holder, reason)?;
+    if revoked && crate::is_agy(&workspace) {
+        crate::agy_gateway::recheck(cli, "agy workspace moved");
+    }
+    Ok(revoked)
 }
 
 /// Before a controller update waits for every leased runtime to acknowledge,
@@ -2127,6 +2131,23 @@ pub(crate) fn authorize_runtime(call: &Call, holder: &str) -> Result<()> {
     crate::no_control::refuse(call, &workspace)
 }
 
+/// Which Kubernetes ServiceAccount token audience a review asks for. The two
+/// audiences never share cache entries (ADM-393).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TokenAudience {
+    Lifecycle,
+    AgyGateway,
+}
+
+impl TokenAudience {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Lifecycle => "adm-lifecycle",
+            Self::AgyGateway => "adm-agy-gateway",
+        }
+    }
+}
+
 /// How long a successful runtime TokenReview is reused, at most; never past the
 /// token's own `exp` (TASK-96). Before this every authenticated runtime request
 /// started a `kubectl create --raw` TokenReview.
@@ -2136,16 +2157,17 @@ const RUNTIME_IDENTITY_CACHE_SECONDS: u64 = 60;
 /// Pod named by the token was found in its workspace namespace with the ADM
 /// labels; a Pod-bound token stops reviewing once that Pod is deleted.
 #[derive(Clone)]
-struct RuntimeIdentity {
+pub(crate) struct RuntimeIdentity {
     token_digest: TokenDigest,
-    username: String,
-    pod_uid: String,
+    pub(crate) username: String,
+    pub(crate) pod_uid: String,
     owner_pod_confirmed: bool,
 }
 
-/// Reviewed runtime identities by token SHA-256, each with its expiry.
-static RUNTIME_IDENTITY_CACHE: Mutex<BTreeMap<TokenDigest, (RuntimeIdentity, Instant)>> =
-    Mutex::new(BTreeMap::new());
+/// Reviewed runtime identities by `(audience, token SHA-256)`, each with its expiry.
+static RUNTIME_IDENTITY_CACHE: Mutex<
+    BTreeMap<(TokenAudience, TokenDigest), (RuntimeIdentity, Instant)>,
+> = Mutex::new(BTreeMap::new());
 
 /// The `exp` claim of a ServiceAccount JWT. TokenReview has already verified its
 /// signature by the time this is read.
@@ -2157,15 +2179,18 @@ fn runtime_token_expiry_unix(token: &str) -> Option<u64> {
     serde_json::from_slice::<Value>(&claims).ok()?["exp"].as_u64()
 }
 
-fn cached_runtime_identity(token_digest: &TokenDigest) -> Option<RuntimeIdentity> {
+fn cached_runtime_identity(
+    audience: TokenAudience,
+    token_digest: &TokenDigest,
+) -> Option<RuntimeIdentity> {
     let cache = RUNTIME_IDENTITY_CACHE
         .lock()
         .expect("runtime identity cache lock");
-    let (identity, expires_at) = cache.get(token_digest)?;
+    let (identity, expires_at) = cache.get(&(audience, *token_digest))?;
     (Instant::now() < *expires_at).then(|| identity.clone())
 }
 
-fn cache_runtime_identity(token: &str, identity: &RuntimeIdentity) {
+fn cache_runtime_identity(audience: TokenAudience, token: &str, identity: &RuntimeIdentity) {
     let now_unix = crate::workspaces::now();
     let lifetime =
         runtime_token_expiry_unix(token).map_or(RUNTIME_IDENTITY_CACHE_SECONDS, |expiry| {
@@ -2180,17 +2205,17 @@ fn cache_runtime_identity(token: &str, identity: &RuntimeIdentity) {
     cache.retain(|_, (_, expires_at)| now < *expires_at);
     if lifetime > 0 {
         cache.insert(
-            identity.token_digest,
+            (audience, identity.token_digest),
             (identity.clone(), now + Duration::from_secs(lifetime)),
         );
     }
 }
 
-fn confirm_runtime_owner_pod(token_digest: &TokenDigest) {
+fn confirm_runtime_owner_pod(audience: TokenAudience, token_digest: &TokenDigest) {
     if let Some((identity, _)) = RUNTIME_IDENTITY_CACHE
         .lock()
         .expect("runtime identity cache lock")
-        .get_mut(token_digest)
+        .get_mut(&(audience, *token_digest))
     {
         identity.owner_pod_confirmed = true;
     }
@@ -2200,18 +2225,27 @@ fn review_runtime_token(cli: &crate::Cli, authorization: &str) -> Result<Runtime
     let token = authorization
         .strip_prefix("Bearer ")
         .context("runtime bearer token required")?;
+    review_token(cli, token, TokenAudience::Lifecycle)
+}
+
+pub(crate) fn review_token(
+    cli: &crate::Cli,
+    token: &str,
+    audience: TokenAudience,
+) -> Result<RuntimeIdentity> {
     ensure!(
         !token.is_empty() && !token.contains('\n'),
         "invalid runtime bearer token"
     );
     let token_digest = TokenDigest::of(token);
-    if let Some(identity) = cached_runtime_identity(&token_digest) {
+    if let Some(identity) = cached_runtime_identity(audience, &token_digest) {
         return Ok(identity);
     }
+    let expected_audience = audience.as_str();
     let request = TokenReview {
         spec: TokenReviewSpec {
             token: token.to_owned(),
-            audiences: Some(vec!["adm-lifecycle".to_owned()]),
+            audiences: Some(vec![expected_audience.to_owned()]),
         },
         ..Default::default()
     };
@@ -2228,7 +2262,7 @@ fn review_runtime_token(cli: &crate::Cli, authorization: &str) -> Result<Runtime
     ensure!(
         status
             .audiences
-            .is_some_and(|audiences| audiences.iter().any(|audience| audience == "adm-lifecycle")),
+            .is_some_and(|audiences| audiences.iter().any(|a| a == expected_audience)),
         "runtime token has the wrong audience"
     );
     let user = status.user.unwrap_or_default();
@@ -2248,7 +2282,7 @@ fn review_runtime_token(cli: &crate::Cli, authorization: &str) -> Result<Runtime
         pod_uid,
         owner_pod_confirmed: false,
     };
-    cache_runtime_identity(token, &identity);
+    cache_runtime_identity(audience, token, &identity);
     Ok(identity)
 }
 
@@ -2310,8 +2344,27 @@ fn bash_action_allowed(
 
 /// The workspace whose Pod is calling, if it may use this route at all.
 pub(crate) fn authorize_runtime_caller(call: &Call, store: &WorkspaceStore) -> Result<Workspace> {
-    let cli = call.cli();
-    let identity = review_runtime_token(cli, call.authorization())?;
+    let token = call
+        .authorization()
+        .strip_prefix("Bearer ")
+        .context("runtime bearer token required")?;
+    let source = authorize_pod_token(call.cli(), store, token, TokenAudience::Lifecycle, false)?;
+    crate::no_control::refuse(call, &source)?;
+    Ok(source)
+}
+
+/// Resolves a Pod-bound `adm-runtime` token to its owning workspace and checks
+/// that the Pod exists in that workspace's namespace with ADM's labels and
+/// holds the workspace's runtime lease. When `require_live_pod` is set, the Pod
+/// check is never served from cache and refuses Pods that are being deleted.
+pub(crate) fn authorize_pod_token(
+    cli: &crate::Cli,
+    store: &WorkspaceStore,
+    token: &str,
+    audience: TokenAudience,
+    require_live_pod: bool,
+) -> Result<Workspace> {
+    let identity = review_token(cli, token, audience)?;
     let pod_uid = &identity.pod_uid;
     let (service_account, name) = identity
         .username
@@ -2338,21 +2391,27 @@ pub(crate) fn authorize_runtime_caller(call: &Call, store: &WorkspaceStore) -> R
         "runtime caller is not authorized for workspace"
     );
     // A token's Pod and the workspace owning its namespace never change, so one
-    // lookup per reviewed token is enough (TASK-96).
-    if !identity.owner_pod_confirmed {
+    // lookup per reviewed token is enough for normal runtime routes (TASK-96).
+    // Gateway admission asks live so a Pod being deleted is refused at once.
+    if require_live_pod || !identity.owner_pod_confirmed {
         let live_owner_pods =
             crate::cluster::pods(cli, READ_LIMIT, Some(&source.namespace), WORKSPACE_PODS)?
                 .iter()
-                .filter(|pod| is_pod_of(pod, &source) && pod.metadata.uid.as_ref() == Some(pod_uid))
+                .filter(|pod| {
+                    is_pod_of(pod, &source)
+                        && pod.metadata.uid.as_ref() == Some(pod_uid)
+                        && (!require_live_pod || pod.metadata.deletion_timestamp.is_none())
+                })
                 .count();
         ensure!(
             live_owner_pods == 1,
             "runtime caller is not authorized for workspace"
         );
-        confirm_runtime_owner_pod(&identity.token_digest);
+        if !require_live_pod {
+            confirm_runtime_owner_pod(audience, &identity.token_digest);
+        }
     }
     store.check_runtime_owner(&source.id, pod_uid)?;
-    crate::no_control::refuse(call, &source)?;
     Ok(source)
 }
 

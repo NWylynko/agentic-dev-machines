@@ -88,6 +88,7 @@ pub(crate) fn serve(listener: std::net::TcpListener, api: Api) -> Result<()> {
             .merge(crate::claude_login::routes())
             .merge(crate::bot_keys::routes())
             .merge(crate::bot_maker::routes())
+            .merge(crate::agy_gateway::routes())
             .fallback(no_such_path)
             .method_not_allowed_fallback(no_such_path)
             .with_state(Arc::new(api));
@@ -239,7 +240,7 @@ impl Call {
 /// caller, so it must never reach `runtime_http_error_status`, which finds the
 /// status of other errors by their words.
 #[derive(Debug)]
-pub(crate) struct BadBody(String);
+pub(crate) struct BadBody(pub(crate) String);
 
 impl From<anyhow::Error> for BadBody {
     fn from(error: anyhow::Error) -> Self {
@@ -319,6 +320,8 @@ enum Access {
     BotKey,
     /// A bot maker's key (`bot_maker.rs`), in the same way.
     MakerKey,
+    /// Only the agy Google gateway's own Pod identity (`agy_gateway.rs`).
+    AgyGateway,
 }
 
 /// Which paths a route takes.
@@ -398,6 +401,13 @@ pub(crate) fn maker_key<T: Serialize + 'static>(
     declare(Access::MakerKey, Paths::Exact, method, handler)
 }
 
+pub(crate) fn agy_gateway<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::AgyGateway, Paths::Exact, method, handler)
+}
+
 fn declare<T: Serialize + 'static>(
     access: Access,
     paths: Paths,
@@ -436,10 +446,13 @@ fn declare<T: Serialize + 'static>(
         if opened_by != caller.service_key() && !matches!(access, Access::Public) {
             return unauthorized();
         }
+        if matches!(access, Access::AgyGateway) && caller.operator {
+            return unauthorized();
+        }
         let allowed = match access {
             Access::Public | Access::BotKey | Access::MakerKey => true,
             Access::Operator => false,
-            Access::Pod | Access::PodWithoutControl => caller.has_bearer(),
+            Access::Pod | Access::PodWithoutControl | Access::AgyGateway => caller.has_bearer(),
             Access::ThisPod => peer.ip().to_canonical().is_loopback(),
         };
         if !matches!(access, Access::Public)
@@ -459,7 +472,11 @@ fn declare<T: Serialize + 'static>(
             authorization: caller.authorization,
             open_without_control: matches!(access, Access::PodWithoutControl),
         };
+        let is_agy_gateway = matches!(access, Access::AgyGateway);
         on_a_thread(&format!("{asked} {uri}"), caller.operator, move || {
+            if is_agy_gateway {
+                crate::agy_gateway::authorize_gateway(&call)?;
+            }
             let (status, answer) = handler(&call)?;
             Ok((status, serde_json::to_vec(&answer)?))
         })

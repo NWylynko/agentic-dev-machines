@@ -38,6 +38,7 @@ export const MAX_BUFFERED_BODY_BYTES_TOTAL = 256 * 1024 * 1024;
 export const MAX_WAITING_ADMISSIONS_PER_IP = 4;
 export const MAX_POD_TOKEN_BYTES = 8 * 1024;
 export const OPEN_CALL_RECHECK_GRACE_MS = 2 * 60 * 1000;
+export const OPEN_CALL_RECHECK_INTERVAL_MS = 2 * 60 * 1000;
 
 const ADMISSION_CACHE_TTL_MS = 2 * 60 * 1000;
 const ADMISSION_TOKEN_LEAD_MS = 60 * 1000;
@@ -145,6 +146,7 @@ export type AgyGatewayOptions = {
   idleTimeoutMs?: number;
   uploadStallTimeoutMs?: number;
   recheckGraceMs?: number;
+  openCallRecheckIntervalMs?: number;
   drainTimeoutMs?: number;
 };
 
@@ -597,6 +599,7 @@ type OpenCall = {
   podToken: string;
   recheckFailedSince: number | null;
   recheckGraceTimer: NodeJS.Timeout | null;
+  periodicRecheckTimer: NodeJS.Timeout | null;
   terminate: (deniedMessage?: string) => void;
 };
 
@@ -633,6 +636,8 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
   const uploadStallTimeoutMs =
     options.uploadStallTimeoutMs ?? UPLOAD_STALL_TIMEOUT_MS;
   const recheckGraceMs = options.recheckGraceMs ?? OPEN_CALL_RECHECK_GRACE_MS;
+  const openCallRecheckIntervalMs =
+    options.openCallRecheckIntervalMs ?? OPEN_CALL_RECHECK_INTERVAL_MS;
   const drainTimeoutMs = options.drainTimeoutMs ?? SHUTDOWN_DRAIN_TIMEOUT_MS;
 
   // No shared low socket cap for lifecycle so one IP's 4 waiting admissions
@@ -835,7 +840,11 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
   async function admit(
     podToken: string,
     tokenKey: string,
-    opts: { refusedSha256?: string; sourceIp?: string } = {},
+    opts: {
+      refusedSha256?: string;
+      sourceIp?: string;
+      bypassCache?: boolean;
+    } = {},
   ): Promise<AdmitOutcome> {
     const flightKey = opts.refusedSha256
       ? `${tokenKey}:${opts.refusedSha256}`
@@ -845,7 +854,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     // again up to 3 times (4 attempts total), then answer 503.
     for (let round = 0; round < 4; round++) {
       const currentGen = cacheGeneration;
-      if (!opts.refusedSha256) {
+      if (!opts.refusedSha256 && !opts.bypassCache) {
         const cached = lookupCachedAdmission(tokenKey);
         if (cached) return cached;
       }
@@ -916,6 +925,8 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
             seq: outcome.seq,
           });
         }
+      } else if (outcome.kind === "denied") {
+        admissionCache.delete(tokenKey);
       }
       return outcome;
     }
@@ -939,6 +950,58 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
       clearTimeout(call.recheckGraceTimer);
       call.recheckGraceTimer = null;
     }
+  }
+
+  function clearCallPeriodicRecheck(call: OpenCall) {
+    if (call.periodicRecheckTimer) {
+      clearTimeout(call.periodicRecheckTimer);
+      call.periodicRecheckTimer = null;
+    }
+  }
+
+  function noteCallRecheckFailure(call: OpenCall, failedAt: number) {
+    if (call.recheckFailedSince === null) {
+      call.recheckFailedSince = failedAt;
+      call.recheckGraceTimer = setTimeout(() => {
+        if (call.recheckFailedSince !== null) {
+          call.terminate();
+        }
+      }, recheckGraceMs);
+      call.recheckGraceTimer.unref();
+    } else if (failedAt - call.recheckFailedSince >= recheckGraceMs) {
+      call.terminate();
+    }
+  }
+
+  function schedulePeriodicRecheck(call: OpenCall) {
+    clearCallPeriodicRecheck(call);
+    if (!openCalls.has(call)) return;
+    call.periodicRecheckTimer = setTimeout(() => {
+      call.periodicRecheckTimer = null;
+      if (!openCalls.has(call)) return;
+      void admit(call.podToken, call.tokenKey, { bypassCache: true }).then(
+        (outcome) => {
+          if (!openCalls.has(call)) return;
+          if (outcome.kind === "denied") {
+            for (const open of [...openCalls]) {
+              if (open.tokenKey === call.tokenKey) {
+                open.terminate(outcome.message);
+              }
+            }
+            return;
+          }
+          if (outcome.kind === "admitted") {
+            clearCallRecheckGrace(call);
+          } else {
+            noteCallRecheckFailure(call, now());
+          }
+          if (openCalls.has(call)) {
+            schedulePeriodicRecheck(call);
+          }
+        },
+      );
+    }, openCallRecheckIntervalMs);
+    call.periodicRecheckTimer.unref();
   }
 
   // Coalesced /v1/recheck: at most one pass runs and at most one more waits.
@@ -982,17 +1045,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
           const failedAt = now();
           for (const call of [...openCalls]) {
             if (call.tokenKey !== tokenKey) continue;
-            if (call.recheckFailedSince === null) {
-              call.recheckFailedSince = failedAt;
-              call.recheckGraceTimer = setTimeout(() => {
-                if (call.recheckFailedSince !== null) {
-                  call.terminate();
-                }
-              }, recheckGraceMs);
-              call.recheckGraceTimer.unref();
-            } else if (failedAt - call.recheckFailedSince >= recheckGraceMs) {
-              call.terminate();
-            }
+            noteCallRecheckFailure(call, failedAt);
           }
         }
       }),
@@ -1377,6 +1430,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
       podToken,
       recheckFailedSince: null,
       recheckGraceTimer: null,
+      periodicRecheckTimer: null,
       terminate: (deniedMessage?: string) => {
         abortCurrent();
         if (!response.headersSent && !response.destroyed) {
@@ -1405,6 +1459,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
       },
     };
     openCalls.add(openEntry);
+    schedulePeriodicRecheck(openEntry);
 
     // Bounded 401-retry buffer state for this call.
     let bufferedChunks: Buffer[] | null = method === "GET" ? null : [];
@@ -1438,6 +1493,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
       released = true;
       clearUploadStallTimer();
       clearCallRecheckGrace(openEntry);
+      clearCallPeriodicRecheck(openEntry);
       releaseBufferedBytes();
       bodyStop?.abort();
       activeGoogleReq?.destroy();

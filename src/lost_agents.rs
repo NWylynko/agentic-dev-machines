@@ -342,6 +342,9 @@ pub fn back_in_line(cli: &Cli, w: &mut Workspace, operation: &str) -> Result<()>
     crate::lifecycle::ensure_operation_current(cli)?;
     cli.store()?
         .revoke_runtime_lease_for_update(&w.id, &operation_id)?;
+    if crate::is_agy(w) {
+        crate::agy_gateway::recheck(cli, "agy workspace lost node");
+    }
     let old = w
         .lost_node
         .as_ref()

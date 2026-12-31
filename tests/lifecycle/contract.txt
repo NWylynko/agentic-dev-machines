@@ -343,6 +343,9 @@ POST /v1/bot-maker/bots {}
     nobody, wrong-token, unknown-pod, old-client, operator, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
 DELETE /v1/bot-maker/bots/{boss}
     nobody, wrong-token, unknown-pod, old-client, operator, coding, bot, bot-without-control: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+POST /v1/agy-gateway/admit {}
+    nobody, old-client, operator: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    wrong-token, unknown-pod, coding, bot, bot-without-control: 403 {"error":{"code":"AGY_GATEWAY_FORBIDDEN","message":"caller is not the agy gateway"}}
 POST /v1/provider-auth/resolve {}
     nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
@@ -761,6 +764,12 @@ GET /v1/claude-login/push
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     operator: 404 {"error":{"code":"NOT_FOUND"}}
 POST /v1/claude-login/push/ {}
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+GET /v1/agy-gateway/admit
+    nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
+    operator: 404 {"error":{"code":"NOT_FOUND"}}
+POST /v1/agy-gateway/admit/ {}
     nobody, coding: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     operator: 404 {"error":{"code":"NOT_FOUND"}}
 GET /v1/runtime

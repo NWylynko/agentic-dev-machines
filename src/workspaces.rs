@@ -964,6 +964,10 @@ impl WorkspaceStore {
         store.import_workspace_catalogs()?;
         Ok(store)
     }
+    /// Checks that no newer lifecycle owner has taken over the database.
+    pub(crate) fn check_store_fence(&self) -> Result<()> {
+        ensure_store_fence(&self.connection, self.fencing_token)
+    }
     /// Runs `change` in one transaction, with this lifecycle's fencing token.
     pub(crate) fn change<T>(
         &mut self,
@@ -3490,6 +3494,9 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
     let previous_holder = cli
         .store()?
         .revoke_runtime_lease_for_update(workspace_id, operation_id)?;
+    if crate::is_agy(&workspace) {
+        crate::agy_gateway::recheck(cli, "agy workspace update");
+    }
     let attempt = uuid::Uuid::new_v4().to_string();
     eprintln!(
         "adm: update workspace {} ({}) image {}",
