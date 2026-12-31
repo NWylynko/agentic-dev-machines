@@ -1176,7 +1176,7 @@ impl WorkspaceStore {
                     "workspace {} is not ready for an image update",
                     workspace.name
                 );
-                workspace.apply_update(request);
+                workspace.apply_update(request)?;
                 workspace.last_error = None;
                 let changed = transaction.execute(
                     "UPDATE workspaces SET spec=?2,fencing_token=?3 WHERE id=?1 AND phase IN ('ready','stopped') AND fencing_token<=?3",
@@ -3343,17 +3343,22 @@ fn apply_new_workspace(cli: &Cli, w: &Workspace) -> Result<()> {
 
 impl Workspace {
     /// What admitting an update writes to the workspace's record.
-    pub(crate) fn apply_update(&mut self, update: &crate::lifecycle::OperationRequest) {
+    pub(crate) fn apply_update(
+        &mut self,
+        update: &crate::lifecycle::OperationRequest,
+    ) -> Result<()> {
         let crate::lifecycle::OperationRequest::Update {
             image,
             workspace_image,
             repositories_image,
             timezone,
+            browser,
             ..
         } = update
         else {
-            return;
+            return Ok(());
         };
+        require_bot_for_browser(&self.role, *browser)?;
         self.image = image.clone();
         if let Some(workspace_image) = workspace_image {
             self.workspace_image = workspace_image.clone();
@@ -3364,11 +3369,14 @@ impl Workspace {
         if let Some(timezone) = timezone {
             self.timezone = Some(timezone.clone());
         }
-        if self.browser_image.is_some()
+        if *browser {
+            self.browser_image = Some(crate::client_release::require_browser_image()?);
+        } else if self.browser_image.is_some()
             && let Some(image) = crate::client_release::browser_image()
         {
             self.browser_image = Some(image);
         }
+        Ok(())
     }
 }
 

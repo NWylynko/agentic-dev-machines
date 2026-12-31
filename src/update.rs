@@ -303,6 +303,7 @@ pub fn update_workspaces(
     selected: &[String],
     operation_id: Option<&str>,
     image: Option<&str>,
+    browser: bool,
 ) -> Result<()> {
     validate_selection(selected, operation_id)?;
     if let Some(image) = image {
@@ -317,6 +318,16 @@ pub fn update_workspaces(
     }
     let images = release_workspace_images(cli)?;
     let selected = select_ready_workspaces(cli, selected)?;
+    if browser {
+        for workspace in &selected {
+            ensure!(
+                workspace.role == "bot",
+                "--browser is only for bots: {} ({}) is a coding workspace (coding workspaces already have a built-in browser)",
+                workspace.name,
+                workspace.id
+            );
+        }
+    }
     // Resuming an operation repeats its request, whose image is the recorded one.
     if image.is_some() || operation_id.is_some() {
         let workspace = &selected[0];
@@ -325,10 +336,18 @@ pub fn update_workspaces(
         } else {
             images.role(workspace)
         });
-        let update = RoleImageUpdate::new(workspace, image);
+        let update = RoleImageUpdate {
+            browser,
+            ..RoleImageUpdate::new(workspace, image)
+        };
         return upgrade_selected(cli, &[update], &images, operation_id);
     }
-    let (updates, left_alone) = pick_role_images(cli, &selected, &images)?;
+    let (mut updates, left_alone) = pick_role_images(cli, &selected, &images)?;
+    if browser {
+        for update in &mut updates {
+            update.browser = true;
+        }
+    }
     upgrade_selected(cli, &updates, &images, None)?;
     ensure!(
         left_alone.is_empty(),
@@ -350,6 +369,8 @@ struct RoleImageUpdate {
     to: String,
     /// Named by the workspace's repository (ADM-303), so its digest matters.
     from_repository: bool,
+    /// Give a bot a browser Pod of its own (`--browser`, ADM-405).
+    browser: bool,
 }
 
 impl RoleImageUpdate {
@@ -360,6 +381,7 @@ impl RoleImageUpdate {
             from: workspace.image.clone(),
             to: image.to_owned(),
             from_repository: false,
+            browser: false,
         }
     }
 }
@@ -1168,6 +1190,7 @@ fn upgrade_selected(
             repositories_image: Some(images.repositories.clone()),
             // The lifecycle applies the installation's default-timezone.
             timezone: None,
+            browser: update.browser,
         };
         // A resumed operation always runs; it isn't a new update to weigh.
         if operation_id.is_none()
@@ -1211,11 +1234,12 @@ fn upgrade_selected(
                 );
             }
         }
+        let browser_flag = if update.browser { " --browser" } else { "" };
         let updated = cli
             .wait_for_lifecycle_workspace(accepted_id, workspace_id, "update", &workspace.name)
             .with_context(|| {
                 format!(
-                    "workspace update operation {accepted_id} failed; resume it against immutable workspace ID {} with `adm update-workspace {} --operation-id {accepted_id}`",
+                    "workspace update operation {accepted_id} failed; resume it against immutable workspace ID {} with `adm update-workspace {}{browser_flag} --operation-id {accepted_id}`",
                     workspace.id,
                     workspace.id,
                 )

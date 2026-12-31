@@ -567,7 +567,7 @@ impl NewBot {
             "operationId":uuid::Uuid::new_v4().to_string(),
             "kind":"create",
             "spec":{
-                "name":self.name,"role":"bot","no_control":true,
+                "name":self.name,"role":"bot","no_control":true,"browser":true,
                 "image":images.bot,"workspace_image":images.workspace,"repositories_image":images.repositories,
                 "storage_class":"adm-replicated","storage_size":"8Gi","cpu":cpu,"memory":memory,
                 "agent_enabled":true,"repositories":false,
@@ -579,6 +579,7 @@ impl NewBot {
         let OperationRequest::Create { operation_id, spec } = &mut request else {
             anyhow::bail!("a bot's create is a create");
         };
+        crate::client_release::apply_browser_image(spec)?;
         // None of the installation's.
         spec.admitted_connectors = Some(Vec::new());
         spec.own_connector = Some(OwnConnector {

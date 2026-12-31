@@ -498,6 +498,9 @@ pub enum Action {
         /// Role image to run instead of the release's adm-code/adm-bot or a custom image's `latest` build (one workspace only).
         #[arg(long, value_name = "IMAGE")]
         image: Option<String>,
+        /// Bot only: give the bot a headless Chromium browser in a separate, isolated Pod that can reach only the public internet.
+        #[arg(long)]
+        browser: bool,
     },
     #[command(name = "__update-services", hide = true)]
     UpdateServices {
@@ -2777,7 +2780,14 @@ fn run(cli: &Cli) -> Result<()> {
             workspaces,
             operation_id,
             image,
-        } => update::update_workspaces(cli, workspaces, operation_id.as_deref(), image.as_deref()),
+            browser,
+        } => update::update_workspaces(
+            cli,
+            workspaces,
+            operation_id.as_deref(),
+            image.as_deref(),
+            *browser,
+        ),
         Action::Resize {
             workspace,
             cpu,
