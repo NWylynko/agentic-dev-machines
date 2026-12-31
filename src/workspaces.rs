@@ -964,6 +964,10 @@ impl WorkspaceStore {
         store.import_workspace_catalogs()?;
         Ok(store)
     }
+    /// Checks that no newer lifecycle owner has taken over the database.
+    pub(crate) fn check_store_fence(&self) -> Result<()> {
+        ensure_store_fence(&self.connection, self.fencing_token)
+    }
     /// Runs `change` in one transaction, with this lifecycle's fencing token.
     pub(crate) fn change<T>(
         &mut self,
@@ -1176,7 +1180,7 @@ impl WorkspaceStore {
                     "workspace {} is not ready for an image update",
                     workspace.name
                 );
-                workspace.apply_update(request)?;
+                workspace.apply_update(request, &transaction)?;
                 workspace.last_error = None;
                 let changed = transaction.execute(
                     "UPDATE workspaces SET spec=?2,fencing_token=?3 WHERE id=?1 AND phase IN ('ready','stopped') AND fencing_token<=?3",
@@ -3358,6 +3362,7 @@ impl Workspace {
     pub(crate) fn apply_update(
         &mut self,
         update: &crate::lifecycle::OperationRequest,
+        connection: &Connection,
     ) -> Result<()> {
         let crate::lifecycle::OperationRequest::Update {
             image,
@@ -3380,6 +3385,10 @@ impl Workspace {
         }
         if let Some(timezone) = timezone {
             self.timezone = Some(timezone.clone());
+        } else if self.timezone.is_none() {
+            // ADM-383: keep a workspace's own timezone; only one with no zone
+            // at all gets the installation's default at its next update.
+            self.timezone = crate::installation_defaults::default_timezone(connection)?;
         }
         if *browser {
             self.browser_image = Some(crate::client_release::require_browser_image()?);
@@ -3490,6 +3499,9 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
     let previous_holder = cli
         .store()?
         .revoke_runtime_lease_for_update(workspace_id, operation_id)?;
+    if crate::is_agy(&workspace) {
+        crate::agy_gateway::recheck(cli, "agy workspace update");
+    }
     let attempt = uuid::Uuid::new_v4().to_string();
     eprintln!(
         "adm: update workspace {} ({}) image {}",

@@ -119,6 +119,8 @@ pub(super) const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/v1/bot-maker/bots", ""),
     ("POST", "/v1/bot-maker/bots", "{}"),
     ("DELETE", "/v1/bot-maker/bots/{boss}", ""),
+    // Only the agy Google gateway's own Pod identity (agy_gateway.rs).
+    ("POST", "/v1/agy-gateway/admit", "{}"),
     // Pods.
     ("POST", "/v1/provider-auth/resolve", "{}"),
     ("POST", "/v1/provider-auth/catalog", "{}"),
@@ -253,6 +255,8 @@ const NEAR_MISSES: &[(&str, &str, &str)] = &[
     ("PUT", "/v1/infisical/status", "{}"),
     ("GET", "/v1/claude-login/push", ""),
     ("POST", "/v1/claude-login/push/", "{}"),
+    ("GET", "/v1/agy-gateway/admit", ""),
+    ("POST", "/v1/agy-gateway/admit/", "{}"),
     ("GET", "/v1/runtime", ""),
     ("GET", "/v1/runtime/nothing", ""),
     ("GET", "/v1/runtime/claude/credentials", ""),
