@@ -510,10 +510,28 @@ test(
       "stopping the runner must close the agy process",
     );
 
-    // Runner 2: saved conversation exists, so agy starts and loads it at open without needing a new input.
+    // Runner 2: saved conversation exists, so agy starts in the background at open
+    // without needing a new input, reporting "starting" until session/load finishes.
     const runner2 = await fx.start();
-    const status2 = await runner2.request(base);
-    assert.equal(status2.status, 200);
+    const waitIdle = async (runner, token) => {
+      const deadline = Date.now() + 5_000;
+      for (;;) {
+        const res = await runner.request(
+          base,
+          "GET",
+          undefined,
+          undefined,
+          token,
+        );
+        assert.equal(res.status, 200);
+        if (res.body.status === "idle") return res;
+        assert.equal(res.body.status, "starting");
+        if (Date.now() > deadline)
+          throw new Error(`agy stayed starting: ${JSON.stringify(res.body)}`);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    };
+    const status2 = await waitIdle(runner2);
     assert.equal(status2.body.status, "idle");
     assert.equal(status2.body.sessionId, sessionId);
 
@@ -582,6 +600,7 @@ test(
       lifecycleUrl: `http://127.0.0.1:${control.address().port}`,
       podUid: holder,
     });
+    await waitIdle(runner3, "pod-token");
     const pid3 = await fx.fakePid();
     assert.equal(isPidAlive(pid3), true);
 

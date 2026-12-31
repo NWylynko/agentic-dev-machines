@@ -58,6 +58,24 @@ export async function startPodLifecycle({
   const promptsTaken: { sourceId: string; refusedPrompt: number }[] = [];
   /** A report of a taken prompt is answered with this, once it resolves. */
   let promptTakenStatus: number | Promise<number> = 200;
+  /** Messages delivered to a managing bot via /v1/workspaces/MANAGER/runtime/message. */
+  const managerMessages: {
+    sourceId: string;
+    manager: string;
+    text: string;
+    requestId: string;
+  }[] = [];
+  let managerMessageResponse:
+    | { status: number; body: Record<string, unknown> }
+    | ((entry: {
+        sourceId: string;
+        manager: string;
+        text: string;
+        requestId: string;
+      }) => { status: number; body: Record<string, unknown> }) = {
+    status: 202,
+    body: { status: "admitted" },
+  };
   const server = createServer(async (request, response) => {
     const headers = { "content-type": "application/json" };
     const source = identities.get(
@@ -125,7 +143,7 @@ export async function startPodLifecycle({
         .end(await upstream.text());
     }
     const runtime =
-      /^\/v1\/workspaces\/([^/]+)\/runtime\/(authorize|lease|lease\/renew|check|activity|token-use|prompt-taken)$/.exec(
+      /^\/v1\/workspaces\/([^/]+)\/runtime\/(authorize|lease|lease\/renew|check|activity|token-use|prompt-taken|message)$/.exec(
         requestUrl,
       );
     if (request.method === "POST" && runtime) {
@@ -134,6 +152,22 @@ export async function startPodLifecycle({
         return response
           .writeHead(200, headers)
           .end(JSON.stringify({ allowed: true, refusedPrompt }));
+      if (runtime[2] === "message") {
+        const entry = {
+          sourceId,
+          manager: decodeURIComponent(runtime[1]!),
+          text: String(value.text ?? ""),
+          requestId: String(value.requestId ?? ""),
+        };
+        managerMessages.push(entry);
+        const answer =
+          typeof managerMessageResponse === "function"
+            ? managerMessageResponse(entry)
+            : managerMessageResponse;
+        return response
+          .writeHead(answer.status, headers)
+          .end(JSON.stringify(answer.body));
+      }
       if (decodeURIComponent(runtime[1]!) !== sourceId)
         return response
           .writeHead(403, headers)
@@ -194,6 +228,10 @@ export async function startPodLifecycle({
       tokenUseStatus = value;
     },
     promptsTaken,
+    managerMessages,
+    set managerMessageResponse(value: typeof managerMessageResponse) {
+      managerMessageResponse = value;
+    },
     set refusedPrompt(value: number | undefined) {
       refusedPrompt = value;
     },
@@ -253,6 +291,7 @@ export async function startPodRunner(
     cwd,
     hiddenTools,
     browserUrl,
+    manager,
   }: {
     id: string;
     name: string;
@@ -260,13 +299,15 @@ export async function startPodRunner(
     model?: boolean;
     env?: Record<string, string>;
     repositories?: boolean;
-    /** "claude": the runner drives Claude Code in tmux instead of Pi. */
-    harness?: "claude";
+    /** "claude": Claude Code in tmux; "agy": agy over ACP. */
+    harness?: "claude" | "agy";
     cwd?: string;
     /** CONNECTOR:TOOL, as the lifecycle writes them from a template (ADM-84). */
     hiddenTools?: string[];
     /** Remote Playwright MCP URL for a bot's browser (ADM-403). */
     browserUrl?: string;
+    /** Immutable ID of the managing bot (TASK-140). */
+    manager?: string;
   },
 ) {
   const directory = join(root, id);
@@ -284,12 +325,20 @@ export async function startPodRunner(
       role,
       environment: "pod",
       localRoot: join(directory, role === "coding" ? "repos" : "home"),
-      ...(model ? { model: { provider: "faux", id: "faux-1" } } : {}),
+      ...(model
+        ? {
+            model:
+              harness === "agy"
+                ? { provider: "agy", id: "gemini-4-neon-high" }
+                : { provider: "faux", id: "faux-1" },
+          }
+        : {}),
       ...(repositories ? { repositories: true } : {}),
       ...(harness ? { harness } : {}),
       ...(cwd ? { cwd } : {}),
       ...(hiddenTools ? { hiddenTools } : {}),
       ...(browserUrl ? { browserUrl } : {}),
+      ...(manager ? { manager } : {}),
     }),
     { mode: 0o600 },
   );

@@ -71,11 +71,49 @@ process.on("exit", () => {
   record({ event: "exit", pid: process.pid });
 });
 
+// Record --add-dir directories and the AGENTS.md instruction files fake-agy
+// would read on session/new, session/load, and session/prompt.
+const addDirs = [];
+const cliArgs = process.argv.slice(2);
+for (let i = 0; i < cliArgs.length; i++) {
+  if (cliArgs[i] === "--add-dir" && cliArgs[i + 1]) {
+    addDirs.push(cliArgs[i + 1]);
+    i++;
+  }
+}
+function readInstructions() {
+  return addDirs.map((dir) => {
+    const file = join(dir, "AGENTS.md");
+    const exists = existsSync(file);
+    return {
+      dir,
+      path: file,
+      exists,
+      content: exists ? readFileSync(file, "utf8") : undefined,
+    };
+  });
+}
+
+let currentMcpServers = [];
+
+async function mcpHttpRpc(server, method, params) {
+  const headers = { "content-type": "application/json" };
+  for (const h of server.headers ?? []) headers[h.name] = h.value;
+  const response = await fetch(server.url, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
 record({
   event: "spawn",
   pid: process.pid,
-  argv: process.argv.slice(2),
+  argv: cliArgs,
   cwd: process.cwd(),
+  addDirs,
+  envKeys: Object.keys(process.env),
   concurrentAlive,
 });
 writeFileSync(join(store, "pid"), String(process.pid));
@@ -235,6 +273,12 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/new") {
+    currentMcpServers = msg.params.mcpServers ?? [];
+    record({
+      event: "instructions",
+      when: "session/new",
+      instructions: readInstructions(),
+    });
     const sessionId = randomUUID();
     writeSession(sessionId, {
       cwd: msg.params.cwd,
@@ -259,6 +303,12 @@ rl.on("line", (line) => {
   }
 
   if (msg.method === "session/load") {
+    currentMcpServers = msg.params.mcpServers ?? [];
+    record({
+      event: "instructions",
+      when: "session/load",
+      instructions: readInstructions(),
+    });
     const session = readSession(msg.params.sessionId);
     if (!session) {
       send({
@@ -331,6 +381,12 @@ rl.on("line", (line) => {
   if (msg.method === "session/prompt") {
     const { sessionId, prompt } = msg.params;
     const text = (prompt ?? []).map((part) => part.text ?? "").join("");
+    record({
+      event: "instructions",
+      when: "session/prompt",
+      text,
+      instructions: readInstructions(),
+    });
     const session = readSession(sessionId);
     if (!session) {
       send({
@@ -390,9 +446,80 @@ rl.on("line", (line) => {
       return;
     }
 
-    if (text === "hold" || text === "steer-hold") {
+    if (
+      text === "hold" ||
+      text === "steer-hold" ||
+      (process.env.FAKE_AGY_HOLD_RESUME === "1" &&
+        text.startsWith("[ADM] Your workspace restarted"))
+    ) {
       openPrompts.push({ id: msg.id, sessionId, text });
       record({ event: "prompt_held", id: msg.id, text });
+      return;
+    }
+
+    if (text.startsWith("mcp-list:") || text.startsWith("mcp-call:")) {
+      (async () => {
+        try {
+          let replyText;
+          if (text.startsWith("mcp-list:")) {
+            const serverName = text.slice("mcp-list:".length).trim();
+            const server = currentMcpServers.find((s) => s.name === serverName);
+            if (!server) throw new Error(`no mcpServer named ${serverName}`);
+            if (server.type !== "http")
+              throw new Error(`mcpServer ${serverName} is not http`);
+            await mcpHttpRpc(server, "initialize", {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "fake-agy", version: "1" },
+            });
+            const listed = await mcpHttpRpc(server, "tools/list", {});
+            replyText = JSON.stringify(listed.body.result ?? listed.body);
+          } else {
+            const rest = text.slice("mcp-call:".length);
+            const firstColon = rest.indexOf(":");
+            const secondColon = rest.indexOf(":", firstColon + 1);
+            const serverName = rest.slice(0, firstColon);
+            const toolName = rest.slice(firstColon + 1, secondColon);
+            const toolArgs = JSON.parse(rest.slice(secondColon + 1));
+            const server = currentMcpServers.find((s) => s.name === serverName);
+            if (!server) throw new Error(`no mcpServer named ${serverName}`);
+            if (server.type !== "http")
+              throw new Error(`mcpServer ${serverName} is not http`);
+            await mcpHttpRpc(server, "initialize", {
+              protocolVersion: "2025-06-18",
+              capabilities: {},
+              clientInfo: { name: "fake-agy", version: "1" },
+            });
+            const called = await mcpHttpRpc(server, "tools/call", {
+              name: toolName,
+              arguments: toolArgs,
+            });
+            replyText = JSON.stringify(called.body.result ?? called.body);
+          }
+          const chunk = {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: replyText },
+            messageId: `mcp-${session.updates.length}`,
+          };
+          session.updates.push(chunk);
+          writeSession(sessionId, session);
+          notify(sessionId, chunk);
+          send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { stopReason: "end_turn" },
+          });
+        } catch (error) {
+          send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: {
+              code: -32000,
+              message: error instanceof Error ? error.message : String(error),
+            },
+          });
+        }
+      })();
       return;
     }
 

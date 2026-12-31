@@ -149,9 +149,22 @@ test("1. start launches one agy with flags/cwd/model, saves sessionId, and loads
   const log1 = await fx.readLog();
   const spawns1 = log1.filter((e) => e.event === "spawn");
   assert.equal(spawns1.length, 1);
-  assert.deepEqual(spawns1[0].argv, ["acp", "--dangerously-skip-permissions"]);
+  assert.deepEqual(spawns1[0].argv, [
+    "acp",
+    "--dangerously-skip-permissions",
+    "--add-dir",
+    join(fx.stateDirectory, "instructions"),
+  ]);
   assert.equal(spawns1[0].cwd, fx.cwd);
 
+  const expectedBrowser = [
+    {
+      name: "browser",
+      command: process.env.ADM_BROWSER_MCP ?? "/usr/local/bin/adm-browser-mcp",
+      args: [join(fx.stateDirectory, "browser")],
+      env: [],
+    },
+  ];
   const rpcs1 = log1.filter((e) => e.event === "rpc");
   assert.deepEqual(
     rpcs1.map((r) => r.method),
@@ -161,7 +174,10 @@ test("1. start launches one agy with flags/cwd/model, saves sessionId, and loads
     protocolVersion: 1,
     clientCapabilities: {},
   });
-  assert.deepEqual(rpcs1[1].params, { cwd: fx.cwd, mcpServers: [] });
+  assert.deepEqual(rpcs1[1].params, {
+    cwd: fx.cwd,
+    mcpServers: expectedBrowser,
+  });
   assert.deepEqual(rpcs1[2].params, {
     sessionId: status1.sessionId,
     modelId: "gemini-4-neon-high",
@@ -185,7 +201,7 @@ test("1. start launches one agy with flags/cwd/model, saves sessionId, and loads
   assert.deepEqual(rpcs2[1].params, {
     sessionId: status1.sessionId,
     cwd: fx.cwd,
-    mcpServers: [],
+    mcpServers: expectedBrowser,
   });
   assert.deepEqual(rpcs2[2].params, {
     sessionId: status1.sessionId,
@@ -415,10 +431,14 @@ test("5. history shapes, pagination, chunk coalescing, and session/load replay w
     hasEarlier: true,
   });
 
-  // State directory has only session.json and inputs.json — no second copy of history!
+  // State directory has only session.json, inputs.json, and instructions/ — no second copy of history!
   const stateFiles = (await readdir(fx.stateDirectory)).sort();
-  assert.deepEqual(stateFiles, ["inputs.json", "session.json"]);
-  for (const name of stateFiles) {
+  assert.deepEqual(stateFiles, ["inputs.json", "instructions", "session.json"]);
+  for (const name of [
+    "inputs.json",
+    "session.json",
+    join("instructions", "AGENTS.md"),
+  ]) {
     const raw = await readFile(join(fx.stateDirectory, name), "utf8");
     assert.doesNotMatch(raw, /echo: first/);
     assert.doesNotMatch(raw, /final: done!/);
@@ -803,9 +823,7 @@ test("a turn ends when agy exits although a command it started keeps stdout open
   await waitForFile(fx.store, async () =>
     (await fx.readLog()).find((e) => e.event === "prompt_held"),
   );
-  const holder = Number(
-    await readFile(join(fx.store, "holder-pid"), "utf8"),
-  );
+  const holder = Number(await readFile(join(fx.store, "holder-pid"), "utf8"));
   t.after(() => {
     try {
       process.kill(holder, "SIGKILL");
@@ -887,8 +905,7 @@ test("status is idle before the first start; after shutdown() nothing starts agy
   assert.equal((await session.status()).status, "idle");
   await session.start();
   await session.shutdown();
-  const closedForGood = (err) =>
-    err instanceof ApiError && err.status === 410;
+  const closedForGood = (err) => err instanceof ApiError && err.status === 410;
   await assert.rejects(() => session.start(), closedForGood);
   await assert.rejects(() => session.input("again", "req-x"), closedForGood);
   const spawns = (await fx.readLog()).filter((e) => e.event === "spawn");

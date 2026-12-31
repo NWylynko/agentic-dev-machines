@@ -42,7 +42,7 @@ const botBrowserNote = (tools: string) =>
 export const BOT_BROWSER_PI_NOTE = botBrowserNote("browser_*");
 export const BOT_BROWSER_CLAUDE_NOTE = botBrowserNote("mcp__browser__*");
 
-const CODING_BROWSER_NOTE =
+export const CODING_BROWSER_NOTE =
   "You have a built-in browser in this workspace: headless Chromium driven by the browser_* tools (browser_navigate, browser_snapshot, browser_click, browser_take_screenshot, ...). It sees the workspace's own network, so use it to open dev servers on localhost. Pages and cookies are discarded when the workspace restarts.";
 
 const STOPPED =

@@ -626,6 +626,13 @@ async function openWorkspace(
         await resume();
       }),
     );
+  if (workspace.agy && !passive)
+    workspace.agy.enableCutOffResume((resume) =>
+      serialized(async () => {
+        await assertActive(config.id);
+        await resume();
+      }),
+    );
   // Messages kept while Claude started (ADM-260), also by an earlier runner;
   // a prompt that waited for this start comes first (ADM-68).
   if (workspace.claudeCode && config.role === "bot" && !passive) {

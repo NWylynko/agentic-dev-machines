@@ -6,10 +6,20 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { WorkspaceAgentsFile } from "./agents-file.ts";
+import { AgyMcpProxy, type AgyMcpServerConfig } from "./agy-mcp-proxy.ts";
+import { CODING_BROWSER_NOTE } from "./browser.ts";
+import { CLAUDE_RESUME_LIMIT, CLAUDE_RESUME_PROMPT } from "./claude-resume.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
+import type { ConnectorLifecycle, WorkspaceConnectors } from "./connectors.ts";
+import { diskFullNote } from "./disk-full.ts";
+import { dockerResetNote } from "./docker-reset.ts";
 import { shortReason } from "./drain.ts";
+import { IGNORED_FILES_NOTE } from "./ignored-files.ts";
+import { MANAGED_AGENT_NOTE } from "./manager-messages.ts";
+import { sharedAgentsFileBlock } from "./resources.ts";
 import {
   ApiError,
   type HistoryEvent,
@@ -20,6 +30,10 @@ import {
   type WhenBusy,
   type WorkspaceConfig,
 } from "./types.ts";
+import {
+  WORKSPACE_DOCKER_STORAGE_NOTE,
+  WORKSPACE_STORAGE_NOTE,
+} from "./workspace-storage.ts";
 
 const START_DEADLINE_MS = Number(
   process.env.ADM_AGY_START_DEADLINE_MS ?? 60_000,
@@ -95,7 +109,7 @@ const CUT_OFF =
 export type AgySessionOptions = {
   /** Executable to run (default: process.env.ADM_AGY_BIN ?? "agy"). */
   command?: string;
-  /** State directory for session.json and inputs.json. */
+  /** State directory for session.json, inputs.json, and instructions/. */
   stateDirectory?: string;
   /** Additional environment variables for the child process. */
   env?: NodeJS.ProcessEnv;
@@ -107,12 +121,41 @@ export type AgySessionOptions = {
   killGraceMs?: number;
   /** How long output may still arrive after agy exits (see EXIT_GRACE_MS). */
   exitGraceMs?: number;
+  /** Installation MCP connectors for this workspace. */
+  connectors?: WorkspaceConnectors;
+  /** Shared installation AGENTS.md source for this workspace. */
+  agentsFile?: WorkspaceAgentsFile;
+  /** Lifecycle endpoint + Pod identity token file for connectors and messageManager. */
+  connectorLifecycle?: ConnectorLifecycle;
+  /** Lease fencing check shared with the runner. */
+  assertActive?: (signal?: AbortSignal) => Promise<void>;
+  /** Built-in browser MCP launcher (default: ADM_BROWSER_MCP ?? /usr/local/bin/adm-browser-mcp). */
+  browserCommand?: string;
+  /** Docker socket URI for dockerResetNote (default: process.env.DOCKER_HOST). */
+  dockerHost?: string;
+  /** Work volume path for diskFullNote (default: process.env.ADM_WORK_VOLUME). */
+  workVolume?: string;
+  /** Scratch disk path for diskFullNote (default: process.env.ADM_SCRATCH). */
+  scratch?: string;
+  /** Max automatic resumes per original prompt (default: CLAUDE_RESUME_LIMIT = 3). */
+  resumeLimit?: number;
+};
+
+/** Saved while a turn is in flight so a restart knows it was cut off. */
+type SavedActiveTurn = {
+  userOffset: number;
+  resumed: number;
+};
+
+type SavedSession = {
+  sessionId: string;
+  lastWorkedAt?: number;
+  activeTurn?: SavedActiveTurn;
 };
 
 /** How a turn ended, saved with its requestIds; never its text. */
 type EndedTurn =
-  | { status: "completed" | "waiting" }
-  | { status: "failed"; error: string };
+  { status: "completed" | "waiting" } | { status: "failed"; error: string };
 
 type NotedInput = {
   requestId: string;
@@ -197,6 +240,8 @@ export class AgySession {
   readonly harness = "agy" as const;
   readonly config: WorkspaceConfig;
   readonly state: string;
+  readonly instructionsDirectory: string;
+  readonly instructionsFile: string;
   private readonly cwd: string;
   private readonly command: string;
   private readonly env?: NodeJS.ProcessEnv;
@@ -204,6 +249,12 @@ export class AgySession {
   private readonly abortDeadlineMs: number;
   private readonly killGraceMs: number;
   private readonly exitGraceMs: number;
+  private readonly connectors?: WorkspaceConnectors;
+  private readonly agentsFile?: WorkspaceAgentsFile;
+  private readonly browserCommand: string;
+  private readonly resumeLimit: number;
+  private readonly proxy: AgyMcpProxy;
+  private readonly dynamicNoteSources: (() => Promise<string | undefined>)[];
   private readonly stateEvents = new EventEmitter().setMaxListeners(0);
 
   private proc?: AgyProcess;
@@ -228,6 +279,14 @@ export class AgySession {
   private operationQueue: Promise<unknown> = Promise.resolve();
   private lastActivityAt = 0;
   private lastWorkedAtMs?: number;
+  private savedActiveTurn?: SavedActiveTurn;
+  private pendingCutOff?: SavedActiveTurn;
+  private cutOffChecked = false;
+  private cutOffResumeEnabled = false;
+  private admitCutOffResume?: (resume: () => Promise<void>) => Promise<void>;
+  private resumedTurnId?: number;
+  private notResumedError?: string;
+  private loadedConnectorsKey = "";
   private stateWrite: Promise<void> = Promise.resolve();
   private inputsWrite: Promise<void> = Promise.resolve();
 
@@ -238,20 +297,100 @@ export class AgySession {
       throw new Error(`Workspace ${config.id} has no cwd or localRoot for agy`);
     this.cwd = cwd;
     this.state = options?.stateDirectory ?? agyStateDirectory(config);
+    this.instructionsDirectory = join(this.state, "instructions");
+    this.instructionsFile = join(this.instructionsDirectory, "AGENTS.md");
     this.command = options?.command ?? process.env.ADM_AGY_BIN ?? "agy";
     this.env = options?.env;
     this.startDeadlineMs = options?.startDeadlineMs ?? START_DEADLINE_MS;
     this.abortDeadlineMs = options?.abortDeadlineMs ?? ABORT_DEADLINE_MS;
     this.killGraceMs = options?.killGraceMs ?? KILL_GRACE_MS;
     this.exitGraceMs = options?.exitGraceMs ?? EXIT_GRACE_MS;
+    this.connectors = options?.connectors;
+    this.agentsFile = options?.agentsFile;
+    this.browserCommand =
+      options?.browserCommand ??
+      process.env.ADM_BROWSER_MCP ??
+      "/usr/local/bin/adm-browser-mcp";
+    this.resumeLimit = options?.resumeLimit ?? CLAUDE_RESUME_LIMIT;
+    this.proxy = new AgyMcpProxy({
+      config,
+      connectors: options?.connectors,
+      connectorLifecycle: options?.connectorLifecycle,
+      assertActive: options?.assertActive,
+    });
+    this.dynamicNoteSources = [];
+    if (config.environment === "pod") {
+      this.dynamicNoteSources.push(
+        diskFullNote(options?.workVolume, options?.scratch),
+      );
+      const dockerHost = options?.dockerHost ?? process.env.DOCKER_HOST;
+      if (config.role === "coding" && dockerHost)
+        this.dynamicNoteSources.push(dockerResetNote(dockerHost));
+    }
+    if (this.connectors) {
+      const connectors = this.connectors;
+      this.dynamicNoteSources.push(() => connectors.agyNote());
+    }
   }
 
   /** Whether a saved conversation already exists on disk for this workspace. */
   async hasSavedSession(): Promise<boolean> {
-    const saved = await readStateFile<{ sessionId?: string }>(
+    const saved = await readStateFile<SavedSession>(
       join(this.state, "session.json"),
     );
     return typeof saved?.sessionId === "string" && saved.sessionId.length > 0;
+  }
+
+  /**
+   * Starts `agy` in the background (for a saved conversation at runner boot)
+   * so HTTP routes serve immediately and report `status: "starting"` until
+   * `session/load` completes.
+   */
+  startBackground(): void {
+    void this.start()
+      .then(() => {
+        this.scheduleCutOffResume();
+      })
+      .catch((error) => {
+        if (this.shutDown) return;
+        process.stderr.write(
+          `${JSON.stringify({
+            level: "error",
+            event: "agy_start_failed",
+            workspace: this.config.id,
+            error: error instanceof Error ? error.message : String(error),
+          })}\n`,
+        );
+      });
+  }
+
+  /**
+   * Enables automatic carry-on for a turn cut off by a runner or Pod restart,
+   * using the runner's turn admission (`admit`, shared with prompts and aborts).
+   */
+  enableCutOffResume(admit: (resume: () => Promise<void>) => Promise<void>) {
+    this.cutOffResumeEnabled = true;
+    this.admitCutOffResume = admit;
+    if (this.ready && this.pendingCutOff) this.scheduleCutOffResume();
+  }
+
+  private scheduleCutOffResume() {
+    if (
+      !this.cutOffResumeEnabled ||
+      !this.admitCutOffResume ||
+      !this.pendingCutOff ||
+      this.shutDown
+    )
+      return;
+    const admit = this.admitCutOffResume;
+    void admit(() => this.resumeCutOffTurn().then(() => {})).catch((error) => {
+      if (this.shutDown) return;
+      this.notResumedError = `${this.config.name}'s last turn was cut off when its workspace restarted, and was not carried on: ${error instanceof Error ? error.message : String(error)}. Prompt it to go on`;
+      this.log("error", "agy_turn_not_resumed_after_restart", {
+        reason: error instanceof Error ? error.message : String(error),
+      });
+      this.emitChange();
+    });
   }
 
   /**
@@ -320,6 +459,12 @@ export class AgySession {
     try {
       await guarded(this.waitForExiting());
       await guarded(mkdir(this.state, { recursive: true }));
+      await guarded(mkdir(this.instructionsDirectory, { recursive: true }));
+      await guarded(this.proxy.ensureStarted());
+      await guarded(this.refreshGuidance());
+      await guarded(this.proxy.syncUpstreams());
+      const mcpServers = this.buildMcpServers();
+      const connectorsKey = this.connectorsSnapshotKey();
       checkAlive();
 
       proc = this.spawnProcess();
@@ -333,9 +478,7 @@ export class AgySession {
       );
 
       const saved = await guarded(
-        readStateFile<{ sessionId?: string; lastWorkedAt?: number }>(
-          join(this.state, "session.json"),
-        ),
+        readStateFile<SavedSession>(join(this.state, "session.json")),
       );
       if (saved?.sessionId) {
         const target = new HistoryAccumulator();
@@ -344,7 +487,7 @@ export class AgySession {
           this.request(proc, "session/load", {
             sessionId: saved.sessionId,
             cwd: this.cwd,
-            mcpServers: [],
+            mcpServers,
           }),
         );
         this.historyState = target;
@@ -353,17 +496,22 @@ export class AgySession {
         this.sessionId = saved.sessionId;
         if (typeof saved.lastWorkedAt === "number")
           this.lastWorkedAtMs = saved.lastWorkedAt;
+        if (!this.cutOffChecked) {
+          this.pendingCutOff = saved.activeTurn;
+          if (!this.pendingCutOff) this.cutOffChecked = true;
+        }
       } else {
         const created = (await guarded(
           this.request(proc, "session/new", {
             cwd: this.cwd,
-            mcpServers: [],
+            mcpServers,
           }),
         )) as { sessionId?: unknown } | undefined;
         if (typeof created?.sessionId !== "string" || !created.sessionId)
           throw new Error("agy session/new did not return a sessionId");
         this.sessionId = created.sessionId;
         this.replayedUsers = [];
+        this.cutOffChecked = true;
         await guarded(this.persistSession());
       }
 
@@ -378,6 +526,7 @@ export class AgySession {
 
       if (this.proc !== proc || proc.closed)
         throw new Error(this.exitError ?? "agy exited during startup");
+      this.loadedConnectorsKey = connectorsKey;
       this.ready = true;
       this.emitChange();
     } catch (error) {
@@ -435,6 +584,7 @@ export class AgySession {
   async shutdown(): Promise<void> {
     this.shutDown = true;
     await this.close();
+    await this.proxy.close();
   }
 
   async status(): Promise<AgyAgentStatus> {
@@ -451,6 +601,11 @@ export class AgySession {
     if (!this.proc)
       return { status: "idle", ...(sessionId ? { sessionId } : {}) };
     if (!this.ready)
+      return { status: "starting", ...(sessionId ? { sessionId } : {}) };
+    // A saved turn cut off by a restart is about to be carried on (or capped):
+    // stay "starting" until resumeCutOffTurn() decides so status never flickers
+    // through an error-free "idle".
+    if (this.cutOffResumeEnabled && this.pendingCutOff)
       return { status: "starting", ...(sessionId ? { sessionId } : {}) };
     if (this.activeTurn || this.proc.openPrompts.size > 0)
       return { status: "running", ...(sessionId ? { sessionId } : {}) };
@@ -469,7 +624,11 @@ export class AgySession {
           : {}),
         ...(sessionId ? { sessionId } : {}),
       };
-    return { status: "idle", ...(sessionId ? { sessionId } : {}) };
+    return {
+      status: "idle",
+      ...(this.notResumedError ? { error: this.notResumedError } : {}),
+      ...(sessionId ? { sessionId } : {}),
+    };
   }
 
   /** What an agy agent in `status` waits for with its turn over (ADM-307). */
@@ -502,6 +661,12 @@ export class AgySession {
     }
     if (status.status === "running") return ["the current turn"];
     if (status.status === "starting") return ["agy to finish starting"];
+    if (
+      this.cutOffResumeEnabled &&
+      this.pendingCutOff &&
+      this.pendingCutOff.resumed < this.resumeLimit
+    )
+      return ["the turn its restart cut off, about to carry on"];
     return [];
   }
 
@@ -556,7 +721,7 @@ export class AgySession {
 
       if (!this.proc || !this.ready || this.proc.closed) await this.start();
       const callEpoch = this.epoch;
-      const proc = this.proc;
+      let proc = this.proc;
       if (!proc || !this.ready || proc.closed || !this.sessionId)
         throw new ApiError(
           409,
@@ -581,6 +746,33 @@ export class AgySession {
           );
       }
 
+      // If a turn was cut off by a restart and automatic carry-on hasn't run
+      // yet, carry it on first and steer/queue this prompt behind it.
+      if (this.cutOffResumeEnabled && this.pendingCutOff) {
+        if (await this.resumeCutOffTurnUnlocked()) whenBusy = "followUp";
+      }
+
+      // Refresh guidance (shared AGENTS.md, disk/Docker/connector notes) and
+      // reload agy if the connector catalog changed while idle.
+      await this.refreshGuidance();
+      await this.proxy.syncUpstreams();
+      if (
+        !this.activeTurn &&
+        proc.openPrompts.size === 0 &&
+        this.connectorsSnapshotKey() !== this.loadedConnectorsKey
+      ) {
+        await this.close();
+        await this.start();
+        proc = this.proc;
+        if (!proc || !this.ready || proc.closed || !this.sessionId)
+          throw new ApiError(
+            409,
+            "AGY_NOT_READY",
+            this.exitError ?? "agy is not running",
+          );
+      }
+      const sendEpoch = this.epoch;
+
       const inTurn = this.activeTurn !== undefined || proc.openPrompts.size > 0;
       if (inTurn && whenBusy === "reject")
         throw new ApiError(
@@ -599,7 +791,7 @@ export class AgySession {
           result,
         });
         if (
-          this.epoch !== callEpoch ||
+          this.epoch !== sendEpoch ||
           this.proc !== proc ||
           proc.closed ||
           !proc.child.stdin ||
@@ -614,17 +806,21 @@ export class AgySession {
         }
       }
 
-      const rpcId = this.nextRpcId++;
-      const payload = {
-        jsonrpc: "2.0",
-        id: rpcId,
-        method: "session/prompt",
-        params: {
-          sessionId: this.sessionId,
-          prompt: [{ type: "text", text }],
-        },
-      };
-      if (!this.sendMessage(proc, payload)) {
+      const previousActiveTurn = this.savedActiveTurn;
+      if (!inTurn) {
+        this.savedActiveTurn = {
+          userOffset: this.historyState.userCount(),
+          resumed: 0,
+        };
+        await this.persistSession();
+      }
+
+      const admitted = this.sendPromptUnlocked(proc, text, result, requestId);
+      if (!admitted) {
+        if (!inTurn) {
+          this.savedActiveTurn = previousActiveTurn;
+          await this.persistSession();
+        }
         if (requestId) await this.unnoteInput(requestId);
         throw new ApiError(
           409,
@@ -632,53 +828,132 @@ export class AgySession {
           this.exitError ?? "agy exited before the prompt could be sent",
         );
       }
-
-      this.turnError = undefined;
-      this.lastActivityAt = Date.now();
-      this.historyState.addUser(text);
-      const turn = this.activeTurn ?? this.createTurn();
-      proc.openPrompts.add(rpcId);
-      turn.openPrompts.add(rpcId);
-      if (requestId) turn.requestIds.push(requestId);
-      const admitted: AgyInputResult = { ...result, turnId: turn.id };
-      if (requestId) this.rememberInput(requestId, admitted);
-      this.emitChange();
-
-      new Promise<unknown>((resolve, reject) => {
-        proc.pendingRpc.set(rpcId, { resolve, reject });
-      }).then(
-        (response) => {
-          if (this.proc !== proc) return;
-          proc.openPrompts.delete(rpcId);
-          turn.openPrompts.delete(rpcId);
-          this.lastActivityAt = Date.now();
-          const stopReason = (response as { stopReason?: string } | undefined)
-            ?.stopReason;
-          if (stopReason === "cancelled") {
-            turn.cancelled = true;
-          } else if (stopReason && stopReason !== "end_turn") {
-            turn.error = `agy stopped the turn (${stopReason})`;
-          }
-          this.endTurn(turn);
-          this.emitChange();
-        },
-        (error: unknown) => {
-          if (this.proc !== proc) return;
-          proc.openPrompts.delete(rpcId);
-          turn.openPrompts.delete(rpcId);
-          this.lastActivityAt = Date.now();
-          if (!proc.closed) {
-            turn.error = (
-              error instanceof Error ? error.message : String(error)
-            ).slice(0, MAX_ERROR_CHARS);
-            this.endTurn(turn);
-          }
-          this.emitChange();
-        },
-      );
-
+      this.notResumedError = undefined;
       return admitted;
     });
+  }
+
+  /** Carries on a turn cut off by a runner/Pod restart, once per cut-off. */
+  async resumeCutOffTurn(): Promise<boolean> {
+    return this.serialized(() => this.resumeCutOffTurnUnlocked());
+  }
+
+  private async resumeCutOffTurnUnlocked(): Promise<boolean> {
+    if (this.shutDown || !this.pendingCutOff) return false;
+    const cutOff = this.pendingCutOff;
+    this.pendingCutOff = undefined;
+    this.cutOffChecked = true;
+
+    if (cutOff.resumed >= this.resumeLimit) {
+      this.savedActiveTurn = undefined;
+      await this.persistSession();
+      this.notResumedError = `${this.config.name}'s last turn was cut off ${cutOff.resumed + 1} times on the same prompt, so it is not carried on again. Its own work may be what stops the workspace. Prompt it to go on`;
+      this.log("error", "agy_turn_not_resumed_after_restart", {
+        userOffset: cutOff.userOffset,
+        resumed: cutOff.resumed,
+        reason: "resume limit reached",
+      });
+      this.emitChange();
+      return false;
+    }
+
+    if (!this.proc || !this.ready || this.proc.closed) await this.start();
+    const proc = this.proc;
+    if (!proc || !this.ready || proc.closed || !this.sessionId) return false;
+    if (this.activeTurn || proc.openPrompts.size > 0) return false;
+
+    await this.refreshGuidance();
+    await this.proxy.syncUpstreams();
+
+    const nextActiveTurn: SavedActiveTurn = {
+      userOffset: cutOff.userOffset,
+      resumed: cutOff.resumed + 1,
+    };
+    this.savedActiveTurn = nextActiveTurn;
+    await this.persistSession();
+
+    const admitted = this.sendPromptUnlocked(
+      proc,
+      CLAUDE_RESUME_PROMPT,
+      { status: "admitted", queued: false },
+      undefined,
+    );
+    if (!admitted) {
+      this.savedActiveTurn = undefined;
+      await this.persistSession();
+      return false;
+    }
+    this.resumedTurnId = admitted.turnId;
+    this.log("info", "agy_turn_resumed_after_restart", {
+      userOffset: cutOff.userOffset,
+      resumed: nextActiveTurn.resumed,
+    });
+    return true;
+  }
+
+  private sendPromptUnlocked(
+    proc: AgyProcess,
+    text: string,
+    result: InputResult,
+    requestId?: string,
+  ): AgyInputResult | undefined {
+    const rpcId = this.nextRpcId++;
+    const payload = {
+      jsonrpc: "2.0",
+      id: rpcId,
+      method: "session/prompt",
+      params: {
+        sessionId: this.sessionId,
+        prompt: [{ type: "text", text }],
+      },
+    };
+    if (!this.sendMessage(proc, payload)) return undefined;
+
+    this.turnError = undefined;
+    this.lastActivityAt = Date.now();
+    this.historyState.addUser(text);
+    const turn = this.activeTurn ?? this.createTurn();
+    proc.openPrompts.add(rpcId);
+    turn.openPrompts.add(rpcId);
+    if (requestId) turn.requestIds.push(requestId);
+    const admitted: AgyInputResult = { ...result, turnId: turn.id };
+    if (requestId) this.rememberInput(requestId, admitted);
+    this.emitChange();
+
+    new Promise<unknown>((resolve, reject) => {
+      proc.pendingRpc.set(rpcId, { resolve, reject });
+    }).then(
+      (response) => {
+        if (this.proc !== proc) return;
+        proc.openPrompts.delete(rpcId);
+        turn.openPrompts.delete(rpcId);
+        this.lastActivityAt = Date.now();
+        const stopReason = (response as { stopReason?: string } | undefined)
+          ?.stopReason;
+        if (stopReason === "cancelled") {
+          turn.cancelled = true;
+        } else if (stopReason && stopReason !== "end_turn") {
+          turn.error = `agy stopped the turn (${stopReason})`;
+        }
+        this.endTurn(turn);
+        this.emitChange();
+      },
+      (error: unknown) => {
+        if (this.proc !== proc) return;
+        proc.openPrompts.delete(rpcId);
+        turn.openPrompts.delete(rpcId);
+        this.lastActivityAt = Date.now();
+        if (!proc.closed) {
+          turn.error = (
+            error instanceof Error ? error.message : String(error)
+          ).slice(0, MAX_ERROR_CHARS);
+          this.endTurn(turn);
+        }
+        this.emitChange();
+      },
+    );
+
+    return admitted;
   }
 
   /**
@@ -688,6 +963,14 @@ export class AgySession {
    */
   async abort(): Promise<AgyAgentStatus> {
     return this.serialized(async () => {
+      // An owner abort cancels any pending or future cut-off carry-on for this turn.
+      this.pendingCutOff = undefined;
+      this.cutOffChecked = true;
+      this.notResumedError = undefined;
+      if (this.savedActiveTurn) {
+        this.savedActiveTurn = undefined;
+        await this.persistSession();
+      }
       const proc = this.proc;
       const turn = this.activeTurn;
       // A turn whose prompts have all answered is only saving its end.
@@ -816,13 +1099,16 @@ export class AgySession {
     if (turn.outcome || turn.openPrompts.size > 0) return;
     const ending = ++turn.ending;
     this.lastWorkedAtMs = this.lastActivityAt || Date.now();
+    this.savedActiveTurn = undefined;
     const ended: EndedTurn =
       turn.error || turn.cancelled
         ? {
             status: "failed",
             error: turn.error ?? "The turn was interrupted",
           }
-        : { status: this.historyState.pendingQuestion ? "waiting" : "completed" };
+        : {
+            status: this.historyState.pendingQuestion ? "waiting" : "completed",
+          };
     void Promise.all([
       this.persistSession(),
       turn.requestIds.length
@@ -902,7 +1188,12 @@ export class AgySession {
   private spawnProcess(): AgyProcess {
     const child = spawn(
       this.command,
-      ["acp", "--dangerously-skip-permissions"],
+      [
+        "acp",
+        "--dangerously-skip-permissions",
+        "--add-dir",
+        this.instructionsDirectory,
+      ],
       {
         cwd: this.cwd,
         env: this.env ? { ...process.env, ...this.env } : process.env,
@@ -1003,7 +1294,13 @@ export class AgySession {
     if (this.proc === proc) {
       this.proc = undefined;
       this.ready = false;
-      if (!proc.closing) this.exitError = message;
+      if (!proc.closing) {
+        this.exitError = message;
+        if (this.savedActiveTurn) {
+          this.savedActiveTurn = undefined;
+          void this.persistSession().catch(() => {});
+        }
+      }
       if (this.activeTurn) {
         this.settleTurn(this.activeTurn, {
           status: "failed",
@@ -1197,7 +1494,14 @@ export class AgySession {
       .slice(noted.userOffset)
       .find((entry) => entry.digest === digest);
     if (!match) return undefined;
-    const turn = this.createTurn(this.endedOutcome(noted.ended, match.eventIndex));
+    if (!noted.ended && this.cutOffResumeEnabled) {
+      if (this.pendingCutOff) await this.resumeCutOffTurnUnlocked();
+      if (this.resumedTurnId !== undefined)
+        return { ...noted.result, turnId: this.resumedTurnId };
+    }
+    const turn = this.createTurn(
+      this.endedOutcome(noted.ended, match.eventIndex),
+    );
     return { ...noted.result, turnId: turn.id };
   }
 
@@ -1211,7 +1515,8 @@ export class AgySession {
     eventIndex: number,
   ): TurnOutcome {
     const events = this.historyState.events;
-    if (!ended) return { status: "failed", seq: eventIndex + 1, error: CUT_OFF };
+    if (!ended)
+      return { status: "failed", seq: eventIndex + 1, error: CUT_OFF };
     if (ended.status === "failed")
       return { status: "failed", seq: eventIndex + 1, error: ended.error };
     // Prompts that steered the same turn come right after it.
@@ -1276,14 +1581,93 @@ export class AgySession {
     );
   }
 
-  /** Writes session.json (sessionId, lastWorkedAt), one write at a time. */
+  /** Builds the ACP `mcpServers` list (browser + loopback proxy servers). */
+  private buildMcpServers(): AgyMcpServerConfig[] {
+    const servers: AgyMcpServerConfig[] = [];
+    if (this.config.environment === "pod" && this.config.role === "coding") {
+      servers.push({
+        name: "browser",
+        command: this.browserCommand,
+        args: [join(this.state, "browser")],
+        env: [],
+      });
+    }
+    servers.push(...this.proxy.httpServers());
+    return servers;
+  }
+
+  private connectorsSnapshotKey(): string {
+    if (!this.connectors) return "";
+    return this.connectors
+      .catalogEntries()
+      .map(
+        (entry) =>
+          `${entry.name}\0${entry.url}\0${entry.revision}\0${entry.status}`,
+      )
+      .sort()
+      .join("\n");
+  }
+
+  /**
+   * Renders ADM's guidance (shared AGENTS.md + static coding workspace notes +
+   * dynamic disk/Docker/connector notes) into `<state>/instructions/AGENTS.md`
+   * (passed via `--add-dir`), outside the repository. agy re-reads this file
+   * live on every turn.
+   */
+  private async refreshGuidance(): Promise<void> {
+    const parts: string[] = [];
+    if (this.config.role === "coding" && this.agentsFile) {
+      const shared = await this.agentsFile.refresh();
+      const block = sharedAgentsFileBlock(shared);
+      if (block) parts.push(block);
+    }
+    if (this.config.environment === "pod" && this.config.role === "coding") {
+      parts.push(CODING_BROWSER_NOTE);
+      parts.push(`${WORKSPACE_STORAGE_NOTE} ${WORKSPACE_DOCKER_STORAGE_NOTE}`);
+      if (this.config.repositories) parts.push(IGNORED_FILES_NOTE);
+    }
+    if (this.config.role === "coding" && this.config.manager) {
+      parts.push(MANAGED_AGENT_NOTE);
+    }
+    for (const render of this.dynamicNoteSources) {
+      try {
+        const text = await render();
+        if (text) parts.push(text);
+      } catch (error) {
+        this.log("error", "agy_guidance_note_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    await mkdir(this.instructionsDirectory, { recursive: true });
+    if (parts.length) {
+      const tmp = `${this.instructionsFile}.adm-tmp`;
+      await writeFile(tmp, `${parts.join("\n\n")}\n`, "utf8");
+      await rename(tmp, this.instructionsFile);
+    } else {
+      await rm(this.instructionsFile, { force: true });
+    }
+  }
+
+  private log(
+    level: "info" | "error",
+    event: string,
+    fields: Record<string, unknown>,
+  ) {
+    process.stderr.write(
+      `${JSON.stringify({ level, event, workspace: this.config.id, ...fields })}\n`,
+    );
+  }
+
+  /** Writes session.json (sessionId, lastWorkedAt, activeTurn), one write at a time. */
   private persistSession(): Promise<void> {
     if (!this.sessionId) return Promise.resolve();
-    const data = {
+    const data: SavedSession = {
       sessionId: this.sessionId,
       ...(this.lastWorkedAtMs !== undefined
         ? { lastWorkedAt: this.lastWorkedAtMs }
         : {}),
+      ...(this.savedActiveTurn ? { activeTurn: this.savedActiveTurn } : {}),
     };
     const next = this.stateWrite.then(() =>
       writeStateFile(join(this.state, "session.json"), data),

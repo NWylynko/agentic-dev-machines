@@ -1,0 +1,526 @@
+// Loopback Streamable HTTP MCP proxy for an agy coding workspace (ADM-393).
+//
+// Serves ADM's installation MCP connectors (`/mcp/connectors/:name`) and the
+// managing-bot tool (`/mcp/manager`) over 127.0.0.1 so that:
+// - No connector credential (access token, refresh token, or client secret)
+//   ever enters agy's mcpServers config, environment, or workspace files.
+// - Each upstream connector call fetches a current access token from the
+//   lifecycle (same path as Pi and adm-claude-mcp), so sign-out or removal
+//   fails calls immediately.
+// - Hidden tools (`config.hiddenTools`, CONNECTOR:TOOL) are stripped from
+//   `tools/list` and refused on `tools/call` before reaching the upstream MCP.
+// - Requests with an `Origin` header, a mismatched `Host`, or a non-JSON
+//   content type are refused so pages opened in the workspace's Chromium
+//   cannot reach the proxy via CSRF or DNS rebinding.
+import { readFile } from "node:fs/promises";
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from "node:http";
+import type { AddressInfo } from "node:net";
+import {
+  McpClient,
+  StreamableHttpTransport,
+  type CallToolResult,
+  type Tool,
+} from "@earendil-works/pi-mcp";
+import {
+  describeMcpError,
+  isMcpConnectionLost,
+  type ConnectorCatalogView,
+  type ConnectorLifecycle,
+  type WorkspaceConnectors,
+} from "./connectors.ts";
+import {
+  createManagerMessageDeliverer,
+  MANAGER_MESSAGE_TOOL,
+} from "./manager-messages.ts";
+import type { WorkspaceConfig } from "./types.ts";
+
+const MAX_BODY_BYTES = 4 * 1024 * 1024;
+
+export type AgyMcpServerConfig =
+  | {
+      type: "http";
+      name: string;
+      url: string;
+      headers: { name: string; value: string }[];
+    }
+  | {
+      name: string;
+      command: string;
+      args: string[];
+      env: { name: string; value: string }[];
+    };
+
+type CachedUpstream = {
+  url: string;
+  revision: number;
+  client: McpClient;
+  accessToken?: string;
+};
+
+export type AgyMcpProxyOptions = {
+  config: WorkspaceConfig;
+  connectors?: WorkspaceConnectors;
+  connectorLifecycle?: ConnectorLifecycle;
+  assertActive?: (signal?: AbortSignal) => Promise<void>;
+};
+
+export class AgyMcpProxy {
+  private readonly config: WorkspaceConfig;
+  private readonly connectors?: WorkspaceConnectors;
+  private readonly lifecycle?: ConnectorLifecycle;
+  private readonly assertActive: (signal?: AbortSignal) => Promise<void>;
+  private readonly hiddenTools: ReadonlySet<string>;
+  private readonly deliverManagerMessage?: (
+    text: string,
+    options?: { taskId?: string; signal?: AbortSignal },
+  ) => Promise<string>;
+
+  private server?: Server;
+  private port?: number;
+  private upstreams = new Map<string, CachedUpstream>();
+  private closed = false;
+
+  constructor(options: AgyMcpProxyOptions) {
+    this.config = options.config;
+    this.connectors = options.connectors;
+    this.lifecycle = options.connectorLifecycle;
+    this.assertActive = options.assertActive ?? (async () => {});
+    this.hiddenTools = new Set(options.config.hiddenTools ?? []);
+    if (
+      options.config.role === "coding" &&
+      options.config.manager &&
+      options.connectorLifecycle
+    ) {
+      this.deliverManagerMessage = createManagerMessageDeliverer(
+        options.config,
+        options.connectorLifecycle,
+        this.assertActive,
+      );
+    }
+  }
+
+  /** Whether this workspace needs the HTTP proxy at all. */
+  needsProxy(): boolean {
+    return Boolean(
+      this.deliverManagerMessage || (this.connectors && this.lifecycle),
+    );
+  }
+
+  async ensureStarted(): Promise<void> {
+    if (this.closed) throw new Error("agy MCP proxy is closed");
+    if (this.server || !this.needsProxy()) return;
+    const server = createServer((req, res) => {
+      void this.handleHttp(req, res);
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    this.server = server;
+    this.port = (server.address() as AddressInfo).port;
+  }
+
+  /** Builds the HTTP `mcpServers` entries (no credentials) for agy. */
+  httpServers(): AgyMcpServerConfig[] {
+    if (!this.port) return [];
+    const base = `http://127.0.0.1:${this.port}`;
+    const servers: AgyMcpServerConfig[] = [];
+    if (this.deliverManagerMessage) {
+      servers.push({
+        type: "http",
+        name: "manager",
+        url: `${base}/mcp/manager`,
+        headers: [],
+      });
+    }
+    if (this.connectors && this.lifecycle) {
+      for (const entry of this.connectors.catalogEntries()) {
+        servers.push({
+          type: "http",
+          name: entry.name,
+          url: `${base}/mcp/connectors/${encodeURIComponent(entry.name)}`,
+          headers: [],
+        });
+      }
+    }
+    return servers;
+  }
+
+  /** Closes cached upstream clients for connectors that moved or disappeared. */
+  async syncUpstreams(): Promise<void> {
+    if (!this.connectors) return;
+    const wanted = new Map(
+      this.connectors.catalogEntries().map((entry) => [entry.name, entry]),
+    );
+    for (const [name, cached] of [...this.upstreams.entries()]) {
+      const entry = wanted.get(name);
+      if (
+        !entry ||
+        entry.status !== "connected" ||
+        entry.url !== cached.url ||
+        entry.revision !== cached.revision
+      ) {
+        this.upstreams.delete(name);
+        await cached.client.close().catch(() => {});
+      }
+    }
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    const clients = [...this.upstreams.values()];
+    this.upstreams.clear();
+    await Promise.allSettled(clients.map((entry) => entry.client.close()));
+    const server = this.server;
+    this.server = undefined;
+    this.port = undefined;
+    if (server) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  }
+
+  private async handleHttp(req: IncomingMessage, res: ServerResponse) {
+    const json = (status: number, body: unknown) =>
+      res
+        .writeHead(status, {
+          "content-type": "application/json",
+          "cache-control": "no-store",
+        })
+        .end(JSON.stringify(body));
+
+    // Refuse browser cross-origin requests and mismatched Host headers.
+    if (req.headers.origin !== undefined)
+      return json(403, { error: "Origin header is not allowed" });
+    if (req.headers.host !== `127.0.0.1:${this.port}`)
+      return json(403, { error: "Invalid Host header" });
+
+    if (req.method === "DELETE") return res.writeHead(204).end();
+    if (req.method !== "POST") return res.writeHead(405).end();
+
+    const contentType = req.headers["content-type"] ?? "";
+    if (!contentType.toLowerCase().startsWith("application/json"))
+      return json(415, { error: "application/json required" });
+
+    let raw: string;
+    try {
+      raw = await readBody(req, MAX_BODY_BYTES);
+    } catch (error) {
+      return json(413, {
+        error: error instanceof Error ? error.message : "Body too large",
+      });
+    }
+
+    let message: {
+      id?: unknown;
+      method?: string;
+      params?: Record<string, unknown>;
+    };
+    try {
+      message = JSON.parse(raw);
+    } catch {
+      return json(200, {
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32700, message: "Invalid JSON" },
+      });
+    }
+
+    const url = req.url ?? "/";
+    if (message.id === undefined) return res.writeHead(202).end();
+
+    const reply = (result: unknown) =>
+      json(200, { jsonrpc: "2.0", id: message.id, result });
+    const rpcError = (code: number, msg: string) =>
+      json(200, {
+        jsonrpc: "2.0",
+        id: message.id,
+        error: { code, message: msg },
+      });
+
+    if (url === "/mcp/manager") {
+      if (!this.deliverManagerMessage)
+        return json(404, { error: "No manager configured" });
+      return this.handleManagerRpc(message, reply, rpcError);
+    }
+
+    const match = /^\/mcp\/connectors\/([^/?#]+)$/.exec(url);
+    if (match) {
+      let name: string;
+      try {
+        name = decodeURIComponent(match[1]!);
+      } catch {
+        return json(400, { error: "Invalid connector name" });
+      }
+      return this.handleConnectorRpc(name, message, reply, rpcError);
+    }
+
+    json(404, { error: "Not found" });
+  }
+
+  private async handleManagerRpc(
+    message: {
+      id?: unknown;
+      method?: string;
+      params?: Record<string, unknown>;
+    },
+    reply: (result: unknown) => void,
+    rpcError: (code: number, msg: string) => void,
+  ) {
+    const { method, params } = message;
+    if (method === "initialize") {
+      return reply({
+        protocolVersion:
+          typeof params?.protocolVersion === "string"
+            ? params.protocolVersion
+            : "2025-06-18",
+        capabilities: { tools: {} },
+        serverInfo: { name: "adm-manager", version: "1" },
+      });
+    }
+    if (method === "ping") return reply({});
+    if (method === "tools/list")
+      return reply({ tools: [MANAGER_MESSAGE_TOOL] });
+    if (method === "tools/call") {
+      if (params?.name !== MANAGER_MESSAGE_TOOL.name)
+        return rpcError(-32602, `Unknown tool ${String(params?.name ?? "")}`);
+      const args = (params?.arguments ?? {}) as Record<string, unknown>;
+      try {
+        const text = await this.deliverManagerMessage!(args.text as string);
+        return reply({ content: [{ type: "text", text }] });
+      } catch (error) {
+        return reply({
+          isError: true,
+          content: [{ type: "text", text: describeMcpError(error) }],
+        });
+      }
+    }
+    return rpcError(-32601, `Unsupported method ${String(method ?? "")}`);
+  }
+
+  private async handleConnectorRpc(
+    name: string,
+    message: {
+      id?: unknown;
+      method?: string;
+      params?: Record<string, unknown>;
+    },
+    reply: (result: unknown) => void,
+    rpcError: (code: number, msg: string) => void,
+  ) {
+    const { method, params } = message;
+    if (method === "initialize") {
+      return reply({
+        protocolVersion:
+          typeof params?.protocolVersion === "string"
+            ? params.protocolVersion
+            : "2025-06-18",
+        capabilities: { tools: {} },
+        serverInfo: { name: `adm-${name}`, version: "1" },
+      });
+    }
+    if (method === "ping") return reply({});
+    if (method === "tools/list") {
+      const tools = await this.listConnectorTools(name);
+      return reply({ tools });
+    }
+    if (method === "tools/call") {
+      const toolName = typeof params?.name === "string" ? params.name : "";
+      const args = (params?.arguments ?? {}) as Record<string, unknown>;
+      const result = await this.callConnectorTool(name, toolName, args);
+      return reply(result);
+    }
+    return rpcError(-32601, `Unsupported method ${String(method ?? "")}`);
+  }
+
+  private findConnector(name: string): ConnectorCatalogView | undefined {
+    return this.connectors
+      ?.catalogEntries()
+      .find((entry) => entry.name === name);
+  }
+
+  private async fetchAccessToken(
+    name: string,
+    rejectedToken?: string,
+  ): Promise<string> {
+    if (!this.lifecycle)
+      throw new Error(`No lifecycle configured for connector ${name}`);
+    const identity = (await readFile(this.lifecycle.tokenFile, "utf8")).trim();
+    if (!identity)
+      throw new Error("Projected lifecycle identity token is empty");
+    const response = await fetch(
+      `${this.lifecycle.url.replace(/\/$/, "")}/v1/runtime/connectors/token`,
+      {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${identity}`,
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          name,
+          ...(rejectedToken ? { rejectedToken } : {}),
+        }),
+        signal: AbortSignal.timeout(15_000),
+      },
+    );
+    const value = (await response.json().catch(() => ({}))) as {
+      accessToken?: unknown;
+      error?: { message?: string };
+    };
+    if (!response.ok)
+      throw new Error(
+        value.error?.message ??
+          `MCP connector ${name} token request failed (${response.status})`,
+      );
+    if (typeof value.accessToken !== "string" || !value.accessToken)
+      throw new Error(`no access token for ${name}; run adm mcp login ${name}`);
+    return value.accessToken;
+  }
+
+  private async getUpstream(
+    entry: ConnectorCatalogView,
+  ): Promise<CachedUpstream> {
+    const existing = this.upstreams.get(entry.name);
+    if (
+      existing &&
+      existing.url === entry.url &&
+      existing.revision === entry.revision
+    ) {
+      // Revalidate token on every call: sign-out or removal fails immediately.
+      existing.accessToken = await this.fetchAccessToken(entry.name);
+      return existing;
+    }
+    if (existing) {
+      this.upstreams.delete(entry.name);
+      await existing.client.close().catch(() => {});
+    }
+    const token = await this.fetchAccessToken(entry.name);
+    const client = new McpClient({ name: `adm-${entry.name}`, version: "1" });
+    const cached: CachedUpstream = {
+      url: entry.url,
+      revision: entry.revision,
+      client,
+      accessToken: token,
+    };
+    client.onClose(() => {
+      if (this.upstreams.get(entry.name) === cached)
+        this.upstreams.delete(entry.name);
+    });
+    try {
+      await client.connect(
+        new StreamableHttpTransport({
+          url: entry.url,
+          openGetStream: false,
+          authProvider: {
+            token: async () => cached.accessToken,
+            onUnauthorized: async ({ token: rejected }) => {
+              cached.accessToken = await this.fetchAccessToken(
+                entry.name,
+                rejected,
+              );
+            },
+          },
+        }),
+      );
+    } catch (error) {
+      await client.close().catch(() => {});
+      throw error;
+    }
+    if (this.closed) {
+      await client.close().catch(() => {});
+      throw new Error("agy MCP proxy is closed");
+    }
+    this.upstreams.set(entry.name, cached);
+    return cached;
+  }
+
+  private async listConnectorTools(name: string): Promise<Tool[]> {
+    const entry = this.findConnector(name);
+    if (!entry || entry.status !== "connected") return [];
+    try {
+      const upstream = await this.getUpstream(entry);
+      const tools = await upstream.client.listTools();
+      return tools.filter(
+        (tool) => !this.hiddenTools.has(`${name}:${tool.name}`),
+      );
+    } catch {
+      return [];
+    }
+  }
+
+  private async callConnectorTool(
+    name: string,
+    toolName: string,
+    args: Record<string, unknown>,
+  ): Promise<CallToolResult> {
+    if (!toolName) {
+      return {
+        isError: true,
+        content: [{ type: "text", text: "Missing tool name" }],
+      };
+    }
+    if (this.hiddenTools.has(`${name}:${toolName}`)) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `Tool ${toolName} on connector ${name} is hidden for this workspace`,
+          },
+        ],
+      };
+    }
+    const entry = this.findConnector(name);
+    if (!entry) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: "text",
+            text: `MCP connector ${name} is not configured for this workspace`,
+          },
+        ],
+      };
+    }
+    try {
+      await this.assertActive();
+      const upstream = await this.getUpstream(entry);
+      return await upstream.client.callTool(toolName, args);
+    } catch (error) {
+      if (isMcpConnectionLost(error)) {
+        const dropped = this.upstreams.get(name);
+        if (dropped) {
+          this.upstreams.delete(name);
+          void dropped.client.close().catch(() => {});
+        }
+      }
+      return {
+        isError: true,
+        content: [{ type: "text", text: describeMcpError(error) }],
+      };
+    }
+  }
+}
+
+async function readBody(
+  req: IncomingMessage,
+  maxBytes: number,
+): Promise<string> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) throw new Error("Request body too large");
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}

@@ -76,6 +76,15 @@ export type ConnectorStatus = {
   error?: string;
 };
 
+/** Current catalog view of a connector, for agy's MCP proxy (ADM-393). */
+export type ConnectorCatalogView = {
+  name: string;
+  url: string;
+  revision: number;
+  status: ConnectorConnection["status"];
+  error?: string;
+};
+
 /** Whether an MCP call error means the transport or server session is gone. */
 export function isMcpConnectionLost(error: unknown): boolean {
   if (
@@ -221,6 +230,17 @@ export class WorkspaceConnectors {
       name: connection.name,
       status: connection.status,
       tools: connection.status === "connected" ? connection.tools.length : 0,
+      ...(connection.error ? { error: connection.error } : {}),
+    }));
+  }
+
+  /** Snapshot of the connectors currently known to this workspace. */
+  catalogEntries(): ConnectorCatalogView[] {
+    return [...this.connections.values()].map((connection) => ({
+      name: connection.name,
+      url: connection.url,
+      revision: connection.revision,
+      status: connection.status,
       ...(connection.error ? { error: connection.error } : {}),
     }));
   }
@@ -579,6 +599,27 @@ export class WorkspaceConnectors {
       CONNECTORS_INTRODUCTION,
       ...lines,
       `When a connector needs a Claude Code restart, ask the user for one: \`adm ${workspace}\`, then \`/exit\`, then \`adm ${workspace}\` again, which continues this conversation. When the tools of a connector that is signed in are missing, ask the user to type \`/mcp reconnect NAME\` in this Claude Code. Do not use mcp__NAME__authenticate tools: connectors are signed in with \`adm mcp login NAME\` only.`,
+    ].join("\n");
+  }
+
+  /**
+   * agy's version of Pi's and Claude's connector note (ADM-393), checked on
+   * the same cadence. Written into agy's instructions file before each turn.
+   */
+  async agyNote(): Promise<string | undefined> {
+    await this.refresh();
+    if (!this.catalogRead) return undefined;
+    const connections = [...this.connections.values()];
+    const lines = connections.map((connection) =>
+      connection.status === "connected"
+        ? `- ${connection.name}: signed in; its tools are on MCP server ${connection.name}`
+        : unavailableLine(connection),
+    );
+    if (!lines.length) return undefined;
+    return [
+      CONNECTORS_INTRODUCTION,
+      ...lines,
+      "Do not use authenticate tools on connectors: connectors are signed in with `adm mcp login NAME` only.",
     ].join("\n");
   }
 }
