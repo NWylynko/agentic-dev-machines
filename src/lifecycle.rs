@@ -77,6 +77,10 @@ pub enum OperationRequest {
         /// The client's workspace timezone; absent keeps the workspace's own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timezone: Option<String>,
+        /// Give a bot a browser Pod of its own (ADM-405); omitted when false so
+        /// an older lifecycle during `adm update` accepts requests without it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        browser: bool,
     },
     /// Scales it to 0 once its agent's work is done, or at once with `force`
     /// (ADM-68, `src/workspace_power.rs`).
@@ -2511,5 +2515,42 @@ mod provider_auth_wait_tests {
         release_tx.send(()).unwrap();
         assert_eq!(client.join().unwrap().unwrap()["event"]["type"], "complete");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn update_operation_omits_browser_flag_when_false_for_older_lifecycle_compatibility() {
+        let plain = OperationRequest::Update {
+            operation_id: "55f9ea63-5506-4b39-bab8-49c2fadd0e73".into(),
+            workspace_id: "a1a1a1a1a1a14a1a8a1a1a1a1a1a1a1a".into(),
+            image: "ghcr.io/example/adm-bot:v9.9.9".into(),
+            workspace_image: None,
+            repositories_image: None,
+            timezone: None,
+            browser: false,
+        };
+        let encoded = serde_json::to_value(&plain).unwrap();
+        assert!(encoded.get("browser").is_none(), "{encoded}");
+        let decoded: OperationRequest = serde_json::from_value(encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            OperationRequest::Update { browser: false, .. }
+        ));
+
+        let with_browser = OperationRequest::Update {
+            operation_id: "55f9ea63-5506-4b39-bab8-49c2fadd0e73".into(),
+            workspace_id: "a1a1a1a1a1a14a1a8a1a1a1a1a1a1a1a".into(),
+            image: "ghcr.io/example/adm-bot:v9.9.9".into(),
+            workspace_image: None,
+            repositories_image: None,
+            timezone: None,
+            browser: true,
+        };
+        let encoded = serde_json::to_value(&with_browser).unwrap();
+        assert_eq!(encoded["browser"], true, "{encoded}");
+        let decoded: OperationRequest = serde_json::from_value(encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            OperationRequest::Update { browser: true, .. }
+        ));
     }
 }
