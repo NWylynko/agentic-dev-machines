@@ -102,11 +102,12 @@ pub fn install(cli: &Cli, image: &str, storage_class: &str, storage: &Storage) -
             }
         }
     }
-    // The failover sweep (TASK-91) and the node cache's LRU sweep (TASK-176)
-    // run the release's control image too.
+    // The failover sweep (TASK-91), the node cache's LRU sweep (TASK-176), and
+    // the agy Google gateway (ADM-393) run the release's control image too.
     for (kind, name) in [
         ("Deployment", "adm-failover"),
         ("DaemonSet", "adm-node-cache"),
+        ("Deployment", "adm-agy-gateway"),
     ] {
         let workload = resources
             .iter_mut()

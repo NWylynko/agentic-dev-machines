@@ -7466,6 +7466,7 @@ lines = {
     'failover': ['2026-10-30T14:00:02.5Z adm failover: sweeping'],
     'external-mcp': ['2026-10-30T14:00:02.75Z {"event":"execute"}'],
     'node-cache': ['2026-10-30T14:00:03Z adm node-cache: evicted 3 entries'],
+    'agy-gateway': ['2026-10-30T14:00:03.25Z {"status":200}'],
 }[container]
 for line in lines:
     print(line, flush=True)
@@ -7513,15 +7514,20 @@ for line in lines:
             "failover      2026-10-30T14:00:02.5Z adm failover: sweeping\n",
             "external-mcp  2026-10-30T14:00:02.75Z {\"event\":\"execute\"}\n",
             "node-cache    2026-10-30T14:00:03Z adm node-cache: evicted 3 entries\n",
+            "agy-gateway   2026-10-30T14:00:03.25Z {\"status\":200}\n",
             "lifecycle     2026-10-30T14:00:03.5Z lease renewed\n",
         )
     );
     let calls = invocations();
-    assert_eq!(calls.len(), 5, "{calls:?}");
-    // adm-failover and adm-external-mcp run two replicas (TASK-91, TASK-238)
-    // and adm-node-cache one per node (TASK-176), so they are read by label,
-    // not one Pod.
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    // adm-failover, adm-external-mcp and adm-agy-gateway run two replicas
+    // (TASK-91, TASK-238, ADM-393) and adm-node-cache one per node (TASK-176),
+    // so they are read by label, not one Pod.
     for (call, (workload, container)) in calls.iter().zip([
+        (
+            "--selector=app.kubernetes.io/name=adm-agy-gateway",
+            "agy-gateway",
+        ),
         (
             "--selector=app.kubernetes.io/name=adm-external-mcp",
             "external-mcp",

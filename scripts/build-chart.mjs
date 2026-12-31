@@ -81,6 +81,7 @@ export async function buildChart({ version, images, output }) {
     "adm-lifecycle": { lifecycle: { ...release, ADM_CODE_IMAGE: images.code, ADM_BOT_IMAGE: images.bot, ADM_WORKSPACE_IMAGE: images.workspace, ADM_REPOSITORIES_IMAGE: images.repositories } },
     "adm-failover": { failover: release },
     "adm-external-mcp": { "external-mcp": release },
+    "adm-agy-gateway": {},
     "adm-node-cache": {},
   };
   for (const [name, environments] of Object.entries(releaseEnvironment)) {

@@ -543,7 +543,12 @@ fn helm_installs_upgrades_and_uninstalls_the_chart_and_keeps_the_state() {
             "jsonpath={range .items[*]}{.metadata.name} {.metadata.uid}{\"\\n\"}{end}",
         ])
     };
-    let without = ["adm-failover", "adm-image-cache", "adm-lifecycle"];
+    let without = [
+        "adm-agy-gateway",
+        "adm-failover",
+        "adm-image-cache",
+        "adm-lifecycle",
+    ];
 
     run(&["install", "adm", chart]);
     assert_eq!(names("deployments"), without);
@@ -555,6 +560,7 @@ fn helm_installs_upgrades_and_uninstalls_the_chart_and_keeps_the_state() {
     assert_eq!(
         names("deployments"),
         [
+            "adm-agy-gateway",
             "adm-external-mcp",
             "adm-failover",
             "adm-image-cache",
