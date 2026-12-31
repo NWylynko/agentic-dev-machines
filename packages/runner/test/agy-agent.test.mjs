@@ -911,3 +911,113 @@ test("status is idle before the first start; after shutdown() nothing starts agy
   const spawns = (await fx.readLog()).filter((e) => e.event === "spawn");
   assert.equal(spawns.length, 1);
 });
+
+// --- Piece 4 review: cut-off resume retries and unsent saved turns ---
+
+test("review 3: cut-off resume retries transient admission failures and leaves starting with error once retries exhaust", async (t) => {
+  // 3a: transient failure on attempt 1 succeeds on retry.
+  const fx1 = await makeFixture(t);
+  const s1 = fx1.createSession();
+  await s1.start();
+  await s1.input("hold", "req-r3a", "steer");
+  await waitForFile(fx1.store, async () =>
+    (await fx1.readLog()).some((e) => e.event === "prompt_held"),
+  );
+  await s1.close();
+
+  const resumed1 = fx1.createSession({ cutOffResumeRetryDelayMs: 10 });
+  let attempts1 = 0;
+  resumed1.enableCutOffResume(async (resume) => {
+    attempts1++;
+    if (attempts1 === 1) throw new Error("transient lease check failure");
+    await resume();
+  });
+  resumed1.startBackground();
+  await waitForFile(fx1.store, async () =>
+    (await fx1.readLog()).some(
+      (e) =>
+        e.event === "rpc" &&
+        e.method === "session/prompt" &&
+        e.params?.prompt?.[0]?.text?.startsWith(
+          "[ADM] Your workspace restarted",
+        ),
+    ),
+  );
+  assert.equal(attempts1, 2);
+  const deadline1 = Date.now() + 5_000;
+  while (Date.now() < deadline1) {
+    if ((await resumed1.status()).status === "idle") break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.equal((await resumed1.status()).status, "idle");
+
+  // 3b: persistent admission failure retries, then exits "starting" and surfaces the error.
+  const fx2 = await makeFixture(t);
+  const s2 = fx2.createSession();
+  await s2.start();
+  await s2.input("hold", "req-r3b", "steer");
+  await waitForFile(fx2.store, async () =>
+    (await fx2.readLog()).some((e) => e.event === "prompt_held"),
+  );
+  await s2.close();
+
+  const resumed2 = fx2.createSession({ cutOffResumeRetryDelayMs: 10 });
+  let attempts2 = 0;
+  resumed2.enableCutOffResume(async () => {
+    attempts2++;
+    throw new Error("lease check unavailable");
+  });
+  resumed2.startBackground();
+  const deadline2 = Date.now() + 5_000;
+  let finalStatus;
+  while (Date.now() < deadline2) {
+    finalStatus = await resumed2.status();
+    if (finalStatus.status !== "starting") break;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  assert.ok(attempts2 >= 2, `expected retries, got ${attempts2}`);
+  assert.equal(finalStatus.status, "idle");
+  assert.match(finalStatus.error ?? "", /lease check unavailable/);
+});
+
+test("review 5: saved activeTurn whose prompt never reached agy fails instead of carrying on", async (t) => {
+  const fx = await makeFixture(t);
+  const first = fx.createSession();
+  await first.start();
+  const done = await first.input("first turn", "req-r5-1", "steer");
+  await first.waitForTurn(done.turnId, 5000);
+  await first.close();
+
+  // Simulate runner stopping after persisting activeTurn for a second prompt
+  // before agy ever received it.
+  const sessionPath = join(fx.stateDirectory, "session.json");
+  const saved = JSON.parse(await readFile(sessionPath, "utf8"));
+  saved.activeTurn = { userOffset: 1, resumed: 0 };
+  await writeFile(sessionPath, JSON.stringify(saved));
+
+  const promptsBefore = (await fx.readLog()).filter(
+    (e) => e.event === "rpc" && e.method === "session/prompt",
+  ).length;
+
+  const restarted = fx.createSession();
+  restarted.enableCutOffResume(async (resume) => {
+    await resume();
+  });
+  await restarted.start();
+
+  const status = await restarted.status();
+  assert.equal(status.status, "error", JSON.stringify(status));
+  assert.match(status.error ?? "", /before agy received|failed/i);
+
+  const promptsAfter = (await fx.readLog()).filter(
+    (e) => e.event === "rpc" && e.method === "session/prompt",
+  ).length;
+  assert.equal(
+    promptsAfter,
+    promptsBefore,
+    "must not send carry-on prompt when agy never received the turn",
+  );
+
+  const savedAfter = JSON.parse(await readFile(sessionPath, "utf8"));
+  assert.equal(savedAfter.activeTurn, undefined);
+});

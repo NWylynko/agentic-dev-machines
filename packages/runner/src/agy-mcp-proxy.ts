@@ -33,6 +33,7 @@ import {
   type ConnectorLifecycle,
   type WorkspaceConnectors,
 } from "./connectors.ts";
+import { jsonBodyReader } from "./http-body.ts";
 import {
   createManagerMessageDeliverer,
   MANAGER_MESSAGE_TOOL,
@@ -40,6 +41,25 @@ import {
 import type { WorkspaceConfig } from "./types.ts";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+
+class ProxyBodyError extends Error {
+  readonly kind: "tooLarge" | "notJson" | "notAnObject";
+  constructor(kind: "tooLarge" | "notJson" | "notAnObject", message: string) {
+    super(message);
+    this.kind = kind;
+  }
+}
+
+const readProxyBody = jsonBodyReader(
+  {
+    tooLarge: () => new ProxyBodyError("tooLarge", "Request body too large"),
+    notJson: () => new ProxyBodyError("notJson", "Invalid JSON"),
+    notAnObject: () =>
+      new ProxyBodyError("notAnObject", "Request body must be a JSON object"),
+    emptyIsObject: false,
+  },
+  MAX_BODY_BYTES,
+);
 
 export type AgyMcpServerConfig =
   | {
@@ -83,6 +103,7 @@ export class AgyMcpProxy {
   private server?: Server;
   private port?: number;
   private upstreams = new Map<string, CachedUpstream>();
+  private toolListFailedSinceLoad = false;
   private closed = false;
 
   constructor(options: AgyMcpProxyOptions) {
@@ -115,7 +136,25 @@ export class AgyMcpProxy {
     if (this.closed) throw new Error("agy MCP proxy is closed");
     if (this.server || !this.needsProxy()) return;
     const server = createServer((req, res) => {
-      void this.handleHttp(req, res);
+      void this.handleHttp(req, res).catch((error) => {
+        if (!res.headersSent) {
+          res
+            .writeHead(500, {
+              "content-type": "application/json",
+              "cache-control": "no-store",
+            })
+            .end(
+              JSON.stringify({
+                error:
+                  error instanceof Error
+                    ? error.message
+                    : "Internal proxy error",
+              }),
+            );
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+      });
     });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
@@ -152,6 +191,16 @@ export class AgyMcpProxy {
       }
     }
     return servers;
+  }
+
+  /** Whether any connector `tools/list` failed since the last agy load. */
+  hasFailedToolList(): boolean {
+    return this.toolListFailedSinceLoad;
+  }
+
+  /** Clears the failed `tools/list` flag right before loading agy. */
+  clearFailedToolList(): void {
+    this.toolListFailedSinceLoad = false;
   }
 
   /** Closes cached upstream clients for connectors that moved or disappeared. */
@@ -210,28 +259,34 @@ export class AgyMcpProxy {
     if (!contentType.toLowerCase().startsWith("application/json"))
       return json(415, { error: "application/json required" });
 
-    let raw: string;
-    try {
-      raw = await readBody(req, MAX_BODY_BYTES);
-    } catch (error) {
-      return json(413, {
-        error: error instanceof Error ? error.message : "Body too large",
-      });
-    }
-
     let message: {
       id?: unknown;
       method?: string;
       params?: Record<string, unknown>;
     };
     try {
-      message = JSON.parse(raw);
-    } catch {
-      return json(200, {
-        jsonrpc: "2.0",
-        id: null,
-        error: { code: -32700, message: "Invalid JSON" },
-      });
+      message = (await readProxyBody(req)) as {
+        id?: unknown;
+        method?: string;
+        params?: Record<string, unknown>;
+      };
+    } catch (error) {
+      if (error instanceof ProxyBodyError) {
+        if (error.kind === "tooLarge")
+          return json(413, { error: error.message });
+        if (error.kind === "notJson")
+          return json(200, {
+            jsonrpc: "2.0",
+            id: null,
+            error: { code: -32700, message: "Invalid JSON" },
+          });
+        return json(400, {
+          jsonrpc: "2.0",
+          id: null,
+          error: { code: -32600, message: error.message },
+        });
+      }
+      throw error;
     }
 
     const url = req.url ?? "/";
@@ -329,8 +384,16 @@ export class AgyMcpProxy {
     }
     if (method === "ping") return reply({});
     if (method === "tools/list") {
-      const tools = await this.listConnectorTools(name);
-      return reply({ tools });
+      try {
+        const tools = await this.listConnectorTools(name);
+        return reply({ tools });
+      } catch (error) {
+        this.toolListFailedSinceLoad = true;
+        return rpcError(
+          -32000,
+          `Failed to list tools for MCP connector ${name}: ${describeMcpError(error)}`,
+        );
+      }
     }
     if (method === "tools/call") {
       const toolName = typeof params?.name === "string" ? params.name : "";
@@ -444,16 +507,18 @@ export class AgyMcpProxy {
 
   private async listConnectorTools(name: string): Promise<Tool[]> {
     const entry = this.findConnector(name);
-    if (!entry || entry.status !== "connected") return [];
-    try {
-      const upstream = await this.getUpstream(entry);
-      const tools = await upstream.client.listTools();
-      return tools.filter(
-        (tool) => !this.hiddenTools.has(`${name}:${tool.name}`),
+    if (!entry)
+      throw new Error(
+        `MCP connector ${name} is not configured for this workspace`,
       );
-    } catch {
-      return [];
-    }
+    if (entry.status === "sign_in_required") return [];
+    if (entry.status !== "connected")
+      throw new Error(entry.error ?? `MCP connector ${name} is unavailable`);
+    const upstream = await this.getUpstream(entry);
+    const tools = await upstream.client.listTools();
+    return tools.filter(
+      (tool) => !this.hiddenTools.has(`${name}:${tool.name}`),
+    );
   }
 
   private async callConnectorTool(
@@ -508,19 +573,4 @@ export class AgyMcpProxy {
       };
     }
   }
-}
-
-async function readBody(
-  req: IncomingMessage,
-  maxBytes: number,
-): Promise<string> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > maxBytes) throw new Error("Request body too large");
-    chunks.push(buf);
-  }
-  return Buffer.concat(chunks).toString("utf8");
 }

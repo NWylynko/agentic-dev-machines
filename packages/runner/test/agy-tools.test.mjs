@@ -263,6 +263,35 @@ test(
       }
     }
 
+    // Item 2: non-object JSON bodies (null, array, primitive), malformed JSON,
+    // and oversized bodies are refused cleanly without crashing the runner.
+    for (const badBody of ["null", "[]", "123"]) {
+      const badRes = await fetch(trackerServer.url, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: badBody,
+      });
+      assert.equal(badRes.status, 400, `body ${badBody}`);
+      const badJson = await badRes.json();
+      assert.equal(badJson.error?.code, -32600, JSON.stringify(badJson));
+    }
+    const malformedRes = await fetch(trackerServer.url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{not-json",
+    });
+    assert.equal(malformedRes.status, 200);
+    assert.equal((await malformedRes.json()).error?.code, -32700);
+    const tooLargeRes = await fetch(trackerServer.url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: `{"pad":"${"x".repeat(4 * 1024 * 1024 + 16)}"}`,
+    });
+    assert.equal(tooLargeRes.status, 413);
+
+    // Runner and proxy are still alive after invalid bodies.
+    assert.equal((await runner.request("")).status, 200);
+
     // Proxy refuses browser cross-origin requests (Origin header).
     const csrfRes = await fetch(trackerServer.url, {
       method: "POST",
@@ -851,5 +880,82 @@ test(
     const hist = await runner2.request("/history");
     assert.equal(hist.body.events.length, 2);
     assert.equal(hist.body.events[1].text, "echo: saved turn");
+  },
+);
+
+test(
+  "review 4: failed tools/list returns JSON-RPC error and reloads agy via session/load before next prompt",
+  { timeout: 60_000 },
+  async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "adm-agy-tools-list-err-"));
+    const store = join(dir, "store");
+    const repo = join(dir, "repo");
+    await mkdir(store, { recursive: true });
+    await mkdir(repo, { recursive: true });
+
+    const oauth = await startMcpOAuthServer();
+    const authority = await createProviderAuthAuthority({
+      authPath: join(dir, "authority", "auth.json"),
+      log: () => {},
+    });
+    await new Promise((r) => authority.server.listen(0, "127.0.0.1", r));
+    const authorityUrl = `http://127.0.0.1:${authority.server.address().port}`;
+    await addAndSignInConnector(authorityUrl, oauth, "tracker");
+
+    const lifecycle = await startPodLifecycle({ authorityUrl });
+    const runner = await startPodRunner(dir, lifecycle, {
+      id: "agy-list-err",
+      name: "agy-list-err",
+      role: "coding",
+      harness: "agy",
+      cwd: repo,
+      env: {
+        ADM_AGY_BIN: fakeAgy,
+        FAKE_AGY_STORE: store,
+        ADM_CONNECTOR_CHECK_INTERVAL_MS: "0",
+      },
+    });
+    t.after(async () => {
+      await runner.stop();
+      await lifecycle.close();
+      await authority.close();
+      await oauth.close();
+      await rm(dir, { recursive: true, force: true, maxRetries: 10 });
+    });
+
+    // Lifecycle connector route is briefly down when tools/list runs.
+    lifecycle.failConnectors = true;
+    const failedList = await runner.request("/input", "POST", {
+      message: "mcp-list:tracker",
+      requestId: "list-fail-1",
+      waitMs: 10_000,
+    });
+    assert.equal(failedList.status, 200);
+    assert.equal(failedList.body.turn.status, "completed");
+    const failedBody = JSON.parse(failedList.body.turn.reply);
+    assert.ok(
+      failedBody.error && typeof failedBody.error.code === "number",
+      `failed tools/list must return a JSON-RPC error, got: ${JSON.stringify(failedBody)}`,
+    );
+
+    // Lifecycle recovers: next prompt must reload agy with session/load and list real tools.
+    lifecycle.failConnectors = false;
+    const okList = await runner.request("/input", "POST", {
+      message: "mcp-list:tracker",
+      requestId: "list-ok-2",
+      waitMs: 10_000,
+    });
+    assert.equal(okList.status, 200);
+    const okBody = JSON.parse(okList.body.turn.reply);
+    assert.ok(
+      Array.isArray(okBody.tools) &&
+        okBody.tools.some((tool) => tool.name === "lookup"),
+      JSON.stringify(okBody),
+    );
+    const log = await readLog(store);
+    assert.ok(
+      log.some((e) => e.event === "rpc" && e.method === "session/load"),
+      "agy must be reloaded via session/load after a failed tools/list",
+    );
   },
 );

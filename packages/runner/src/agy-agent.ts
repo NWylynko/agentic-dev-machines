@@ -51,6 +51,8 @@ const MAX_ERROR_CHARS = 2_000;
 const MAX_NOTED_INPUTS = 64;
 const MAX_CACHED_INPUTS = 256;
 const MAX_TRACKED_TURNS = 64;
+const CUT_OFF_RESUME_MAX_ATTEMPTS = 3;
+const CUT_OFF_RESUME_RETRY_DELAY_MS = 500;
 
 export type AgyAgentStatus = {
   status: "starting" | "idle" | "running" | "waiting" | "error";
@@ -139,11 +141,15 @@ export type AgySessionOptions = {
   scratch?: string;
   /** Max automatic resumes per original prompt (default: CLAUDE_RESUME_LIMIT = 3). */
   resumeLimit?: number;
+  /** Delay between retries when cut-off resume admission fails transiently (default 500 ms). */
+  cutOffResumeRetryDelayMs?: number;
 };
 
 /** Saved while a turn is in flight so a restart knows it was cut off. */
 type SavedActiveTurn = {
   userOffset: number;
+  /** SHA-256 hex digest of the trimmed prompt that started this turn. */
+  promptDigest?: string;
   resumed: number;
 };
 
@@ -253,6 +259,7 @@ export class AgySession {
   private readonly agentsFile?: WorkspaceAgentsFile;
   private readonly browserCommand: string;
   private readonly resumeLimit: number;
+  private readonly cutOffResumeRetryDelayMs: number;
   private readonly proxy: AgyMcpProxy;
   private readonly dynamicNoteSources: (() => Promise<string | undefined>)[];
   private readonly stateEvents = new EventEmitter().setMaxListeners(0);
@@ -284,6 +291,7 @@ export class AgySession {
   private cutOffChecked = false;
   private cutOffResumeEnabled = false;
   private admitCutOffResume?: (resume: () => Promise<void>) => Promise<void>;
+  private cutOffResumeTimer?: ReturnType<typeof setTimeout>;
   private resumedTurnId?: number;
   private notResumedError?: string;
   private loadedConnectorsKey = "";
@@ -312,6 +320,8 @@ export class AgySession {
       process.env.ADM_BROWSER_MCP ??
       "/usr/local/bin/adm-browser-mcp";
     this.resumeLimit = options?.resumeLimit ?? CLAUDE_RESUME_LIMIT;
+    this.cutOffResumeRetryDelayMs =
+      options?.cutOffResumeRetryDelayMs ?? CUT_OFF_RESUME_RETRY_DELAY_MS;
     this.proxy = new AgyMcpProxy({
       config,
       connectors: options?.connectors,
@@ -374,7 +384,14 @@ export class AgySession {
     if (this.ready && this.pendingCutOff) this.scheduleCutOffResume();
   }
 
-  private scheduleCutOffResume() {
+  private clearCutOffResumeTimer() {
+    if (this.cutOffResumeTimer) {
+      clearTimeout(this.cutOffResumeTimer);
+      this.cutOffResumeTimer = undefined;
+    }
+  }
+
+  private scheduleCutOffResume(attempt = 1) {
     if (
       !this.cutOffResumeEnabled ||
       !this.admitCutOffResume ||
@@ -382,15 +399,33 @@ export class AgySession {
       this.shutDown
     )
       return;
+    this.clearCutOffResumeTimer();
     const admit = this.admitCutOffResume;
     void admit(() => this.resumeCutOffTurn().then(() => {})).catch((error) => {
-      if (this.shutDown) return;
-      this.notResumedError = `${this.config.name}'s last turn was cut off when its workspace restarted, and was not carried on: ${error instanceof Error ? error.message : String(error)}. Prompt it to go on`;
-      this.log("error", "agy_turn_not_resumed_after_restart", {
-        reason: error instanceof Error ? error.message : String(error),
-      });
+      if (this.shutDown || !this.pendingCutOff) return;
+      if (attempt < CUT_OFF_RESUME_MAX_ATTEMPTS) {
+        this.cutOffResumeTimer = setTimeout(() => {
+          this.cutOffResumeTimer = undefined;
+          this.scheduleCutOffResume(attempt + 1);
+        }, this.cutOffResumeRetryDelayMs);
+        this.cutOffResumeTimer.unref();
+        return;
+      }
+      this.pendingCutOff = undefined;
+      this.cutOffChecked = true;
+      const reason = error instanceof Error ? error.message : String(error);
+      this.notResumedError = `${this.config.name}'s last turn was cut off when its workspace restarted, and was not carried on: ${reason}. Prompt it to go on`;
+      this.log("error", "agy_turn_not_resumed_after_restart", { reason });
       this.emitChange();
     });
+  }
+
+  private isTurnReplayed(turn: SavedActiveTurn): boolean {
+    const tail = this.replayedUsers.slice(turn.userOffset);
+    if (!tail.length) return false;
+    if (turn.promptDigest)
+      return tail.some((entry) => entry.digest === turn.promptDigest);
+    return true;
   }
 
   /**
@@ -463,6 +498,7 @@ export class AgySession {
       await guarded(this.proxy.ensureStarted());
       await guarded(this.refreshGuidance());
       await guarded(this.proxy.syncUpstreams());
+      this.proxy.clearFailedToolList();
       const mcpServers = this.buildMcpServers();
       const connectorsKey = this.connectorsSnapshotKey();
       checkAlive();
@@ -497,8 +533,23 @@ export class AgySession {
         if (typeof saved.lastWorkedAt === "number")
           this.lastWorkedAtMs = saved.lastWorkedAt;
         if (!this.cutOffChecked) {
-          this.pendingCutOff = saved.activeTurn;
-          if (!this.pendingCutOff) this.cutOffChecked = true;
+          if (saved.activeTurn) {
+            if (this.isTurnReplayed(saved.activeTurn)) {
+              this.pendingCutOff = saved.activeTurn;
+            } else {
+              this.cutOffChecked = true;
+              this.savedActiveTurn = undefined;
+              await guarded(this.persistSession());
+              this.turnError = `${this.config.name}'s last turn failed: the runner stopped before agy received its prompt`;
+              this.log("error", "agy_turn_not_resumed_after_restart", {
+                userOffset: saved.activeTurn.userOffset,
+                resumed: saved.activeTurn.resumed,
+                reason: "prompt not in replayed history",
+              });
+            }
+          } else {
+            this.cutOffChecked = true;
+          }
         }
       } else {
         const created = (await guarded(
@@ -556,6 +607,7 @@ export class AgySession {
    */
   async close(): Promise<void> {
     this.epoch++;
+    this.clearCutOffResumeTimer();
     const proc = this.proc;
     this.proc = undefined;
     this.ready = false;
@@ -759,7 +811,8 @@ export class AgySession {
       if (
         !this.activeTurn &&
         proc.openPrompts.size === 0 &&
-        this.connectorsSnapshotKey() !== this.loadedConnectorsKey
+        (this.connectorsSnapshotKey() !== this.loadedConnectorsKey ||
+          this.proxy.hasFailedToolList())
       ) {
         await this.close();
         await this.start();
@@ -810,6 +863,7 @@ export class AgySession {
       if (!inTurn) {
         this.savedActiveTurn = {
           userOffset: this.historyState.userCount(),
+          promptDigest: textDigest(text),
           resumed: 0,
         };
         await this.persistSession();
@@ -839,6 +893,7 @@ export class AgySession {
   }
 
   private async resumeCutOffTurnUnlocked(): Promise<boolean> {
+    this.clearCutOffResumeTimer();
     if (this.shutDown || !this.pendingCutOff) return false;
     const cutOff = this.pendingCutOff;
     this.pendingCutOff = undefined;
@@ -866,7 +921,8 @@ export class AgySession {
     await this.proxy.syncUpstreams();
 
     const nextActiveTurn: SavedActiveTurn = {
-      userOffset: cutOff.userOffset,
+      userOffset: this.historyState.userCount(),
+      promptDigest: textDigest(CLAUDE_RESUME_PROMPT),
       resumed: cutOff.resumed + 1,
     };
     this.savedActiveTurn = nextActiveTurn;
@@ -964,6 +1020,7 @@ export class AgySession {
   async abort(): Promise<AgyAgentStatus> {
     return this.serialized(async () => {
       // An owner abort cancels any pending or future cut-off carry-on for this turn.
+      this.clearCutOffResumeTimer();
       this.pendingCutOff = undefined;
       this.cutOffChecked = true;
       this.notResumedError = undefined;
