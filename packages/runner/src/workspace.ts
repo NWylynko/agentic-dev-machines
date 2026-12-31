@@ -391,6 +391,8 @@ export class Workspace {
     loopTask: Workspace["loopTask"],
     wakeupTask: Workspace["wakeupTask"],
     connectors?: WorkspaceConnectors,
+    agentsFile?: WorkspaceAgentsFile,
+    connectorLifecycle?: ConnectorLifecycle,
   ) {
     this.config = config;
     if (config.harness === "claude") {
@@ -433,7 +435,12 @@ export class Workspace {
         );
       };
     } else if (config.harness === "agy") {
-      this.agy = new AgySession(config);
+      this.agy = new AgySession(config, {
+        connectors,
+        agentsFile,
+        connectorLifecycle,
+        assertActive,
+      });
     }
     this.harness = harness;
     this.conversation = conversation;
@@ -902,6 +909,8 @@ export class Workspace {
         schedule.loopTask,
         schedule.wakeupTask,
         connectors,
+        agentsFile,
+        connectorLifecycle,
       );
       openedWorkspace = workspace;
       if (tokenUse) {
@@ -1754,20 +1763,7 @@ export class Workspace {
 
   async activate() {
     if (this.agy && !this.passive && !this.closed) {
-      if (await this.agy.hasSavedSession()) {
-        try {
-          await this.agy.start();
-        } catch (error) {
-          process.stderr.write(
-            `${JSON.stringify({
-              level: "error",
-              event: "agy_start_failed",
-              workspace: this.config.id,
-              error: error instanceof Error ? error.message : String(error),
-            })}\n`,
-          );
-        }
-      }
+      if (await this.agy.hasSavedSession()) this.agy.startBackground();
       return;
     }
     if (!this.startsDurableWork()) return;
