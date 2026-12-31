@@ -5,6 +5,7 @@ import {
 import { RESPONSE_ALREADY_SENT } from "@hono/node-server/utils/response";
 import {
   attachEntriesPage,
+  attachEntriesPageFromList,
   attachWindow,
   publicBotView,
 } from "../attach-view.ts";
@@ -17,6 +18,9 @@ import {
   workspaceRoutes,
   type Runner,
 } from "./workspace-route.ts";
+
+/** Minimum interval between streaming-text-only view pushes for agy (~4/s). */
+const AGY_STREAM_UPDATE_INTERVAL_MS = 250;
 
 /**
  * A history page: `after`/`limit` pages forward from a cursor; `last` is the
@@ -83,6 +87,14 @@ export function viewRoutes(runner: Runner) {
   routes.get("/entries", active, async (c) => {
     const url = new URL(c.req.url);
     const workspace = c.get("workspace");
+    if (workspace.agy) {
+      await workspace.agy.waitForStartup(c.get("signal"));
+      return reply(
+        c,
+        200,
+        attachEntriesPageFromList(workspace.agy.viewEntries(), url),
+      );
+    }
     return reply(
       c,
       200,
@@ -117,6 +129,122 @@ export function viewRoutes(runner: Runner) {
         "INVALID_CONVERSATION_ID",
         "conversationId must be a positive Durable conversation ID",
       );
+    if (workspace.agy) {
+      const agy = workspace.agy;
+      await agy.waitForStartup(c.get("signal"));
+      if (c.get("signal").aborted) return RESPONSE_ALREADY_SENT;
+      const conversationId = agy.viewConversationId();
+      if (requestedConversationId && requestedConversationId !== conversationId)
+        throw new ApiError(
+          409,
+          "WORKSPACE_SESSION_CHANGED",
+          "The selected workspace session changed; reconnect to load it",
+        );
+      response.writeHead(200, {
+        "content-type": "text/event-stream",
+        "cache-control": "no-cache",
+        connection: "keep-alive",
+        "x-adm-events-keepalive-ms": String(eventsKeepaliveMs),
+      });
+      response.flushHeaders();
+      const streamOpenedAt = Date.now();
+      workspace.attached++;
+      const eventsKeepalive = setInterval(() => {
+        if (!response.destroyed) response.write(": keepalive\n\n");
+      }, eventsKeepaliveMs);
+      let ended = false;
+      let throttleTimer: ReturnType<typeof setTimeout> | undefined;
+      let lastSentAt = 0;
+      let windowFrom = window?.from;
+      const send = (event: "view" | "ops" | "error", data: unknown) => {
+        if (!ended && !response.destroyed)
+          response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+      const snapshot = () => {
+        const view = agy.conversationView(
+          windowFrom === undefined ? undefined : { from: windowFrom },
+        );
+        if (view.entries.length > 0 && view.before !== undefined) {
+          const oldest = view.entries[0]!.id;
+          if (windowFrom === undefined || Number(oldest) > Number(windowFrom))
+            windowFrom = oldest;
+        }
+        return view;
+      };
+      const initial = snapshot();
+      let lastSentJson = JSON.stringify(initial);
+      const flush = () => {
+        if (throttleTimer) {
+          clearTimeout(throttleTimer);
+          throttleTimer = undefined;
+        }
+        if (ended) return;
+        if (agy.viewConversationId() !== conversationId) {
+          close("branch");
+          return;
+        }
+        const next = snapshot();
+        const json = JSON.stringify(next);
+        if (json === lastSentJson) return;
+        lastSentJson = json;
+        lastSentAt = Date.now();
+        send("ops", { ops: [["r", next]] });
+      };
+      const stopWatching = agy.whenViewChanges(({ streamingOnly }) => {
+        if (ended) return;
+        if (!streamingOnly) {
+          flush();
+          return;
+        }
+        const elapsed = Date.now() - lastSentAt;
+        if (elapsed >= AGY_STREAM_UPDATE_INTERVAL_MS) {
+          flush();
+          return;
+        }
+        if (!throttleTimer) {
+          throttleTimer = setTimeout(
+            flush,
+            AGY_STREAM_UPDATE_INTERVAL_MS - elapsed,
+          );
+          throttleTimer.unref();
+        }
+      });
+      const close = (cause: "client" | "branch" | "workspace") => {
+        if (ended) return;
+        ended = true;
+        workspace.attached--;
+        workspace.lastWorkAt = Date.now();
+        clearInterval(eventsKeepalive);
+        if (throttleTimer) {
+          clearTimeout(throttleTimer);
+          throttleTimer = undefined;
+        }
+        stopWatching();
+        stopReset();
+        workspace.events.off("close", closeOnWorkspace);
+        process.stderr.write(
+          `${JSON.stringify({
+            event: "workspace_events_closed",
+            workspaceId: id,
+            conversationId,
+            cause,
+            upMs: Date.now() - streamOpenedAt,
+          })}\n`,
+        );
+        response.end();
+      };
+      const stopReset = agy.whenViewResets(() => close("branch"));
+      const closeOnWorkspace = () => close("workspace");
+      workspace.events.once("close", closeOnWorkspace);
+      response.once("close", () => close("client"));
+      lastSentAt = Date.now();
+      send("view", {
+        workspaceId: id,
+        conversationId,
+        value: initial,
+      });
+      return RESPONSE_ALREADY_SENT;
+    }
     const streamConversation = workspace.conversation;
     if (
       requestedConversationId &&

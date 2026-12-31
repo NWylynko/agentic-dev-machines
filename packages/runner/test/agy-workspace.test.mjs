@@ -160,7 +160,12 @@ test(
     // Before first input: no agy process yet, status and runtime-status are idle, history is empty.
     const statusBefore = await runner.request(base);
     assert.equal(statusBefore.status, 200);
-    assert.deepEqual(statusBefore.body, {
+    const { conversationId: initialConversationId, ...statusFields } =
+      statusBefore.body;
+    assert.ok(
+      Number.isSafeInteger(initialConversationId) && initialConversationId >= 1,
+    );
+    assert.deepEqual(statusFields, {
       id: workspaceId,
       name: "agy-coder",
       harness: "agy",
@@ -416,7 +421,6 @@ test(
       ["POST", `${base}/retry`, {}],
       ["POST", `${base}/compact`, {}],
       ["POST", `${base}/new`, {}],
-      ["GET", `${base}/events`, undefined],
       ["GET", `${base}/notes`, undefined],
       ["GET", `${base}/queue`, undefined],
     ]) {
@@ -424,6 +428,22 @@ test(
       assert.equal(response.status, 409, `${method} ${path}`);
       assert.equal(response.body.error.code, "AGY_AGENT", `${method} ${path}`);
       assert.match(response.body.error.message, /agy/i, `${method} ${path}`);
+    }
+
+    // /bash routes are refused for agy, pointing to adm shell NAME.
+    for (const [method, path, payload] of [
+      ["POST", `${base}/bash`, { command: "echo hi", requestId: "bash-1" }],
+      ["POST", `${base}/bash/op-1/abort`, {}],
+      ["GET", `${base}/bash/op-1/events`, undefined],
+    ]) {
+      const bashRes = await runner.request(path, method, payload);
+      assert.equal(bashRes.status, 409, `${method} ${path}`);
+      assert.equal(bashRes.body.error.code, "AGY_AGENT", `${method} ${path}`);
+      assert.match(
+        bashRes.body.error.message,
+        /adm shell agy-coder/,
+        `${method} ${path}: ${bashRes.body.error.message}`,
+      );
     }
 
     // conversation: "clear" is refused with 409 naming agy.

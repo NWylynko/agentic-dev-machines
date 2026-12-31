@@ -15,7 +15,18 @@ import {
   type AgyGoogleGatewayConfig,
   writePlaceholderAgyLogin,
 } from "./agy-google-proxy.ts";
+import type {
+  ConversationView,
+  EntryId,
+  EntryRecord,
+} from "@earendil-works/pi-durable";
 import { AgyMcpProxy, type AgyMcpServerConfig } from "./agy-mcp-proxy.ts";
+import {
+  AgyViewTracker,
+  nextAgyConversationId,
+  parsePendingQuestions,
+  type AgySessionUpdate,
+} from "./agy-view.ts";
 import { CODING_BROWSER_NOTE } from "./browser.ts";
 import { CLAUDE_RESUME_LIMIT, CLAUDE_RESUME_PROMPT } from "./claude-resume.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
@@ -75,6 +86,7 @@ export type AgyInputResult = InputResult & {
 
 /** Pi-only routes an agy agent refuses (ADM-393). */
 export const agyAgentUnsupportedActions = new Set([
+  "bash",
   "goals",
   "loops",
   "wakeup",
@@ -89,8 +101,6 @@ export const agyAgentUnsupportedActions = new Set([
   "branch",
   "branches",
   "tree",
-  "entries",
-  "events",
   "queue",
   "queue/clear",
   "settings",
@@ -212,15 +222,7 @@ type JsonRpcMessage = {
   error?: { code?: number; message?: string; data?: unknown };
 };
 
-type SessionUpdate = {
-  sessionUpdate?: string;
-  messageId?: string;
-  content?: { type?: string; text?: string };
-  toolCallId?: string;
-  name?: string;
-  status?: string;
-  args?: Record<string, unknown>;
-  rawInput?: Record<string, unknown>;
+type SessionUpdate = AgySessionUpdate & {
   used?: number;
   size?: number;
 };
@@ -299,6 +301,8 @@ export class AgySession {
   private turns = new Map<number, TurnRecord>();
   private historyState = new HistoryAccumulator();
   private replayTarget?: HistoryAccumulator;
+  private viewState: AgyViewTracker;
+  private replayViewTarget?: AgyViewTracker;
   private replayedUsers: { digest: string; eventIndex: number }[] = [];
   private deliveredInputs = new Map<string, AgyInputResult>();
   private operationQueue: Promise<unknown> = Promise.resolve();
@@ -322,6 +326,7 @@ export class AgySession {
     if (!cwd)
       throw new Error(`Workspace ${config.id} has no cwd or localRoot for agy`);
     this.cwd = cwd;
+    this.viewState = new AgyViewTracker(config.model?.id, cwd);
     this.state = options?.stateDirectory ?? agyStateDirectory(config);
     this.instructionsDirectory = join(this.state, "instructions");
     this.instructionsFile = join(this.instructionsDirectory, "AGENTS.md");
@@ -567,7 +572,13 @@ export class AgySession {
       );
       if (saved?.sessionId) {
         const target = new HistoryAccumulator();
+        const viewTarget = new AgyViewTracker(
+          this.config.model?.id,
+          this.cwd,
+          nextAgyConversationId(this.viewState.conversationId),
+        );
         this.replayTarget = target;
+        this.replayViewTarget = viewTarget;
         await guarded(
           this.request(proc, "session/load", {
             sessionId: saved.sessionId,
@@ -575,9 +586,13 @@ export class AgySession {
             mcpServers,
           }),
         );
+        viewTarget.finishReplay();
         this.historyState = target;
+        this.viewState = viewTarget;
         this.replayedUsers = target.replayedUsers.slice();
         this.replayTarget = undefined;
+        this.replayViewTarget = undefined;
+        this.emitViewReset();
         this.sessionId = saved.sessionId;
         if (typeof saved.lastWorkedAt === "number")
           this.lastWorkedAtMs = saved.lastWorkedAt;
@@ -629,8 +644,10 @@ export class AgySession {
       this.loadedConnectorsKey = connectorsKey;
       this.ready = true;
       this.emitChange();
+      this.emitViewChange(false);
     } catch (error) {
       this.replayTarget = undefined;
+      this.replayViewTarget = undefined;
       if (proc) {
         if (this.proc === proc) this.proc = undefined;
         this.trackExiting(this.terminate(proc));
@@ -665,7 +682,12 @@ export class AgySession {
     this.proc = undefined;
     this.ready = false;
     this.replayTarget = undefined;
+    this.replayViewTarget = undefined;
     if (this.activeTurn) {
+      this.viewState.onTurnEnd({
+        kind: "error",
+        error: "agy session closed",
+      });
       this.settleTurn(this.activeTurn, {
         status: "failed",
         seq: this.historyState.events.length,
@@ -758,6 +780,56 @@ export class AgySession {
     this.stateEvents.on("change", changed);
     return () => {
       this.stateEvents.off("change", changed);
+    };
+  }
+
+  /** Waits for an in-flight background start/replay to settle, if one is running. */
+  async waitForStartup(signal?: AbortSignal): Promise<void> {
+    const starting = this.startPromise;
+    if (!starting) return;
+    if (!signal) {
+      await starting.catch(() => {});
+      return;
+    }
+    if (signal.aborted) return;
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      signal.addEventListener("abort", done, { once: true });
+      void starting.then(done, done);
+    });
+  }
+
+  /** Conversation ID of the current translated entry list. */
+  viewConversationId(): number {
+    return Number(this.viewState.conversationId);
+  }
+
+  /** Immutable transcript entries for `GET /entries`. */
+  viewEntries(): readonly EntryRecord[] {
+    return this.viewState.entries;
+  }
+
+  /** Durable-shaped view for `GET /events`. */
+  conversationView(window?: { from?: EntryId }): ConversationView {
+    return this.viewState.view(window);
+  }
+
+  /** Calls `changed` whenever the translated conversation view changes. */
+  whenViewChanges(changed: (info: { streamingOnly: boolean }) => void) {
+    this.stateEvents.on("view", changed);
+    return () => {
+      this.stateEvents.off("view", changed);
+    };
+  }
+
+  /** Calls `reset` when a reload replaces the entry list with a new conversation ID. */
+  whenViewResets(reset: () => void) {
+    this.stateEvents.on("view_reset", reset);
+    return () => {
+      this.stateEvents.off("view_reset", reset);
     };
   }
 
@@ -1029,13 +1101,17 @@ export class AgySession {
     this.turnError = undefined;
     this.lastActivityAt = Date.now();
     this.historyState.addUser(text);
+    const startingTurn = this.activeTurn === undefined;
     const turn = this.activeTurn ?? this.createTurn();
+    if (startingTurn) this.viewState.onTurnStart(turn.id);
+    this.viewState.onUserMessage(text);
     proc.openPrompts.add(rpcId);
     turn.openPrompts.add(rpcId);
     if (requestId) turn.requestIds.push(requestId);
     const admitted: AgyInputResult = { ...result, turnId: turn.id };
     if (requestId) this.rememberInput(requestId, admitted);
     this.emitChange();
+    this.emitViewChange(false);
 
     new Promise<unknown>((resolve, reject) => {
       proc.pendingRpc.set(rpcId, { resolve, reject });
@@ -1261,40 +1337,48 @@ export class AgySession {
     if (turn.error) {
       this.turnError = turn.error;
       this.historyState.addError(turn.error);
+      this.viewState.onTurnEnd({ kind: "error", error: turn.error });
       this.settleTurn(turn, {
         status: "failed",
         seq: this.historyState.events.length,
         error: turn.error,
       });
+      this.emitViewChange(false);
       this.maybeRenewGoogleCert();
       return;
     }
     if (turn.cancelled) {
       this.historyState.addInterrupted();
+      this.viewState.onTurnEnd({ kind: "cancelled" });
       this.settleTurn(turn, {
         status: "failed",
         seq: this.historyState.events.length,
         error: "The turn was interrupted",
       });
+      this.emitViewChange(false);
       this.maybeRenewGoogleCert();
       return;
     }
     if (this.historyState.pendingQuestion) {
+      this.viewState.onTurnEnd({ kind: "completed" });
       this.settleTurn(turn, {
         status: "waiting",
         ...(this.historyState.pendingQuestion.questions
           ? { pendingQuestions: this.historyState.pendingQuestion.questions }
           : {}),
       });
+      this.emitViewChange(false);
       return;
     }
     const last = this.historyState.events.at(-1);
     const reply = turn.hasReply && last?.kind === "assistant" ? last.text : "";
+    this.viewState.onTurnEnd({ kind: "completed" });
     this.settleTurn(turn, {
       status: "completed",
       seq: this.historyState.events.length,
       reply,
     });
+    this.emitViewChange(false);
     this.maybeRenewGoogleCert();
   }
 
@@ -1450,11 +1534,14 @@ export class AgySession {
         }
       }
       if (this.activeTurn) {
+        const turnError = proc.closing ? "agy session closed" : message;
+        this.viewState.onTurnEnd({ kind: "error", error: turnError });
         this.settleTurn(this.activeTurn, {
           status: "failed",
           seq: this.historyState.events.length,
-          error: proc.closing ? "agy session closed" : message,
+          error: turnError,
         });
+        this.emitViewChange(false);
       }
       this.emitChange();
     }
@@ -1532,11 +1619,14 @@ export class AgySession {
       if (!update || typeof update !== "object") return;
       if (this.replayTarget) {
         this.replayTarget.applyUpdate(update, true);
+        this.replayViewTarget?.applyUpdate(update, true);
       } else {
         this.lastActivityAt = Date.now();
         const addedAssistant = this.historyState.applyUpdate(update, false);
+        const viewDelta = this.viewState.applyUpdate(update, false);
         if (addedAssistant && this.activeTurn) this.activeTurn.hasReply = true;
         this.emitChange();
+        if (viewDelta.changed) this.emitViewChange(viewDelta.streamingOnly);
       }
     }
   }
@@ -1579,6 +1669,14 @@ export class AgySession {
 
   private emitChange() {
     this.stateEvents.emit("change");
+  }
+
+  private emitViewChange(streamingOnly: boolean) {
+    this.stateEvents.emit("view", { streamingOnly });
+  }
+
+  private emitViewReset() {
+    this.stateEvents.emit("view_reset");
   }
 
   private waitUntil(
@@ -2008,57 +2106,6 @@ class HistoryAccumulator {
     }
     return false;
   }
-}
-
-function parsePendingQuestions(
-  input: Record<string, unknown> | undefined,
-): PendingQuestion[] | undefined {
-  const raw = input?.questions;
-  if (!Array.isArray(raw)) return undefined;
-  const parsed: PendingQuestion[] = [];
-  for (const item of raw) {
-    if (!item || typeof item !== "object") continue;
-    const candidate = item as Record<string, unknown>;
-    if (
-      typeof candidate.question !== "string" ||
-      !Array.isArray(candidate.options)
-    )
-      continue;
-    const options = candidate.options.flatMap((option) => {
-      if (typeof option === "string") return [{ label: option }];
-      if (
-        option &&
-        typeof option === "object" &&
-        typeof (option as { label?: unknown }).label === "string"
-      ) {
-        const obj = option as { label: string; description?: unknown };
-        return [
-          {
-            label: obj.label,
-            ...(typeof obj.description === "string"
-              ? { description: obj.description }
-              : {}),
-          },
-        ];
-      }
-      return [];
-    });
-    const multiSelect =
-      typeof candidate.multiSelect === "boolean"
-        ? candidate.multiSelect
-        : typeof candidate.is_multi_select === "boolean"
-          ? candidate.is_multi_select
-          : undefined;
-    parsed.push({
-      ...(typeof candidate.header === "string"
-        ? { header: candidate.header }
-        : {}),
-      question: candidate.question,
-      ...(multiSelect !== undefined ? { multiSelect } : {}),
-      options,
-    });
-  }
-  return parsed.length ? parsed : undefined;
 }
 
 function pushStderrLine(proc: AgyProcess, raw: string) {

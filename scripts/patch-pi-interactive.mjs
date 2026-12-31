@@ -397,6 +397,125 @@ await patch("dist/modes/interactive/interactive-mode.js", [
   ],
 ]);
 
+await patch("dist/modes/interactive/interactive-mode.js", [
+  [
+    "    async handleClearCommand() {",
+    `    guardUnsupportedAction(action) {
+        const message = this.runtimeHost.remotePorts?.unsupportedAction?.(action);
+        if (!message) return false;
+        this.showWarning(message);
+        return true;
+    }
+    async handleClearCommand() {
+        if (this.guardUnsupportedAction("new")) return;`,
+  ],
+  [
+    "    showSessionSelector() {",
+    `    showSessionSelector() {
+        if (this.guardUnsupportedAction("resume")) return;`,
+  ],
+  [
+    "    async handleModelCommand(searchTerm) {",
+    `    async handleModelCommand(searchTerm) {
+        if (this.guardUnsupportedAction("model")) return;`,
+  ],
+  [
+    "    showModelSelector(initialSearchInput) {",
+    `    showModelSelector(initialSearchInput) {
+        if (this.guardUnsupportedAction("model")) return;`,
+  ],
+  [
+    "    showModelsSelector() {",
+    `    showModelsSelector() {
+        if (this.guardUnsupportedAction("model")) return;`,
+  ],
+  [
+    "    async cycleModel(direction) {",
+    `    async cycleModel(direction) {
+        if (this.guardUnsupportedAction("model")) return;`,
+  ],
+  [
+    "    handleThinkingCommand(searchTerm) {",
+    `    handleThinkingCommand(searchTerm) {
+        if (this.guardUnsupportedAction("thinking")) return;`,
+  ],
+  [
+    "    cycleThinkingLevel() {",
+    `    cycleThinkingLevel() {
+        if (this.guardUnsupportedAction("thinking")) return;`,
+  ],
+  [
+    "    async handleCompactCommand(customInstructions) {",
+    `    async handleCompactCommand(customInstructions) {
+        if (this.guardUnsupportedAction("compact")) return;`,
+  ],
+  [
+    "            const image = await readClipboardImage();\n            if (image) {",
+    `            const image = await readClipboardImage();
+            if (image) {
+                if (this.guardUnsupportedAction("images")) return;`,
+  ],
+  [
+    "    showTreeSelector(initialSelectedId) {",
+    `    showTreeSelector(initialSelectedId) {
+        if (this.guardUnsupportedAction("tree")) return;`,
+  ],
+  [
+    "    showUserMessageSelector() {",
+    `    showUserMessageSelector() {
+        if (this.guardUnsupportedAction("fork")) return;`,
+  ],
+  [
+    "    async handleImportCommand(text) {",
+    `    async handleImportCommand(text) {
+        if (this.guardUnsupportedAction("import")) return;`,
+  ],
+  [
+    "    async handleReloadCommand() {",
+    `    async handleReloadCommand() {
+        if (this.guardUnsupportedAction("reload")) return;`,
+  ],
+  [
+    "    showSettingsSelector() {",
+    `    showSettingsSelector() {
+        if (this.guardUnsupportedAction("settings")) return;`,
+  ],
+  [
+    "    showTrustSelector() {",
+    `    showTrustSelector() {
+        if (this.guardUnsupportedAction("trust")) return;`,
+  ],
+  [
+    "    async handleLoginCommand(providerRef) {",
+    `    async handleLoginCommand(providerRef) {
+        if (this.guardUnsupportedAction("login")) return;`,
+  ],
+  [
+    '    async showOAuthSelector(mode) {\n        if (mode === "login" && this.runtimeHost.remotePorts?.authActions) {',
+    `    async showOAuthSelector(mode) {
+        if (this.guardUnsupportedAction(mode === "logout" ? "logout" : "login")) return;
+        if (mode === "login" && this.runtimeHost.remotePorts?.authActions) {`,
+  ],
+]);
+
+await patch("dist/modes/interactive/interactive-mode.js", [
+  [
+    "    async handleBashCommand(command, excludeFromContext = false) {",
+    `    async handleBashCommand(command, excludeFromContext = false) {
+        if (this.guardUnsupportedAction("bash")) {
+            this.editor.setText("");
+            return;
+        }`,
+  ],
+]);
+
+await patch("dist/modes/interactive/interactive-mode.d.ts", [
+  [
+    "        authActions: { login(): Promise<void> };",
+    "        unsupportedAction?(action: string): string | undefined;\n        authActions: { login(): Promise<void> };",
+  ],
+]);
+
 console.log(
   `Patched pinned InteractiveMode remote trust port in ${packageRoot}`,
 );
