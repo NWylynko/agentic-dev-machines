@@ -76,7 +76,8 @@ export type TurnOutcome =
 export type HistoryEvent =
   | { kind: "user"; text: string; midTurn?: true }
   | { kind: "assistant"; text: string }
-  | { kind: "interrupted" };
+  | { kind: "interrupted" }
+  | { kind: "error"; text: string };
 
 export type HistoryPage = { after: number; limit: number } | { last: number };
 

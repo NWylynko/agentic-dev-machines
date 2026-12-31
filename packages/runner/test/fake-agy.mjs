@@ -17,6 +17,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
+import { request as httpRequest } from "node:http";
+import { connect as tlsConnect } from "node:tls";
 import readline from "node:readline";
 
 const store = process.env.FAKE_AGY_STORE;
@@ -114,6 +116,9 @@ record({
   cwd: process.cwd(),
   addDirs,
   envKeys: Object.keys(process.env),
+  ...(process.env.FAKE_AGY_RECORD_ENV === "1"
+    ? { env: Object.fromEntries(Object.entries(process.env)) }
+    : {}),
   concurrentAlive,
 });
 writeFileSync(join(store, "pid"), String(process.pid));
@@ -454,6 +459,122 @@ rl.on("line", (line) => {
     ) {
       openPrompts.push({ id: msg.id, sessionId, text });
       record({ event: "prompt_held", id: msg.id, text });
+      return;
+    }
+
+    if (text.startsWith("google-call:")) {
+      const target = text.slice("google-call:".length).trim();
+      const slash = target.indexOf("/");
+      const targetHost = slash === -1 ? target : target.slice(0, slash);
+      const targetPath = slash === -1 ? "/" : target.slice(slash);
+      (async () => {
+        try {
+          const proxyUrl = process.env.HTTPS_PROXY;
+          if (!proxyUrl) throw new Error("HTTPS_PROXY is not set");
+          const parsedProxy = new URL(proxyUrl);
+          const ca = process.env.SSL_CERT_FILE
+            ? readFileSync(process.env.SSL_CERT_FILE, "utf8")
+            : undefined;
+          let token = "adm-placeholder";
+          try {
+            const loginPath = join(
+              process.env.HOME ?? "",
+              ".gemini",
+              "antigravity-cli",
+              "antigravity-oauth-token-unified",
+            );
+            const parsedLogin = JSON.parse(readFileSync(loginPath, "utf8"));
+            if (parsedLogin?.token?.access_token)
+              token = parsedLogin.token.access_token;
+          } catch {
+            // use placeholder
+          }
+          const result = await new Promise((resolve, reject) => {
+            const connectReq = httpRequest({
+              hostname: parsedProxy.hostname,
+              port: Number(parsedProxy.port),
+              method: "CONNECT",
+              path: `${targetHost}:443`,
+            });
+            connectReq.on("error", reject);
+            connectReq.on("connect", (res, socket) => {
+              if (res.statusCode !== 200) {
+                socket.destroy();
+                reject(new Error(`proxy CONNECT returned ${res.statusCode}`));
+                return;
+              }
+              const tlsSocket = tlsConnect({
+                socket,
+                servername: targetHost,
+                ...(ca ? { ca } : {}),
+                rejectUnauthorized: true,
+              });
+              tlsSocket.on("error", reject);
+              const req = httpRequest(
+                {
+                  createConnection: () => tlsSocket,
+                  hostname: targetHost,
+                  port: 443,
+                  method: "POST",
+                  path: targetPath,
+                  headers: {
+                    host: targetHost,
+                    authorization: `Bearer ${token}`,
+                    "content-type": "application/json",
+                  },
+                },
+                (response) => {
+                  const chunks = [];
+                  response.on("data", (chunk) => chunks.push(chunk));
+                  response.on("end", () =>
+                    resolve({
+                      status: response.statusCode ?? 0,
+                      body: Buffer.concat(chunks).toString("utf8"),
+                    }),
+                  );
+                  response.on("error", reject);
+                },
+              );
+              req.on("error", reject);
+              req.end(JSON.stringify({ prompt: text }));
+            });
+            connectReq.end();
+          });
+          if (result.status >= 400) {
+            send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              error: {
+                code: -32000,
+                message: `google returned HTTP ${result.status}`,
+              },
+            });
+            return;
+          }
+          const chunk = {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: result.body },
+            messageId: `goog-${session.updates.length}`,
+          };
+          session.updates.push(chunk);
+          writeSession(sessionId, session);
+          notify(sessionId, chunk);
+          send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: { stopReason: "end_turn" },
+          });
+        } catch (error) {
+          send({
+            jsonrpc: "2.0",
+            id: msg.id,
+            error: {
+              code: -32000,
+              message: error instanceof Error ? error.message : String(error),
+            },
+          });
+        }
+      })();
       return;
     }
 
