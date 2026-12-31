@@ -209,14 +209,22 @@ test(
       );
       return states();
     };
-    await claude.admClaude(["start", "--task"], "FIRST JOB");
+    // A turn that is answered at once can be over before the runner looks at it,
+    // so its answer is held until "working" was reported.
+    const turn = async (from, start) => {
+      const release = claude.holdAnswers();
+      await start();
+      await reported("working", from);
+      release();
+    };
+    await turn(0, () => claude.admClaude(["start", "--task"], "FIRST JOB"));
     await claude.requestWith("FIRST JOB", "the first prompt");
     await claude.idle();
     // Claude may be seen idle for a moment before it takes the task.
     const first = await reported("idle");
     assert.deepEqual(first.slice(-2), ["working", "idle"]);
 
-    await claude.prompt("please ASK me");
+    await turn(first.length, () => claude.prompt("please ASK me"));
     assert.deepEqual(await reported("waiting", first.length), [
       "working",
       "waiting",
@@ -224,7 +232,7 @@ test(
     await claude.tmux("send-keys", "-t", "=claude:", "Escape");
     await reported("idle");
     const before = (await taken(1)).length;
-    await claude.prompt("carry on");
+    await turn(before, () => claude.prompt("carry on"));
     await claude.requestWith("carry on", "the next prompt");
     assert.deepEqual((await taken(before + 2)).slice(before), [
       "working",

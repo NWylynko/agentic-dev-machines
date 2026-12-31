@@ -64,6 +64,7 @@ export function requestText(raw) {
 export async function claudePod({ root, apiPort, env }) {
   const bodies = [];
   let answering = true;
+  let held = Promise.resolve();
   const proxy = createServer(async (request, response) => {
     let raw = "";
     for await (const chunk of request) raw += chunk;
@@ -74,6 +75,7 @@ export async function claudePod({ root, apiPort, env }) {
       bodies.push(raw);
     // The model never answers: Claude waits until it is killed.
     if (!answering) return;
+    await held;
     const upstream = httpRequest(
       {
         host: "127.0.0.1",
@@ -169,6 +171,12 @@ export async function claudePod({ root, apiPort, env }) {
     prompt: async (text) => {
       await tmux("send-keys", "-t", "=claude:", "-l", text);
       await tmux("send-keys", "-t", "=claude:", "Enter");
+    },
+    /** The model's answers wait until the function this returns is called. */
+    holdAnswers: () => {
+      const { promise, resolve } = Promise.withResolvers();
+      held = promise;
+      return resolve;
     },
     /** Whether the model answers from now on. */
     set answering(value) {
