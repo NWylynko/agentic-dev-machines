@@ -157,7 +157,6 @@ export class AgyViewTracker {
       return;
     }
     this.pendingUserMessageId = undefined;
-    this.finalizeOpenTools(false);
     this.flushAssistantText();
     this.appendEntry(this.makeUserEntry(this.nextId(), text));
   }
@@ -178,7 +177,7 @@ export class AgyViewTracker {
       const text = textContent(update.content);
       if (!text) return { changed: false, streamingOnly: false };
       this.pendingUserMessageId = undefined;
-      let structural = this.finalizeOpenTools(false);
+      let structural = false;
       if (
         this.pendingAssistantText &&
         update.messageId !== undefined &&

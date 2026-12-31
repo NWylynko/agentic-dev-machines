@@ -610,3 +610,100 @@ test(
     checkQuestionsView(reloadedView, "reloaded");
   },
 );
+
+test(
+  "running tool stays open across intervening text and mid-turn user messages, and records failure when it fails",
+  { timeout: 30_000 },
+  async (t) => {
+    const fx = await agyFixture(t);
+    const runner = await fx.start();
+
+    // Case 1: tool starts, agy writes text, then the tool fails.
+    const t1 = await runner.request(`${fx.base}/input`, "POST", {
+      message: "tool-text-then-fail",
+      requestId: "ttf-1",
+      waitMs: 5000,
+    });
+    assert.equal(t1.status, 200);
+    assert.equal(t1.body.turn.status, "completed");
+
+    const view1 = await followView(runner.url, fx.base, (view) => view);
+    const summary1 = summarizeEntries(view1.entries);
+    const toolResults1 = summary1.filter((e) => e.role === "toolResult");
+    assert.equal(toolResults1.length, 1, JSON.stringify(summary1, null, 2));
+    assert.equal(
+      toolResults1[0].isError,
+      true,
+      `tool that failed after intervening text must have isError: true: ${JSON.stringify(summary1)}`,
+    );
+    const toolCallIdx1 = summary1.findIndex(
+      (e) => e.role === "assistant" && e.tools.length > 0,
+    );
+    const toolResultIdx1 = summary1.findIndex((e) => e.role === "toolResult");
+    assert.ok(
+      toolCallIdx1 >= 0 && toolResultIdx1 > toolCallIdx1,
+      `toolResult must follow its toolCall: ${JSON.stringify(summary1)}`,
+    );
+    const allText1 = summary1
+      .filter((e) => e.role === "assistant")
+      .map((e) => e.text)
+      .join(" ");
+    assert.match(allText1, /still checking build/);
+    assert.match(allText1, /build failed/);
+
+    // Case 2: a tool is running, user sends a message (steer), then the tool fails.
+    const started = await runner.request(`${fx.base}/input`, "POST", {
+      message: "tool-hold-then-fail",
+      requestId: "htf-1",
+    });
+    assert.equal(started.status, 202);
+    await fx.waitForLog(
+      (e) => e.event === "prompt_held" && e.text === "tool-hold-then-fail",
+    );
+
+    const steered = await runner.request(`${fx.base}/input`, "POST", {
+      message: "steer-hold",
+      requestId: "htf-steer",
+      whenBusy: "steer",
+    });
+    assert.equal(steered.status, 202);
+    await fx.waitForLog((e) => e.event === "steered_first_answered");
+
+    // While steered and before the tool finishes, the tool must still be running (not marked done/ok!).
+    const midView = await followView(runner.url, fx.base, (view) => view);
+    const runningSlots = midView.docs["pi.live"]?.tools ?? [];
+    assert.equal(
+      runningSlots.length,
+      1,
+      `tool must remain in live.tools after mid-turn user message: ${JSON.stringify(midView.docs["pi.live"])}`,
+    );
+    assert.equal(
+      runningSlots[0].status,
+      "running",
+      `tool must stay running until its result arrives: ${JSON.stringify(runningSlots)}`,
+    );
+
+    // Release the held turn so the tool fails.
+    const done = followView(runner.url, fx.base, (view) =>
+      !view.docs["pi.live"]?.run &&
+      view.entries.some(
+        (e) =>
+          e.model?.[0]?.role === "toolResult" && e.id > view1.entries.at(-1).id,
+      )
+        ? view
+        : undefined,
+    );
+    process.kill(await fx.fakePid(), "SIGUSR1");
+    const view2 = await done;
+    const newEntries = summarizeEntries(
+      view2.entries.slice(view1.entries.length),
+    );
+    const toolResults2 = newEntries.filter((e) => e.role === "toolResult");
+    assert.equal(toolResults2.length, 1, JSON.stringify(newEntries, null, 2));
+    assert.equal(
+      toolResults2[0].isError,
+      true,
+      `tool that failed after mid-turn user message must have isError: true: ${JSON.stringify(newEntries)}`,
+    );
+  },
+);

@@ -194,6 +194,41 @@ process.on("SIGUSR1", () => {
   if (openPrompts.length) {
     const current = openPrompts.pop();
     const session = readSession(current.sessionId);
+    if (current.failToolCallId) {
+      const toolFail = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: current.failToolCallId,
+        name: "run_command",
+        rawInput: { command: "long-cmd" },
+        status: "failed",
+        rawOutput: { error: "exit code 1 after steer" },
+      };
+      const replyChunk = {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "tool failed after steer" },
+        messageId: `step-${session.updates.length + 1}`,
+      };
+      session.updates.push(
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: current.failToolCallId,
+          name: "run_command",
+          rawInput: { command: "long-cmd" },
+          status: "failed",
+          rawOutput: { error: "exit code 1 after steer" },
+        },
+        replyChunk,
+      );
+      writeSession(current.sessionId, session);
+      notify(current.sessionId, toolFail);
+      notify(current.sessionId, replyChunk);
+      send({
+        jsonrpc: "2.0",
+        id: current.id,
+        result: { stopReason: "end_turn" },
+      });
+      return;
+    }
     const reply =
       current.text === "steer-hold"
         ? "steered-done"
@@ -408,8 +443,10 @@ rl.on("line", (line) => {
     }
 
     // Steering: if a prompt is already open, answer the first with end_turn at once!
+    let inheritedFailToolCallId;
     if (openPrompts.length) {
       const first = openPrompts.shift();
+      inheritedFailToolCallId = first.failToolCallId;
       send({
         jsonrpc: "2.0",
         id: first.id,
@@ -462,7 +499,82 @@ rl.on("line", (line) => {
       (process.env.FAKE_AGY_HOLD_RESUME === "1" &&
         text.startsWith("[ADM] Your workspace restarted"))
     ) {
-      openPrompts.push({ id: msg.id, sessionId, text });
+      openPrompts.push({
+        id: msg.id,
+        sessionId,
+        text,
+        ...(inheritedFailToolCallId
+          ? { failToolCallId: inheritedFailToolCallId }
+          : {}),
+      });
+      record({ event: "prompt_held", id: msg.id, text });
+      return;
+    }
+
+    if (text === "tool-text-then-fail") {
+      const callId = `tc-ttf-${session.updates.length + 1}`;
+      const toolStart = {
+        sessionUpdate: "tool_call",
+        toolCallId: callId,
+        name: "run_command",
+        rawInput: { command: "check-build" },
+        status: "in_progress",
+      };
+      const midText = {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "still checking build..." },
+        messageId: `mid-${session.updates.length + 1}`,
+      };
+      const toolFail = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: callId,
+        name: "run_command",
+        rawInput: { command: "check-build" },
+        status: "failed",
+        rawOutput: { error: "build failed with exit 2" },
+      };
+      const endText = {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "build failed" },
+        messageId: `end-${session.updates.length + 2}`,
+      };
+      session.updates.push(
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: callId,
+          name: "run_command",
+          rawInput: { command: "check-build" },
+          status: "failed",
+          rawOutput: { error: "build failed with exit 2" },
+        },
+        midText,
+        endText,
+      );
+      writeSession(sessionId, session);
+      notify(sessionId, toolStart);
+      notify(sessionId, midText);
+      notify(sessionId, toolFail);
+      notify(sessionId, endText);
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text === "tool-hold-then-fail") {
+      const callId = `tc-htf-${session.updates.length + 1}`;
+      const toolStart = {
+        sessionUpdate: "tool_call",
+        toolCallId: callId,
+        name: "run_command",
+        rawInput: { command: "long-cmd" },
+        status: "in_progress",
+      };
+      notify(sessionId, toolStart);
+      openPrompts.push({
+        id: msg.id,
+        sessionId,
+        text,
+        failToolCallId: callId,
+      });
       record({ event: "prompt_held", id: msg.id, text });
       return;
     }
