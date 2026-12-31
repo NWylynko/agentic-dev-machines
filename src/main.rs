@@ -202,9 +202,9 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Open an agent in its own harness (Pi or Claude Code), like adm NAME.
+    /// Open an agent in its own harness (Pi, Claude Code or agy), like adm NAME.
     ///
-    /// Leaving: in Claude Code, Ctrl-b d detaches and leaves it running. Ctrl-C goes to Claude Code, and twice quits it. In Pi, Ctrl-C detaches and the agent keeps running.
+    /// Leaving: in Claude Code, Ctrl-b d detaches and leaves it running. Ctrl-C goes to Claude Code, and twice quits it. In Pi and agy, Ctrl-C detaches and the agent keeps running.
     Attach {
         name: String,
         /// Show runtime diagnostics (Pi only).
@@ -2173,10 +2173,18 @@ fn open_agent(
         return open_no_agent_shell(cli, &workspace_power::awake(cli, workspace.clone())?);
     }
     if is_agy(workspace) {
-        bail!(
-            "{0} runs agy, which has no screen in ADM yet: use adm prompt {0}, adm history {0} and adm status {0}, or adm shell {0}",
-            workspace.name
-        );
+        for (given, option) in [
+            (options.new_conversation, "--new"),
+            (options.diagnostics, "--diagnostics"),
+        ] {
+            anyhow::ensure!(
+                !given,
+                "{option} is for a Pi agent; {} runs agy, which has one conversation per workspace",
+                workspace.name
+            );
+        }
+        let workspace = workspace_power::awake(cli, workspace.clone())?;
+        return runtime_access::attach(cli, &workspace, runtime_access::AttachOptions::default());
     }
     if !is_claude(workspace) {
         let workspace = workspace_power::awake(cli, workspace.clone())?;
@@ -2266,9 +2274,26 @@ fn run(cli: &Cli) -> Result<()> {
                 }
                 return attach_claude(cli, &workspace);
             }
-            // An agy agent has no screen in ADM yet, so never attach to Pi.
+            // An agy agent opens in ADM's terminal when created at a terminal.
             if is_agy(&workspace) {
-                return print_created(&workspace, options.json);
+                if !attaches_terminal(options) {
+                    return print_created(&workspace, options.json);
+                }
+                eprintln!(
+                    "adm: workspace {} is ready; attaching to its agy agent",
+                    workspace.name
+                );
+                return runtime_access::attach(
+                    cli,
+                    &workspace,
+                    runtime_access::AttachOptions::default(),
+                )
+                .with_context(|| {
+                    format!(
+                        "workspace {} was created with ID {}, but attach failed; recover with `adm attach {}`",
+                        workspace.name, workspace.id, workspace.id
+                    )
+                });
             }
             // No agent (TASK-268): a terminal gets the workspace's shell.
             if has_no_agent(&workspace) {

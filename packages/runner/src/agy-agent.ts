@@ -15,7 +15,13 @@ import {
   type AgyGoogleGatewayConfig,
   writePlaceholderAgyLogin,
 } from "./agy-google-proxy.ts";
+import type {
+  ConversationView,
+  EntryId,
+  EntryRecord,
+} from "@earendil-works/pi-durable";
 import { AgyMcpProxy, type AgyMcpServerConfig } from "./agy-mcp-proxy.ts";
+import { AgyViewTracker, type AgySessionUpdate } from "./agy-view.ts";
 import { CODING_BROWSER_NOTE } from "./browser.ts";
 import { CLAUDE_RESUME_LIMIT, CLAUDE_RESUME_PROMPT } from "./claude-resume.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
@@ -89,8 +95,6 @@ export const agyAgentUnsupportedActions = new Set([
   "branch",
   "branches",
   "tree",
-  "entries",
-  "events",
   "queue",
   "queue/clear",
   "settings",
@@ -212,15 +216,7 @@ type JsonRpcMessage = {
   error?: { code?: number; message?: string; data?: unknown };
 };
 
-type SessionUpdate = {
-  sessionUpdate?: string;
-  messageId?: string;
-  content?: { type?: string; text?: string };
-  toolCallId?: string;
-  name?: string;
-  status?: string;
-  args?: Record<string, unknown>;
-  rawInput?: Record<string, unknown>;
+type SessionUpdate = AgySessionUpdate & {
   used?: number;
   size?: number;
 };
@@ -299,6 +295,8 @@ export class AgySession {
   private turns = new Map<number, TurnRecord>();
   private historyState = new HistoryAccumulator();
   private replayTarget?: HistoryAccumulator;
+  private viewState: AgyViewTracker;
+  private replayViewTarget?: AgyViewTracker;
   private replayedUsers: { digest: string; eventIndex: number }[] = [];
   private deliveredInputs = new Map<string, AgyInputResult>();
   private operationQueue: Promise<unknown> = Promise.resolve();
@@ -322,6 +320,7 @@ export class AgySession {
     if (!cwd)
       throw new Error(`Workspace ${config.id} has no cwd or localRoot for agy`);
     this.cwd = cwd;
+    this.viewState = new AgyViewTracker(config.model?.id, cwd);
     this.state = options?.stateDirectory ?? agyStateDirectory(config);
     this.instructionsDirectory = join(this.state, "instructions");
     this.instructionsFile = join(this.instructionsDirectory, "AGENTS.md");
@@ -567,7 +566,9 @@ export class AgySession {
       );
       if (saved?.sessionId) {
         const target = new HistoryAccumulator();
+        const viewTarget = new AgyViewTracker(this.config.model?.id, this.cwd);
         this.replayTarget = target;
+        this.replayViewTarget = viewTarget;
         await guarded(
           this.request(proc, "session/load", {
             sessionId: saved.sessionId,
@@ -575,9 +576,12 @@ export class AgySession {
             mcpServers,
           }),
         );
+        viewTarget.finishReplay();
         this.historyState = target;
+        this.viewState = viewTarget;
         this.replayedUsers = target.replayedUsers.slice();
         this.replayTarget = undefined;
+        this.replayViewTarget = undefined;
         this.sessionId = saved.sessionId;
         if (typeof saved.lastWorkedAt === "number")
           this.lastWorkedAtMs = saved.lastWorkedAt;
@@ -629,8 +633,10 @@ export class AgySession {
       this.loadedConnectorsKey = connectorsKey;
       this.ready = true;
       this.emitChange();
+      this.emitViewChange(false);
     } catch (error) {
       this.replayTarget = undefined;
+      this.replayViewTarget = undefined;
       if (proc) {
         if (this.proc === proc) this.proc = undefined;
         this.trackExiting(this.terminate(proc));
@@ -665,7 +671,12 @@ export class AgySession {
     this.proc = undefined;
     this.ready = false;
     this.replayTarget = undefined;
+    this.replayViewTarget = undefined;
     if (this.activeTurn) {
+      this.viewState.onTurnEnd({
+        kind: "error",
+        error: "agy session closed",
+      });
       this.settleTurn(this.activeTurn, {
         status: "failed",
         seq: this.historyState.events.length,
@@ -758,6 +769,43 @@ export class AgySession {
     this.stateEvents.on("change", changed);
     return () => {
       this.stateEvents.off("change", changed);
+    };
+  }
+
+  /** Waits for an in-flight background start/replay to settle, if one is running. */
+  async waitForStartup(signal?: AbortSignal): Promise<void> {
+    const starting = this.startPromise;
+    if (!starting) return;
+    if (!signal) {
+      await starting.catch(() => {});
+      return;
+    }
+    if (signal.aborted) return;
+    await new Promise<void>((resolve) => {
+      const done = () => {
+        signal.removeEventListener("abort", done);
+        resolve();
+      };
+      signal.addEventListener("abort", done, { once: true });
+      void starting.then(done, done);
+    });
+  }
+
+  /** Immutable transcript entries for `GET /entries`. */
+  viewEntries(): readonly EntryRecord[] {
+    return this.viewState.entries;
+  }
+
+  /** Durable-shaped view for `GET /events`. */
+  conversationView(window?: { from?: EntryId }): ConversationView {
+    return this.viewState.view(window);
+  }
+
+  /** Calls `changed` whenever the translated conversation view changes. */
+  whenViewChanges(changed: (info: { streamingOnly: boolean }) => void) {
+    this.stateEvents.on("view", changed);
+    return () => {
+      this.stateEvents.off("view", changed);
     };
   }
 
@@ -1029,13 +1077,17 @@ export class AgySession {
     this.turnError = undefined;
     this.lastActivityAt = Date.now();
     this.historyState.addUser(text);
+    const startingTurn = this.activeTurn === undefined;
     const turn = this.activeTurn ?? this.createTurn();
+    if (startingTurn) this.viewState.onTurnStart(turn.id);
+    this.viewState.onUserMessage(text);
     proc.openPrompts.add(rpcId);
     turn.openPrompts.add(rpcId);
     if (requestId) turn.requestIds.push(requestId);
     const admitted: AgyInputResult = { ...result, turnId: turn.id };
     if (requestId) this.rememberInput(requestId, admitted);
     this.emitChange();
+    this.emitViewChange(false);
 
     new Promise<unknown>((resolve, reject) => {
       proc.pendingRpc.set(rpcId, { resolve, reject });
@@ -1261,40 +1313,48 @@ export class AgySession {
     if (turn.error) {
       this.turnError = turn.error;
       this.historyState.addError(turn.error);
+      this.viewState.onTurnEnd({ kind: "error", error: turn.error });
       this.settleTurn(turn, {
         status: "failed",
         seq: this.historyState.events.length,
         error: turn.error,
       });
+      this.emitViewChange(false);
       this.maybeRenewGoogleCert();
       return;
     }
     if (turn.cancelled) {
       this.historyState.addInterrupted();
+      this.viewState.onTurnEnd({ kind: "cancelled" });
       this.settleTurn(turn, {
         status: "failed",
         seq: this.historyState.events.length,
         error: "The turn was interrupted",
       });
+      this.emitViewChange(false);
       this.maybeRenewGoogleCert();
       return;
     }
     if (this.historyState.pendingQuestion) {
+      this.viewState.onTurnEnd({ kind: "completed" });
       this.settleTurn(turn, {
         status: "waiting",
         ...(this.historyState.pendingQuestion.questions
           ? { pendingQuestions: this.historyState.pendingQuestion.questions }
           : {}),
       });
+      this.emitViewChange(false);
       return;
     }
     const last = this.historyState.events.at(-1);
     const reply = turn.hasReply && last?.kind === "assistant" ? last.text : "";
+    this.viewState.onTurnEnd({ kind: "completed" });
     this.settleTurn(turn, {
       status: "completed",
       seq: this.historyState.events.length,
       reply,
     });
+    this.emitViewChange(false);
     this.maybeRenewGoogleCert();
   }
 
@@ -1450,11 +1510,14 @@ export class AgySession {
         }
       }
       if (this.activeTurn) {
+        const turnError = proc.closing ? "agy session closed" : message;
+        this.viewState.onTurnEnd({ kind: "error", error: turnError });
         this.settleTurn(this.activeTurn, {
           status: "failed",
           seq: this.historyState.events.length,
-          error: proc.closing ? "agy session closed" : message,
+          error: turnError,
         });
+        this.emitViewChange(false);
       }
       this.emitChange();
     }
@@ -1532,11 +1595,14 @@ export class AgySession {
       if (!update || typeof update !== "object") return;
       if (this.replayTarget) {
         this.replayTarget.applyUpdate(update, true);
+        this.replayViewTarget?.applyUpdate(update, true);
       } else {
         this.lastActivityAt = Date.now();
         const addedAssistant = this.historyState.applyUpdate(update, false);
+        const viewDelta = this.viewState.applyUpdate(update, false);
         if (addedAssistant && this.activeTurn) this.activeTurn.hasReply = true;
         this.emitChange();
+        if (viewDelta.changed) this.emitViewChange(viewDelta.streamingOnly);
       }
     }
   }
@@ -1579,6 +1645,10 @@ export class AgySession {
 
   private emitChange() {
     this.stateEvents.emit("change");
+  }
+
+  private emitViewChange(streamingOnly: boolean) {
+    this.stateEvents.emit("view", { streamingOnly });
   }
 
   private waitUntil(

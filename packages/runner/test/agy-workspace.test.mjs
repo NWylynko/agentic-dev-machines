@@ -416,7 +416,6 @@ test(
       ["POST", `${base}/retry`, {}],
       ["POST", `${base}/compact`, {}],
       ["POST", `${base}/new`, {}],
-      ["GET", `${base}/events`, undefined],
       ["GET", `${base}/notes`, undefined],
       ["GET", `${base}/queue`, undefined],
     ]) {

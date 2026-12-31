@@ -195,8 +195,13 @@ process.on("SIGUSR1", () => {
     const current = openPrompts.pop();
     const session = readSession(current.sessionId);
     const reply =
-      current.text === "steer-hold" ? "steered-done" : `done: ${current.text}`;
-    const msgId = `step-${session.updates.length + 1}`;
+      current.text === "steer-hold"
+        ? "steered-done"
+        : current.text === "stream-hold"
+          ? "part 2"
+          : `done: ${current.text}`;
+    const msgId =
+      current.streamMessageId ?? `step-${session.updates.length + 1}`;
     const chunk = {
       sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: reply },
@@ -459,6 +464,71 @@ rl.on("line", (line) => {
     ) {
       openPrompts.push({ id: msg.id, sessionId, text });
       record({ event: "prompt_held", id: msg.id, text });
+      return;
+    }
+
+    if (text === "stream-hold") {
+      const streamMessageId = `stream-${session.updates.length + 1}`;
+      const pieces = [
+        "streaming ",
+        ...Array.from({ length: 12 }, (_, i) => `c${i} `),
+      ];
+      for (const piece of pieces) {
+        const chunk = {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: piece },
+          messageId: streamMessageId,
+        };
+        session.updates.push(chunk);
+        notify(sessionId, chunk);
+      }
+      writeSession(sessionId, session);
+      openPrompts.push({ id: msg.id, sessionId, text, streamMessageId });
+      record({ event: "prompt_held", id: msg.id, text });
+      return;
+    }
+
+    if (text.startsWith("tool-call:") || text.startsWith("tool-fail:")) {
+      const failed = text.startsWith("tool-fail:");
+      const arg = text.slice(text.indexOf(":") + 1).trim();
+      const callId = `tc-${session.updates.length + 1}`;
+      const toolStart = {
+        sessionUpdate: "tool_call",
+        toolCallId: callId,
+        name: "run_command",
+        rawInput: { command: arg },
+        status: "in_progress",
+      };
+      const toolEnd = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: callId,
+        name: "run_command",
+        rawInput: { command: arg },
+        status: failed ? "failed" : "completed",
+        ...(failed ? { rawOutput: { error: `command failed: ${arg}` } } : {}),
+      };
+      const replayedTool = {
+        sessionUpdate: "tool_call",
+        toolCallId: callId,
+        name: "run_command",
+        rawInput: { command: arg },
+        status: failed ? "failed" : "completed",
+        ...(failed ? { rawOutput: { error: `command failed: ${arg}` } } : {}),
+      };
+      const replyChunk = {
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: failed ? `saw failure: ${arg}` : `ran: ${arg}`,
+        },
+        messageId: `tool-reply-${session.updates.length + 1}`,
+      };
+      session.updates.push(replayedTool, replyChunk);
+      writeSession(sessionId, session);
+      notify(sessionId, toolStart);
+      notify(sessionId, toolEnd);
+      notify(sessionId, replyChunk);
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       return;
     }
 

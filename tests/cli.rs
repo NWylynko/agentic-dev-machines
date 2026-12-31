@@ -288,10 +288,10 @@ fn start_runner_stub(upstreams: PathBuf) -> (String, u16, std::thread::JoinHandl
             } else if first_line.starts_with("GET /health ") {
                 ("200 OK", r#"{"status":"ok"}"#.to_owned())
             } else if first_line.starts_with("GET /v1/provider-auth/providers ") {
-                // Claude Code is logged in, so `--harness claude` is admitted.
+                // Claude Code and agy are logged in, so `--harness claude` and `--harness agy` are admitted.
                 (
                     "200 OK",
-                    r#"[{"provider":"claude","name":"Claude Code","authTypes":["oauth"],"status":"authenticated"}]"#
+                    r#"[{"provider":"claude","name":"Claude Code","authTypes":["oauth"],"status":"authenticated"},{"provider":"agy","name":"Antigravity","authTypes":["oauth"],"status":"authenticated"}]"#
                         .to_owned(),
                 )
             } else if first_line.starts_with("GET /v1/connectors ") {
@@ -8755,6 +8755,53 @@ fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
         );
     }
     assert!(!root.path().join("last-manifest.json").exists());
+}
+
+// ADM-393 (piece 6): `adm NAME`, `adm attach NAME`, and `adm create --harness agy`
+// at a terminal open ADM's terminal on the agy workspace; `--new` and
+// `--diagnostics` are refused with a plain message.
+#[test]
+fn adm_name_opens_an_agy_agent_and_refuses_pi_attach_flags() {
+    let root = fixture();
+    let project = install_terminal_fixture(root.path());
+
+    // Creating an agy workspace at a terminal opens it right away.
+    let (status, stderr) = interactive_cli(
+        root.path(),
+        &project,
+        &["create", "agy-dev", "--no-repositories", "--harness", "agy"],
+    );
+    assert!(status.success(), "{stderr}");
+    let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
+    assert_eq!(
+        attached.lines().count(),
+        1,
+        "create at a terminal must open the terminal: {attached}"
+    );
+
+    // `adm NAME` and `adm attach NAME` both open the terminal.
+    for command in [&["agy-dev"][..], &["attach", "agy-dev"][..]] {
+        let (status, stderr) = interactive_cli(root.path(), &project, command);
+        assert!(status.success(), "{command:?}: {stderr}");
+    }
+    let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
+    assert_eq!(attached.lines().count(), 3, "{attached}");
+
+    // `--new` and `--diagnostics` are refused with a plain message and never start the terminal.
+    for flag in ["--new", "--diagnostics"] {
+        let (status, stderr) = interactive_cli(root.path(), &project, &["attach", "agy-dev", flag]);
+        assert!(!status.success(), "{flag} must be refused");
+        assert!(
+            stderr.contains(&format!("{flag} is for a Pi agent")) && stderr.contains("agy"),
+            "{flag}: {stderr}"
+        );
+    }
+    let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
+    assert_eq!(
+        attached.lines().count(),
+        3,
+        "refused flags must not start the terminal: {attached}"
+    );
 }
 
 /// Replaces a file whole, so the fake kubectl never reads half of it.

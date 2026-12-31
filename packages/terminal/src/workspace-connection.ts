@@ -71,6 +71,8 @@ const execFileAsync = promisify(execFile);
  */
 export class WorkspaceConnection {
   role: "coding" | "bot" = "coding";
+  harness: "pi" | "agy" = "pi";
+  agyModelId?: string;
   workspaceName = "";
   cwd = "/workspace";
   conversationId?: number;
@@ -190,17 +192,28 @@ export class WorkspaceConnection {
     this.status = "Connecting…";
     try {
       const workspace = await this.request("", undefined, controller.signal);
-      if (!["coding", "bot"].includes(workspace.role))
-        throw new Error("Runner returned an invalid workspace role");
-      if (!Number.isSafeInteger(workspace.conversationId))
-        throw new Error("Runner returned no selected conversation");
-      if (workspace.conversationId !== this.conversationId) {
+      const harness = workspace.harness === "agy" ? "agy" : "pi";
+      this.harness = harness;
+      let nextConversationId: number;
+      if (harness === "agy") {
+        this.role = "coding";
+        nextConversationId = Number.isSafeInteger(workspace.conversationId)
+          ? (workspace.conversationId as number)
+          : 1;
+      } else {
+        if (!["coding", "bot"].includes(workspace.role))
+          throw new Error("Runner returned an invalid workspace role");
+        if (!Number.isSafeInteger(workspace.conversationId))
+          throw new Error("Runner returned no selected conversation");
+        this.role = workspace.role;
+        nextConversationId = workspace.conversationId as number;
+      }
+      if (nextConversationId !== this.conversationId) {
         this.transcript = undefined;
         this.replica = undefined;
         this.view = undefined;
       }
-      this.conversationId = workspace.conversationId as number;
-      this.role = workspace.role;
+      this.conversationId = nextConversationId;
       this.workspaceName = workspace.name;
       const cwd = workspace.cwd ?? workspace.localRoot;
       if (typeof cwd === "string" && cwd.trim()) this.cwd = cwd;
@@ -210,7 +223,9 @@ export class WorkspaceConnection {
       this.cacheWarming = workspace.cacheWarming;
       const workspaceStatus =
         workspace.status === "error"
-          ? `Provider error · ${workspace.error ?? "The provider request failed"}`
+          ? harness === "agy"
+            ? `Error · ${workspace.error ?? "agy failed"}`
+            : `Provider error · ${workspace.error ?? "The provider request failed"}`
           : String(workspace.status);
       const conversationId = this.conversationId;
       this.transcript ??= new ConversationTranscript(
@@ -250,6 +265,16 @@ export class WorkspaceConnection {
         try {
           detail = await response.json();
         } catch {}
+        if (
+          harness === "agy" &&
+          response.status === 409 &&
+          detail?.error?.code === "AGY_AGENT"
+        ) {
+          const target = this.workspaceName || this.options.workspaceId;
+          throw new Error(
+            `${target} needs a newer workspace image to open agy; run: adm update-workspace ${target}`,
+          );
+        }
         throw new Error(
           detail?.error?.message ??
             `Event stream returned HTTP ${response.status}`,
@@ -278,6 +303,19 @@ export class WorkspaceConnection {
       )
         throw new Error("Runner returned the view of another conversation");
       this.replica = opened.value;
+      if (harness === "agy") {
+        const agentDoc = opened.value.docs["pi.agent"] as
+          { model?: { modelId?: unknown } } | undefined;
+        if (
+          typeof agentDoc?.model?.modelId === "string" &&
+          agentDoc.model.modelId
+        )
+          this.agyModelId = agentDoc.model.modelId;
+        const workspaceDoc = opened.value.docs["adm.workspace"] as
+          { cwd?: unknown } | undefined;
+        if (typeof workspaceDoc?.cwd === "string" && workspaceDoc.cwd.trim())
+          this.cwd = workspaceDoc.cwd;
+      }
       this.publish(transcript.merge(this.replica));
       await this.loadWholeTranscript(transcript);
       this.connected = true;

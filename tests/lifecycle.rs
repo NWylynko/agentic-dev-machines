@@ -9666,12 +9666,14 @@ fn agy_coding_agents_require_login_send_initial_task_once_and_refuse_bots_and_at
             .contains(&format!("/v1/workspaces/{task_id}/abort"))
     );
 
-    let expected_attach = "agy-task runs agy, which has no screen in ADM yet: use adm prompt agy-task, adm history agy-task and adm status agy-task, or adm shell agy-task";
-    for args in [&["agy-task"][..], &["attach", "agy-task"][..]] {
-        let refused = adm(args);
-        assert!(!refused.status.success(), "{args:?} must be refused");
+    for flag in ["--new", "--diagnostics"] {
+        let refused = adm(&["attach", "agy-task", flag]);
+        assert!(!refused.status.success(), "{flag} must be refused");
         let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(stderr.contains(expected_attach), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("{flag} is for a Pi agent")) && stderr.contains("agy"),
+            "{flag}: {stderr}"
+        );
     }
 
     let loops_refused = adm(&["loops", "list", "agy-task"]);
