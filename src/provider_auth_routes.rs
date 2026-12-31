@@ -59,7 +59,7 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
         )
         .route(
             "/v1/provider-auth/catalog",
-            pod_without_control(&post, for_workspace),
+            pod_without_control(&post, provider_catalog),
         )
         // Claude Code's shared login (TASK-90): an access token, never the
         // refresh token. For bots too, because they run Claude.
@@ -139,10 +139,16 @@ pub(crate) fn coding_caller(call: &Call, store: &WorkspaceStore, what: &str) -> 
     Ok(caller)
 }
 
-fn for_workspace(call: &Call) -> Answer<Value> {
+const AGY_PROVIDER: &str = "agy";
+
+fn provider_catalog(call: &Call) -> Answer<Value> {
     call.cli().check_lifecycle_fence()?;
     running_caller(call, &call.cli().store()?)?;
-    pass_on(call)
+    let (status, mut answer) = pass_on(call)?;
+    if let Some(providers) = answer.as_object_mut() {
+        providers.remove(AGY_PROVIDER);
+    }
+    Ok((status, answer))
 }
 
 /// Unknown fields are let through, as for a connector's token.
@@ -154,8 +160,13 @@ struct ModelLoginRequest {
 fn model_login(call: &Call) -> Answer<Value> {
     call.cli().check_lifecycle_fence()?;
     let caller = running_caller(call, &call.cli().store()?)?;
+    let ModelLoginRequest { provider } = call.body()?;
+    if provider == AGY_PROVIDER {
+        return Err(Refusal::new(403, "PROVIDER_AUTH_FORBIDDEN")
+            .because("the agy login is not available to workspaces".into())
+            .into());
+    }
     if caller.no_control {
-        let ModelLoginRequest { provider } = call.body()?;
         crate::no_control::refuse_other_login(&caller, &provider)?;
     }
     pass_on(call)

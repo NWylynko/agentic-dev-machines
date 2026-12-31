@@ -28,6 +28,8 @@ GET /v1/provider-auth/catalog
   404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
 GET /v1/provider-auth/resolve/fixture
   401 application/json {"error":{"code":"PROVIDER_AUTH_REQUIRED","message":"Provider fixture is not authenticated"}}
+GET /v1/provider-auth/resolve/agy
+  403 application/json {"error":{"code":"PROVIDER_AUTH_FORBIDDEN","message":"Provider agy is not available to workspaces"}}
 GET /v1/provider-auth/resolve/a%20b%2Fc
   401 application/json {"error":{"code":"PROVIDER_AUTH_REQUIRED","message":"Provider a b/c is not authenticated"}}
 GET /v1/provider-auth/resolve/%ZZ
@@ -44,6 +46,8 @@ POST /v1/provider-auth/resolve {}
   400 application/json {"error":{"code":"INVALID_REQUEST","message":"provider is required"}}
 POST /v1/provider-auth/resolve {"provider":"fixture"}
   401 application/json {"error":{"code":"PROVIDER_AUTH_REQUIRED","message":"Provider fixture is not authenticated"}}
+POST /v1/provider-auth/resolve {"provider":"agy"}
+  403 application/json {"error":{"code":"PROVIDER_AUTH_FORBIDDEN","message":"Provider agy is not available to workspaces"}}
 POST /v1/provider-auth/resolve {"provider":"unknown"}
   401 application/json {"error":{"code":"PROVIDER_AUTH_REQUIRED","message":"Provider unknown is not authenticated"}}
 POST /v1/provider-auth/resolve
@@ -90,6 +94,8 @@ GET /v1/provider-auth/providers
   200 application/json [{"provider":"fixture","name":"Fixture","authTypes":["api_key"],"authenticated":"api_key","status":"authenticated"}]
 GET /v1/provider-auth/resolve/fixture
   200 application/json {"auth":{"apiKey":"made-up-key"}}
+GET /v1/provider-auth/resolve/agy
+  403 application/json {"error":{"code":"PROVIDER_AUTH_FORBIDDEN","message":"Provider agy is not available to workspaces"}}
 POST /v1/provider-auth/login {"provider":"fixture","type":"api_key"}
   202 application/json {"operationId":"{id}"}
 DELETE /v1/provider-auth/login/{login}/events
@@ -107,6 +113,10 @@ GET /v1/provider-auth/login/nothing
 POST /v1/runtime/claude/credentials
   400 application/json {"error":{"code":"PROVIDER_AUTH_ERROR","message":"Claude Code is not logged in to this installation: run adm login claude"}}
 GET /v1/runtime/claude/credentials
+  404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
+POST /v1/agy/access-token
+  401 application/json {"error":{"code":"PROVIDER_AUTH_REQUIRED","message":"Google Antigravity is not logged in to this installation: run adm login agy"}}
+GET /v1/agy/access-token
   404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
 GET /v1/runtime/nothing
   404 application/json {"error":{"code":"NOT_FOUND","message":"provider auth route not found"}}
