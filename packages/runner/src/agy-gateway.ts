@@ -2062,6 +2062,15 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
   server.on("checkContinue", refuseExpect);
   server.on("checkExpectation", refuseExpect);
 
+  // Node hands these sockets over with no error listener and stops timing them.
+  const answerAndClose = (socket: Duplex, answer: string) => {
+    socket.on("error", () => socket.destroy());
+    const timer = setTimeout(() => socket.destroy(), 1_000);
+    socket.once("close", () => clearTimeout(timer));
+    socket.resume();
+    socket.end(answer);
+  };
+
   // Refuse Upgrade explicitly instead of switching protocols or silently dropping.
   server.on("upgrade", (request: IncomingMessage, socket: Duplex) => {
     const startedAt = now();
@@ -2075,7 +2084,8 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
       }),
       "utf8",
     );
-    socket.end(
+    answerAndClose(
+      socket,
       `HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body.toString("utf8")}`,
     );
     emitLog({
@@ -2105,7 +2115,8 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
       }),
       "utf8",
     );
-    socket.end(
+    answerAndClose(
+      socket,
       `HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body.toString("utf8")}`,
     );
     emitLog({

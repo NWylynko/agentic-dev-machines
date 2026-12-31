@@ -2445,4 +2445,59 @@ test("review2 #2: sign-out always wins over in-flight admissions even after two 
   assert.equal(fx2.googleCalls.length, 0);
 });
 
+test("review3: a client that resets its connection right after a request cannot stop the gateway", async (t) => {
+  const fx = await setupFixture(t);
+  const host = "Host: daily-cloudcode-pa.googleapis.com\r\n";
+  const requests = [
+    `CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\n${host}\r\n`,
+    `GET /health HTTP/1.1\r\n${host}Connection: upgrade\r\nUpgrade: websocket\r\n\r\n`,
+    `GET /health HTTP/1.1\r\n${host}Expect: 100-continue\r\n\r\n`,
+    `GET /google/www.googleapis.com/oauth2/v2/userinfo HTTP/1.1\r\n${host}\r\n`,
+    "not http\r\n\r\n",
+  ];
+  const reset = (port, raw) =>
+    new Promise((resolve) => {
+      const socket = netConnect({ host: "127.0.0.1", port });
+      socket.on("error", () => {});
+      socket.once("close", resolve);
+      socket.once("connect", () =>
+        socket.write(raw, () => socket.resetAndDestroy()),
+      );
+    });
+  for (const port of [fx.port, fx.controlPort, fx.probePort])
+    for (const raw of requests)
+      await Promise.all(Array.from({ length: 80 }, () => reset(port, raw)));
 
+  assert.equal(
+    (await sendRequest(fx.probePort, { method: "GET", path: "/health" })).status,
+    200,
+  );
+  const call = await sendRequest(fx.port, {
+    method: "GET",
+    path: "/google/www.googleapis.com/oauth2/v2/userinfo",
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
+  });
+  assert.equal(call.status, 200);
+});
+
+test("review3: the gateway closes a refused CONNECT and Upgrade although the client keeps its side open", async (t) => {
+  const fx = await setupFixture(t);
+  for (const raw of [
+    "CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: x\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+  ]) {
+    const accepted = once(fx.gateway.server, "connection");
+    const socket = netConnect({
+      host: "127.0.0.1",
+      port: fx.port,
+      allowHalfOpen: true,
+    });
+    t.after(() => socket.destroy());
+    socket.on("error", () => {});
+    socket.resume();
+    socket.write(raw);
+    const [gatewaySide] = await accepted;
+    if (!gatewaySide.destroyed)
+      await once(gatewaySide, "close", { signal: AbortSignal.timeout(5_000) });
+  }
+});
