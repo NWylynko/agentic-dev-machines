@@ -1826,8 +1826,7 @@ test("review #1: refuses GET with body, CL+TE, Upgrade, Expect, wrong CL smuggli
   assert.match(rawGoogle.connections[4].raw, /connection: close\r\n/i);
 });
 
-test("review #2: /v1/recheck moves to --control-port, main port returns 404, and repeated rechecks never make admissions fail", async (t) => {
-  const jwt = makeJwt({ sub: "ws-recheck-loop" });
+test("review #2: /v1/recheck moves to --control-port, main port returns 404, and main-port /v1/recheck floods cannot affect honest admissions", async (t) => {
   const fx = await setupFixture(t, {
     lifecycleHandler: async (_req, res) => {
       await new Promise((r) => setTimeout(r, 15));
@@ -1855,12 +1854,21 @@ test("review #2: /v1/recheck moves to --control-port, main port returns 404, and
       .status,
     404,
   );
+  assert.equal(
+    (await sendRequest(fx.controlPort, { method: "POST", path: "/v1/recheck" }))
+      .status,
+    200,
+  );
 
-  // Hammer /v1/recheck in a loop while honest calls admit: none may get 503
+  // Hammering /v1/recheck on main port (what workspaces reach) does not disturb honest admissions
   let stopHammer = false;
   const hammer = (async () => {
     while (!stopHammer) {
-      await sendRequest(fx.controlPort, { method: "POST", path: "/v1/recheck" });
+      const r = await sendRequest(fx.port, {
+        method: "POST",
+        path: "/v1/recheck",
+      });
+      assert.equal(r.status, 404);
     }
   })();
 
@@ -1871,13 +1879,12 @@ test("review #2: /v1/recheck moves to --control-port, main port returns 404, and
         path: "/google/www.googleapis.com/oauth2/v2/userinfo",
         headers: { authorization: `Bearer ${makeJwt({ sub: `ws-${i}` })}` },
       });
-      assert.equal(res.status, 200, `honest call ${i} failed during recheck loop`);
+      assert.equal(res.status, 200, `honest call ${i} failed during main-port recheck flood`);
     }
   } finally {
     stopHammer = true;
     await hammer;
   }
-  assert.ok(jwt.length > 0);
 });
 
 test("review #3: non-JWT tokens refused without asking lifecycle, and per-IP admission waiting limited to 4 (429) without blocking another IP", async (t) => {
@@ -2294,4 +2301,148 @@ test("review #7: 401 re-admit sends refusedSha256, never logs it, and does not r
     "refusedSha256 must never appear in logs",
   );
 });
+
+test("review2 #1: 10 concurrent cold-cache calls from one workspace share one lifecycle request and all get 200", async (t) => {
+  const jwt = makeJwt({ sub: "ws-burst-10" });
+  const gate = deferred();
+  let lifecycleCalls = 0;
+  const fx = await setupFixture(t, {
+    lifecycleHandler: async (_req, res) => {
+      lifecycleCalls += 1;
+      await gate.promise;
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          workspace: "ws-burst-10",
+          accessToken: "test-tok-burst-10",
+          expires: Date.now() + 10 * 60 * 1000,
+        }),
+      );
+    },
+  });
+
+  const calls = Array.from({ length: 10 }, () =>
+    sendRequest(fx.port, {
+      method: "GET",
+      path: "/google/www.googleapis.com/oauth2/v2/userinfo",
+      headers: { authorization: `Bearer ${jwt}` },
+    }),
+  );
+  while (lifecycleCalls === 0) await new Promise((r) => setImmediate(r));
+  // Let all 10 requests arrive at the gateway before releasing the lifecycle reply
+  await new Promise((r) => setTimeout(r, 20));
+  gate.resolve();
+
+  const results = await Promise.all(calls);
+  assert.deepEqual(
+    results.map((r) => r.status),
+    Array(10).fill(200),
+  );
+  assert.equal(lifecycleCalls, 1);
+});
+
+test("review2 #2: sign-out always wins over in-flight admissions even after two rechecks, and endless rechecks answer 503 after 3 re-asks", async (t) => {
+  // Part A: 2 rechecks land during one admission, with sign-out before the 2nd recheck.
+  // The old yes must never count: call gets 403 and nothing reaches Google.
+  const jwt = makeJwt({ sub: "ws-signout-race" });
+  const admit1Entered = deferred();
+  const admit1Release = deferred();
+  const admit2Entered = deferred();
+  const admit2Release = deferred();
+  let admitAttempt = 0;
+
+  const fx = await setupFixture(t, {
+    lifecycleHandler: async (_req, res) => {
+      admitAttempt += 1;
+      const attempt = admitAttempt;
+      if (attempt === 1) {
+        admit1Entered.resolve();
+        await admit1Release.promise;
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            workspace: "ws-signout-race",
+            accessToken: "test-tok-before-signout",
+            expires: Date.now() + 10 * 60 * 1000,
+          }),
+        );
+        return;
+      }
+      if (attempt === 2) {
+        admit2Entered.resolve();
+        await admit2Release.promise;
+        // Stale yes sent before the 2nd recheck (sign-out) completed
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            workspace: "ws-signout-race",
+            accessToken: "test-tok-stale-round2",
+            expires: Date.now() + 10 * 60 * 1000,
+          }),
+        );
+        return;
+      }
+      // After sign-out: lifecycle answers 403
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "signed out" } }));
+    },
+  });
+
+  const callPromise = sendRequest(fx.port, {
+    method: "GET",
+    path: "/google/www.googleapis.com/oauth2/v2/userinfo",
+    headers: { authorization: `Bearer ${jwt}` },
+  });
+
+  // Round 0 in flight -> 1st recheck lands -> round 0 returns yes -> gateway must re-ask (round 1)
+  await admit1Entered.promise;
+  assert.equal(
+    (await sendRequest(fx.controlPort, { method: "POST", path: "/v1/recheck" }))
+      .status,
+    200,
+  );
+  admit1Release.resolve();
+
+  // Round 1 in flight -> 2nd recheck (sign-out!) lands -> round 1 returns stale yes -> must re-ask (round 2) and get 403!
+  await admit2Entered.promise;
+  assert.equal(
+    (await sendRequest(fx.controlPort, { method: "POST", path: "/v1/recheck" }))
+      .status,
+    200,
+  );
+  admit2Release.resolve();
+
+  const res = await callPromise;
+  assert.equal(res.status, 403);
+  assert.equal(JSON.parse(res.text).error.code, "AGY_NOT_ADMITTED");
+  assert.equal(fx.googleCalls.length, 0, "signed-out call must never reach Google");
+
+  // Part B: recheck lands during every single attempt -> asks again up to 3 times (4 total), then answers 503
+  const jwt2 = makeJwt({ sub: "ws-endless-rechecks" });
+  let endlessAttempts = 0;
+  const fx2 = await setupFixture(t);
+  fx2.setLifecycleHandler(async (_req, res) => {
+    endlessAttempts += 1;
+    // Trigger a recheck while this admission is in flight
+    await sendRequest(fx2.controlPort, { method: "POST", path: "/v1/recheck" });
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        workspace: "ws-endless-rechecks",
+        accessToken: `test-tok-endless-${endlessAttempts}`,
+        expires: Date.now() + 10 * 60 * 1000,
+      }),
+    );
+  });
+
+  const endlessRes = await sendRequest(fx2.port, {
+    method: "GET",
+    path: "/google/www.googleapis.com/oauth2/v2/userinfo",
+    headers: { authorization: `Bearer ${jwt2}` },
+  });
+  assert.equal(endlessRes.status, 503);
+  assert.equal(endlessAttempts, 4, "1 initial question + 3 re-asks = 4 attempts");
+  assert.equal(fx2.googleCalls.length, 0);
+});
+
 

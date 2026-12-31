@@ -579,6 +579,7 @@ type AdmitOutcome =
       seq: number;
     }
   | { kind: "denied"; message: string }
+  | { kind: "too_many_admissions" }
   | { kind: "unavailable" };
 
 type CachedAdmission = {
@@ -834,15 +835,15 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
   async function admit(
     podToken: string,
     tokenKey: string,
-    opts: { refusedSha256?: string } = {},
+    opts: { refusedSha256?: string; sourceIp?: string } = {},
   ): Promise<AdmitOutcome> {
     const flightKey = opts.refusedSha256
       ? `${tokenKey}:${opts.refusedSha256}`
       : tokenKey;
 
-    // An admission that was under way when a recheck came is asked again at
-    // most once, and otherwise succeeds without being cached.
-    for (let round = 0; round < 2; round++) {
+    // A yes counts only if no recheck came after its question was sent. Ask
+    // again up to 3 times (4 attempts total), then answer 503.
+    for (let round = 0; round < 4; round++) {
       const currentGen = cacheGeneration;
       if (!opts.refusedSha256) {
         const cached = lookupCachedAdmission(tokenKey);
@@ -852,18 +853,35 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
       const existing = inFlightAdmissions.get(flightKey);
       if (existing && existing.gen === currentGen) {
         const outcome = await existing.promise;
-        if (
-          outcome.kind === "admitted" &&
-          cacheGeneration !== currentGen &&
-          round === 0
-        ) {
+        if (outcome.kind === "admitted" && cacheGeneration !== currentGen) {
           continue;
         }
         return outcome;
       }
 
+      // Limit distinct lifecycle questions in flight per source IP, not callers
+      // sharing the same question.
+      const limitedIp = opts.sourceIp;
+      if (limitedIp !== undefined) {
+        const waitingForIp = waitingAdmissionsByIp.get(limitedIp) ?? 0;
+        if (waitingForIp >= maxWaitingAdmissionsPerIp) {
+          return { kind: "too_many_admissions" };
+        }
+        waitingAdmissionsByIp.set(limitedIp, waitingForIp + 1);
+      }
+
       const seq = ++admitSeq;
-      const promise = askLifecycleAdmit(podToken, seq, opts.refusedSha256);
+      const promise = askLifecycleAdmit(
+        podToken,
+        seq,
+        opts.refusedSha256,
+      ).finally(() => {
+        if (limitedIp !== undefined) {
+          const nextWaiting = (waitingAdmissionsByIp.get(limitedIp) ?? 1) - 1;
+          if (nextWaiting <= 0) waitingAdmissionsByIp.delete(limitedIp);
+          else waitingAdmissionsByIp.set(limitedIp, nextWaiting);
+        }
+      });
       const entry = { gen: currentGen, seq, promise };
       inFlightAdmissions.set(flightKey, entry);
 
@@ -874,9 +892,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
 
       if (outcome.kind === "admitted") {
         if (cacheGeneration !== currentGen) {
-          if (round === 0) continue;
-          // Repeated rechecks never make this admission fail; return without caching.
-          return outcome;
+          continue;
         }
         const checkedAt = now();
         const validUntil = Math.min(
@@ -1292,34 +1308,23 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     };
 
     const tokenKey = createHash("sha256").update(podToken).digest("hex");
-    let initialAdmit = lookupCachedAdmission(tokenKey);
-    if (!initialAdmit) {
-      const sourceIp = normalizeSourceIp(request.socket.remoteAddress);
-      const waitingForIp = waitingAdmissionsByIp.get(sourceIp) ?? 0;
-      if (waitingForIp >= maxWaitingAdmissionsPerIp) {
-        finalStatus = 429;
-        bytesOut = writeJsonError(
-          response,
-          429,
-          "AGY_TOO_MANY_ADMISSIONS",
-          "too many admissions waiting for caller address",
-        );
-        response.off("close", onCallerClose);
-        finishLog();
-        return;
-      }
-      waitingAdmissionsByIp.set(sourceIp, waitingForIp + 1);
-      try {
-        initialAdmit = await admit(podToken, tokenKey);
-      } finally {
-        const nextWaiting = (waitingAdmissionsByIp.get(sourceIp) ?? 1) - 1;
-        if (nextWaiting <= 0) waitingAdmissionsByIp.delete(sourceIp);
-        else waitingAdmissionsByIp.set(sourceIp, nextWaiting);
-      }
-    }
+    const sourceIp = normalizeSourceIp(request.socket.remoteAddress);
+    const initialAdmit = await admit(podToken, tokenKey, { sourceIp });
 
     if (callerGone) {
       finalStatus = 499;
+      response.off("close", onCallerClose);
+      finishLog();
+      return;
+    }
+    if (initialAdmit.kind === "too_many_admissions") {
+      finalStatus = 429;
+      bytesOut = writeJsonError(
+        response,
+        429,
+        "AGY_TOO_MANY_ADMISSIONS",
+        "too many admissions waiting for caller address",
+      );
       response.off("close", onCallerClose);
       finishLog();
       return;
@@ -1938,7 +1943,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
           );
           return;
         }
-        if (reAdmit.kind === "unavailable") {
+        if (reAdmit.kind !== "admitted") {
           finalStatus = 503;
           bytesOut = writeJsonError(
             response,
