@@ -1192,7 +1192,8 @@ fn upgrade_selected(
             image: update.image.clone(),
             workspace_image: Some(images.workspace.clone()),
             repositories_image: Some(images.repositories.clone()),
-            // The lifecycle applies the installation's default-timezone.
+            // Absent keeps the workspace's own timezone; the lifecycle fills
+            // default-timezone only when the workspace has none (ADM-383).
             timezone: None,
             browser: update.browser,
         };

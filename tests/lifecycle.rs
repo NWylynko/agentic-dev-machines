@@ -5870,6 +5870,141 @@ fn update_workspace_leaves_a_stock_workspace_on_the_installed_release_running() 
     fixture.update_workspace(proxy, &names, &all, &all);
 }
 
+/// ADM-383: an update keeps a workspace's own timezone, whether chosen at
+/// create or filled from an earlier default, and `update-check` does not treat
+/// a differing `default-timezone` as behind. Only a workspace with no timezone
+/// gets the default at its update; resuming the same operation ID after a
+/// lifecycle restart gives the same result.
+#[test]
+fn update_workspace_keeps_a_workspace_timezone() {
+    let mut fixture = start_maintenance_fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+
+    // Created while default-timezone is unset: no zone at all.
+    let zoneless = fixture.ready_workspace(stock_workspace_spec("zoneless"));
+    let zoneless_resume = fixture.ready_workspace(stock_workspace_spec("zoneless-resume"));
+    assert!(zoneless["timezone"].is_null(), "{zoneless}");
+    assert!(zoneless_resume["timezone"].is_null(), "{zoneless_resume}");
+
+    set_setting(&fixture.url, "default-timezone", "Etc/UTC");
+    let mut bot_spec = stock_workspace_spec("bot");
+    bot_spec["role"] = json!("bot");
+    bot_spec["image"] = json!("ghcr.io/example/adm-bot:v9.9.8");
+    bot_spec["timezone"] = json!("America/Toronto");
+    let bot = fixture.ready_workspace(bot_spec);
+    assert_eq!(bot["timezone"], "America/Toronto", "{bot}");
+
+    let deployed_tz = |fixture: &MaintenanceFixture, workspace: &Value| {
+        fixture.applied_deployment(workspace)["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "TZ")
+            .and_then(|entry| entry["value"].as_str())
+            .map(str::to_owned)
+    };
+    let stored_tz = |fixture: &MaintenanceFixture, workspace: &Value| {
+        let (status, found) = fixture.admin(
+            "GET",
+            &format!("/v1/workspaces/{}", workspace["id"].as_str().unwrap()),
+            None,
+        );
+        assert_eq!(status, 200, "{found}");
+        found["timezone"].as_str().map(str::to_owned)
+    };
+
+    // First image update while default-timezone is Etc/UTC: the bot keeps
+    // America/Toronto and the zoneless workspace gets the default.
+    fixture.update_workspace(
+        proxy,
+        &["bot", "zoneless"],
+        &[&bot, &zoneless],
+        &[&bot, &zoneless],
+    );
+    assert_eq!(
+        stored_tz(&fixture, &bot).as_deref(),
+        Some("America/Toronto")
+    );
+    assert_eq!(
+        deployed_tz(&fixture, &bot).as_deref(),
+        Some("America/Toronto")
+    );
+    assert_eq!(stored_tz(&fixture, &zoneless).as_deref(), Some("Etc/UTC"));
+    assert_eq!(deployed_tz(&fixture, &zoneless).as_deref(), Some("Etc/UTC"));
+
+    // Neither is behind on the same release, even after default-timezone changes.
+    fixture.update_workspace(proxy, &["bot", "zoneless"], &[&bot, &zoneless], &[]);
+    set_setting(&fixture.url, "default-timezone", "Europe/London");
+    fixture.update_workspace(proxy, &["bot", "zoneless"], &[&bot, &zoneless], &[]);
+
+    // A later image update after default-timezone changed still keeps each zone.
+    let output = run_released_adm(
+        &fixture,
+        "v9.9.10",
+        proxy,
+        &["update-workspace", "bot", "zoneless"],
+    );
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    assert_eq!(
+        stored_tz(&fixture, &bot).as_deref(),
+        Some("America/Toronto")
+    );
+    assert_eq!(
+        deployed_tz(&fixture, &bot).as_deref(),
+        Some("America/Toronto")
+    );
+    assert_eq!(stored_tz(&fixture, &zoneless).as_deref(), Some("Etc/UTC"));
+    assert_eq!(deployed_tz(&fixture, &zoneless).as_deref(), Some("Etc/UTC"));
+
+    // Resuming a failed update with the same operation ID after a lifecycle
+    // restart (and another default-timezone change) keeps the same result for
+    // both a workspace with a zone and one that got the default at admission.
+    let fail_update = |fixture: &MaintenanceFixture, version: &str, name: &str| {
+        fs::write(fixture.root.path().join("fail-wait"), "yes").unwrap();
+        let failed = run_released_adm(fixture, version, proxy, &["update-workspace", name]);
+        fs::remove_file(fixture.root.path().join("fail-wait")).unwrap();
+        let report = update_report(fixture, &failed);
+        assert!(!failed.status.success(), "{report}");
+        String::from_utf8_lossy(&failed.stderr)
+            .split("--operation-id ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{report}"))
+            .split('`')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let bot_op = fail_update(&fixture, "v9.9.11", "bot");
+    let zoneless_op = fail_update(&fixture, "v9.9.11", "zoneless-resume");
+    set_setting(&fixture.url, "default-timezone", "Asia/Tokyo");
+    fixture.restart();
+
+    for (workspace, op, expected_tz) in [
+        (&bot, bot_op, "America/Toronto"),
+        (&zoneless_resume, zoneless_op, "Europe/London"),
+    ] {
+        let resumed = run_released_adm(
+            &fixture,
+            "v9.9.11",
+            proxy,
+            &[
+                "update-workspace",
+                workspace["id"].as_str().unwrap(),
+                "--operation-id",
+                &op,
+            ],
+        );
+        let report = update_report(&fixture, &resumed);
+        assert!(resumed.status.success(), "{report}");
+        assert_eq!(stored_tz(&fixture, workspace).as_deref(), Some(expected_tz));
+        assert_eq!(
+            deployed_tz(&fixture, workspace).as_deref(),
+            Some(expected_tz)
+        );
+    }
+}
+
 /// ADM-303: a workspace learns its image build from `DEV_IMAGE`. One that an
 /// older release started has none: a new lifecycle and `adm update` leave it
 /// running, and only `adm update-workspace` replaces it.

@@ -71,7 +71,7 @@ const SETTINGS: &[Setting] = &[
     },
     Setting {
         key: crate::installation_defaults::DEFAULT_TIMEZONE,
-        description: "the clock of every workspace created without --timezone, as an IANA zone name such as America/Toronto; unset, UTC. Existing workspaces keep theirs until adm update-workspace",
+        description: "the clock of every workspace created without --timezone, as an IANA zone name such as America/Toronto; unset, UTC. Existing workspaces keep theirs; only one with no zone at all gets this at its next adm update-workspace",
         choices: &[],
         default: None,
     },
@@ -242,35 +242,40 @@ struct DescribedSetting {
     description: &'static str,
 }
 
+pub(crate) fn read_installation_settings(
+    connection: &rusqlite::Connection,
+) -> Result<StoredSettings> {
+    let row = connection
+        .query_row(
+            "SELECT revision,document,updated_at FROM installation_settings WHERE singleton=1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(match row {
+        None => StoredSettings {
+            revision: 0,
+            values: Map::new(),
+            updated_at: None,
+        },
+        Some((revision, document, updated_at)) => StoredSettings {
+            revision: revision as u64,
+            values: serde_json::from_str(&document)
+                .context("the lifecycle's installation settings are corrupt")?,
+            updated_at: Some(updated_at as u64),
+        },
+    })
+}
+
 impl WorkspaceStore {
     pub fn installation_settings(&self) -> Result<StoredSettings> {
-        let row = self
-            .connection
-            .query_row(
-                "SELECT revision,document,updated_at FROM installation_settings WHERE singleton=1",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        Ok(match row {
-            None => StoredSettings {
-                revision: 0,
-                values: Map::new(),
-                updated_at: None,
-            },
-            Some((revision, document, updated_at)) => StoredSettings {
-                revision: revision as u64,
-                values: serde_json::from_str(&document)
-                    .context("the lifecycle's installation settings are corrupt")?,
-                updated_at: Some(updated_at as u64),
-            },
-        })
+        read_installation_settings(&self.connection)
     }
 
     /// Sets one value (`None` unsets it) when the document is still at

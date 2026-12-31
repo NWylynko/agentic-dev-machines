@@ -59,7 +59,7 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CheckRequest {
-    /// An `OperationRequest`, once the installation's defaults are filled in.
+    /// An `OperationRequest` (`Update`).
     #[serde(default)]
     update: Value,
     #[serde(default)]
@@ -69,8 +69,7 @@ struct CheckRequest {
 }
 
 fn answer_check(call: &Call) -> Answer<UpdateCheck> {
-    let mut request: CheckRequest = call.body()?;
-    crate::installation_defaults::apply_to_request(&call.cli().store()?, &mut request.update)?;
+    let request: CheckRequest = call.body()?;
     let update: OperationRequest = serde_json::from_value(request.update)
         .context("decode the workspace update to check")
         .map_err(BadBody::from)?;
@@ -140,7 +139,7 @@ fn check(
         // An update of a stopped workspace only records them, so it is cheap
         // where this can't tell (a re-pushed tag).
         let mut updated = workspace.clone();
-        updated.apply_update(update)?;
+        updated.apply_update(update, &store.connection)?;
         return Ok(UpdateCheck {
             current: serde_json::to_value(&updated)? == serde_json::to_value(&workspace)?,
             same_build: *image == workspace.image,
@@ -188,7 +187,7 @@ fn check(
         });
     }
     let mut updated = workspace.clone();
-    updated.apply_update(update)?;
+    updated.apply_update(update, &store.connection)?;
     // The same build under another name is no change.
     updated.image = workspace.image;
     let differing = differing_resources(cli, &updated)?;
