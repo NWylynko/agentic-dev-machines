@@ -12560,6 +12560,13 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (status_port, status_server) = start_runtime_status_server(root.path());
+    fs::write(
+        root.path().join("runtime-status-port"),
+        status_port.to_string(),
+    )
+    .unwrap();
+    fs::write(root.path().join("runtime-ip"), "127.0.0.1").unwrap();
     let (url, port) = lifecycle_url();
     fs::write(root.path().join("lifecycle-url"), &url).unwrap();
     let _service = start_service(root.path(), port);
@@ -12630,6 +12637,14 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
         !exec_log.contains(shell["namespace"].as_str().unwrap()),
         "nothing is started in a workspace with no agent: {exec_log}"
     );
+    fs::write(
+        root.path().join(format!(
+            "runtime-status-{}.json",
+            shell["id"].as_str().unwrap()
+        )),
+        r#"{"activity":{"status":"none"}}"#,
+    )
+    .unwrap();
     let list = adm(&["list"]);
     let table = String::from_utf8_lossy(&list.stdout);
     let row = table
@@ -12786,6 +12801,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     let admitted = bot_create("7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e13", &pi_spec);
     assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
 
+    stop_runtime_status_server(status_port, status_server);
     stop_http_stub(runner_port, runner);
     stop_http_stub(authority_port, authority);
 }
@@ -15999,6 +16015,151 @@ fn a_slow_pod_list_leaves_the_runtimes_their_own_time() {
     assert!(
         hung["error"].as_str().unwrap().contains("timed out"),
         "it was asked: {hung}"
+    );
+}
+
+/// ADM-340: a ready workspace without an agent whose runtime does not answer
+/// shows `unavailable` with its reason in `adm list`, `adm status` and
+/// `adm list --json`; one that answers and a stopped one stay unchanged.
+#[test]
+fn a_workspace_without_an_agent_shows_unavailable_when_its_runtime_does_not_answer() {
+    let fixture = start_maintenance_fixture();
+    let shell_spec = |name: &str| {
+        let mut spec = workspace_spec(name);
+        spec["harness"] = "none".into();
+        spec["model"] = Value::Null;
+        spec
+    };
+    let answers = fixture.ready_workspace(shell_spec("answers"));
+    let hangs = fixture.ready_workspace(shell_spec("hangs"));
+    let (stopped, _) = fixture.stopped(shell_spec("stopped"));
+    let id = |workspace: &Value| workspace["id"].as_str().unwrap().to_owned();
+    let (answers_id, hangs_id, stopped_id) = (id(&answers), id(&hangs), id(&stopped));
+    // What `packages/runner/src/main.ts` really returns for `--harness none`.
+    for workspace_id in [&answers_id, &hangs_id] {
+        fs::write(
+            fixture.file(&format!("runtime-status-{workspace_id}.json")),
+            r#"{"activity":{"status":"none"}}"#,
+        )
+        .unwrap();
+    }
+
+    let status_cells = |text: &str| -> Vec<String> {
+        text.lines()
+            .nth(1)
+            .unwrap_or("")
+            .split("  ")
+            .map(str::trim)
+            .filter(|cell| !cell.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+
+    // Baseline: an answering workspace without an agent and a stopped one.
+    let (answers_status, _) = fixture.cli_ok(&["status", "answers"]);
+    let row = status_cells(&answers_status);
+    assert_eq!(
+        row[..7],
+        [
+            "answers", "coding", "none", "ready", "disabled", "Ready", "none"
+        ],
+        "{answers_status}"
+    );
+    assert!(
+        !answers_status.contains("Agent unavailable"),
+        "{answers_status}"
+    );
+
+    let (stopped_status, _) = fixture.cli_ok(&["status", "stopped"]);
+    let row = status_cells(&stopped_status);
+    assert_eq!(
+        row[..7],
+        [
+            "stopped", "coding", "none", "stopped", "disabled", "stopped", "none"
+        ],
+        "{stopped_status}"
+    );
+    assert!(
+        !stopped_status.contains("Agent unavailable"),
+        "{stopped_status}"
+    );
+
+    // Now `hangs` stops answering; the lifecycle times out and marks its
+    // `runtime_status.activity` unavailable.
+    fs::write(fixture.file(&format!("runtime-status-hold-{hangs_id}")), "").unwrap();
+
+    let (list, _) = fixture.cli_ok(&["list"]);
+    let list_activity = |name: &str| {
+        list.lines()
+            .find(|line| line.starts_with(&format!("{name} ")))
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or_else(|| panic!("missing row for {name}:\n{list}"))
+    };
+    assert_eq!(list_activity("answers"), "ready", "{list}");
+    assert_eq!(list_activity("stopped"), "stopped", "{list}");
+    assert_eq!(list_activity("hangs"), "unavailable", "{list}");
+    assert!(
+        list.lines().any(|line| {
+            line.contains(&format!("Agent unavailable for hangs ({hangs_id}):"))
+                && line.contains("timed out")
+        }),
+        "{list}"
+    );
+    assert!(
+        !list.contains(&format!("for answers ({answers_id})")),
+        "{list}"
+    );
+    assert!(
+        !list.contains(&format!("for stopped ({stopped_id})")),
+        "{list}"
+    );
+
+    let (hangs_status, _) = fixture.cli_ok(&["status", "hangs"]);
+    let row = status_cells(&hangs_status);
+    assert_eq!(
+        row[..7],
+        [
+            "hangs",
+            "coding",
+            "none",
+            "ready",
+            "disabled",
+            "Ready",
+            "unavailable"
+        ],
+        "{hangs_status}"
+    );
+    assert!(
+        hangs_status.lines().any(|line| {
+            line.contains(&format!("Agent unavailable for hangs ({hangs_id}):"))
+                && line.contains("timed out")
+        }),
+        "{hangs_status}"
+    );
+
+    let (listed_json, _) = fixture.cli_ok(&["list", "--json"]);
+    let listed: Value = serde_json::from_str(&listed_json).unwrap();
+    let entry = |workspace_id: &str| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == workspace_id)
+            .unwrap()
+    };
+    assert_eq!(entry(&answers_id)["activity"], json!({"status":"none"}));
+    assert_eq!(entry(&stopped_id)["activity"], json!({"status":"none"}));
+    let hung = entry(&hangs_id);
+    assert_eq!(hung["activity"]["status"], "unavailable", "{hung}");
+    assert!(
+        hung["activity"]["error"]
+            .as_str()
+            .is_some_and(|error| error.contains("timed out")),
+        "{hung}"
+    );
+    assert_eq!(
+        hung["activity"], hung["runtime_status"]["activity"],
+        "{hung}"
     );
 }
 
