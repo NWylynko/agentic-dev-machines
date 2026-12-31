@@ -116,6 +116,7 @@ elif args[0] == 'apply':
     print('applied')
 elif args[0] == 'wait':
     # A Pod that isn't up yet: its test starts the real runner meanwhile.
+    if (root / 'hold-wait').exists(): (root / 'waiting').touch()
     while (root / 'hold-wait').exists(): time.sleep(.05)
     print('condition met')
 elif args[:2] == ['delete', 'namespace']:
