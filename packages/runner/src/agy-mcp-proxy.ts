@@ -41,6 +41,7 @@ import {
 import type { WorkspaceConfig } from "./types.ts";
 
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
+const TOOL_LIST_PROBE_TIMEOUT_MS = 2_000;
 
 class ProxyBodyError extends Error {
   readonly kind: "tooLarge" | "notJson" | "notAnObject";
@@ -103,7 +104,7 @@ export class AgyMcpProxy {
   private server?: Server;
   private port?: number;
   private upstreams = new Map<string, CachedUpstream>();
-  private toolListFailedSinceLoad = false;
+  private failedToolLists = new Set<string>();
   private closed = false;
 
   constructor(options: AgyMcpProxyOptions) {
@@ -195,12 +196,54 @@ export class AgyMcpProxy {
 
   /** Whether any connector `tools/list` failed since the last agy load. */
   hasFailedToolList(): boolean {
-    return this.toolListFailedSinceLoad;
+    return this.failedToolLists.size > 0;
   }
 
-  /** Clears the failed `tools/list` flag right before loading agy. */
+  /** Clears the failed `tools/list` set right before loading agy. */
   clearFailedToolList(): void {
-    this.toolListFailedSinceLoad = false;
+    this.failedToolLists.clear();
+  }
+
+  /**
+   * Re-probes connectors whose `tools/list` failed since the last agy load,
+   * with a short time limit. Returns true only if at least one now succeeds
+   * so agy does not restart before every prompt while a connector stays broken.
+   */
+  async probeRecoveredToolLists(
+    timeoutMs = TOOL_LIST_PROBE_TIMEOUT_MS,
+  ): Promise<boolean> {
+    if (this.failedToolLists.size === 0) return false;
+    let recovered = false;
+    for (const name of [...this.failedToolLists]) {
+      const entry = this.findConnector(name);
+      if (!entry) {
+        this.failedToolLists.delete(name);
+        continue;
+      }
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          this.listConnectorTools(name, controller.signal),
+          new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(() => {
+              controller.abort();
+              reject(new Error("tool list probe timed out"));
+            }, timeoutMs);
+            timer.unref();
+          }),
+        ]);
+        if (!controller.signal.aborted) {
+          this.failedToolLists.delete(name);
+          recovered = true;
+        }
+      } catch {
+        // Still broken or timed out: leave recorded and do not restart agy.
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    return recovered;
   }
 
   /** Closes cached upstream clients for connectors that moved or disappeared. */
@@ -386,9 +429,10 @@ export class AgyMcpProxy {
     if (method === "tools/list") {
       try {
         const tools = await this.listConnectorTools(name);
+        this.failedToolLists.delete(name);
         return reply({ tools });
       } catch (error) {
-        this.toolListFailedSinceLoad = true;
+        this.failedToolLists.add(name);
         return rpcError(
           -32000,
           `Failed to list tools for MCP connector ${name}: ${describeMcpError(error)}`,
@@ -413,6 +457,7 @@ export class AgyMcpProxy {
   private async fetchAccessToken(
     name: string,
     rejectedToken?: string,
+    signal?: AbortSignal,
   ): Promise<string> {
     if (!this.lifecycle)
       throw new Error(`No lifecycle configured for connector ${name}`);
@@ -431,7 +476,9 @@ export class AgyMcpProxy {
           name,
           ...(rejectedToken ? { rejectedToken } : {}),
         }),
-        signal: AbortSignal.timeout(15_000),
+        signal: signal
+          ? AbortSignal.any([AbortSignal.timeout(15_000), signal])
+          : AbortSignal.timeout(15_000),
       },
     );
     const value = (await response.json().catch(() => ({}))) as {
@@ -450,6 +497,7 @@ export class AgyMcpProxy {
 
   private async getUpstream(
     entry: ConnectorCatalogView,
+    signal?: AbortSignal,
   ): Promise<CachedUpstream> {
     const existing = this.upstreams.get(entry.name);
     if (
@@ -458,14 +506,18 @@ export class AgyMcpProxy {
       existing.revision === entry.revision
     ) {
       // Revalidate token on every call: sign-out or removal fails immediately.
-      existing.accessToken = await this.fetchAccessToken(entry.name);
+      existing.accessToken = await this.fetchAccessToken(
+        entry.name,
+        undefined,
+        signal,
+      );
       return existing;
     }
     if (existing) {
       this.upstreams.delete(entry.name);
       await existing.client.close().catch(() => {});
     }
-    const token = await this.fetchAccessToken(entry.name);
+    const token = await this.fetchAccessToken(entry.name, undefined, signal);
     const client = new McpClient({ name: `adm-${entry.name}`, version: "1" });
     const cached: CachedUpstream = {
       url: entry.url,
@@ -497,15 +549,20 @@ export class AgyMcpProxy {
       await client.close().catch(() => {});
       throw error;
     }
-    if (this.closed) {
+    if (this.closed || signal?.aborted) {
       await client.close().catch(() => {});
-      throw new Error("agy MCP proxy is closed");
+      throw new Error(
+        this.closed ? "agy MCP proxy is closed" : "tool list probe aborted",
+      );
     }
     this.upstreams.set(entry.name, cached);
     return cached;
   }
 
-  private async listConnectorTools(name: string): Promise<Tool[]> {
+  private async listConnectorTools(
+    name: string,
+    signal?: AbortSignal,
+  ): Promise<Tool[]> {
     const entry = this.findConnector(name);
     if (!entry)
       throw new Error(
@@ -514,7 +571,7 @@ export class AgyMcpProxy {
     if (entry.status === "sign_in_required") return [];
     if (entry.status !== "connected")
       throw new Error(entry.error ?? `MCP connector ${name} is unavailable`);
-    const upstream = await this.getUpstream(entry);
+    const upstream = await this.getUpstream(entry, signal);
     const tools = await upstream.client.listTools();
     return tools.filter(
       (tool) => !this.hiddenTools.has(`${name}:${tool.name}`),

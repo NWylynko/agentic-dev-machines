@@ -9,6 +9,12 @@ import { EventEmitter } from "node:events";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { WorkspaceAgentsFile } from "./agents-file.ts";
+import {
+  agyGoogleGatewayFromEnvironment,
+  AgyGoogleProxy,
+  type AgyGoogleGatewayConfig,
+  writePlaceholderAgyLogin,
+} from "./agy-google-proxy.ts";
 import { AgyMcpProxy, type AgyMcpServerConfig } from "./agy-mcp-proxy.ts";
 import { CODING_BROWSER_NOTE } from "./browser.ts";
 import { CLAUDE_RESUME_LIMIT, CLAUDE_RESUME_PROMPT } from "./claude-resume.ts";
@@ -113,6 +119,14 @@ export type AgySessionOptions = {
   command?: string;
   /** State directory for session.json, inputs.json, and instructions/. */
   stateDirectory?: string;
+  /** Runner-owned 0700 state directory for ephemeral proxy TLS keys and CA bundle. */
+  runnerStateDirectory?: string;
+  /** Google gateway URL + Pod token file (defaults to ADM_AGY_GATEWAY_URL + ADM_AGY_GATEWAY_TOKEN_FILE). */
+  googleGateway?: AgyGoogleGatewayConfig;
+  /** Override certificate renewal delay for tests (default: 25 days). */
+  googleProxyRenewAfterMs?: number;
+  /** Optional system CA bundle override for the Google proxy. */
+  googleProxySystemCaFile?: string;
   /** Additional environment variables for the child process. */
   env?: NodeJS.ProcessEnv;
   /** Maximum time start() waits for agy to finish initialize + load/new + set_model. */
@@ -261,6 +275,7 @@ export class AgySession {
   private readonly resumeLimit: number;
   private readonly cutOffResumeRetryDelayMs: number;
   private readonly proxy: AgyMcpProxy;
+  private readonly googleProxy?: AgyGoogleProxy;
   private readonly dynamicNoteSources: (() => Promise<string | undefined>)[];
   private readonly stateEvents = new EventEmitter().setMaxListeners(0);
 
@@ -275,6 +290,9 @@ export class AgySession {
   private sessionId?: string;
   private exitError?: string;
   private turnError?: string;
+  private certRenewalNeeded = false;
+  private certRenewalInFlight = false;
+  private reportedGatewayFailureSeq = 0;
   private nextRpcId = 1;
   private nextTurnId = 1;
   private activeTurn?: TurnRecord;
@@ -328,6 +346,27 @@ export class AgySession {
       connectorLifecycle: options?.connectorLifecycle,
       assertActive: options?.assertActive,
     });
+    const gatewayConfig =
+      options?.googleGateway ??
+      agyGoogleGatewayFromEnvironment(
+        options?.env ? { ...process.env, ...options.env } : process.env,
+      );
+    if (gatewayConfig) {
+      this.googleProxy = new AgyGoogleProxy({
+        gatewayUrl: gatewayConfig.url,
+        gatewayTokenFile: gatewayConfig.tokenFile,
+        stateDirectory: join(
+          options?.runnerStateDirectory ?? this.state,
+          "agy-google-proxy",
+        ),
+        systemCaFile: options?.googleProxySystemCaFile,
+        renewAfterMs: options?.googleProxyRenewAfterMs,
+        onRenewalDue: () => {
+          this.certRenewalNeeded = true;
+          this.maybeRenewGoogleCert();
+        },
+      });
+    }
     this.dynamicNoteSources = [];
     if (config.environment === "pod") {
       this.dynamicNoteSources.push(
@@ -496,6 +535,16 @@ export class AgySession {
       await guarded(mkdir(this.state, { recursive: true }));
       await guarded(mkdir(this.instructionsDirectory, { recursive: true }));
       await guarded(this.proxy.ensureStarted());
+      if (this.googleProxy) {
+        await guarded(this.googleProxy.start());
+        this.certRenewalNeeded = false;
+        const home = this.env?.HOME ?? process.env.HOME;
+        if (!home)
+          throw new Error(
+            "HOME is required to write agy's placeholder login file",
+          );
+        await guarded(writePlaceholderAgyLogin(home));
+      }
       await guarded(this.refreshGuidance());
       await guarded(this.proxy.syncUpstreams());
       this.proxy.clearFailedToolList();
@@ -586,10 +635,14 @@ export class AgySession {
         if (this.proc === proc) this.proc = undefined;
         this.trackExiting(this.terminate(proc));
       }
+      if (this.googleProxy && this.epoch === myEpoch) {
+        await this.googleProxy.stop().catch(() => {});
+      }
       if (this.epoch === myEpoch && !this.exitError) {
-        this.exitError = (
+        const raw = (
           error instanceof Error ? error.message : String(error)
         ).slice(0, MAX_ERROR_CHARS);
+        this.exitError = this.decorateGatewayError(raw) ?? raw;
       }
       this.emitChange();
       throw error;
@@ -623,9 +676,15 @@ export class AgySession {
     this.stateEvents.emit("close");
     if (this.startPromise) await this.startPromise.catch(() => {});
     await this.waitForExiting();
+    if (this.googleProxy) await this.googleProxy.stop().catch(() => {});
     await this.stateWrite;
     await this.inputsWrite;
     this.emitChange();
+  }
+
+  /** Marks the Google proxy's certificate due for renewal once agy is idle. */
+  renewGoogleCertWhenIdle(): void {
+    this.googleProxy?.triggerRenewal();
   }
 
   /**
@@ -805,14 +864,16 @@ export class AgySession {
       }
 
       // Refresh guidance (shared AGENTS.md, disk/Docker/connector notes) and
-      // reload agy if the connector catalog changed while idle.
+      // reload agy if the connector catalog changed, a failed connector tool
+      // list now succeeds again, or TLS cert renewal is due while idle.
       await this.refreshGuidance();
       await this.proxy.syncUpstreams();
       if (
         !this.activeTurn &&
         proc.openPrompts.size === 0 &&
-        (this.connectorsSnapshotKey() !== this.loadedConnectorsKey ||
-          this.proxy.hasFailedToolList())
+        (this.certRenewalNeeded ||
+          this.connectorsSnapshotKey() !== this.loadedConnectorsKey ||
+          (await this.proxy.probeRecoveredToolLists()))
       ) {
         await this.close();
         await this.start();
@@ -989,7 +1050,21 @@ export class AgySession {
         if (stopReason === "cancelled") {
           turn.cancelled = true;
         } else if (stopReason && stopReason !== "end_turn") {
-          turn.error = `agy stopped the turn (${stopReason})`;
+          const raw = `agy stopped the turn (${stopReason})`;
+          turn.error = this.decorateGatewayError(raw) ?? raw;
+        } else if (turn.openPrompts.size === 0 && !turn.error) {
+          const last = this.historyState.events.at(-1);
+          const reply =
+            turn.hasReply && last?.kind === "assistant" ? last.text : "";
+          if (!reply.trim()) {
+            const gatewayError = this.decorateGatewayError("", true);
+            if (gatewayError) turn.error = gatewayError;
+          } else {
+            const failure = this.googleProxy?.lastFailure();
+            if (failure && failure.seq > this.reportedGatewayFailureSeq) {
+              this.reportedGatewayFailureSeq = failure.seq;
+            }
+          }
         }
         this.endTurn(turn);
         this.emitChange();
@@ -1000,9 +1075,10 @@ export class AgySession {
         turn.openPrompts.delete(rpcId);
         this.lastActivityAt = Date.now();
         if (!proc.closed) {
-          turn.error = (
+          const raw = (
             error instanceof Error ? error.message : String(error)
           ).slice(0, MAX_ERROR_CHARS);
+          turn.error = this.decorateGatewayError(raw) ?? raw;
           this.endTurn(turn);
         }
         this.emitChange();
@@ -1184,11 +1260,13 @@ export class AgySession {
     if (turn.outcome) return;
     if (turn.error) {
       this.turnError = turn.error;
+      this.historyState.addError(turn.error);
       this.settleTurn(turn, {
         status: "failed",
         seq: this.historyState.events.length,
         error: turn.error,
       });
+      this.maybeRenewGoogleCert();
       return;
     }
     if (turn.cancelled) {
@@ -1198,6 +1276,7 @@ export class AgySession {
         seq: this.historyState.events.length,
         error: "The turn was interrupted",
       });
+      this.maybeRenewGoogleCert();
       return;
     }
     if (this.historyState.pendingQuestion) {
@@ -1216,6 +1295,7 @@ export class AgySession {
       seq: this.historyState.events.length,
       reply,
     });
+    this.maybeRenewGoogleCert();
   }
 
   private settleTurn(turn: TurnRecord, outcome: TurnOutcome) {
@@ -1243,6 +1323,14 @@ export class AgySession {
   }
 
   private spawnProcess(): AgyProcess {
+    const childEnv: NodeJS.ProcessEnv = this.env
+      ? { ...process.env, ...this.env }
+      : { ...process.env };
+    if (this.googleProxy) {
+      delete childEnv.ADM_AGY_GATEWAY_URL;
+      delete childEnv.ADM_AGY_GATEWAY_TOKEN_FILE;
+      Object.assign(childEnv, this.googleProxy.agyEnv(childEnv));
+    }
     const child = spawn(
       this.command,
       [
@@ -1253,7 +1341,7 @@ export class AgySession {
       ],
       {
         cwd: this.cwd,
-        env: this.env ? { ...process.env, ...this.env } : process.env,
+        env: childEnv,
         stdio: ["pipe", "pipe", "pipe"],
       },
     );
@@ -1343,7 +1431,10 @@ export class AgySession {
       clearTimeout(proc.exitTimer);
       proc.exitTimer = undefined;
     }
-    const message = reason.slice(0, MAX_ERROR_CHARS);
+    const rawMessage = reason.slice(0, MAX_ERROR_CHARS);
+    const message = proc.closing
+      ? rawMessage
+      : (this.decorateGatewayError(rawMessage) ?? rawMessage);
     const error = new Error(message);
     for (const pending of proc.pendingRpc.values()) pending.reject(error);
     proc.pendingRpc.clear();
@@ -1706,6 +1797,71 @@ export class AgySession {
     }
   }
 
+  private decorateGatewayError(
+    detail: string,
+    onlyUnreported = false,
+  ): string | undefined {
+    const failure = this.googleProxy?.lastFailure();
+    if (!failure) return undefined;
+    if (onlyUnreported && failure.seq <= this.reportedGatewayFailureSeq)
+      return undefined;
+    this.reportedGatewayFailureSeq = failure.seq;
+    if (!detail) return failure.message;
+    if (detail.includes(failure.message))
+      return detail.slice(0, MAX_ERROR_CHARS);
+    return `${failure.message} (${detail})`.slice(0, MAX_ERROR_CHARS);
+  }
+
+  private maybeRenewGoogleCert(): void {
+    if (
+      !this.certRenewalNeeded ||
+      !this.googleProxy ||
+      this.shutDown ||
+      this.certRenewalInFlight
+    )
+      return;
+    if (
+      !this.proc ||
+      !this.ready ||
+      this.proc.closed ||
+      this.activeTurn ||
+      this.proc.openPrompts.size > 0 ||
+      this.turnError ||
+      this.exitError ||
+      this.historyState.pendingQuestion ||
+      this.pendingCutOff
+    )
+      return;
+    this.certRenewalInFlight = true;
+    void this.serialized(async () => {
+      if (
+        this.shutDown ||
+        !this.certRenewalNeeded ||
+        !this.proc ||
+        !this.ready ||
+        this.proc.closed ||
+        this.activeTurn ||
+        this.proc.openPrompts.size > 0 ||
+        this.turnError ||
+        this.exitError ||
+        this.historyState.pendingQuestion ||
+        this.pendingCutOff
+      )
+        return;
+      await this.close();
+      if (!this.shutDown) await this.start();
+    })
+      .catch((error) => {
+        if (this.shutDown) return;
+        this.log("error", "agy_google_cert_renewal_failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      })
+      .finally(() => {
+        this.certRenewalInFlight = false;
+      });
+  }
+
   private log(
     level: "info" | "error",
     event: string,
@@ -1801,6 +1957,13 @@ class HistoryAccumulator {
     this.sawBreakSinceAssistant = false;
     if (this.events.at(-1)?.kind !== "interrupted")
       this.events.push({ kind: "interrupted" });
+  }
+
+  addError(text: string) {
+    this.lastUserMessageId = undefined;
+    this.lastAssistantMessageId = undefined;
+    this.sawBreakSinceAssistant = false;
+    this.events.push({ kind: "error", text });
   }
 
   clearPendingQuestion() {
