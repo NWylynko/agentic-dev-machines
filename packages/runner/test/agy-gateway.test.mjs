@@ -20,12 +20,23 @@ import {
   createAgyGateway,
   GOOGLE_CONNECT_TIMEOUT_MS,
   GOOGLE_IDLE_TIMEOUT_MS,
+  MAX_BUFFERED_BODY_BYTES_PER_WORKSPACE,
+  MAX_BUFFERED_BODY_BYTES_TOTAL,
   MAX_OPEN_CALLS_PER_WORKSPACE,
+  MAX_POD_TOKEN_BYTES,
   MAX_REQUEST_BODY_BYTES,
+  MAX_WAITING_ADMISSIONS_PER_IP,
+  OPEN_CALL_RECHECK_GRACE_MS,
+  UPLOAD_STALL_TIMEOUT_MS,
 } from "../src/agy-gateway.ts";
 import { unusedFixedPort } from "./fixed-port.mjs";
 
 const sha256 = (value) => createHash("sha256").update(value).digest("hex");
+const makeJwt = (payload) =>
+  `eyJhbGciOiJSUzI1NiJ9.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.c2lnbmF0dXJl`;
+const POD_TOKEN_1 = makeJwt({ sub: "pod-1" });
+const POD_TOKEN_2 = makeJwt({ sub: "pod-2" });
+const POD_DENIED = makeJwt({ sub: "pod-denied" });
 
 function deferred() {
   let resolve, reject;
@@ -115,7 +126,7 @@ async function setupFixture(t, options = {}) {
   let lifecycleHandler =
     options.lifecycleHandler ??
     (async (_req, res, body) => {
-      if (body.token === "pod-token-1") {
+      if (body.token === POD_TOKEN_1) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -126,7 +137,7 @@ async function setupFixture(t, options = {}) {
         );
         return;
       }
-      if (body.token === "pod-token-2") {
+      if (body.token === POD_TOKEN_2) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(
           JSON.stringify({
@@ -193,12 +204,15 @@ async function setupFixture(t, options = {}) {
   });
 
   gateway.server.listen(0, "127.0.0.1");
+  gateway.controlServer.listen(0, "127.0.0.1");
   gateway.probeServer.listen(0, "127.0.0.1");
   await Promise.all([
     once(gateway.server, "listening"),
+    once(gateway.controlServer, "listening"),
     once(gateway.probeServer, "listening"),
   ]);
   const port = gateway.server.address().port;
+  const controlPort = gateway.controlServer.address().port;
   const probePort = gateway.probeServer.address().port;
 
   t.after(async () => {
@@ -212,6 +226,7 @@ async function setupFixture(t, options = {}) {
     dir,
     identityTokenFile,
     port,
+    controlPort,
     probePort,
     gateway,
     logs,
@@ -233,11 +248,17 @@ test("limit constants match specification", () => {
   assert.equal(MAX_OPEN_CALLS_PER_WORKSPACE, 16);
   assert.equal(GOOGLE_CONNECT_TIMEOUT_MS, 10_000);
   assert.equal(GOOGLE_IDLE_TIMEOUT_MS, 10 * 60 * 1000);
+  assert.equal(UPLOAD_STALL_TIMEOUT_MS, 60_000);
+  assert.equal(MAX_BUFFERED_BODY_BYTES_PER_WORKSPACE, 32 * 1024 * 1024);
+  assert.equal(MAX_BUFFERED_BODY_BYTES_TOTAL, 256 * 1024 * 1024);
+  assert.equal(MAX_WAITING_ADMISSIONS_PER_IP, 4);
+  assert.equal(MAX_POD_TOKEN_BYTES, 8 * 1024);
+  assert.equal(OPEN_CALL_RECHECK_GRACE_MS, 2 * 60 * 1000);
 });
 
 test("allowlist permits every specified Google RPC and userinfo endpoint with allowed queries", async (t) => {
   const fx = await setupFixture(t);
-  const auth = { authorization: "Bearer pod-token-1" };
+  const auth = { authorization: `Bearer ${POD_TOKEN_1}` };
 
   const rpcs = [
     "loadCodeAssist",
@@ -295,7 +316,7 @@ test("allowlist permits every specified Google RPC and userinfo endpoint with al
 
 test("allowlist refuses disallowed hosts, paths, methods, encodings, smuggling, queries, and CONNECT without reaching Google or lifecycle", async (t) => {
   const fx = await setupFixture(t);
-  const auth = { authorization: "Bearer pod-token-1" };
+  const auth = { authorization: `Bearer ${POD_TOKEN_1}` };
 
   const httpCases = [
     {
@@ -481,12 +502,12 @@ test("admission: reads identity token file each time, caches yes up to 2 min or 
   const p1 = sendRequest(fx.port, {
     method: "GET",
     path: "/google/www.googleapis.com/oauth2/v2/userinfo",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
   });
   const p2 = sendRequest(fx.port, {
     method: "GET",
     path: "/google/www.googleapis.com/oauth2/v2/userinfo",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
   });
   // Wait for lifecycle to receive the single question
   while (fx.lifecycleCalls.length === 0)
@@ -501,14 +522,14 @@ test("admission: reads identity token file each time, caches yes up to 2 min or 
     "Bearer gateway-sa-token-1",
   );
   assert.equal(fx.lifecycleCalls[0].url, "/v1/agy-gateway/admit");
-  assert.deepEqual(fx.lifecycleCalls[0].body, { token: "pod-token-1" });
+  assert.deepEqual(fx.lifecycleCalls[0].body, { token: POD_TOKEN_1 });
 
   // 2. Cached for 2 minutes
   now += 119_000;
   const cached = await sendRequest(fx.port, {
     method: "GET",
     path: "/google/www.googleapis.com/oauth2/v2/userinfo",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
   });
   assert.equal(cached.status, 200);
   assert.equal(admitCount, 1);
@@ -534,7 +555,7 @@ test("admission: reads identity token file each time, caches yes up to 2 min or 
   const afterTtl = await sendRequest(fx.port, {
     method: "GET",
     path: "/google/www.googleapis.com/oauth2/v2/userinfo",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
   });
   assert.equal(afterTtl.status, 200);
   assert.equal(admitCount, 2);
@@ -550,7 +571,7 @@ test("admission: reads identity token file each time, caches yes up to 2 min or 
       await sendRequest(fx.port, {
         method: "GET",
         path: "/google/www.googleapis.com/oauth2/v2/userinfo",
-        headers: { authorization: "Bearer pod-token-1" },
+        headers: { authorization: `Bearer ${POD_TOKEN_1}` },
       })
     ).status,
     200,
@@ -564,7 +585,7 @@ test("admission: reads identity token file each time, caches yes up to 2 min or 
       await sendRequest(fx.port, {
         method: "GET",
         path: "/google/www.googleapis.com/oauth2/v2/userinfo",
-        headers: { authorization: "Bearer pod-token-1" },
+        headers: { authorization: `Bearer ${POD_TOKEN_1}` },
       })
     ).status,
     200,
@@ -586,7 +607,7 @@ test("admission: reads identity token file each time, caches yes up to 2 min or 
     const denied1 = await sendRequest(fx.port, {
       method: "GET",
       path: "/google/www.googleapis.com/oauth2/v2/userinfo",
-      headers: { authorization: "Bearer pod-denied" },
+      headers: { authorization: `Bearer ${POD_DENIED}` },
     });
     assert.equal(denied1.status, 403);
     assert.deepEqual(JSON.parse(denied1.text), {
@@ -599,7 +620,7 @@ test("admission: reads identity token file each time, caches yes up to 2 min or 
     await sendRequest(fx.port, {
       method: "GET",
       path: "/google/www.googleapis.com/oauth2/v2/userinfo",
-      headers: { authorization: "Bearer pod-denied" },
+      headers: { authorization: `Bearer ${POD_DENIED}` },
     });
     assert.equal(calls, 2);
   }
@@ -622,14 +643,14 @@ test("admission: reads identity token file each time, caches yes up to 2 min or 
   const unreach = await sendRequest(deadFx.port, {
     method: "GET",
     path: "/google/www.googleapis.com/oauth2/v2/userinfo",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
   });
   assert.equal(unreach.status, 503);
   assert.equal(deadFx.googleCalls.length, 0);
 });
 
 test("headers filtering, no redirects (3xx -> 502), response header stripping, and token secrecy including echoed error bodies", async (t) => {
-  const podToken = "pod-identity-value-one";
+  const podToken = makeJwt({ sub: "pod-identity-value-one" });
   const accessToken = "google-upstream-token-value-one";
   const gatewayToken = "gateway-identity-value-one";
 
@@ -838,7 +859,7 @@ test("streaming: caller receives first SSE event before Google sends second, and
     port: fx.port,
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     agent: false,
   });
   req1.end("{}");
@@ -870,7 +891,7 @@ test("streaming: caller receives first SSE event before Google sends second, and
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
     headers: {
-      authorization: "Bearer pod-token-1",
+      authorization: `Bearer ${POD_TOKEN_1}`,
       "transfer-encoding": "chunked",
     },
     agent: false,
@@ -898,7 +919,7 @@ test("streaming: caller receives first SSE event before Google sends second, and
     port: fx.port,
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     agent: false,
   });
   req2.end("{}");
@@ -947,7 +968,7 @@ test("401 retry: retried once with new token and full body; 401 after first byte
   const retried = await sendRequest(fx.port, {
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     body: '{"msg":"keep-this-body"}',
   });
   assert.equal(retried.status, 200);
@@ -967,7 +988,7 @@ test("401 retry: retried once with new token and full body; 401 after first byte
   const still401 = await sendRequest(fx.port, {
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     body: "{}",
   });
   assert.equal(still401.status, 401);
@@ -985,7 +1006,7 @@ test("401 retry: retried once with new token and full body; 401 after first byte
   const r500 = await sendRequest(fx.port, {
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     body: "{}",
   });
   assert.equal(r500.status, 500);
@@ -1000,7 +1021,7 @@ test("401 retry: retried once with new token and full body; 401 after first byte
   const rDrop = await sendRequest(fx.port, {
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     body: "{}",
   });
   assert.equal(rDrop.status, 502);
@@ -1020,7 +1041,7 @@ test("401 retry: retried once with new token and full body; 401 after first byte
     port: fx.port,
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     agent: false,
   });
   reqAfter.end("{}");
@@ -1079,7 +1100,7 @@ test("POST /v1/recheck: ends revoked open stream on both sides, refuses next cal
     port: fx.port,
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     agent: false,
   });
   req.end("{}");
@@ -1091,7 +1112,7 @@ test("POST /v1/recheck: ends revoked open stream on both sides, refuses next cal
   // Coalescing: 5 concurrent /v1/recheck calls while pass 1 is held -> at most 2 passes (1 running + 1 waiting)
   recheckAdmitGate = deferred();
   const recheckPromises = Array.from({ length: 5 }, () =>
-    sendRequest(fx.port, { method: "POST", path: "/v1/recheck" }),
+    sendRequest(fx.controlPort, { method: "POST", path: "/v1/recheck" }),
   );
   while (admitCalls < 2) await new Promise((r) => setImmediate(r));
   // Release pass 1 (and allow pass 2 immediately)
@@ -1113,7 +1134,7 @@ test("POST /v1/recheck: ends revoked open stream on both sides, refuses next cal
   res.on("error", () => callerEnded.resolve("errored"));
   res.resume();
 
-  const revokeRecheck = await sendRequest(fx.port, {
+  const revokeRecheck = await sendRequest(fx.controlPort, {
     method: "POST",
     path: "/v1/recheck",
   });
@@ -1131,7 +1152,7 @@ test("POST /v1/recheck: ends revoked open stream on both sides, refuses next cal
   const next = await sendRequest(fx.port, {
     method: "GET",
     path: "/google/www.googleapis.com/oauth2/v2/userinfo",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
   });
   assert.equal(next.status, 403);
   assert.deepEqual(JSON.parse(next.text), {
@@ -1162,7 +1183,7 @@ test("limits: two workspaces have independent 16-call limits, body > limit is 41
       port: fx.port,
       method: "POST",
       path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
-      headers: { authorization: "Bearer pod-token-1" },
+      headers: { authorization: `Bearer ${POD_TOKEN_1}` },
       agent: false,
     });
     req.end("{}");
@@ -1176,7 +1197,7 @@ test("limits: two workspaces have independent 16-call limits, body > limit is 41
   const blocked = await sendRequest(fx.port, {
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     body: "{}",
   });
   assert.equal(blocked.status, 429);
@@ -1185,7 +1206,7 @@ test("limits: two workspaces have independent 16-call limits, body > limit is 41
   const ws2 = await sendRequest(fx.port, {
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
-    headers: { authorization: "Bearer pod-token-2" },
+    headers: { authorization: `Bearer ${POD_TOKEN_2}` },
     body: "{}",
   });
   assert.equal(ws2.status, 200);
@@ -1198,7 +1219,7 @@ test("limits: two workspaces have independent 16-call limits, body > limit is 41
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
     headers: {
-      authorization: "Bearer pod-token-1",
+      authorization: `Bearer ${POD_TOKEN_1}`,
       "content-length": "1025",
     },
     body: "x".repeat(1025),
@@ -1211,7 +1232,7 @@ test("limits: two workspaces have independent 16-call limits, body > limit is 41
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
     headers: {
-      authorization: "Bearer pod-token-1",
+      authorization: `Bearer ${POD_TOKEN_1}`,
       "transfer-encoding": "chunked",
     },
     agent: false,
@@ -1235,7 +1256,7 @@ test("limits: two workspaces have independent 16-call limits, body > limit is 41
   const timedOut = await sendRequest(slowFx.port, {
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     body: "{}",
   });
   assert.equal(timedOut.status, 504);
@@ -1262,7 +1283,7 @@ test("limits: two workspaces have independent 16-call limits, body > limit is 41
   const connTimedOut = await sendRequest(connFx.port, {
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     body: "{}",
   });
   assert.equal(connTimedOut.status, 504);
@@ -1313,7 +1334,7 @@ test("HTTPS upstream verifies TLS certificates by default", async (t) => {
   const rejected = await sendRequest(untrusted.port, {
     method: "GET",
     path: "/google/www.googleapis.com/oauth2/v2/userinfo",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
   });
   assert.equal(rejected.status, 502);
 
@@ -1330,7 +1351,7 @@ test("HTTPS upstream verifies TLS certificates by default", async (t) => {
   const ok = await sendRequest(trusted.port, {
     method: "GET",
     path: "/google/www.googleapis.com/oauth2/v2/userinfo",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
   });
   assert.equal(ok.status, 200);
   assert.deepEqual(JSON.parse(ok.text), { tls: true });
@@ -1367,7 +1388,7 @@ test("health probes and graceful shutdown: /ready turns 503, new calls 503, open
     port: fx.port,
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     agent: false,
   });
   openReq.end("{}");
@@ -1389,7 +1410,7 @@ test("health probes and graceful shutdown: /ready turns 503, new calls 503, open
   const rejected = await sendRequest(fx.port, {
     method: "GET",
     path: "/google/www.googleapis.com/oauth2/v2/userinfo",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
   });
   assert.equal(rejected.status, 503);
 
@@ -1415,7 +1436,7 @@ test("health probes and graceful shutdown: /ready turns 503, new calls 503, open
     port: fxTimeout.port,
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     agent: false,
   });
   stuckReq.end("{}");
@@ -1443,7 +1464,7 @@ test("health probes and graceful shutdown: /ready turns 503, new calls 503, open
     port: fxForce.port,
     method: "POST",
     path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
-    headers: { authorization: "Bearer pod-token-1" },
+    headers: { authorization: `Bearer ${POD_TOKEN_1}` },
     agent: false,
   });
   forceReq.end("{}");
@@ -1458,11 +1479,12 @@ test("health probes and graceful shutdown: /ready turns 503, new calls 503, open
   await googleClosedOnForce.promise;
 });
 
-test("agy-gateway-main CLI starts with --port, --probe-port, --lifecycle-url, --identity-token-file and exits on SIGTERM", async (t) => {
+test("agy-gateway-main CLI starts with --port, --control-port, --probe-port, --lifecycle-url, --identity-token-file and exits on SIGTERM", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "adm-agy-main-test-"));
   const tokenFile = join(dir, "token");
   await writeFile(tokenFile, "sa-token\n", { mode: 0o600 });
   const mainPort = await unusedFixedPort();
+  const controlPort = await unusedFixedPort();
   const probePort = await unusedFixedPort();
   const lifecyclePort = await unusedFixedPort();
   const entry = fileURLToPath(
@@ -1477,6 +1499,8 @@ test("agy-gateway-main CLI starts with --port, --probe-port, --lifecycle-url, --
       "127.0.0.1",
       "--port",
       String(mainPort),
+      "--control-port",
+      String(controlPort),
       "--probe-port",
       String(probePort),
       "--lifecycle-url",
@@ -1516,12 +1540,22 @@ test("agy-gateway-main CLI starts with --port, --probe-port, --lifecycle-url, --
   }
   assert.ok(ready, `gateway did not become ready: ${stderr}`);
 
-  // Disallowed path gets 403 on main port
+  // Disallowed path gets 403 on main port, /v1/recheck gets 404 on main port and 200 on control port
   const refused = await sendRequest(mainPort, {
     method: "GET",
     path: "/google/evil.example/v1internal:generateContent",
   });
   assert.equal(refused.status, 403);
+  assert.equal(
+    (await sendRequest(mainPort, { method: "POST", path: "/v1/recheck" }))
+      .status,
+    404,
+  );
+  assert.equal(
+    (await sendRequest(controlPort, { method: "POST", path: "/v1/recheck" }))
+      .status,
+    200,
+  );
 
   // SIGTERM shuts it down cleanly
   const exited = once(child, "exit");
@@ -1529,3 +1563,735 @@ test("agy-gateway-main CLI starts with --port, --probe-port, --lifecycle-url, --
   const [code] = await exited;
   assert.equal(code, 0, stderr);
 });
+
+function startRawTcpGoogle(t, responder) {
+  const connections = [];
+  const server = createNetServer((socket) => {
+    const conn = {
+      socket,
+      chunks: [],
+      closed: deferred(),
+      get raw() {
+        return Buffer.concat(this.chunks).toString("utf8");
+      },
+    };
+    connections.push(conn);
+    socket.on("data", (chunk) => {
+      conn.chunks.push(chunk);
+      responder?.(conn, chunk);
+    });
+    socket.on("close", () => conn.closed.resolve());
+    socket.on("error", () => {});
+  });
+  return new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      t.after(async () => {
+        for (const c of connections) c.socket.destroy();
+        await new Promise((r) => server.close(r));
+      });
+      resolve({ port: server.address().port, connections });
+    });
+  });
+}
+
+test("review #1: refuses GET with body, CL+TE, Upgrade, Expect, wrong CL smuggling, and never reuses Google connections", async (t) => {
+  const jwt = makeJwt({ sub: "ws-1" });
+  const rawGoogle = await startRawTcpGoogle(t, (conn) => {
+    const text = conn.raw;
+    if (text.includes("\r\n\r\n")) {
+      const lower = text.toLowerCase();
+      if (lower.startsWith("get ")) {
+        conn.socket.end(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+        );
+      } else if (
+        lower.includes("content-length: 2\r\n") &&
+        text.endsWith("{}")
+      ) {
+        conn.socket.end(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+        );
+      } else if (
+        lower.includes("transfer-encoding: chunked\r\n") &&
+        text.endsWith("\r\n0\r\n\r\n")
+      ) {
+        conn.socket.end(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+        );
+      }
+    }
+  });
+
+  const fx = await setupFixture(t, {
+    googleUpstream: {
+      protocol: "http:",
+      hostname: "127.0.0.1",
+      port: rawGoogle.port,
+    },
+    lifecycleHandler: async (_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          workspace: "ws-1",
+          accessToken: "test-google-real-token",
+          expires: Date.now() + 10 * 60 * 1000,
+        }),
+      );
+    },
+  });
+
+  // 1. Reviewer's exact attack: GET userinfo with chunked smuggled DELETE body
+  const smuggled =
+    "DELETE /storage/v1/b/nicks-bucket HTTP/1.1\r\nHost: storage.googleapis.com\r\n\r\n";
+  const attackRes = await sendRawHttp(
+    fx.port,
+    `GET /google/www.googleapis.com/oauth2/v2/userinfo HTTP/1.1\r\n` +
+      `Host: gateway\r\n` +
+      `Authorization: Bearer ${jwt}\r\n` +
+      `Transfer-Encoding: chunked\r\n` +
+      `\r\n` +
+      `${smuggled.length.toString(16)}\r\n${smuggled}\r\n0\r\n\r\n`,
+  );
+  assert.match(attackRes, /^HTTP\/1\.1 400 /);
+  assert.equal(
+    rawGoogle.connections.length,
+    0,
+    "GET with chunked body must never reach Google",
+  );
+
+  // 2. GET with non-zero Content-Length
+  const getClRes = await sendRawHttp(
+    fx.port,
+    `GET /google/www.googleapis.com/oauth2/v2/userinfo HTTP/1.1\r\n` +
+      `Host: gateway\r\n` +
+      `Authorization: Bearer ${jwt}\r\n` +
+      `Content-Length: 5\r\n` +
+      `\r\n` +
+      `hello`,
+  );
+  assert.match(getClRes, /^HTTP\/1\.1 400 /);
+  assert.equal(rawGoogle.connections.length, 0);
+
+  // 3. POST with BOTH Content-Length and Transfer-Encoding
+  const clTeRes = await sendRawHttp(
+    fx.port,
+    `POST /google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent HTTP/1.1\r\n` +
+      `Host: gateway\r\n` +
+      `Authorization: Bearer ${jwt}\r\n` +
+      `Content-Length: 2\r\n` +
+      `Transfer-Encoding: chunked\r\n` +
+      `\r\n` +
+      `2\r\n{}\r\n0\r\n\r\n`,
+  );
+  assert.match(clTeRes, /^HTTP\/1\.1 400 /);
+  assert.equal(rawGoogle.connections.length, 0);
+
+  // 4. Upgrade header (both with Connection: upgrade and standalone Upgrade)
+  const upgradeRes1 = await sendRawHttp(
+    fx.port,
+    `POST /google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent HTTP/1.1\r\n` +
+      `Host: gateway\r\n` +
+      `Authorization: Bearer ${jwt}\r\n` +
+      `Connection: upgrade\r\n` +
+      `Upgrade: websocket\r\n` +
+      `\r\n`,
+  );
+  assert.match(upgradeRes1, /^HTTP\/1\.1 400 /);
+  const upgradeRes2 = await sendRawHttp(
+    fx.port,
+    `POST /google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent HTTP/1.1\r\n` +
+      `Host: gateway\r\n` +
+      `Authorization: Bearer ${jwt}\r\n` +
+      `Upgrade: h2c\r\n` +
+      `Content-Length: 2\r\n` +
+      `\r\n{}`,
+  );
+  assert.match(upgradeRes2, /^HTTP\/1\.1 400 /);
+  assert.equal(rawGoogle.connections.length, 0);
+
+  // 5. Expect header (100-continue must NOT answer 100 Continue or reach Google)
+  const expectRes = await sendRawHttp(
+    fx.port,
+    `POST /google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent HTTP/1.1\r\n` +
+      `Host: gateway\r\n` +
+      `Authorization: Bearer ${jwt}\r\n` +
+      `Expect: 100-continue\r\n` +
+      `Content-Length: 2\r\n` +
+      `\r\n{}`,
+  );
+  assert.doesNotMatch(expectRes, /100 Continue/);
+  assert.match(expectRes, /^HTTP\/1\.1 400 /);
+  assert.equal(rawGoogle.connections.length, 0);
+
+  // 6. POST with wrong Content-Length (too short, trailing smuggled DELETE)
+  const shortClRes = await sendRawHttp(
+    fx.port,
+    `POST /google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent HTTP/1.1\r\n` +
+      `Host: gateway\r\n` +
+      `Authorization: Bearer ${jwt}\r\n` +
+      `Content-Length: 2\r\n` +
+      `\r\n` +
+      `{}DELETE /storage/v1/b/nicks-bucket HTTP/1.1\r\nHost: storage.googleapis.com\r\nConnection: close\r\n\r\n`,
+  );
+  assert.match(shortClRes, /^HTTP\/1\.1 200 /);
+  assert.equal(rawGoogle.connections.length, 1);
+  assert.ok(!rawGoogle.connections[0].raw.includes("DELETE"));
+  assert.match(rawGoogle.connections[0].raw, /content-length: 2\r\n/i);
+  assert.match(rawGoogle.connections[0].raw, /connection: close\r\n/i);
+  assert.ok(rawGoogle.connections[0].raw.endsWith("\r\n\r\n{}"));
+
+  // 7. Two valid GETs each get their own connection (never reused) and send exact headers with no body
+  const g1 = await sendRequest(fx.port, {
+    method: "GET",
+    path: "/google/www.googleapis.com/oauth2/v2/userinfo",
+    headers: { authorization: `Bearer ${jwt}` },
+  });
+  const g2 = await sendRequest(fx.port, {
+    method: "GET",
+    path: "/google/www.googleapis.com/oauth2/v2/userinfo",
+    headers: { authorization: `Bearer ${jwt}`, "content-length": "0" },
+  });
+  assert.equal(g1.status, 200);
+  assert.equal(g2.status, 200);
+  assert.equal(
+    rawGoogle.connections.length,
+    3,
+    "each call to Google must use a brand-new connection",
+  );
+  for (const conn of rawGoogle.connections.slice(1)) {
+    assert.ok(conn.raw.endsWith("\r\n\r\n"), `GET sent body bytes: ${conn.raw}`);
+    assert.match(conn.raw, /connection: close\r\n/i);
+  }
+
+  // 8. Chunked POST explicitly sets Transfer-Encoding: chunked upstream
+  const chunkedPost = await sendRawHttp(
+    fx.port,
+    `POST /google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent HTTP/1.1\r\n` +
+      `Host: gateway\r\n` +
+      `Authorization: Bearer ${jwt}\r\n` +
+      `Transfer-Encoding: chunked\r\n` +
+      `Connection: close\r\n` +
+      `\r\n` +
+      `2\r\n{}\r\n0\r\n\r\n`,
+  );
+  assert.match(chunkedPost, /^HTTP\/1\.1 200 /);
+  assert.equal(rawGoogle.connections.length, 4);
+  assert.match(rawGoogle.connections[3].raw, /transfer-encoding: chunked\r\n/i);
+  assert.match(rawGoogle.connections[3].raw, /connection: close\r\n/i);
+
+  // 9. Duplicate Content-Length and non-chunked Transfer-Encoding refused with 400
+  const dupCl = await sendRawHttp(
+    fx.port,
+    `POST /google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent HTTP/1.1\r\n` +
+      `Host: gateway\r\n` +
+      `Authorization: Bearer ${jwt}\r\n` +
+      `Content-Length: 2\r\n` +
+      `Content-Length: 2\r\n` +
+      `\r\n{}`,
+  );
+  assert.match(dupCl, /^HTTP\/1\.1 400 /);
+  const badTe = await sendRawHttp(
+    fx.port,
+    `POST /google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent HTTP/1.1\r\n` +
+      `Host: gateway\r\n` +
+      `Authorization: Bearer ${jwt}\r\n` +
+      `Transfer-Encoding: gzip, chunked\r\n` +
+      `\r\n0\r\n\r\n`,
+  );
+  assert.match(badTe, /^HTTP\/1\.1 400 /);
+  assert.equal(rawGoogle.connections.length, 4);
+
+  // 10. POST with too-long Content-Length where caller disconnects early destroys Google's connection
+  const truncatedSocket = netConnect({ host: "127.0.0.1", port: fx.port });
+  await once(truncatedSocket, "connect");
+  truncatedSocket.write(
+    `POST /google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent HTTP/1.1\r\n` +
+      `Host: gateway\r\n` +
+      `Authorization: Bearer ${jwt}\r\n` +
+      `Content-Length: 50\r\n` +
+      `\r\n` +
+      `short`,
+  );
+  while (rawGoogle.connections.length < 5)
+    await new Promise((r) => setImmediate(r));
+  truncatedSocket.destroy();
+  await Promise.race([
+    rawGoogle.connections[4].closed.promise,
+    new Promise((_, rej) =>
+      setTimeout(() => rej(new Error("truncated POST upstream stayed open")), 3_000),
+    ),
+  ]);
+  assert.match(rawGoogle.connections[4].raw, /content-length: 50\r\n/i);
+  assert.match(rawGoogle.connections[4].raw, /connection: close\r\n/i);
+});
+
+test("review #2: /v1/recheck moves to --control-port, main port returns 404, and repeated rechecks never make admissions fail", async (t) => {
+  const jwt = makeJwt({ sub: "ws-recheck-loop" });
+  const fx = await setupFixture(t, {
+    lifecycleHandler: async (_req, res) => {
+      await new Promise((r) => setTimeout(r, 15));
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          workspace: "ws-1",
+          accessToken: "test-google-token-recheck",
+          expires: Date.now() + 10 * 60 * 1000,
+        }),
+      );
+    },
+  });
+
+  // Main port must answer 404 for /v1/recheck
+  const onMain = await sendRequest(fx.port, {
+    method: "POST",
+    path: "/v1/recheck",
+  });
+  assert.equal(onMain.status, 404);
+
+  // Control port serves POST /v1/recheck (and 404 for unknown paths)
+  assert.equal(
+    (await sendRequest(fx.controlPort, { method: "GET", path: "/v1/recheck" }))
+      .status,
+    404,
+  );
+
+  // Hammer /v1/recheck in a loop while honest calls admit: none may get 503
+  let stopHammer = false;
+  const hammer = (async () => {
+    while (!stopHammer) {
+      await sendRequest(fx.controlPort, { method: "POST", path: "/v1/recheck" });
+    }
+  })();
+
+  try {
+    for (let i = 0; i < 5; i++) {
+      const res = await sendRequest(fx.port, {
+        method: "GET",
+        path: "/google/www.googleapis.com/oauth2/v2/userinfo",
+        headers: { authorization: `Bearer ${makeJwt({ sub: `ws-${i}` })}` },
+      });
+      assert.equal(res.status, 200, `honest call ${i} failed during recheck loop`);
+    }
+  } finally {
+    stopHammer = true;
+    await hammer;
+  }
+  assert.ok(jwt.length > 0);
+});
+
+test("review #3: non-JWT tokens refused without asking lifecycle, and per-IP admission waiting limited to 4 (429) without blocking another IP", async (t) => {
+  const fx = await setupFixture(t);
+  const gate = deferred();
+  let lifecycleAdmits = 0;
+
+  fx.setLifecycleHandler(async (_req, res, body) => {
+    lifecycleAdmits += 1;
+    if (body.token === makeJwt({ sub: "honest" })) {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          workspace: "ws-honest",
+          accessToken: "test-honest-tok",
+          expires: Date.now() + 10 * 60 * 1000,
+        }),
+      );
+      return;
+    }
+    await gate.promise;
+    res.writeHead(403, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "bad token" } }));
+  });
+
+  // Malformed tokens refused with 403 without reaching lifecycle
+  for (const bad of [
+    "not-a-jwt",
+    "only.two",
+    "one.two.three.four",
+    "bad..empty",
+    "bad.char+.sig",
+    `${"a".repeat(8193)}.b.c`,
+  ]) {
+    const res = await sendRequest(fx.port, {
+      method: "GET",
+      path: "/google/www.googleapis.com/oauth2/v2/userinfo",
+      headers: { authorization: `Bearer ${bad}` },
+    });
+    assert.equal(res.status, 403, `bad token ${bad.slice(0, 20)}`);
+  }
+  assert.equal(lifecycleAdmits, 0, "malformed tokens must not reach lifecycle");
+
+  // 4 distinct valid-shaped JWTs from 127.0.0.1 fill its 4-admission limit; 5th gets 429
+  const waiting = Array.from({ length: 4 }, (_, i) =>
+    sendRequest(fx.port, {
+      method: "GET",
+      path: "/google/www.googleapis.com/oauth2/v2/userinfo",
+      headers: { authorization: `Bearer ${makeJwt({ fake: i })}` },
+    }),
+  );
+  while (lifecycleAdmits < 4) await new Promise((r) => setImmediate(r));
+
+  const fifth = await sendRequest(fx.port, {
+    method: "GET",
+    path: "/google/www.googleapis.com/oauth2/v2/userinfo",
+    headers: { authorization: `Bearer ${makeJwt({ fake: 5 })}` },
+  });
+  assert.equal(fifth.status, 429);
+
+  // Honest caller from another source IP (127.0.0.2) is NOT blocked
+  const honest = await new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        host: "127.0.0.1",
+        localAddress: "127.0.0.2",
+        port: fx.port,
+        method: "GET",
+        path: "/google/www.googleapis.com/oauth2/v2/userinfo",
+        headers: { authorization: `Bearer ${makeJwt({ sub: "honest" })}` },
+        agent: false,
+      },
+      async (res) => {
+        const body = await readBody(res);
+        resolve({ status: res.statusCode, body: body.toString("utf8") });
+      },
+    );
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(honest.status, 200);
+
+  gate.resolve();
+  await Promise.all(waiting);
+});
+
+test("review #4: 401-retry body buffering capped per workspace and globally; calls over budget stream through without 401 retry", async (t) => {
+  const jwt1 = makeJwt({ sub: "ws-buf-1" });
+  const jwt2 = makeJwt({ sub: "ws-buf-2" });
+  let tokSeq = 0;
+  const fx = await setupFixture(t, {
+    gatewayOptions: {
+      maxBufferedBodyBytesPerWorkspace: 1024,
+      maxBufferedBodyBytesTotal: 1536,
+    },
+    lifecycleHandler: async (_req, res, body) => {
+      tokSeq += 1;
+      const ws = body.token === jwt1 ? "ws-buf-1" : "ws-buf-2";
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          workspace: ws,
+          accessToken: `test-tok-${ws}-${tokSeq}`,
+          expires: Date.now() + 10 * 60 * 1000,
+        }),
+      );
+    },
+  });
+
+  const holdCall1 = deferred();
+  let call2Attempts = 0;
+  let call3Attempts = 0;
+  const call1GotChunk = deferred();
+  fx.setGoogleHandler(async (req, res) => {
+    const tag = req.headers["x-goog-request-params"];
+    if (tag === "call=1") {
+      req.once("data", () => call1GotChunk.resolve());
+      await holdCall1.promise;
+      await readBody(req);
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end("{}");
+      return;
+    }
+    if (tag === "call=2") call2Attempts += 1;
+    if (tag === "call=3") call3Attempts += 1;
+    await readBody(req);
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "expired" }));
+  });
+
+  // Call 1 (ws-buf-1) holds 900 bytes buffered (leaving 124 B in ws-buf-1 and 636 B globally)
+  const req1 = httpRequest({
+    host: "127.0.0.1",
+    port: fx.port,
+    method: "POST",
+    path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+    headers: {
+      authorization: `Bearer ${jwt1}`,
+      "x-goog-request-params": "call=1",
+      "transfer-encoding": "chunked",
+    },
+    agent: false,
+  });
+  req1.write("a".repeat(900));
+  await call1GotChunk.promise;
+
+  // Call 2 (same workspace ws-buf-1, 500 B > remaining 124 B per-workspace cap): not buffered, 401 not repeated
+  const res2 = await sendRequest(fx.port, {
+    method: "POST",
+    path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+    headers: {
+      authorization: `Bearer ${jwt1}`,
+      "x-goog-request-params": "call=2",
+    },
+    body: "b".repeat(500),
+  });
+  assert.equal(res2.status, 401);
+  assert.equal(call2Attempts, 1, "over per-workspace cap must not repeat on 401");
+
+  // Call 3 (other workspace ws-buf-2, 800 B fits per-workspace 1024 B cap, but 900+800 > 1536 B global cap): not buffered, 401 not repeated
+  const res3 = await sendRequest(fx.port, {
+    method: "POST",
+    path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+    headers: {
+      authorization: `Bearer ${jwt2}`,
+      "x-goog-request-params": "call=3",
+    },
+    body: "c".repeat(800),
+  });
+  assert.equal(res3.status, 401);
+  assert.equal(call3Attempts, 1, "over global cap must not repeat on 401");
+
+  holdCall1.resolve();
+  req1.end();
+  const [res1] = await once(req1, "response");
+  assert.equal(res1.statusCode, 200);
+  await readBody(res1);
+});
+
+test("review #5: early Google refusals close upstream connections, and stalled uploads are ended", async (t) => {
+  const jwt = makeJwt({ sub: "ws-conn" });
+  const fx = await setupFixture(t, {
+    gatewayOptions: { uploadStallTimeoutMs: 120 },
+    lifecycleHandler: async (_req, res) => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          workspace: "ws-conn",
+          accessToken: "test-tok-conn",
+          expires: Date.now() + 10 * 60 * 1000,
+        }),
+      );
+    },
+  });
+
+  // 1. 20 calls refused early by Google while caller is still uploading: every Google socket closes promptly
+  const closedSockets = [];
+  fx.setGoogleHandler(async (req, res) => {
+    const done = deferred();
+    closedSockets.push(done.promise);
+    req.socket.once("close", () => done.resolve());
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "early refusal" }));
+  });
+
+  for (let i = 0; i < 20; i++) {
+    const req = httpRequest({
+      host: "127.0.0.1",
+      port: fx.port,
+      method: "POST",
+      path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+      headers: {
+        authorization: `Bearer ${jwt}`,
+        "transfer-encoding": "chunked",
+      },
+      agent: false,
+    });
+    const answered = once(req, "response");
+    req.write("partial-body");
+    const [res] = await answered;
+    assert.equal(res.statusCode, 400);
+    await readBody(res);
+    req.on("error", () => {}).destroy();
+  }
+  await Promise.race([
+    Promise.all(closedSockets),
+    new Promise((_, rej) =>
+      setTimeout(() => rej(new Error("upstream connections stayed open")), 3_000),
+    ),
+  ]);
+
+  // 2. Stalled upload ends after uploadStallTimeoutMs
+  const stallUpstreamClosed = deferred();
+  fx.setGoogleHandler(async (req, _res) => {
+    req.once("close", () => stallUpstreamClosed.resolve());
+    req.socket.once("close", () => stallUpstreamClosed.resolve());
+  });
+  const stalledReq = httpRequest({
+    host: "127.0.0.1",
+    port: fx.port,
+    method: "POST",
+    path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+    headers: {
+      authorization: `Bearer ${jwt}`,
+      "transfer-encoding": "chunked",
+    },
+    agent: false,
+  });
+  const stalledAnswered = once(stalledReq, "response");
+  stalledReq.write("start-then-stall");
+  const [stalledRes] = await stalledAnswered;
+  assert.equal(stalledRes.statusCode, 408);
+  await readBody(stalledRes);
+  stalledReq.on("error", () => {}).destroy();
+  await stallUpstreamClosed.promise;
+
+  // 3. First 401 closes Google's connection before the retry opens a new one
+  let admitRound = 0;
+  fx.setLifecycleHandler(async (_req, res) => {
+    admitRound += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        workspace: "ws-conn",
+        accessToken: `test-tok-rotate-${admitRound}`,
+        expires: Date.now() + 10 * 60 * 1000,
+      }),
+    );
+  });
+  const first401Closed = deferred();
+  let attemptCount = 0;
+  fx.setGoogleHandler(async (req, res) => {
+    await readBody(req);
+    attemptCount += 1;
+    if (attemptCount === 1) {
+      req.socket.once("close", () => first401Closed.resolve());
+      res.writeHead(401, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: "expired" }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const retryJwt = makeJwt({ sub: "ws-conn-401-close" });
+  const retried = await sendRequest(fx.port, {
+    method: "POST",
+    path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+    headers: { authorization: `Bearer ${retryJwt}` },
+    body: "{}",
+  });
+  assert.equal(retried.status, 200);
+  assert.equal(attemptCount, 2);
+  await Promise.race([
+    first401Closed.promise,
+    new Promise((_, rej) =>
+      setTimeout(() => rej(new Error("first 401 connection stayed open")), 3_000),
+    ),
+  ]);
+});
+
+test("review #6: /v1/recheck answers 503 when lifecycle is unreachable and ends unrechecked open calls after grace period", async (t) => {
+  const jwt = makeJwt({ sub: "ws-grace" });
+  let lifecycleUp = true;
+  const fx = await setupFixture(t, {
+    gatewayOptions: { recheckGraceMs: 150 },
+    lifecycleHandler: async (_req, res) => {
+      if (!lifecycleUp) {
+        res.writeHead(503, { "content-type": "application/json" });
+        res.end("{}");
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          workspace: "ws-grace",
+          accessToken: "test-tok-grace",
+          expires: Date.now() + 10 * 60 * 1000,
+        }),
+      );
+    },
+  });
+
+  const googleEnded = deferred();
+  fx.setGoogleHandler(async (req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write("data: open\n\n");
+    req.on("close", () => googleEnded.resolve());
+    res.on("close", () => googleEnded.resolve());
+  });
+
+  const req = httpRequest({
+    host: "127.0.0.1",
+    port: fx.port,
+    method: "POST",
+    path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+    headers: { authorization: `Bearer ${jwt}` },
+    agent: false,
+  });
+  req.end("{}");
+  const [res] = await once(req, "response");
+  await once(res, "data");
+
+  const callerEnded = deferred();
+  res.on("close", () => callerEnded.resolve());
+  res.on("error", () => callerEnded.resolve());
+  res.resume();
+
+  // Lifecycle goes down; /v1/recheck must return 503
+  lifecycleUp = false;
+  const recheckRes = await sendRequest(fx.controlPort, {
+    method: "POST",
+    path: "/v1/recheck",
+  });
+  assert.equal(recheckRes.status, 503);
+
+  // Open call ends automatically after recheckGraceMs
+  await Promise.race([
+    Promise.all([googleEnded.promise, callerEnded.promise]),
+    new Promise((_, rej) =>
+      setTimeout(
+        () => rej(new Error("unrechecked open call did not end after grace")),
+        3_000,
+      ),
+    ),
+  ]);
+});
+
+test("review #7: 401 re-admit sends refusedSha256, never logs it, and does not repeat if lifecycle returns the same token", async (t) => {
+  const jwt = makeJwt({ sub: "ws-401-hash" });
+  const staleToken = "test-google-stale-token-xyz";
+  const expectedHash = sha256(staleToken);
+  const fx = await setupFixture(t, {
+    lifecycleHandler: async (_req, res) => {
+      // Always returns the exact same token
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          workspace: "ws-401-hash",
+          accessToken: staleToken,
+          expires: Date.now() + 10 * 60 * 1000,
+        }),
+      );
+    },
+  });
+
+  let googleAttempts = 0;
+  fx.setGoogleHandler(async (req, res) => {
+    await readBody(req);
+    googleAttempts += 1;
+    res.writeHead(401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: "unauthorized", echo: req.headers.authorization }));
+  });
+
+  const res = await sendRequest(fx.port, {
+    method: "POST",
+    path: "/google/daily-cloudcode-pa.googleapis.com/v1internal:generateContent",
+    headers: { authorization: `Bearer ${jwt}` },
+    body: "{}",
+  });
+
+  assert.equal(res.status, 401);
+  assert.equal(
+    googleAttempts,
+    1,
+    "must not repeat call when lifecycle returns the same token",
+  );
+  assert.equal(fx.lifecycleCalls.length, 2);
+  assert.equal(fx.lifecycleCalls[0].body.refusedSha256, undefined);
+  assert.equal(fx.lifecycleCalls[1].body.refusedSha256, expectedHash);
+  assert.ok(!res.text.includes(staleToken));
+  assert.ok(!res.text.includes(expectedHash));
+  assert.ok(
+    !fx.logs.join("\n").includes(expectedHash),
+    "refusedSha256 must never appear in logs",
+  );
+});
+

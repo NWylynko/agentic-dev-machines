@@ -1,8 +1,10 @@
 // Gateway that adds the installation's Google login to an agy workspace's calls
 // (ADM-393). Everything an untrusted agent sends to Google passes through here:
-// strict raw-path allowlist first, lifecycle admission with short cache and
-// recheck revocation, header allowlist, streaming with back-pressure, single
-// 401 retry, and error-body token redaction.
+// strict raw-path allowlist, strict HTTP/1.1 framing validation, single-use
+// upstream connections, JWT-shaped token check and per-IP admission limit,
+// lifecycle admission with short cache and control-port recheck revocation,
+// header allowlist, streaming with back-pressure and bounded 401-retry buffering,
+// refusedSha256 on 401 retry, and error-body/header token redaction.
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import {
@@ -30,6 +32,12 @@ export const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
 export const MAX_OPEN_CALLS_PER_WORKSPACE = 16;
 export const GOOGLE_CONNECT_TIMEOUT_MS = 10_000;
 export const GOOGLE_IDLE_TIMEOUT_MS = 10 * 60 * 1000;
+export const UPLOAD_STALL_TIMEOUT_MS = 60_000;
+export const MAX_BUFFERED_BODY_BYTES_PER_WORKSPACE = 32 * 1024 * 1024;
+export const MAX_BUFFERED_BODY_BYTES_TOTAL = 256 * 1024 * 1024;
+export const MAX_WAITING_ADMISSIONS_PER_IP = 4;
+export const MAX_POD_TOKEN_BYTES = 8 * 1024;
+export const OPEN_CALL_RECHECK_GRACE_MS = 2 * 60 * 1000;
 
 const ADMISSION_CACHE_TTL_MS = 2 * 60 * 1000;
 const ADMISSION_TOKEN_LEAD_MS = 60 * 1000;
@@ -37,9 +45,13 @@ const SHUTDOWN_DRAIN_TIMEOUT_MS = 25 * 60 * 1000;
 const LIFECYCLE_TIMEOUT_MS = 10_000;
 const MAX_LIFECYCLE_RESPONSE_BYTES = 64 * 1024;
 const MAX_ERROR_BODY_BYTES = 1024 * 1024;
+const MAX_FORWARDED_HEADER_BYTES = 8 * 1024;
 
 const CLOUDCODE_HOST = "daily-cloudcode-pa.googleapis.com";
 const USERINFO_HOST = "www.googleapis.com";
+
+const POD_JWT_PATTERN = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/;
+const SAFE_HEADER_VALUE_PATTERN = /^[\t\x20-\x7e]*$/;
 
 type AllowedCall = {
   readonly host: string;
@@ -126,17 +138,23 @@ export type AgyGatewayOptions = {
   lifecycleTimeoutMs?: number;
   maxRequestBodyBytes?: number;
   maxOpenCallsPerWorkspace?: number;
+  maxBufferedBodyBytesPerWorkspace?: number;
+  maxBufferedBodyBytesTotal?: number;
+  maxWaitingAdmissionsPerIp?: number;
   connectTimeoutMs?: number;
   idleTimeoutMs?: number;
+  uploadStallTimeoutMs?: number;
+  recheckGraceMs?: number;
   drainTimeoutMs?: number;
 };
 
 export type AgyGateway = {
   server: Server;
+  controlServer: Server;
   probeServer: Server;
   /** Stops taking new calls, lets open ones finish up to drainTimeoutMs, then closes. */
   shutdown: () => Promise<void>;
-  /** Ends all open calls and closes both servers immediately. */
+  /** Ends all open calls and closes all servers immediately. */
   forceClose: () => Promise<void>;
 };
 
@@ -233,6 +251,185 @@ function matchAllowedCall(method: string, rawUrl: string): MatchResult {
     };
   }
   return { allowed: false, host: target.host, path: target.path };
+}
+
+type FramingValidation =
+  | { ok: true; declaredLength: number | null; isChunked: boolean }
+  | { ok: false; status: 400 | 413; code: string; message: string };
+
+function validateIncomingFraming(
+  request: IncomingMessage,
+  method: string,
+  maxRequestBodyBytes: number,
+): FramingValidation {
+  if (request.httpVersionMajor !== 1) {
+    return {
+      ok: false,
+      status: 400,
+      code: "AGY_INVALID_REQUEST",
+      message: "unsupported HTTP version",
+    };
+  }
+  if (request.headers.upgrade !== undefined) {
+    return {
+      ok: false,
+      status: 400,
+      code: "AGY_INVALID_REQUEST",
+      message: "Upgrade header is not allowed",
+    };
+  }
+  if (request.headers.expect !== undefined) {
+    return {
+      ok: false,
+      status: 400,
+      code: "AGY_INVALID_REQUEST",
+      message: "Expect header is not allowed",
+    };
+  }
+
+  let contentLengthCount = 0;
+  let contentLengthRaw: string | undefined;
+  let transferEncodingCount = 0;
+  let transferEncodingRaw: string | undefined;
+  const raw = request.rawHeaders;
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    const name = raw[i]!.toLowerCase();
+    const value = raw[i + 1]!;
+    if (name === "content-length") {
+      contentLengthCount += 1;
+      contentLengthRaw = value;
+    } else if (name === "transfer-encoding") {
+      transferEncodingCount += 1;
+      transferEncodingRaw = value;
+    }
+  }
+
+  if (contentLengthCount > 1 || transferEncodingCount > 1) {
+    return {
+      ok: false,
+      status: 400,
+      code: "AGY_INVALID_REQUEST",
+      message: "duplicate framing header",
+    };
+  }
+  if (contentLengthCount > 0 && transferEncodingCount > 0) {
+    return {
+      ok: false,
+      status: 400,
+      code: "AGY_INVALID_REQUEST",
+      message: "request must not include both Content-Length and Transfer-Encoding",
+    };
+  }
+
+  let declaredLength: number | null = null;
+  let isChunked = false;
+
+  if (transferEncodingCount > 0) {
+    if (method === "GET") {
+      return {
+        ok: false,
+        status: 400,
+        code: "AGY_INVALID_REQUEST",
+        message: "GET request must not carry a body",
+      };
+    }
+    if (request.httpVersion === "1.0") {
+      return {
+        ok: false,
+        status: 400,
+        code: "AGY_INVALID_REQUEST",
+        message: "Transfer-Encoding is not allowed on HTTP/1.0",
+      };
+    }
+    if (transferEncodingRaw!.trim().toLowerCase() !== "chunked") {
+      return {
+        ok: false,
+        status: 400,
+        code: "AGY_INVALID_REQUEST",
+        message: "unsupported Transfer-Encoding",
+      };
+    }
+    isChunked = true;
+  } else if (contentLengthCount > 0) {
+    const trimmed = contentLengthRaw!.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      return {
+        ok: false,
+        status: 400,
+        code: "AGY_INVALID_REQUEST",
+        message: "invalid Content-Length header",
+      };
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed)) {
+      return {
+        ok: false,
+        status: 400,
+        code: "AGY_INVALID_REQUEST",
+        message: "invalid Content-Length header",
+      };
+    }
+    if (method === "GET" && parsed !== 0) {
+      return {
+        ok: false,
+        status: 400,
+        code: "AGY_INVALID_REQUEST",
+        message: "GET request must not carry a body",
+      };
+    }
+    if (parsed > maxRequestBodyBytes) {
+      return {
+        ok: false,
+        status: 413,
+        code: "AGY_BODY_TOO_LARGE",
+        message: "request body exceeds limit",
+      };
+    }
+    declaredLength = parsed;
+  } else if (method === "POST" && request.httpVersion === "1.0") {
+    return {
+      ok: false,
+      status: 400,
+      code: "AGY_INVALID_REQUEST",
+      message: "HTTP/1.0 POST requires Content-Length",
+    };
+  }
+
+  for (const name of FORWARDED_CALLER_HEADERS) {
+    const value = request.headers[name];
+    if (value === undefined) continue;
+    const values = Array.isArray(value) ? value : [value];
+    for (const item of values) {
+      if (
+        item.length > MAX_FORWARDED_HEADER_BYTES ||
+        !SAFE_HEADER_VALUE_PATTERN.test(item)
+      ) {
+        return {
+          ok: false,
+          status: 400,
+          code: "AGY_INVALID_REQUEST",
+          message: "invalid header value",
+        };
+      }
+    }
+  }
+
+  return { ok: true, declaredLength, isChunked };
+}
+
+function isShapedLikeServiceAccountJwt(token: string): boolean {
+  return (
+    token.length > 0 &&
+    token.length <= MAX_POD_TOKEN_BYTES &&
+    POD_JWT_PATTERN.test(token)
+  );
+}
+
+function normalizeSourceIp(remoteAddress: string | undefined): string {
+  if (!remoteAddress) return "unknown";
+  return remoteAddress.startsWith("::ffff:")
+    ? remoteAddress.slice("::ffff:".length)
+    : remoteAddress;
 }
 
 function redactTokenInString(text: string, token: string): string {
@@ -343,6 +540,31 @@ function writeJsonError(
   return payload.length;
 }
 
+function writeJsonErrorAndClose(
+  request: IncomingMessage,
+  response: ServerResponse,
+  status: number,
+  code: string,
+  message: string,
+): number {
+  request.pause();
+  const payload = Buffer.from(
+    JSON.stringify({ error: { code, message } }),
+    "utf8",
+  );
+  if (!response.headersSent && !response.destroyed) {
+    response.writeHead(status, {
+      "content-type": "application/json",
+      "content-length": String(payload.length),
+      connection: "close",
+    });
+    response.end(payload, () => {
+      if (!request.socket.destroyed) request.socket.end();
+    });
+  }
+  return payload.length;
+}
+
 function describeRefusedTarget(host: string, path: string): string {
   const raw = host ? `${host}${path}` : path || "/";
   return raw.length > 512 ? `${raw.slice(0, 512)}…` : raw;
@@ -372,7 +594,15 @@ type OpenCall = {
   workspace: string;
   tokenKey: string;
   podToken: string;
+  recheckFailedSince: number | null;
+  recheckGraceTimer: NodeJS.Timeout | null;
   terminate: (deniedMessage?: string) => void;
+};
+
+type ScrubbedErrorResponse = {
+  status: number;
+  headers: OutgoingHttpHeaders;
+  body: Buffer;
 };
 
 export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
@@ -389,17 +619,30 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     options.maxRequestBodyBytes ?? MAX_REQUEST_BODY_BYTES;
   const maxOpenCallsPerWorkspace =
     options.maxOpenCallsPerWorkspace ?? MAX_OPEN_CALLS_PER_WORKSPACE;
+  const maxBufferedBodyBytesPerWorkspace =
+    options.maxBufferedBodyBytesPerWorkspace ??
+    MAX_BUFFERED_BODY_BYTES_PER_WORKSPACE;
+  const maxBufferedBodyBytesTotal =
+    options.maxBufferedBodyBytesTotal ?? MAX_BUFFERED_BODY_BYTES_TOTAL;
+  const maxWaitingAdmissionsPerIp =
+    options.maxWaitingAdmissionsPerIp ?? MAX_WAITING_ADMISSIONS_PER_IP;
   const connectTimeoutMs =
     options.connectTimeoutMs ?? GOOGLE_CONNECT_TIMEOUT_MS;
   const idleTimeoutMs = options.idleTimeoutMs ?? GOOGLE_IDLE_TIMEOUT_MS;
+  const uploadStallTimeoutMs =
+    options.uploadStallTimeoutMs ?? UPLOAD_STALL_TIMEOUT_MS;
+  const recheckGraceMs = options.recheckGraceMs ?? OPEN_CALL_RECHECK_GRACE_MS;
   const drainTimeoutMs = options.drainTimeoutMs ?? SHUTDOWN_DRAIN_TIMEOUT_MS;
 
-  const googleHttpAgent = new HttpAgent({ keepAlive: true, maxSockets: 64 });
-  const googleHttpsAgent = new HttpsAgent({ keepAlive: true, maxSockets: 64 });
-  const lifecycleHttpAgent = new HttpAgent({ keepAlive: true, maxSockets: 16 });
+  // No shared low socket cap for lifecycle so one IP's 4 waiting admissions
+  // cannot starve other IPs. Google calls never reuse connections (agent: false).
+  const lifecycleHttpAgent = new HttpAgent({
+    keepAlive: true,
+    maxSockets: Infinity,
+  });
   const lifecycleHttpsAgent = new HttpsAgent({
     keepAlive: true,
-    maxSockets: 16,
+    maxSockets: Infinity,
   });
 
   let cacheGeneration = 0;
@@ -409,9 +652,13 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     string,
     { gen: number; seq: number; promise: Promise<AdmitOutcome> }
   >();
+  const waitingAdmissionsByIp = new Map<string, number>();
 
   const openCalls = new Set<OpenCall>();
   const openCountByWorkspace = new Map<string, number>();
+
+  let bufferedBytesTotal = 0;
+  const bufferedBytesByWorkspace = new Map<string, number>();
 
   let stopping = false;
   let shutdownPromise: Promise<void> | null = null;
@@ -442,9 +689,26 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     );
   }
 
+  function lookupCachedAdmission(tokenKey: string): AdmitOutcome | null {
+    const cached = admissionCache.get(tokenKey);
+    if (!cached) return null;
+    if (cached.gen === cacheGeneration && now() < cached.validUntil) {
+      return {
+        kind: "admitted",
+        workspace: cached.workspace,
+        accessToken: cached.accessToken,
+        expires: cached.expires,
+        seq: cached.seq,
+      };
+    }
+    admissionCache.delete(tokenKey);
+    return null;
+  }
+
   async function askLifecycleAdmit(
     podToken: string,
     seq: number,
+    refusedSha256?: string,
   ): Promise<AdmitOutcome> {
     let gatewayToken: string;
     try {
@@ -454,7 +718,14 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     }
     if (!gatewayToken) return { kind: "unavailable" };
 
-    const body = Buffer.from(JSON.stringify({ token: podToken }), "utf8");
+    const body = Buffer.from(
+      JSON.stringify(
+        refusedSha256 !== undefined
+          ? { token: podToken, refusedSha256 }
+          : { token: podToken },
+      ),
+      "utf8",
+    );
     const isHttps = lifecycleBase.protocol === "https:";
     const makeRequest = isHttps ? httpsRequest : httpRequest;
 
@@ -563,46 +834,49 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
   async function admit(
     podToken: string,
     tokenKey: string,
+    opts: { refusedSha256?: string } = {},
   ): Promise<AdmitOutcome> {
-    for (let round = 0; round < 3; round++) {
+    const flightKey = opts.refusedSha256
+      ? `${tokenKey}:${opts.refusedSha256}`
+      : tokenKey;
+
+    // An admission that was under way when a recheck came is asked again at
+    // most once, and otherwise succeeds without being cached.
+    for (let round = 0; round < 2; round++) {
       const currentGen = cacheGeneration;
-      const currentNow = now();
-      const cached = admissionCache.get(tokenKey);
-      if (cached) {
-        if (cached.gen === currentGen && currentNow < cached.validUntil) {
-          return {
-            kind: "admitted",
-            workspace: cached.workspace,
-            accessToken: cached.accessToken,
-            expires: cached.expires,
-            seq: cached.seq,
-          };
-        }
-        admissionCache.delete(tokenKey);
+      if (!opts.refusedSha256) {
+        const cached = lookupCachedAdmission(tokenKey);
+        if (cached) return cached;
       }
 
-      const existing = inFlightAdmissions.get(tokenKey);
+      const existing = inFlightAdmissions.get(flightKey);
       if (existing && existing.gen === currentGen) {
         const outcome = await existing.promise;
-        if (outcome.kind === "admitted" && cacheGeneration !== currentGen) {
+        if (
+          outcome.kind === "admitted" &&
+          cacheGeneration !== currentGen &&
+          round === 0
+        ) {
           continue;
         }
         return outcome;
       }
 
       const seq = ++admitSeq;
-      const promise = askLifecycleAdmit(podToken, seq);
+      const promise = askLifecycleAdmit(podToken, seq, opts.refusedSha256);
       const entry = { gen: currentGen, seq, promise };
-      inFlightAdmissions.set(tokenKey, entry);
+      inFlightAdmissions.set(flightKey, entry);
 
       const outcome = await promise;
-      if (inFlightAdmissions.get(tokenKey) === entry) {
-        inFlightAdmissions.delete(tokenKey);
+      if (inFlightAdmissions.get(flightKey) === entry) {
+        inFlightAdmissions.delete(flightKey);
       }
 
       if (outcome.kind === "admitted") {
         if (cacheGeneration !== currentGen) {
-          continue;
+          if (round === 0) continue;
+          // Repeated rechecks never make this admission fail; return without caching.
+          return outcome;
         }
         const checkedAt = now();
         const validUntil = Math.min(
@@ -643,12 +917,22 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     }
   }
 
+  function clearCallRecheckGrace(call: OpenCall) {
+    call.recheckFailedSince = null;
+    if (call.recheckGraceTimer) {
+      clearTimeout(call.recheckGraceTimer);
+      call.recheckGraceTimer = null;
+    }
+  }
+
   // Coalesced /v1/recheck: at most one pass runs and at most one more waits.
   let recheckRunning = false;
-  let recheckPending: { promise: Promise<void>; resolve: () => void } | null =
-    null;
+  let recheckPending: {
+    promise: Promise<boolean>;
+    resolve: (ok: boolean) => void;
+  } | null = null;
 
-  async function runRecheckPass(): Promise<void> {
+  async function runRecheckPass(): Promise<boolean> {
     cacheGeneration += 1;
     admissionCache.clear();
     inFlightAdmissions.clear();
@@ -659,8 +943,9 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
         byToken.set(call.tokenKey, call.podToken);
       }
     }
-    if (byToken.size === 0) return;
+    if (byToken.size === 0) return true;
 
+    let allChecked = true;
     await Promise.all(
       [...byToken.entries()].map(async ([tokenKey, podToken]) => {
         const outcome = await admit(podToken, tokenKey);
@@ -670,16 +955,40 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
               call.terminate(outcome.message);
             }
           }
+        } else if (outcome.kind === "admitted") {
+          for (const call of openCalls) {
+            if (call.tokenKey === tokenKey) {
+              clearCallRecheckGrace(call);
+            }
+          }
+        } else {
+          allChecked = false;
+          const failedAt = now();
+          for (const call of [...openCalls]) {
+            if (call.tokenKey !== tokenKey) continue;
+            if (call.recheckFailedSince === null) {
+              call.recheckFailedSince = failedAt;
+              call.recheckGraceTimer = setTimeout(() => {
+                if (call.recheckFailedSince !== null) {
+                  call.terminate();
+                }
+              }, recheckGraceMs);
+              call.recheckGraceTimer.unref();
+            } else if (failedAt - call.recheckFailedSince >= recheckGraceMs) {
+              call.terminate();
+            }
+          }
         }
       }),
     );
+    return allChecked;
   }
 
-  function triggerRecheck(): Promise<void> {
+  function triggerRecheck(): Promise<boolean> {
     if (recheckRunning) {
       if (!recheckPending) {
-        let resolve!: () => void;
-        const promise = new Promise<void>((res) => {
+        let resolve!: (ok: boolean) => void;
+        const promise = new Promise<boolean>((res) => {
           resolve = res;
         });
         recheckPending = { promise, resolve };
@@ -687,31 +996,38 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
       return recheckPending.promise;
     }
     recheckRunning = true;
-    const run = async () => {
+    const run = async (): Promise<boolean> => {
+      let ok = false;
       try {
-        await runRecheckPass();
+        ok = await runRecheckPass();
       } finally {
         if (recheckPending) {
           const next = recheckPending;
           recheckPending = null;
-          void run().then(next.resolve, next.resolve);
+          void run().then(
+            (nextOk) => next.resolve(nextOk),
+            () => next.resolve(false),
+          );
         } else {
           recheckRunning = false;
         }
       }
+      return ok;
     };
     return run();
   }
 
   function buildGoogleHeaders(
     incoming: IncomingHttpHeaders,
+    method: string,
     googleHost: string,
     accessToken: string,
-    retryBodyLength?: number,
+    framing: { declaredLength: number | null; retryBodyLength?: number },
   ): OutgoingHttpHeaders {
     const headers: OutgoingHttpHeaders = {
       host: googleHost,
       authorization: `Bearer ${accessToken}`,
+      connection: "close",
     };
     for (const name of FORWARDED_CALLER_HEADERS) {
       const value = incoming[name];
@@ -719,16 +1035,16 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
         (headers as Record<string, string | string[]>)[name] = value;
       }
     }
-    if (retryBodyLength !== undefined) {
-      if (retryBodyLength > 0 || incoming["content-length"] !== undefined) {
-        headers["content-length"] = String(retryBodyLength);
-      }
-    } else if (
-      incoming["transfer-encoding"] === undefined &&
-      typeof incoming["content-length"] === "string" &&
-      /^\d+$/.test(incoming["content-length"])
-    ) {
-      headers["content-length"] = incoming["content-length"];
+    if (method === "GET") {
+      // Never frame or send a body on GET.
+      return headers;
+    }
+    if (framing.retryBodyLength !== undefined) {
+      headers["content-length"] = String(framing.retryBodyLength);
+    } else if (framing.declaredLength !== null) {
+      headers["content-length"] = String(framing.declaredLength);
+    } else {
+      headers["transfer-encoding"] = "chunked";
     }
     return headers;
   }
@@ -739,6 +1055,8 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     upstreamPath: string,
     headers: OutgoingHttpHeaders,
   ): { req: ClientRequest; isHttps: boolean } {
+    // Dedicated single-use connection per call (agent: false, Connection: close):
+    // never reused across calls and never bounded by a shared pool cap.
     if (googleUpstream) {
       const isHttps = googleUpstream.protocol === "https:";
       const makeRequest = isHttps ? httpsRequest : httpRequest;
@@ -749,7 +1067,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
         method,
         path: upstreamPath,
         headers,
-        agent: isHttps ? googleHttpsAgent : googleHttpAgent,
+        agent: false,
         ...(isHttps
           ? {
               rejectUnauthorized: googleUpstream.rejectUnauthorized ?? true,
@@ -769,11 +1087,103 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
       method,
       path: upstreamPath,
       headers,
-      agent: googleHttpsAgent,
+      agent: false,
       rejectUnauthorized: true,
       servername: googleHost,
     });
     return { req, isHttps: true };
+  }
+
+  function readAndScrubErrorResponse(
+    googleRes: IncomingMessage,
+    status: number,
+    accessToken: string,
+    resetIdleTimer: () => void,
+  ): Promise<ScrubbedErrorResponse | null> {
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (value: ScrubbedErrorResponse | null) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
+
+      const outHeaders = filterGoogleResponseHeaders(
+        googleRes.headers,
+        accessToken,
+      );
+      const chunks: Buffer[] = [];
+      let errorSize = 0;
+      let overflowed = false;
+
+      const buildFallback = (): ScrubbedErrorResponse => {
+        const body = Buffer.from(
+          JSON.stringify({
+            error: {
+              code: "AGY_UPSTREAM_ERROR",
+              message: `Google returned HTTP ${status}`,
+            },
+          }),
+          "utf8",
+        );
+        return {
+          status,
+          headers: {
+            "content-type": "application/json",
+            "content-length": String(body.length),
+          },
+          body,
+        };
+      };
+
+      const finalize = () => {
+        if (overflowed) {
+          finish(buildFallback());
+          return;
+        }
+        const rawErrorBody = Buffer.concat(chunks);
+        const contentEncoding =
+          typeof googleRes.headers["content-encoding"] === "string"
+            ? googleRes.headers["content-encoding"]
+            : undefined;
+        const decoded = decompressErrorBody(rawErrorBody, contentEncoding);
+        if (!decoded.ok) {
+          finish(buildFallback());
+          return;
+        }
+        const text = decoded.data.toString("utf8");
+        const scrubbedText = redactTokenInString(text, accessToken);
+        const finalBody =
+          scrubbedText === text && !decoded.decompressed
+            ? rawErrorBody
+            : Buffer.from(scrubbedText, "utf8");
+        if (decoded.decompressed) {
+          delete outHeaders["content-encoding"];
+        }
+        outHeaders["content-length"] = String(finalBody.length);
+        finish({ status, headers: outHeaders, body: finalBody });
+      };
+
+      googleRes.on("data", (chunk: Buffer) => {
+        resetIdleTimer();
+        errorSize += chunk.length;
+        if (errorSize > MAX_ERROR_BODY_BYTES) {
+          overflowed = true;
+          googleRes.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      googleRes.once("end", finalize);
+      googleRes.once("error", () => {
+        if (overflowed) finalize();
+        else finish(null);
+      });
+      googleRes.once("close", () => {
+        if (overflowed) finalize();
+        else if (!googleRes.complete) finish(null);
+      });
+    });
   }
 
   async function handleGoogleCall(
@@ -804,6 +1214,24 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
       });
     };
 
+    const framing = validateIncomingFraming(
+      request,
+      method,
+      maxRequestBodyBytes,
+    );
+    if (!framing.ok) {
+      finalStatus = framing.status;
+      bytesOut = writeJsonErrorAndClose(
+        request,
+        response,
+        framing.status,
+        framing.code,
+        framing.message,
+      );
+      finishLog();
+      return;
+    }
+
     if (stopping) {
       finalStatus = 503;
       bytesOut = writeJsonError(
@@ -829,37 +1257,16 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
       finishLog();
       return;
     }
-
-    // Check Content-Length before admission or body streaming if clearly oversized.
-    const declaredLength = request.headers["content-length"];
-    if (
-      request.headers["transfer-encoding"] === undefined &&
-      declaredLength !== undefined
-    ) {
-      if (typeof declaredLength !== "string" || !/^\d+$/.test(declaredLength)) {
-        finalStatus = 400;
-        bytesOut = writeJsonError(
-          response,
-          400,
-          "AGY_INVALID_REQUEST",
-          "invalid content-length header",
-          { connection: "close" },
-        );
-        finishLog();
-        return;
-      }
-      if (Number(declaredLength) > maxRequestBodyBytes) {
-        finalStatus = 413;
-        bytesOut = writeJsonError(
-          response,
-          413,
-          "AGY_BODY_TOO_LARGE",
-          "request body exceeds limit",
-          { connection: "close" },
-        );
-        finishLog();
-        return;
-      }
+    if (!isShapedLikeServiceAccountJwt(podToken)) {
+      finalStatus = 403;
+      bytesOut = writeJsonError(
+        response,
+        403,
+        "AGY_NOT_ADMITTED",
+        "invalid bearer token",
+      );
+      finishLog();
+      return;
     }
 
     let callerGone = false;
@@ -885,7 +1292,32 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     };
 
     const tokenKey = createHash("sha256").update(podToken).digest("hex");
-    const initialAdmit = await admit(podToken, tokenKey);
+    let initialAdmit = lookupCachedAdmission(tokenKey);
+    if (!initialAdmit) {
+      const sourceIp = normalizeSourceIp(request.socket.remoteAddress);
+      const waitingForIp = waitingAdmissionsByIp.get(sourceIp) ?? 0;
+      if (waitingForIp >= maxWaitingAdmissionsPerIp) {
+        finalStatus = 429;
+        bytesOut = writeJsonError(
+          response,
+          429,
+          "AGY_TOO_MANY_ADMISSIONS",
+          "too many admissions waiting for caller address",
+        );
+        response.off("close", onCallerClose);
+        finishLog();
+        return;
+      }
+      waitingAdmissionsByIp.set(sourceIp, waitingForIp + 1);
+      try {
+        initialAdmit = await admit(podToken, tokenKey);
+      } finally {
+        const nextWaiting = (waitingAdmissionsByIp.get(sourceIp) ?? 1) - 1;
+        if (nextWaiting <= 0) waitingAdmissionsByIp.delete(sourceIp);
+        else waitingAdmissionsByIp.set(sourceIp, nextWaiting);
+      }
+    }
+
     if (callerGone) {
       finalStatus = 499;
       response.off("close", onCallerClose);
@@ -938,6 +1370,8 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
       workspace: wsId,
       tokenKey,
       podToken,
+      recheckFailedSince: null,
+      recheckGraceTimer: null,
       terminate: (deniedMessage?: string) => {
         abortCurrent();
         if (!response.headersSent && !response.destroyed) {
@@ -967,9 +1401,42 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     };
     openCalls.add(openEntry);
 
+    // Bounded 401-retry buffer state for this call.
+    let bufferedChunks: Buffer[] | null = method === "GET" ? null : [];
+    let keepBuffer = method !== "GET";
+    let canRetry401 = true;
+    let callBufferedBytes = 0;
+
+    const releaseBufferedBytes = () => {
+      keepBuffer = false;
+      bufferedChunks = null;
+      if (callBufferedBytes > 0) {
+        bufferedBytesTotal -= callBufferedBytes;
+        const prev = bufferedBytesByWorkspace.get(wsId) ?? 0;
+        const next = prev - callBufferedBytes;
+        if (next <= 0) bufferedBytesByWorkspace.delete(wsId);
+        else bufferedBytesByWorkspace.set(wsId, next);
+        callBufferedBytes = 0;
+      }
+    };
+
+    let uploadStallTimer: NodeJS.Timeout | null = null;
+    const clearUploadStallTimer = () => {
+      if (uploadStallTimer) {
+        clearTimeout(uploadStallTimer);
+        uploadStallTimer = null;
+      }
+    };
+
     const releaseCall = () => {
       if (released) return;
       released = true;
+      clearUploadStallTimer();
+      clearCallRecheckGrace(openEntry);
+      releaseBufferedBytes();
+      bodyStop?.abort();
+      activeGoogleReq?.destroy();
+      activeGoogleRes?.destroy();
       response.off("close", onCallerClose);
       openCalls.delete(openEntry);
       const count = (openCountByWorkspace.get(wsId) ?? 1) - 1;
@@ -982,10 +1449,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     };
 
     try {
-      // Keep request body chunks only until Google's status arrives (for 401 retry).
-      let bufferedChunks: Buffer[] | null = [];
-      let keepBuffer = true;
-      let streamToAttempt1 = true;
+      let streamToAttempt1 = method !== "GET";
       let pendingBodyResume: (() => void) | null = null;
       bodyStop = new AbortController();
 
@@ -1002,68 +1466,152 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
         matched.upstreamPath,
         buildGoogleHeaders(
           request.headers,
+          method,
           matched.host,
           initialAdmit.accessToken,
+          { declaredLength: framing.declaredLength },
         ),
       );
       activeGoogleReq = attempt1.req;
 
-      const bodyStreamPromise = streamRequestBody(request, {
-        limit: maxRequestBodyBytes,
-        signal: bodyStop.signal,
-        onChunk: (chunk, resume) => {
-          bytesIn += chunk.length;
-          if (keepBuffer && bufferedChunks) bufferedChunks.push(chunk);
-          if (!streamToAttempt1 || attempt1.req.destroyed) return true;
-          const ok = attempt1.req.write(chunk);
-          if (!ok) {
-            pendingBodyResume = resume;
-            attempt1.req.once("drain", () => {
-              if (pendingBodyResume === resume) pendingBodyResume = null;
-              resume();
-            });
-            return false;
-          }
-          return true;
-        },
-      });
+      let bodyStreamPromise: Promise<{
+        status: "end" | "too_large" | "aborted" | "stopped";
+        bytes: number;
+      }>;
 
-      void bodyStreamPromise.then((result) => {
-        if (result.status === "end") {
-          if (streamToAttempt1 && !attempt1.req.destroyed) {
-            attempt1.req.end();
+      if (method === "GET") {
+        // GET never writes a body upstream.
+        attempt1.req.end();
+        bodyStreamPromise = Promise.resolve({ status: "end", bytes: 0 });
+      } else {
+        const armUploadStallTimer = () => {
+          clearUploadStallTimer();
+          uploadStallTimer = setTimeout(() => {
+            detachAttempt1Stream();
+            releaseBufferedBytes();
+            bodyStop?.abort();
+            attempt1.req.destroy();
+            activeGoogleRes?.destroy();
+            if (!response.headersSent && !response.destroyed) {
+              finalStatus = 408;
+              bytesOut = writeJsonErrorAndClose(
+                request,
+                response,
+                408,
+                "AGY_UPLOAD_TIMEOUT",
+                "request body upload stalled",
+              );
+            } else if (!response.destroyed) {
+              response.destroy();
+            }
+          }, uploadStallTimeoutMs);
+          uploadStallTimer.unref();
+        };
+
+        armUploadStallTimer();
+
+        bodyStreamPromise = streamRequestBody(request, {
+          limit:
+            framing.declaredLength !== null
+              ? Math.min(framing.declaredLength, maxRequestBodyBytes)
+              : maxRequestBodyBytes,
+          signal: bodyStop.signal,
+          onChunk: (chunk, resume) => {
+            armUploadStallTimer();
+            bytesIn += chunk.length;
+            if (keepBuffer && bufferedChunks) {
+              const wsUsed = bufferedBytesByWorkspace.get(wsId) ?? 0;
+              if (
+                wsUsed + chunk.length > maxBufferedBodyBytesPerWorkspace ||
+                bufferedBytesTotal + chunk.length > maxBufferedBodyBytesTotal
+              ) {
+                releaseBufferedBytes();
+                canRetry401 = false;
+              } else {
+                bufferedChunks.push(chunk);
+                callBufferedBytes += chunk.length;
+                bufferedBytesTotal += chunk.length;
+                bufferedBytesByWorkspace.set(wsId, wsUsed + chunk.length);
+              }
+            }
+            if (!streamToAttempt1 || attempt1.req.destroyed) return true;
+            const ok = attempt1.req.write(chunk);
+            if (!ok) {
+              // Pause stall timer while waiting on Google back-pressure.
+              clearUploadStallTimer();
+              pendingBodyResume = resume;
+              attempt1.req.once("drain", () => {
+                if (pendingBodyResume === resume) pendingBodyResume = null;
+                if (!terminated && !callerGone) armUploadStallTimer();
+                resume();
+              });
+              return false;
+            }
+            return true;
+          },
+        });
+
+        void bodyStreamPromise.then((result) => {
+          clearUploadStallTimer();
+          if (result.status === "end") {
+            if (
+              framing.declaredLength !== null &&
+              result.bytes !== framing.declaredLength
+            ) {
+              detachAttempt1Stream();
+              releaseBufferedBytes();
+              attempt1.req.destroy();
+              if (!response.headersSent && !response.destroyed) {
+                finalStatus = 400;
+                bytesOut = writeJsonErrorAndClose(
+                  request,
+                  response,
+                  400,
+                  "AGY_INVALID_REQUEST",
+                  "request body length mismatch",
+                );
+              } else if (!response.destroyed) {
+                response.destroy();
+              }
+              return;
+            }
+            if (streamToAttempt1 && !attempt1.req.destroyed) {
+              attempt1.req.end();
+            }
+          } else if (result.status === "too_large") {
+            detachAttempt1Stream();
+            releaseBufferedBytes();
+            attempt1.req.destroy();
+            if (!response.headersSent && !response.destroyed) {
+              finalStatus = 413;
+              bytesOut = writeJsonErrorAndClose(
+                request,
+                response,
+                413,
+                "AGY_BODY_TOO_LARGE",
+                "request body exceeds limit",
+              );
+            } else if (!response.destroyed) {
+              response.destroy();
+            }
+          } else if (result.status === "aborted") {
+            detachAttempt1Stream();
+            releaseBufferedBytes();
+            attempt1.req.destroy();
           }
-        } else if (result.status === "too_large") {
-          detachAttempt1Stream();
-          bufferedChunks = null;
-          keepBuffer = false;
-          attempt1.req.destroy();
-          if (!response.headersSent && !response.destroyed) {
-            finalStatus = 413;
-            bytesOut = writeJsonError(
-              response,
-              413,
-              "AGY_BODY_TOO_LARGE",
-              "request body exceeds limit",
-              { connection: "close" },
-            );
-          } else if (!response.destroyed) {
-            response.destroy();
-          }
-        } else if (result.status === "aborted") {
-          detachAttempt1Stream();
-          bufferedChunks = null;
-          keepBuffer = false;
-          attempt1.req.destroy();
-        }
-      });
+        });
+      }
+
+      type AttemptResult =
+        | { kind: "done" }
+        | { kind: "retry_401"; original401: ScrubbedErrorResponse | null };
 
       const runAttempt = (
         googleReq: ClientRequest,
         isHttps: boolean,
         accessToken: string,
         allow401Retry: boolean,
-      ): Promise<"done" | "retry_401"> =>
+      ): Promise<AttemptResult> =>
         new Promise((resolve) => {
           let settled = false;
           let gotResponse = false;
@@ -1103,12 +1651,12 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
               } else if (!response.destroyed) {
                 response.destroy();
               }
-              finish("done");
+              finish({ kind: "done" });
             }, idleTimeoutMs);
             idleTimer.unref();
           };
 
-          const finish = (outcome: "done" | "retry_401") => {
+          const finish = (outcome: AttemptResult) => {
             if (settled) return;
             settled = true;
             clearTimers();
@@ -1127,7 +1675,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
                 "timed out connecting to Google",
               );
             }
-            finish("done");
+            finish({ kind: "done" });
           }, connectTimeoutMs);
           connectTimer.unref();
 
@@ -1150,14 +1698,14 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
           });
 
           googleReq.once("close", () => {
-            if (!gotResponse && !settled) finish("done");
+            if (!gotResponse && !settled) finish({ kind: "done" });
           });
 
           googleReq.once("error", () => {
             if (settled) return;
             bodyStop?.abort();
             if (terminated || callerGone) {
-              finish("done");
+              finish({ kind: "done" });
               return;
             }
             if (!response.headersSent && !response.destroyed) {
@@ -1184,7 +1732,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
             } else if (!response.destroyed) {
               response.destroy();
             }
-            finish("done");
+            finish({ kind: "done" });
           });
 
           googleReq.once("response", (googleRes) => {
@@ -1199,24 +1747,34 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
             const status = googleRes.statusCode ?? 502;
             if (
               allow401Retry &&
+              canRetry401 &&
               status === 401 &&
               !response.headersSent &&
               !terminated &&
               !callerGone
             ) {
               detachAttempt1Stream();
-              googleRes.resume();
-              finish("retry_401");
+              void readAndScrubErrorResponse(
+                googleRes,
+                401,
+                accessToken,
+                resetIdleTimer,
+              ).then((original401) => {
+                // Close Google's connection immediately after the first 401.
+                googleRes.destroy();
+                googleReq.destroy();
+                finish({ kind: "retry_401", original401 });
+              });
               return;
             }
 
             // Free the buffered request body as soon as Google's final status arrives.
-            keepBuffer = false;
-            bufferedChunks = null;
+            releaseBufferedBytes();
 
             if (status >= 300 && status <= 399) {
               bodyStop?.abort();
               googleRes.destroy();
+              googleReq.destroy();
               finalStatus = 502;
               bytesOut = writeJsonError(
                 response,
@@ -1224,95 +1782,27 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
                 "AGY_UPSTREAM_REDIRECT",
                 "Google returned an unexpected redirect",
               );
-              finish("done");
+              finish({ kind: "done" });
               return;
             }
 
-            const outHeaders = filterGoogleResponseHeaders(
-              googleRes.headers,
-              accessToken,
-            );
-
             if (status >= 400) {
               bodyStop?.abort();
-              const chunks: Buffer[] = [];
-              let errorSize = 0;
-              let overflowed = false;
-
-              googleRes.on("data", (chunk: Buffer) => {
-                resetIdleTimer();
-                errorSize += chunk.length;
-                if (errorSize > MAX_ERROR_BODY_BYTES) {
-                  overflowed = true;
-                  googleRes.destroy();
-                  return;
-                }
-                chunks.push(chunk);
-              });
-
-              const sendError = () => {
+              void readAndScrubErrorResponse(
+                googleRes,
+                status,
+                accessToken,
+                resetIdleTimer,
+              ).then((scrubbed) => {
+                // Close upstream connection when Google refuses early or finishes error.
+                googleRes.destroy();
+                googleReq.destroy();
                 if (settled) return;
                 if (terminated || callerGone) {
-                  finish("done");
+                  finish({ kind: "done" });
                   return;
                 }
-                if (overflowed) {
-                  finalStatus = status;
-                  bytesOut = writeJsonError(
-                    response,
-                    status,
-                    "AGY_UPSTREAM_ERROR",
-                    `Google returned HTTP ${status}`,
-                  );
-                  finish("done");
-                  return;
-                }
-                const rawErrorBody = Buffer.concat(chunks);
-                const contentEncoding =
-                  typeof googleRes.headers["content-encoding"] === "string"
-                    ? googleRes.headers["content-encoding"]
-                    : undefined;
-                const decoded = decompressErrorBody(
-                  rawErrorBody,
-                  contentEncoding,
-                );
-                if (!decoded.ok) {
-                  finalStatus = status;
-                  bytesOut = writeJsonError(
-                    response,
-                    status,
-                    "AGY_UPSTREAM_ERROR",
-                    `Google returned HTTP ${status}`,
-                  );
-                  finish("done");
-                  return;
-                }
-                const text = decoded.data.toString("utf8");
-                const scrubbedText = redactTokenInString(text, accessToken);
-                const finalBody =
-                  scrubbedText === text && !decoded.decompressed
-                    ? rawErrorBody
-                    : Buffer.from(scrubbedText, "utf8");
-                if (decoded.decompressed) {
-                  delete outHeaders["content-encoding"];
-                }
-                outHeaders["content-length"] = String(finalBody.length);
-                finalStatus = status;
-                bytesOut = finalBody.length;
-                if (!response.headersSent && !response.destroyed) {
-                  response.writeHead(status, outHeaders);
-                  response.end(finalBody);
-                }
-                finish("done");
-              };
-
-              googleRes.once("end", sendError);
-              googleRes.once("error", () => {
-                if (overflowed) {
-                  sendError();
-                  return;
-                }
-                if (!response.headersSent && !response.destroyed) {
+                if (!scrubbed) {
                   finalStatus = 502;
                   bytesOut = writeJsonError(
                     response,
@@ -1320,29 +1810,25 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
                     "AGY_UPSTREAM_ERROR",
                     "failed to read Google error response",
                   );
+                  finish({ kind: "done" });
+                  return;
                 }
-                finish("done");
-              });
-              googleRes.once("close", () => {
-                if (overflowed) {
-                  sendError();
-                } else if (!googleRes.complete && !settled) {
-                  if (!response.headersSent && !response.destroyed) {
-                    finalStatus = 502;
-                    bytesOut = writeJsonError(
-                      response,
-                      502,
-                      "AGY_UPSTREAM_ERROR",
-                      "Google closed the connection",
-                    );
-                  }
-                  finish("done");
+                finalStatus = scrubbed.status;
+                bytesOut = scrubbed.body.length;
+                if (!response.headersSent && !response.destroyed) {
+                  response.writeHead(scrubbed.status, scrubbed.headers);
+                  response.end(scrubbed.body);
                 }
+                finish({ kind: "done" });
               });
               return;
             }
 
             // 2xx: stream bytes through as they arrive with back-pressure.
+            const outHeaders = filterGoogleResponseHeaders(
+              googleRes.headers,
+              accessToken,
+            );
             finalStatus = status;
             if (!response.headersSent && !response.destroyed) {
               response.writeHead(status, outHeaders);
@@ -1353,6 +1839,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
               resetIdleTimer();
               if (response.destroyed) {
                 googleRes.destroy();
+                googleReq.destroy();
                 return;
               }
               bytesOut += chunk.length;
@@ -1365,28 +1852,52 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
             });
 
             googleRes.once("end", () => {
+              if (!googleReq.writableEnded) {
+                bodyStop?.abort();
+                googleReq.destroy();
+              }
               if (response.destroyed) {
-                finish("done");
+                finish({ kind: "done" });
                 return;
               }
-              response.once("finish", () => finish("done"));
-              response.once("close", () => finish("done"));
+              response.once("finish", () => finish({ kind: "done" }));
+              response.once("close", () => finish({ kind: "done" }));
               response.end();
             });
 
             googleRes.once("error", () => {
+              googleReq.destroy();
               if (!response.destroyed) response.destroy();
-              finish("done");
+              finish({ kind: "done" });
             });
 
             googleRes.once("close", () => {
               if (!googleRes.complete && !settled) {
+                googleReq.destroy();
                 if (!response.destroyed) response.destroy();
-                finish("done");
+                finish({ kind: "done" });
               }
             });
           });
         });
+
+      const sendOriginal401 = (original401: ScrubbedErrorResponse | null) => {
+        if (response.headersSent || response.destroyed) return;
+        if (original401) {
+          finalStatus = original401.status;
+          bytesOut = original401.body.length;
+          response.writeHead(original401.status, original401.headers);
+          response.end(original401.body);
+        } else {
+          finalStatus = 401;
+          bytesOut = writeJsonError(
+            response,
+            401,
+            "AGY_UPSTREAM_UNAUTHORIZED",
+            "Google returned HTTP 401",
+          );
+        }
+      };
 
       const firstOutcome = await runAttempt(
         attempt1.req,
@@ -1395,19 +1906,27 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
         true,
       );
 
-      if (firstOutcome === "retry_401" && !terminated && !callerGone) {
-        // Wait for the caller's request body to finish buffering before retrying.
+      if (firstOutcome.kind === "retry_401" && !terminated && !callerGone) {
         const bodyResult = await bodyStreamPromise;
-        if (terminated || callerGone || bodyResult.status !== "end") {
-          bufferedChunks = null;
+        if (terminated || callerGone) return;
+        if (!canRetry401) {
+          // Body overflowed the retry buffer budget while finishing: pass 401 on.
+          sendOriginal401(firstOutcome.original401);
           return;
         }
-        const retryBody = Buffer.concat(bufferedChunks ?? []);
-        bufferedChunks = null;
-        keepBuffer = false;
+        if (bodyResult.status !== "end") {
+          releaseBufferedBytes();
+          return;
+        }
+        const retryBody =
+          method === "GET" ? Buffer.alloc(0) : Buffer.concat(bufferedChunks ?? []);
+        releaseBufferedBytes();
 
+        const refusedSha256 = createHash("sha256")
+          .update(initialAdmit.accessToken)
+          .digest("hex");
         forgetAdmissionForRetry(tokenKey, initialAdmit.seq);
-        const reAdmit = await admit(podToken, tokenKey);
+        const reAdmit = await admit(podToken, tokenKey, { refusedSha256 });
         if (terminated || callerGone) return;
         if (reAdmit.kind === "denied") {
           finalStatus = 403;
@@ -1429,6 +1948,11 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
           );
           return;
         }
+        if (reAdmit.accessToken === initialAdmit.accessToken) {
+          // Lifecycle returned the same refused token: do not repeat the call.
+          sendOriginal401(firstOutcome.original401);
+          return;
+        }
 
         const attempt2 = openGoogleRequest(
           method,
@@ -1436,9 +1960,10 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
           matched.upstreamPath,
           buildGoogleHeaders(
             request.headers,
+            method,
             matched.host,
             reAdmit.accessToken,
-            retryBody.length,
+            { declaredLength: null, retryBodyLength: retryBody.length },
           ),
         );
         activeGoogleReq = attempt2.req;
@@ -1449,7 +1974,8 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
           reAdmit.accessToken,
           false,
         );
-        attempt2.req.end(retryBody);
+        if (method === "GET") attempt2.req.end();
+        else attempt2.req.end(retryBody);
         await secondDone;
       }
     } finally {
@@ -1457,31 +1983,25 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     }
   }
 
-  const server = createServer((request, response) => {
+  const server = createServer({ insecureHTTPParser: false }, (request, response) => {
     const startedAt = now();
     const method = request.method ?? "";
     const rawUrl = request.url ?? "";
+    const queryIndex = rawUrl.indexOf("?");
+    const rawPath = queryIndex === -1 ? rawUrl : rawUrl.slice(0, queryIndex);
 
-    if (method === "POST" && rawUrl === "/v1/recheck") {
-      void triggerRecheck().then(() => {
-        const payload = Buffer.from("{}", "utf8");
-        if (!response.headersSent && !response.destroyed) {
-          response.writeHead(200, {
-            "content-type": "application/json",
-            "content-length": String(payload.length),
-          });
-          response.end(payload);
-        }
-        emitLog({
-          workspace: null,
-          method,
-          host: "",
-          path: "/v1/recheck",
-          status: 200,
-          startedAt,
-          bytesIn: 0,
-          bytesOut: payload.length,
-        });
+    // /v1/recheck is served only on --control-port; main port answers 404.
+    if (rawPath === "/v1/recheck") {
+      const bytesOut = writeJsonError(response, 404, "NOT_FOUND", "not found");
+      emitLog({
+        workspace: null,
+        method,
+        host: "",
+        path: "/v1/recheck",
+        status: 404,
+        startedAt,
+        bytesIn: 0,
+        bytesOut,
       });
       return;
     }
@@ -1510,6 +2030,59 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     }
 
     void handleGoogleCall(request, response, method, matched, startedAt);
+  });
+
+  // Refuse Expect (100-continue or other expectations) without writing 100 Continue.
+  const refuseExpect = (request: IncomingMessage, response: ServerResponse) => {
+    const startedAt = now();
+    const target = parseRawTarget(request.url ?? "");
+    const bytesOut = writeJsonErrorAndClose(
+      request,
+      response,
+      400,
+      "AGY_INVALID_REQUEST",
+      "Expect header is not allowed",
+    );
+    emitLog({
+      workspace: null,
+      method: request.method ?? "",
+      host: target.host,
+      path: target.path,
+      status: 400,
+      startedAt,
+      bytesIn: 0,
+      bytesOut,
+    });
+  };
+  server.on("checkContinue", refuseExpect);
+  server.on("checkExpectation", refuseExpect);
+
+  // Refuse Upgrade explicitly instead of switching protocols or silently dropping.
+  server.on("upgrade", (request: IncomingMessage, socket: Duplex) => {
+    const startedAt = now();
+    const target = parseRawTarget(request.url ?? "");
+    const body = Buffer.from(
+      JSON.stringify({
+        error: {
+          code: "AGY_INVALID_REQUEST",
+          message: "Upgrade header is not allowed",
+        },
+      }),
+      "utf8",
+    );
+    socket.end(
+      `HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n${body.toString("utf8")}`,
+    );
+    emitLog({
+      workspace: null,
+      method: request.method ?? "",
+      host: target.host,
+      path: target.path,
+      status: 400,
+      startedAt,
+      bytesIn: 0,
+      bytesOut: body.length,
+    });
   });
 
   // Refuse CONNECT explicitly instead of silently closing or tunneling.
@@ -1542,21 +2115,89 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     });
   });
 
-  const probeServer = createServer((request, response) => {
-    if (request.method === "GET" && request.url === "/health") {
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify({ status: "live" }));
-      return;
-    }
-    if (request.method === "GET" && request.url === "/ready") {
-      const status = stopping ? 503 : 200;
-      response.writeHead(status, { "content-type": "application/json" });
-      response.end(JSON.stringify({ status: stopping ? "not_ready" : "ready" }));
-      return;
-    }
-    response.writeHead(404, { "content-type": "application/json" });
-    response.end(JSON.stringify({ status: "not_found" }));
-  });
+  // Dedicated control port for lifecycle-only /v1/recheck.
+  const controlServer = createServer(
+    { insecureHTTPParser: false },
+    (request, response) => {
+      const startedAt = now();
+      const method = request.method ?? "";
+      const rawUrl = request.url ?? "";
+      if (method === "POST" && rawUrl === "/v1/recheck") {
+        void triggerRecheck().then((ok) => {
+          if (ok) {
+            const payload = Buffer.from("{}", "utf8");
+            if (!response.headersSent && !response.destroyed) {
+              response.writeHead(200, {
+                "content-type": "application/json",
+                "content-length": String(payload.length),
+              });
+              response.end(payload);
+            }
+            emitLog({
+              workspace: null,
+              method,
+              host: "",
+              path: "/v1/recheck",
+              status: 200,
+              startedAt,
+              bytesIn: 0,
+              bytesOut: payload.length,
+            });
+          } else {
+            const bytesOut = writeJsonError(
+              response,
+              503,
+              "AGY_LIFECYCLE_UNAVAILABLE",
+              "the ADM lifecycle is unreachable",
+            );
+            emitLog({
+              workspace: null,
+              method,
+              host: "",
+              path: "/v1/recheck",
+              status: 503,
+              startedAt,
+              bytesIn: 0,
+              bytesOut,
+            });
+          }
+        });
+        return;
+      }
+      const bytesOut = writeJsonError(response, 404, "NOT_FOUND", "not found");
+      emitLog({
+        workspace: null,
+        method,
+        host: "",
+        path: rawUrl.split("?")[0] ?? "",
+        status: 404,
+        startedAt,
+        bytesIn: 0,
+        bytesOut,
+      });
+    },
+  );
+
+  const probeServer = createServer(
+    { insecureHTTPParser: false },
+    (request, response) => {
+      if (request.method === "GET" && request.url === "/health") {
+        response.writeHead(200, { "content-type": "application/json" });
+        response.end(JSON.stringify({ status: "live" }));
+        return;
+      }
+      if (request.method === "GET" && request.url === "/ready") {
+        const status = stopping ? 503 : 200;
+        response.writeHead(status, { "content-type": "application/json" });
+        response.end(
+          JSON.stringify({ status: stopping ? "not_ready" : "ready" }),
+        );
+        return;
+      }
+      response.writeHead(404, { "content-type": "application/json" });
+      response.end(JSON.stringify({ status: "not_found" }));
+    },
+  );
 
   const closeServer = (srv: Server, force: boolean) =>
     new Promise<void>((resolve) => {
@@ -1570,8 +2211,6 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     });
 
   const destroyAgents = () => {
-    googleHttpAgent.destroy();
-    googleHttpsAgent.destroy();
     lifecycleHttpAgent.destroy();
     lifecycleHttpsAgent.destroy();
   };
@@ -1591,6 +2230,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
         }
         void Promise.all([
           closeServer(server, force),
+          closeServer(controlServer, true),
           closeServer(probeServer, true),
         ]).then(() => {
           destroyAgents();
@@ -1620,6 +2260,7 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     onDrainComplete = null;
     await Promise.all([
       closeServer(server, true),
+      closeServer(controlServer, true),
       closeServer(probeServer, true),
     ]);
     destroyAgents();
@@ -1627,5 +2268,5 @@ export function createAgyGateway(options: AgyGatewayOptions): AgyGateway {
     if (shutdownPromise) await shutdownPromise;
   };
 
-  return { server, probeServer, shutdown, forceClose };
+  return { server, controlServer, probeServer, shutdown, forceClose };
 }
