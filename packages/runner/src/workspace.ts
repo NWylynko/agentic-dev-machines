@@ -393,6 +393,7 @@ export class Workspace {
     connectors?: WorkspaceConnectors,
     agentsFile?: WorkspaceAgentsFile,
     connectorLifecycle?: ConnectorLifecycle,
+    runnerStateDirectory?: string,
   ) {
     this.config = config;
     if (config.harness === "claude") {
@@ -436,6 +437,7 @@ export class Workspace {
       };
     } else if (config.harness === "agy") {
       this.agy = new AgySession(config, {
+        runnerStateDirectory,
         connectors,
         agentsFile,
         connectorLifecycle,
@@ -911,6 +913,7 @@ export class Workspace {
         connectors,
         agentsFile,
         connectorLifecycle,
+        directory,
       );
       openedWorkspace = workspace;
       if (tokenUse) {
