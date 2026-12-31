@@ -462,13 +462,32 @@ rl.on("line", (line) => {
       return;
     }
 
-    if (text.startsWith("google-call:")) {
-      const target = text.slice("google-call:".length).trim();
+    if (
+      text.startsWith("google-call:") ||
+      text.startsWith("google-answer-then-call:") ||
+      text.startsWith("google-call-silent-end:")
+    ) {
+      const mode = text.startsWith("google-answer-then-call:")
+        ? "answer-then-call"
+        : text.startsWith("google-call-silent-end:")
+          ? "silent-end"
+          : "call";
+      const target = text.slice(text.indexOf(":") + 1).trim();
       const slash = target.indexOf("/");
       const targetHost = slash === -1 ? target : target.slice(0, slash);
       const targetPath = slash === -1 ? "/" : target.slice(slash);
       (async () => {
         try {
+          if (mode === "answer-then-call") {
+            const chunk = {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "The build is green" },
+              messageId: `ans-${session.updates.length}`,
+            };
+            session.updates.push(chunk);
+            writeSession(sessionId, session);
+            notify(sessionId, chunk);
+          }
           const proxyUrl = process.env.HTTPS_PROXY;
           if (!proxyUrl) throw new Error("HTTPS_PROXY is not set");
           const parsedProxy = new URL(proxyUrl);
@@ -540,6 +559,14 @@ rl.on("line", (line) => {
             });
             connectReq.end();
           });
+          if (mode === "answer-then-call" || mode === "silent-end") {
+            send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { stopReason: "end_turn" },
+            });
+            return;
+          }
           if (result.status >= 400) {
             send({
               jsonrpc: "2.0",
@@ -565,6 +592,14 @@ rl.on("line", (line) => {
             result: { stopReason: "end_turn" },
           });
         } catch (error) {
+          if (mode === "answer-then-call" || mode === "silent-end") {
+            send({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result: { stopReason: "end_turn" },
+            });
+            return;
+          }
           send({
             jsonrpc: "2.0",
             id: msg.id,

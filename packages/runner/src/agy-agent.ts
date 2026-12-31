@@ -682,6 +682,11 @@ export class AgySession {
     this.emitChange();
   }
 
+  /** Marks the Google proxy's certificate due for renewal once agy is idle. */
+  renewGoogleCertWhenIdle(): void {
+    this.googleProxy?.triggerRenewal();
+  }
+
   /**
    * `close()` for good, when the runner closes the workspace (shutdown,
    * deletion, lost lease): every later `start()` or `input()` is refused, so
@@ -859,7 +864,8 @@ export class AgySession {
       }
 
       // Refresh guidance (shared AGENTS.md, disk/Docker/connector notes) and
-      // reload agy if the connector catalog changed or TLS cert renewal is due while idle.
+      // reload agy if the connector catalog changed, a failed connector tool
+      // list now succeeds again, or TLS cert renewal is due while idle.
       await this.refreshGuidance();
       await this.proxy.syncUpstreams();
       if (
@@ -867,7 +873,7 @@ export class AgySession {
         proc.openPrompts.size === 0 &&
         (this.certRenewalNeeded ||
           this.connectorsSnapshotKey() !== this.loadedConnectorsKey ||
-          this.proxy.hasFailedToolList())
+          (await this.proxy.probeRecoveredToolLists()))
       ) {
         await this.close();
         await this.start();
@@ -1050,8 +1056,15 @@ export class AgySession {
           const last = this.historyState.events.at(-1);
           const reply =
             turn.hasReply && last?.kind === "assistant" ? last.text : "";
-          const gatewayError = this.decorateGatewayError(reply, true);
-          if (gatewayError) turn.error = gatewayError;
+          if (!reply.trim()) {
+            const gatewayError = this.decorateGatewayError("", true);
+            if (gatewayError) turn.error = gatewayError;
+          } else {
+            const failure = this.googleProxy?.lastFailure();
+            if (failure && failure.seq > this.reportedGatewayFailureSeq) {
+              this.reportedGatewayFailureSeq = failure.seq;
+            }
+          }
         }
         this.endTurn(turn);
         this.emitChange();

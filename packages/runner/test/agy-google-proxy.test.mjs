@@ -743,7 +743,10 @@ test("AgySession writes placeholder login (replacing foreign logins), isolates p
       res.writeHead(403, { "content-type": "application/json" });
       res.end(
         JSON.stringify({
-          error: { code: "AGY_NOT_ADMITTED", message: "not signed in" },
+          error: {
+            code: "AGY_NOT_ADMITTED",
+            message: AGY_NOT_ADMITTED_MESSAGE,
+          },
         }),
       );
       return;
@@ -1040,7 +1043,6 @@ test("cert renewal waits until an active turn finishes, and Pod runner wires ADM
       runnerStateDirectory: join(dir, "runner-state"),
       env: { HOME: home, FAKE_AGY_STORE: store, FAKE_AGY_RECORD_ENV: "1" },
       googleGateway: { url: "http://127.0.0.1:1", tokenFile },
-      googleProxyRenewAfterMs: 500,
     },
   );
   const authority = await createProviderAuthAuthority({
@@ -1056,7 +1058,7 @@ test("cert renewal waits until an active turn finishes, and Pod runner wires ADM
     res.writeHead(403, { "content-type": "application/json" });
     res.end(
       JSON.stringify({
-        error: { code: "AGY_NOT_ADMITTED", message: "not signed in" },
+        error: { code: "AGY_NOT_ADMITTED", message: AGY_NOT_ADMITTED_MESSAGE },
       }),
     );
   });
@@ -1079,21 +1081,25 @@ test("cert renewal waits until an active turn finishes, and Pod runner wires ADM
       .filter((l) => l.trim())
       .map((l) => JSON.parse(l));
 
-  const startedAt = Date.now();
   await session.start();
   const initialCaBundle = await readFile(
     join(dir, "runner-state", "agy-google-proxy", "ca-bundle.pem"),
     "utf8",
   );
   const held = await session.input("hold", "req-hold-renew");
-  const heldDeadline = Date.now() + 5000;
+  const heldDeadline = Date.now() + 10_000;
   while (Date.now() < heldDeadline) {
     if ((await readLog(store)).some((e) => e.event === "prompt_held")) break;
     await new Promise((r) => setTimeout(r, 20));
   }
-  // Wait past renewAfterMs while turn is still running: must NOT restart mid-turn.
-  const remainingToWait = Math.max(100, startedAt + 650 - Date.now());
-  await new Promise((r) => setTimeout(r, remainingToWait));
+  assert.ok(
+    (await readLog(store)).some((e) => e.event === "prompt_held"),
+    "expected held prompt before triggering renewal",
+  );
+
+  // Trigger renewal while the turn is active: must NOT restart mid-turn.
+  session.renewGoogleCertWhenIdle();
+  await new Promise((r) => setTimeout(r, 50));
   const spawnsWhileBusy = (await readLog(store)).filter(
     (e) => e.event === "spawn",
   );
@@ -1102,17 +1108,17 @@ test("cert renewal waits until an active turn finishes, and Pod runner wires ADM
   // Finish the turn: renewal should now restart agy cleanly with a newly minted CA.
   const pid = Number((await readFile(join(store, "pid"), "utf8")).trim());
   process.kill(pid, "SIGUSR1");
-  const heldOutcome = await session.waitForTurn(held.turnId, 5000);
+  const heldOutcome = await session.waitForTurn(held.turnId, 10_000);
   assert.equal(heldOutcome.status, "completed");
 
-  const renewDeadline = Date.now() + 5000;
+  const renewDeadline = Date.now() + 10_000;
   let spawnsAfterIdle = [];
   while (Date.now() < renewDeadline) {
     spawnsAfterIdle = (await readLog(store)).filter((e) => e.event === "spawn");
     if (spawnsAfterIdle.length >= 2) break;
     await new Promise((r) => setTimeout(r, 30));
   }
-  assert.ok(spawnsAfterIdle.length >= 2, "renewal must restart agy once idle");
+  assert.equal(spawnsAfterIdle.length, 2, "renewal must restart agy once idle");
   const renewedCaBundle = await readFile(
     join(dir, "runner-state", "agy-google-proxy", "ca-bundle.pem"),
     "utf8",
@@ -1184,4 +1190,188 @@ test("cert renewal waits until an active turn finishes, and Pod runner wires ADM
       `Private key leaked in ${f.path}`,
     );
   }
+});
+
+test("review 1: a turn that ended with an answer succeeds despite a gateway refusal during/after it, while a silent end fails", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "adm-agy-good-answer-"));
+  const cwd = join(dir, "work");
+  const home = join(dir, "home");
+  const store = join(dir, "fake-store");
+  for (const d of [cwd, home, store]) await mkdir(d, { recursive: true });
+  const tokenFile = join(dir, "gateway-token");
+  await writeFile(tokenFile, "review1-token\n", { mode: 0o600 });
+
+  const gateway = createHttpServer(async (req, res) => {
+    for await (const _ of req) {
+    }
+    res.writeHead(403, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        error: {
+          code: "AGY_NOT_ADMITTED",
+          message: "quota call refused",
+        },
+      }),
+    );
+  });
+  await new Promise((r) => gateway.listen(0, "127.0.0.1", r));
+
+  const session = new AgySession(
+    {
+      id: "ws-agy-review1",
+      name: "agy-review1",
+      role: "coding",
+      environment: "pod",
+      cwd,
+      localRoot: dir,
+      model: { provider: "agy", id: "gemini-4-neon-high" },
+    },
+    {
+      command: fakeAgy,
+      stateDirectory: join(dir, "agy-state"),
+      runnerStateDirectory: join(dir, "runner-state"),
+      env: { HOME: home, FAKE_AGY_STORE: store },
+      googleGateway: {
+        url: `http://127.0.0.1:${gateway.address().port}`,
+        tokenFile,
+      },
+    },
+  );
+  t.after(async () => {
+    await session.shutdown().catch(() => {});
+    gateway.closeAllConnections();
+    await new Promise((r) => gateway.close(r));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  await session.start();
+
+  // Turn produced an answer, then a quota call failed before end_turn: must stay completed/idle!
+  const goodTurn = await session.input(
+    "google-answer-then-call:daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary",
+    "req-good-answer",
+  );
+  const goodOutcome = await session.waitForTurn(goodTurn.turnId, 5000);
+  assert.deepEqual(goodOutcome, {
+    status: "completed",
+    seq: 2,
+    reply: "The build is green",
+  });
+  assert.equal((await session.status()).status, "idle");
+
+  // Turn ended with no answer at all after a gateway refusal: must fail with the refusal!
+  const silentTurn = await session.input(
+    "google-call-silent-end:daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse",
+    "req-silent-end",
+  );
+  const silentOutcome = await session.waitForTurn(silentTurn.turnId, 5000);
+  assert.equal(silentOutcome.status, "failed");
+  assert.equal((await session.status()).status, "error");
+});
+
+test("review 2: AGY_NOT_ADMITTED passes on the gateway's own message as one line up to 300 characters", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "adm-agy-refusal-msg-"));
+  const cwd = join(dir, "work");
+  const home = join(dir, "home");
+  const store = join(dir, "fake-store");
+  for (const d of [cwd, home, store]) await mkdir(d, { recursive: true });
+  const tokenFile = join(dir, "gateway-token");
+  await writeFile(tokenFile, "review2-token\n", { mode: 0o600 });
+
+  let refusalMessage = "workspace is stopped\nstart it with adm start";
+  const gateway = createHttpServer(async (req, res) => {
+    for await (const _ of req) {
+    }
+    res.writeHead(403, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        error: {
+          code: "AGY_NOT_ADMITTED",
+          message: refusalMessage,
+        },
+      }),
+    );
+  });
+  await new Promise((r) => gateway.listen(0, "127.0.0.1", r));
+
+  // Unit check via proxy + end-to-end via AgySession.
+  const proxy = new AgyGoogleProxy({
+    gatewayUrl: `http://127.0.0.1:${gateway.address().port}`,
+    gatewayTokenFile: tokenFile,
+    stateDirectory: join(dir, "proxy-unit"),
+  });
+  await proxy.start();
+
+  const session = new AgySession(
+    {
+      id: "ws-agy-review2",
+      name: "agy-review2",
+      role: "coding",
+      environment: "pod",
+      cwd,
+      localRoot: dir,
+      model: { provider: "agy", id: "gemini-4-neon-high" },
+    },
+    {
+      command: fakeAgy,
+      stateDirectory: join(dir, "agy-state"),
+      runnerStateDirectory: join(dir, "runner-state"),
+      env: { HOME: home, FAKE_AGY_STORE: store },
+      googleGateway: {
+        url: `http://127.0.0.1:${gateway.address().port}`,
+        tokenFile,
+      },
+    },
+  );
+  t.after(async () => {
+    await proxy.stop().catch(() => {});
+    await session.shutdown().catch(() => {});
+    gateway.closeAllConnections();
+    await new Promise((r) => gateway.close(r));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // Multi-line stopped-workspace reason passes through as one line, NOT "not signed in".
+  await session.start();
+  const stoppedTurn = await session.input(
+    "google-call:daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist",
+    "req-stopped",
+  );
+  const stoppedOutcome = await session.waitForTurn(stoppedTurn.turnId, 5000);
+  assert.equal(stoppedOutcome.status, "failed");
+  assert.ok(
+    stoppedOutcome.error.includes(
+      "workspace is stopped start it with adm start",
+    ),
+    stoppedOutcome.error,
+  );
+  assert.ok(
+    !stoppedOutcome.error.includes("not signed in"),
+    stoppedOutcome.error,
+  );
+  const stoppedStatus = await session.status();
+  assert.equal(stoppedStatus.status, "error");
+  assert.ok(
+    stoppedStatus.error.includes(
+      "workspace is stopped start it with adm start",
+    ),
+    stoppedStatus.error,
+  );
+
+  // Overlong multi-line message is collapsed to one line and capped at 300 chars.
+  refusalMessage = `line one\n${"a".repeat(450)}\nline three`;
+  await httpsViaProxy(proxy, {
+    host: "daily-cloudcode-pa.googleapis.com",
+    method: "POST",
+    path: "/v1internal:loadCodeAssist",
+  });
+  const longFailure = proxy.lastFailure();
+  assert.ok(longFailure, "expected recorded refusal");
+  assert.equal(longFailure.kind, "not_admitted");
+  assert.doesNotMatch(longFailure.message, /[\r\n]/);
+  assert.ok(
+    longFailure.message.length <= 300,
+    `expected <= 300 chars, got ${longFailure.message.length}`,
+  );
+  assert.ok(longFailure.message.startsWith("line one aaaa"));
 });

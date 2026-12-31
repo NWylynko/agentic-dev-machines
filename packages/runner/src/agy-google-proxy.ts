@@ -71,7 +71,16 @@ const DEFAULT_CERT_VALIDITY_DAYS = 30;
 const DEFAULT_RENEW_AFTER_MS = 25 * 24 * 60 * 60 * 1000;
 const MAX_TIMEOUT_STEP_MS = 24 * 60 * 60 * 1000;
 const MAX_ERROR_SNIFF_BYTES = 16 * 1024;
+const MAX_GATEWAY_MESSAGE_CHARS = 300;
 const TEN_YEARS_MS = 10 * 365 * 24 * 60 * 60 * 1000;
+
+function sanitizeGatewayMessage(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const oneLine = raw.replace(/\s+/g, " ").trim();
+  if (!oneLine) return undefined;
+  if (oneLine.length <= MAX_GATEWAY_MESSAGE_CHARS) return oneLine;
+  return `${oneLine.slice(0, MAX_GATEWAY_MESSAGE_CHARS - 1)}…`;
+}
 
 const REQUIRED_NO_PROXY = [
   "localhost",
@@ -516,12 +525,25 @@ export class AgyGoogleProxy {
     this.lastFailureRecord = undefined;
   }
 
-  private recordFailure(kind: "not_admitted" | "unreachable"): void {
+  /** Triggers the renewal callback as if the certificate's renewal window was reached. */
+  triggerRenewal(): void {
+    if (!this.running) return;
+    if (this.renewalTimer) {
+      clearTimeout(this.renewalTimer);
+      this.renewalTimer = undefined;
+    }
+    this.onRenewalDue?.();
+  }
+
+  private recordFailure(
+    kind: "not_admitted" | "unreachable",
+    gatewayMessage?: string,
+  ): void {
     this.lastFailureRecord = {
       kind,
       message:
         kind === "not_admitted"
-          ? AGY_NOT_ADMITTED_MESSAGE
+          ? (sanitizeGatewayMessage(gatewayMessage) ?? AGY_NOT_ADMITTED_MESSAGE)
           : AGY_GATEWAY_UNREACHABLE_MESSAGE,
       seq: ++this.failureSeq,
     };
@@ -538,8 +560,7 @@ export class AgyGoogleProxy {
       if (!this.running) return;
       const remaining = renewAt - Date.now();
       if (remaining <= 0) {
-        this.renewalTimer = undefined;
-        this.onRenewalDue?.();
+        this.triggerRenewal();
         return;
       }
       this.renewalTimer = setTimeout(
@@ -927,9 +948,14 @@ export class AgyGoogleProxy {
           try {
             const parsed = JSON.parse(
               Buffer.concat(sniffChunks).toString("utf8"),
-            ) as { error?: { code?: unknown } };
+            ) as { error?: { code?: unknown; message?: unknown } };
             if (parsed?.error?.code === "AGY_NOT_ADMITTED") {
-              this.recordFailure("not_admitted");
+              this.recordFailure(
+                "not_admitted",
+                typeof parsed.error.message === "string"
+                  ? parsed.error.message
+                  : undefined,
+              );
             }
           } catch {
             // non-JSON 403 body
