@@ -19,9 +19,13 @@ wait_until() {
 
 node_registered() { [ -n "$(kubectl get nodes -o name)" ]; }
 
+node_has_pod_range() { [ -n "$(kubectl get nodes -o 'jsonpath={.items[0].spec.podCIDR}')" ]; }
+
 # wait_for_node_ready SECONDS: k3s registers its node a moment after its
-# installer returns (ADM-190, main run 49718421506).
+# installer returns (ADM-190, main run 49718421506), and gives it its Pod range
+# on its own time, sometimes after it is Ready (run 52880943298).
 wait_for_node_ready() {
   wait_until "$1" "no k3s node registered within $1 s" node_registered
   kubectl wait --for=condition=Ready node --all --timeout=300s
+  wait_until "$1" "k3s gave its node no Pod range within $1 s" node_has_pod_range
 }
