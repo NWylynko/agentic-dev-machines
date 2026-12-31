@@ -31,6 +31,12 @@ const ADM_SYSTEM_LOG_SERVICES: &[(&str, &str, &str)] = &[
         "--selector=app.kubernetes.io/name=adm-external-mcp",
         "external-mcp",
     ),
+    // ADM-393: agy Google gateway call logs and shutdown drain.
+    (
+        "agy-gateway",
+        "--selector=app.kubernetes.io/name=adm-agy-gateway",
+        "agy-gateway",
+    ),
 ];
 
 pub fn run(cli: &Cli, service: Option<&str>, since: &str, follow: bool) -> Result<()> {

@@ -49,7 +49,7 @@ elif args[:2]==['get','pvc']:
     if '--ignore-not-found' not in args: missing('pvc')
 elif args[:2]==['create','--dry-run=client']:
     pod=lambda name: {'template':{'spec':{'initContainers':[{'name':'init','image':'old'}],'containers':[{'name':name,'image':'old'}]}}}
-    for kind,name,spec in [('Namespace','adm-system',{}),('PersistentVolumeClaim','adm-lifecycle-state',{'accessModes':['ReadWriteOnce']}),('PersistentVolumeClaim','adm-repository-bases',{'accessModes':['ReadWriteMany']}),('Deployment','adm-lifecycle',pod('lifecycle')),('Deployment','adm-failover',pod('failover')),('DaemonSet','adm-node-cache',pod('node-cache'))]:
+    for kind,name,spec in [('Namespace','adm-system',{}),('PersistentVolumeClaim','adm-lifecycle-state',{'accessModes':['ReadWriteOnce']}),('PersistentVolumeClaim','adm-repository-bases',{'accessModes':['ReadWriteMany']}),('Deployment','adm-lifecycle',pod('lifecycle')),('Deployment','adm-failover',pod('failover')),('DaemonSet','adm-node-cache',pod('node-cache')),('Deployment','adm-agy-gateway',pod('agy-gateway'))]:
         print(json.dumps({'kind':kind,'metadata':{'name':name},'spec':spec}))
 elif args[:2]==['apply','-f']:
     for item in json.loads(body).get('items',[]):
