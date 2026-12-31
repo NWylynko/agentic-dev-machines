@@ -34,6 +34,7 @@ enum ProviderMode {
     #[default]
     SignedIn,
     SignedOut,
+    TransientRenewalTimeout,
     Cooldown,
     Unavailable,
 }
@@ -93,6 +94,16 @@ fn start_agy_provider_auth(state: Arc<ProviderAuthState>) -> (String, u16, threa
                                 "error": {
                                     "code": "PROVIDER_AUTH_REQUIRED",
                                     "message": "Google Antigravity is not logged in to this installation: run adm login agy",
+                                }
+                            })
+                            .to_string(),
+                        ),
+                        ProviderMode::TransientRenewalTimeout => (
+                            "400 Bad Request",
+                            json!({
+                                "error": {
+                                    "code": "PROVIDER_AUTH_ERROR",
+                                    "message": "agy usage timed out after 60 s; run adm login agy",
                                 }
                             })
                             .to_string(),
@@ -242,14 +253,19 @@ fn agy_gateway_admits_running_agy_coding_workspace_and_checks_every_condition() 
         Some(refused_hash.as_str())
     );
 
-    // 2. Provider-auth states: not signed in -> 403 exact message; cooldown/away -> 503.
+    // 2. Provider-auth states: 401 -> 403 AGY_NOT_SIGNED_IN; 400 timeout/cooldown/away -> 503.
     *provider_state.mode.lock().unwrap() = ProviderMode::SignedOut;
     let (status, answer) = admit(&fixture, GATEWAY_TOKEN, &json!({"token": agy_gw_pod_token}));
     assert_eq!(status, 403, "not signed in: {answer}");
+    assert_eq!(answer["error"]["code"], "AGY_NOT_SIGNED_IN", "{answer}");
     assert_eq!(
         answer["error"]["message"], "ADM is not signed in to Google: run adm login agy",
         "{answer}"
     );
+
+    *provider_state.mode.lock().unwrap() = ProviderMode::TransientRenewalTimeout;
+    let (status, answer) = admit(&fixture, GATEWAY_TOKEN, &json!({"token": agy_gw_pod_token}));
+    assert_eq!(status, 503, "transient renewal timeout (400): {answer}");
 
     *provider_state.mode.lock().unwrap() = ProviderMode::Cooldown;
     let (status, answer) = admit(&fixture, GATEWAY_TOKEN, &json!({"token": agy_gw_pod_token}));

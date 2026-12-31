@@ -2621,6 +2621,16 @@ for (const rejection of [
       },
     },
   },
+  {
+    label: "503 AGY_TOKEN_UNAVAILABLE",
+    status: 503,
+    body: {
+      error: {
+        code: "AGY_TOKEN_UNAVAILABLE",
+        message: "provider authentication failed with HTTP 400",
+      },
+    },
+  },
 ]) {
   test(`gateway identity refusal (${rejection.label}) is treated as unavailable (503) and gives open calls grace`, async (t) => {
     const jwt = makeJwt({ sub: `ws-gw-refused-${rejection.status}` });

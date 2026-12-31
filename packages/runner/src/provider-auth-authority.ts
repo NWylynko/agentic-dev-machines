@@ -1318,7 +1318,19 @@ export async function createProviderAuthAuthority({
         });
       refusedSha256 = value.refusedSha256;
     }
-    const result = await agyAccessToken(refusedSha256);
+    let result: Awaited<ReturnType<typeof agyAccessToken>>;
+    try {
+      result = await agyAccessToken(refusedSha256);
+    } catch (error) {
+      if (error instanceof ProviderRefreshError && error.kind === "permanent")
+        return answer(c, 401, {
+          error: {
+            code: "PROVIDER_AUTH_REQUIRED",
+            message: error.message,
+          },
+        });
+      throw error;
+    }
     if (result.status === "unauthenticated")
       return answer(c, 401, {
         error: {

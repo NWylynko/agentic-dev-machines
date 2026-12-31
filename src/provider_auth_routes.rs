@@ -478,17 +478,6 @@ pub(crate) fn agy_access_token(refused_sha256: Option<&str>) -> Result<(String, 
             .because(message)
             .into());
     }
-    if status == 400 {
-        let answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
-        if answer["error"]["message"]
-            .as_str()
-            .is_some_and(|message| message.contains("adm login agy"))
-        {
-            return Err(Refusal::new(403, "AGY_NOT_SIGNED_IN")
-                .because("ADM is not signed in to Google: run adm login agy".into())
-                .into());
-        }
-    }
     Err(Refusal::new(503, "AGY_TOKEN_UNAVAILABLE")
         .because(format!("provider authentication failed with HTTP {status}"))
         .into())
