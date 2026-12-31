@@ -939,7 +939,30 @@ test(
       `failed tools/list must return a JSON-RPC error, got: ${JSON.stringify(failedBody)}`,
     );
 
-    // Lifecycle recovers: next prompt must reload agy with session/load and list real tools.
+    // While the connector stays broken, subsequent prompts must NOT restart agy.
+    for (let i = 1; i <= 3; i++) {
+      const res = await runner.request("/input", "POST", {
+        message: "mcp-list:tracker",
+        requestId: `still-down-${i}`,
+        waitMs: 10_000,
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.body.turn.status, "completed");
+    }
+    const logWhileBroken = await readLog(store);
+    assert.equal(
+      logWhileBroken.filter((e) => e.event === "spawn").length,
+      1,
+      "a connector that stays broken must not restart agy before every prompt",
+    );
+    assert.equal(
+      logWhileBroken.filter(
+        (e) => e.event === "rpc" && e.method === "session/load",
+      ).length,
+      0,
+    );
+
+    // Lifecycle recovers: next prompt probes, sees the list works again, and reloads agy once.
     lifecycle.failConnectors = false;
     const okList = await runner.request("/input", "POST", {
       message: "mcp-list:tracker",
@@ -954,9 +977,11 @@ test(
       JSON.stringify(okBody),
     );
     const log = await readLog(store);
-    assert.ok(
-      log.some((e) => e.event === "rpc" && e.method === "session/load"),
-      "agy must be reloaded via session/load after a failed tools/list",
+    assert.equal(
+      log.filter((e) => e.event === "rpc" && e.method === "session/load")
+        .length,
+      1,
+      "agy must be reloaded once via session/load once the failed tools/list works again",
     );
   },
 );
