@@ -46,3 +46,104 @@ export function jsonBodyReader(errors: JsonBodyErrors, defaultLimit: number) {
     return value as Record<string, unknown>;
   };
 }
+
+export type StreamBodyOptions = {
+  limit: number;
+  /**
+   * Called for each chunk within `limit`. Return `false` to pause the incoming
+   * request stream until `resume()` is invoked (back-pressure).
+   */
+  onChunk: (chunk: Buffer, resume: () => void) => boolean | void;
+  /** Stops reading immediately without destroying the underlying socket. */
+  signal?: AbortSignal;
+};
+
+export type StreamBodyResult =
+  | { status: "end"; bytes: number }
+  | { status: "too_large"; bytes: number }
+  | { status: "aborted"; bytes: number }
+  | { status: "stopped"; bytes: number };
+
+/**
+ * Streams a raw incoming request body with a hard byte limit and explicit
+ * back-pressure, stopping as soon as a chunk crosses `limit`.
+ */
+export function streamRequestBody(
+  request: IncomingMessage,
+  options: StreamBodyOptions,
+): Promise<StreamBodyResult> {
+  if (options.signal?.aborted)
+    return Promise.resolve({ status: "stopped", bytes: 0 });
+  if (request.readableEnded)
+    return Promise.resolve({ status: "end", bytes: 0 });
+  if (request.destroyed)
+    return Promise.resolve({ status: "aborted", bytes: 0 });
+
+  return new Promise((resolve) => {
+    let bytes = 0;
+    let settled = false;
+    let paused = false;
+
+    const cleanup = () => {
+      request.off("data", onData);
+      request.off("end", onEnd);
+      request.off("error", onError);
+      request.off("close", onClose);
+      options.signal?.removeEventListener("abort", onAbort);
+    };
+
+    const finish = (status: StreamBodyResult["status"]) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve({ status, bytes });
+    };
+
+    const resume = () => {
+      if (settled || !paused) return;
+      paused = false;
+      request.resume();
+    };
+
+    const onData = (raw: Buffer | string) => {
+      if (settled) return;
+      const chunk = typeof raw === "string" ? Buffer.from(raw) : raw;
+      bytes += chunk.length;
+      if (bytes > options.limit) {
+        request.pause();
+        finish("too_large");
+        return;
+      }
+      let resumedSync = false;
+      const localResume = () => {
+        resumedSync = true;
+        resume();
+      };
+      if (
+        options.onChunk(chunk, localResume) === false &&
+        !settled &&
+        !resumedSync
+      ) {
+        paused = true;
+        request.pause();
+      }
+    };
+
+    const onEnd = () => finish("end");
+    const onError = () => finish("aborted");
+    const onClose = () => {
+      if (!settled) finish(request.readableEnded ? "end" : "aborted");
+    };
+    const onAbort = () => {
+      request.pause();
+      finish("stopped");
+    };
+
+    request.on("data", onData);
+    request.on("end", onEnd);
+    request.on("error", onError);
+    request.on("close", onClose);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    request.resume();
+  });
+}

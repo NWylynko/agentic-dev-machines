@@ -446,7 +446,7 @@ if (role === "adm-dev") {
   await run(["test -x /usr/local/bin/adm-repositories", "test -x /usr/local/bin/artifact-fs", "getent passwd 1000 >/dev/null", ...["sudo", "node", "chromium", "gh"].map(absent)].join(" && "));
   await smokeRepositoriesCatalogMount();
 } else if (role === "adm-control") {
-  await run(["test -x /usr/local/bin/adm", "test -x /usr/local/bin/kubectl", "test -f /opt/adm/provider-auth.mjs", "/usr/bin/gh auth login --help | grep -q -- --no-expiring", "AGY_CLI_DISABLE_AUTO_UPDATE=true /usr/local/bin/agy --version >/dev/null", "test -d /opt/adm/node_modules", absent("chromium"), absent("sudo")].join(" && "));
+  await run(["test -x /usr/local/bin/adm", "test -x /usr/local/bin/kubectl", "test -f /opt/adm/provider-auth.mjs", "test -f /opt/adm/agy-gateway.mjs", "/usr/bin/gh auth login --help | grep -q -- --no-expiring", "AGY_CLI_DISABLE_AUTO_UPDATE=true /usr/local/bin/agy --version >/dev/null", "test -d /opt/adm/node_modules", absent("chromium"), absent("sudo")].join(" && "));
   // The external MCP (TASK-238) loads, refuses to start without its public URL,
   // and its Code Mode sandbox (QuickJS worker and wasm) runs in this image.
   await run([
