@@ -3,7 +3,6 @@ import {
   withAbortSignal,
 } from "@earendil-works/chord/context";
 import { RESPONSE_ALREADY_SENT } from "@hono/node-server/utils/response";
-import { AGY_CONVERSATION_ID } from "../agy-view.ts";
 import {
   attachEntriesPage,
   attachEntriesPageFromList,
@@ -132,15 +131,15 @@ export function viewRoutes(runner: Runner) {
       );
     if (workspace.agy) {
       const agy = workspace.agy;
-      const conversationId = Number(AGY_CONVERSATION_ID);
+      await agy.waitForStartup(c.get("signal"));
+      if (c.get("signal").aborted) return RESPONSE_ALREADY_SENT;
+      const conversationId = agy.viewConversationId();
       if (requestedConversationId && requestedConversationId !== conversationId)
         throw new ApiError(
           409,
           "WORKSPACE_SESSION_CHANGED",
           "The selected workspace session changed; reconnect to load it",
         );
-      await agy.waitForStartup(c.get("signal"));
-      if (c.get("signal").aborted) return RESPONSE_ALREADY_SENT;
       response.writeHead(200, {
         "content-type": "text/event-stream",
         "cache-control": "no-cache",
@@ -180,6 +179,10 @@ export function viewRoutes(runner: Runner) {
           throttleTimer = undefined;
         }
         if (ended) return;
+        if (agy.viewConversationId() !== conversationId) {
+          close("branch");
+          return;
+        }
         const next = snapshot();
         const json = JSON.stringify(next);
         if (json === lastSentJson) return;
@@ -206,7 +209,7 @@ export function viewRoutes(runner: Runner) {
           throttleTimer.unref();
         }
       });
-      const close = (cause: "client" | "workspace") => {
+      const close = (cause: "client" | "branch" | "workspace") => {
         if (ended) return;
         ended = true;
         workspace.attached--;
@@ -217,6 +220,7 @@ export function viewRoutes(runner: Runner) {
           throttleTimer = undefined;
         }
         stopWatching();
+        stopReset();
         workspace.events.off("close", closeOnWorkspace);
         process.stderr.write(
           `${JSON.stringify({
@@ -229,6 +233,7 @@ export function viewRoutes(runner: Runner) {
         );
         response.end();
       };
+      const stopReset = agy.whenViewResets(() => close("branch"));
       const closeOnWorkspace = () => close("workspace");
       workspace.events.once("close", closeOnWorkspace);
       response.once("close", () => close("client"));

@@ -21,7 +21,11 @@ import type {
   EntryRecord,
 } from "@earendil-works/pi-durable";
 import { AgyMcpProxy, type AgyMcpServerConfig } from "./agy-mcp-proxy.ts";
-import { AgyViewTracker, type AgySessionUpdate } from "./agy-view.ts";
+import {
+  AgyViewTracker,
+  nextAgyConversationId,
+  type AgySessionUpdate,
+} from "./agy-view.ts";
 import { CODING_BROWSER_NOTE } from "./browser.ts";
 import { CLAUDE_RESUME_LIMIT, CLAUDE_RESUME_PROMPT } from "./claude-resume.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
@@ -566,7 +570,11 @@ export class AgySession {
       );
       if (saved?.sessionId) {
         const target = new HistoryAccumulator();
-        const viewTarget = new AgyViewTracker(this.config.model?.id, this.cwd);
+        const viewTarget = new AgyViewTracker(
+          this.config.model?.id,
+          this.cwd,
+          nextAgyConversationId(this.viewState.conversationId),
+        );
         this.replayTarget = target;
         this.replayViewTarget = viewTarget;
         await guarded(
@@ -582,6 +590,7 @@ export class AgySession {
         this.replayedUsers = target.replayedUsers.slice();
         this.replayTarget = undefined;
         this.replayViewTarget = undefined;
+        this.emitViewReset();
         this.sessionId = saved.sessionId;
         if (typeof saved.lastWorkedAt === "number")
           this.lastWorkedAtMs = saved.lastWorkedAt;
@@ -791,6 +800,11 @@ export class AgySession {
     });
   }
 
+  /** Conversation ID of the current translated entry list. */
+  viewConversationId(): number {
+    return Number(this.viewState.conversationId);
+  }
+
   /** Immutable transcript entries for `GET /entries`. */
   viewEntries(): readonly EntryRecord[] {
     return this.viewState.entries;
@@ -806,6 +820,14 @@ export class AgySession {
     this.stateEvents.on("view", changed);
     return () => {
       this.stateEvents.off("view", changed);
+    };
+  }
+
+  /** Calls `reset` when a reload replaces the entry list with a new conversation ID. */
+  whenViewResets(reset: () => void) {
+    this.stateEvents.on("view_reset", reset);
+    return () => {
+      this.stateEvents.off("view_reset", reset);
     };
   }
 
@@ -1649,6 +1671,10 @@ export class AgySession {
 
   private emitViewChange(streamingOnly: boolean) {
     this.stateEvents.emit("view", { streamingOnly });
+  }
+
+  private emitViewReset() {
+    this.stateEvents.emit("view_reset");
   }
 
   private waitUntil(

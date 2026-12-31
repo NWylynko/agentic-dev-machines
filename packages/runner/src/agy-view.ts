@@ -1,5 +1,6 @@
 // Translates AgySession's ACP updates and turn lifecycle into the Durable
 // ConversationView format that packages/terminal already renders (ADM-393).
+import { randomInt } from "node:crypto";
 import type {
   AssistantMessage,
   ToolResultMessage,
@@ -18,7 +19,19 @@ import type {
 } from "@earendil-works/pi-durable";
 import { windowedEntries } from "./attach-view.ts";
 
-export const AGY_CONVERSATION_ID = 1 as ConversationId;
+/**
+ * Allocates a safe positive integer conversation ID for one agy entry list,
+ * differing from `previous` and across runner restarts.
+ */
+export function nextAgyConversationId(
+  previous?: ConversationId,
+): ConversationId {
+  let id: number;
+  do {
+    id = randomInt(1, 0x1_0000_0000_0000);
+  } while (id === Number(previous));
+  return id as ConversationId;
+}
 
 const MAX_TOOL_ARG_CHARS = 120;
 const MAX_TOOL_ERROR_CHARS = 500;
@@ -87,6 +100,7 @@ export type AgyTurnEndOutcome =
  * `session/load` replays.
  */
 export class AgyViewTracker {
+  readonly conversationId: ConversationId;
   readonly entries: EntryRecord[] = [];
   private readonly modelId: string;
   private readonly cwd: string;
@@ -98,7 +112,12 @@ export class AgyViewTracker {
   private turnTaskId = 1;
   private runFailure?: RunFailure;
 
-  constructor(modelId: string | undefined, cwd: string) {
+  constructor(
+    modelId: string | undefined,
+    cwd: string,
+    conversationId: ConversationId = nextAgyConversationId(),
+  ) {
+    this.conversationId = conversationId;
     this.modelId = modelId || "agy";
     this.cwd = cwd;
   }
@@ -310,7 +329,7 @@ export class AgyViewTracker {
       live.runFailure = this.runFailure;
     }
     return {
-      conversation: { id: AGY_CONVERSATION_ID },
+      conversation: { id: this.conversationId },
       entries,
       ...(before !== undefined ? { before } : {}),
       docs: {
@@ -373,7 +392,7 @@ export class AgyViewTracker {
     };
     this.appendEntry({
       id,
-      conversationId: AGY_CONVERSATION_ID,
+      conversationId: this.conversationId,
       kind: "pi.tool_result",
       model: [message],
     });
@@ -389,7 +408,7 @@ export class AgyViewTracker {
     };
     return {
       id,
-      conversationId: AGY_CONVERSATION_ID,
+      conversationId: this.conversationId,
       kind: "pi.user",
       model: [message],
     };
@@ -421,7 +440,7 @@ export class AgyViewTracker {
   ): EntryRecord {
     return {
       id,
-      conversationId: AGY_CONVERSATION_ID,
+      conversationId: this.conversationId,
       kind: "pi.assistant",
       model: [this.makeAssistantMessage(content, stopReason, errorMessage)],
     };

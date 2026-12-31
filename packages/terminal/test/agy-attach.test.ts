@@ -22,7 +22,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import xterm from "@xterm/headless";
-import { keepaliveMs, startTerminal, visibleText } from "./attach-harness.ts";
+import {
+  keepaliveMs,
+  occurrences,
+  startTerminal,
+  visibleText,
+} from "./attach-harness.ts";
 import { TERMINAL_TEST_TIMEOUT_MS, TERMINAL_WAIT_MS } from "./wait-budget.ts";
 
 const fakeAgy = fileURLToPath(
@@ -81,33 +86,57 @@ async function startAgyWorkspace(t: test.TestContext, id: string) {
     }),
   );
 
-  const runner = spawn(
-    process.execPath,
-    [
-      fileURLToPath(new URL("../../runner/src/main.ts", import.meta.url)),
-      "--port",
-      "0",
-      "--state-dir",
-      join(directory, "runner"),
-      "--workspace-config",
-      configPath,
-      "--events-keepalive-ms",
-      String(keepaliveMs),
-    ],
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-      env: {
-        ...process.env,
-        HOME: directory,
-        ADM_AGY_BIN: fakeAgy,
-        FAKE_AGY_STORE: store,
+  const spawnRunner = async () => {
+    const runner = spawn(
+      process.execPath,
+      [
+        fileURLToPath(new URL("../../runner/src/main.ts", import.meta.url)),
+        "--port",
+        "0",
+        "--state-dir",
+        join(directory, "runner"),
+        "--workspace-config",
+        configPath,
+        "--events-keepalive-ms",
+        String(keepaliveMs),
+      ],
+      {
+        stdio: ["ignore", "pipe", "pipe"],
+        env: {
+          ...process.env,
+          HOME: directory,
+          ADM_AGY_BIN: fakeAgy,
+          FAKE_AGY_STORE: store,
+        },
       },
-    },
-  );
+    );
+    runner.stderr.on("data", (chunk) => (runnerErrors += chunk));
+    const runnerExit = once(runner, "exit");
+    const runnerLines = createInterface({ input: runner.stdout });
+    const url = await new Promise<string>((resolve, reject) => {
+      runner.once("error", reject);
+      runner.once("exit", (code) =>
+        reject(new Error(`Runner exited ${code}: ${runnerErrors}`)),
+      );
+      runnerLines.on("line", (line) => {
+        try {
+          const value = JSON.parse(line);
+          if (value.ready) resolve(value.url);
+        } catch {}
+      });
+    });
+    const stop = async () => {
+      if (runner.exitCode === null && runner.signalCode === null) {
+        runner.kill("SIGTERM");
+        await runnerExit;
+      }
+      runnerLines.close();
+    };
+    return { url, stop };
+  };
+
   let runnerErrors = "";
-  runner.stderr.on("data", (chunk) => (runnerErrors += chunk));
-  const runnerExit = once(runner, "exit");
-  const runnerLines = createInterface({ input: runner.stdout });
+  let currentRunner = await spawnRunner();
   const cleanups: (() => Promise<void> | void)[] = [];
   t.after(async () => {
     const failures: unknown[] = [];
@@ -118,33 +147,16 @@ async function startAgyWorkspace(t: test.TestContext, id: string) {
         failures.push(error);
       }
     }
-    if (runner.exitCode === null && runner.signalCode === null) {
-      runner.kill("SIGTERM");
-      await runnerExit;
-    }
-    runnerLines.close();
+    await currentRunner.stop();
     await rm(directory, { recursive: true, force: true, maxRetries: 10 });
     if (failures.length) throw failures[0];
-  });
-
-  const runnerUrl = await new Promise<string>((resolve, reject) => {
-    runner.once("error", reject);
-    runner.once("exit", (code) =>
-      reject(new Error(`Runner exited ${code}: ${runnerErrors}`)),
-    );
-    runnerLines.on("line", (line) => {
-      try {
-        const value = JSON.parse(line);
-        if (value.ready) resolve(value.url);
-      } catch {}
-    });
   });
 
   let override:
     | ((path: string) => { status: number; body: unknown } | undefined)
     | undefined;
   const proxy = createServer((req, res) => {
-    const url = new URL(req.url!, runnerUrl);
+    const url = new URL(req.url!, currentRunner.url);
     const overridden = override?.(url.pathname + url.search);
     if (overridden) {
       res.writeHead(overridden.status, { "content-type": "application/json" });
@@ -292,7 +304,13 @@ async function startAgyWorkspace(t: test.TestContext, id: string) {
     waitForFile(store, async () => (await readLog()).find(predicate));
 
   return {
-    runnerUrl,
+    get runnerUrl() {
+      return currentRunner.url;
+    },
+    restartRunner: async () => {
+      await currentRunner.stop();
+      currentRunner = await spawnRunner();
+    },
     attach,
     waitForLog,
     setOverride: (
@@ -410,5 +428,153 @@ test(
     const screen = visibleText(await terminal.screen());
     assert.notEqual(code, 0, screen);
     assert.match(screen, new RegExp(`adm update-workspace ${id}`), screen);
+  },
+);
+
+test(
+  "terminal attached across failed/interrupted turns, runner restart, 409 session change, and agy crash/reload shows each message once and in order",
+  { timeout: TERMINAL_TEST_TIMEOUT_MS },
+  async (t) => {
+    const id = "agy-restart-view";
+    const fx = await startAgyWorkspace(t, id);
+
+    // Simulate a 409 WORKSPACE_SESSION_CHANGED once during initial attach; terminal must recover by itself.
+    let staleOnce = true;
+    fx.setOverride((path) => {
+      if (staleOnce && path.includes("/events")) {
+        staleOnce = false;
+        return {
+          status: 409,
+          body: {
+            error: {
+              code: "WORKSPACE_SESSION_CHANGED",
+              message:
+                "The selected workspace session changed; reconnect to load it",
+            },
+          },
+        };
+      }
+      return undefined;
+    });
+
+    const terminal = fx.attach();
+    await terminal.waitScreen("agy footer after 409 recovery", (text) =>
+      text.includes("gemini-4-neon-high"),
+    );
+
+    // Turn 1: completed.
+    await terminal.submit("alpha-turn");
+    await terminal.waitScreen(
+      "alpha reply",
+      (text) => text.includes("echo: alpha-turn") && !text.includes("Working"),
+    );
+
+    // Turn 2: interrupted.
+    await terminal.submit("hold");
+    await fx.waitForLog((e) => e.event === "prompt_held" && e.text === "hold");
+    await terminal.waitScreen("Working during hold", (text) =>
+      text.includes("Working"),
+    );
+    terminal.child.stdin!.write("\x1b");
+    await terminal.waitScreen(
+      "Working cleared after interrupt",
+      (text) => !text.includes("Working"),
+    );
+
+    // Turn 3: failed (adds a live error entry that session/load omits).
+    await terminal.submit("fail");
+    await terminal.waitScreen(
+      "failed turn error",
+      (text) =>
+        text.includes("model quota exceeded") && !text.includes("Working"),
+    );
+
+    // Turn 4: completed after failure.
+    await terminal.submit("beta-turn");
+    await terminal.waitScreen(
+      "beta reply",
+      (text) => text.includes("echo: beta-turn") && !text.includes("Working"),
+    );
+
+    // Restart the runner while the terminal stays attached; entry IDs shift down on replay.
+    await fx.restartRunner();
+    await terminal.waitScreen(
+      "reconnected after runner restart",
+      (text) =>
+        text.includes("echo: beta-turn") &&
+        !text.includes("Disconnected") &&
+        !text.includes("reconnecting"),
+    );
+
+    // A new prompt after restart must not collide with old entry IDs or duplicate messages.
+    await terminal.submit("gamma-after-restart");
+    const afterRestart = await terminal.waitScreen(
+      "gamma reply after runner restart",
+      (text) =>
+        text.includes("echo: gamma-after-restart") &&
+        !text.includes("Working") &&
+        text.includes("gamma-after-restart"),
+    );
+    const orderedAfterRestart = [
+      "alpha-turn",
+      "echo: alpha-turn",
+      "beta-turn",
+      "echo: beta-turn",
+      "gamma-after-restart",
+      "echo: gamma-after-restart",
+    ];
+    let lastIndex = -1;
+    for (const phrase of orderedAfterRestart) {
+      const index = afterRestart.indexOf(phrase, lastIndex + 1);
+      assert.ok(
+        index > lastIndex,
+        `${phrase} missing or out of order:\n${afterRestart}`,
+      );
+      lastIndex = index;
+    }
+    for (const reply of [
+      "echo: alpha-turn",
+      "echo: beta-turn",
+      "echo: gamma-after-restart",
+    ]) {
+      assert.equal(occurrences(afterRestart, reply), 1, afterRestart);
+    }
+
+    // Now crash agy and recover with a new message while attached: stream ends and terminal reconnects cleanly.
+    await terminal.submit("crash");
+    await terminal.waitScreen(
+      "agy crash error",
+      (text) =>
+        text.includes("agy exited with code 42") && !text.includes("Working"),
+    );
+    await terminal.submit("delta-after-crash");
+    const afterCrash = await terminal.waitScreen(
+      "delta reply after agy crash",
+      (text) =>
+        text.includes("echo: delta-after-crash") &&
+        !text.includes("Working") &&
+        !text.includes("Disconnected"),
+    );
+    const orderedAfterCrash = [
+      "echo: alpha-turn",
+      "echo: beta-turn",
+      "echo: gamma-after-restart",
+      "echo: delta-after-crash",
+    ];
+    lastIndex = -1;
+    for (const phrase of orderedAfterCrash) {
+      assert.equal(occurrences(afterCrash, phrase), 1, afterCrash);
+      const index = afterCrash.indexOf(phrase);
+      assert.ok(index > lastIndex, `${phrase} out of order:\n${afterCrash}`);
+      lastIndex = index;
+    }
+    // Check the user prompt before the reply is also shown (no entry-ID collision dropped it).
+    assert.ok(
+      afterCrash.indexOf("delta-after-crash") <
+        afterCrash.indexOf("echo: delta-after-crash"),
+      afterCrash,
+    );
+
+    assert.equal(await terminal.detach(), 0);
   },
 );

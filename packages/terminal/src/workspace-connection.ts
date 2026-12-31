@@ -191,136 +191,155 @@ export class WorkspaceConnection {
     this.controller = controller;
     this.status = "Connecting…";
     try {
-      const workspace = await this.request("", undefined, controller.signal);
-      const harness = workspace.harness === "agy" ? "agy" : "pi";
-      this.harness = harness;
-      let nextConversationId: number;
-      if (harness === "agy") {
-        this.role = "coding";
-        nextConversationId = Number.isSafeInteger(workspace.conversationId)
-          ? (workspace.conversationId as number)
-          : 1;
-      } else {
-        if (!["coding", "bot"].includes(workspace.role))
-          throw new Error("Runner returned an invalid workspace role");
-        if (!Number.isSafeInteger(workspace.conversationId))
-          throw new Error("Runner returned no selected conversation");
-        this.role = workspace.role;
-        nextConversationId = workspace.conversationId as number;
-      }
-      if (nextConversationId !== this.conversationId) {
-        this.transcript = undefined;
-        this.replica = undefined;
-        this.view = undefined;
-      }
-      this.conversationId = nextConversationId;
-      this.workspaceName = workspace.name;
-      const cwd = workspace.cwd ?? workspace.localRoot;
-      if (typeof cwd === "string" && cwd.trim()) this.cwd = cwd;
-      this.activeBash = Array.isArray(workspace.activeBash)
-        ? workspace.activeBash
-        : [];
-      this.cacheWarming = workspace.cacheWarming;
-      const workspaceStatus =
-        workspace.status === "error"
-          ? harness === "agy"
-            ? `Error · ${workspace.error ?? "agy failed"}`
-            : `Provider error · ${workspace.error ?? "The provider request failed"}`
-          : String(workspace.status);
-      const conversationId = this.conversationId;
-      this.transcript ??= new ConversationTranscript(
-        async (query, limit) => {
-          const page = await this.request<{
-            items: ConversationView["entries"];
-            hasMore: boolean;
-          }>(
-            `/entries?${entriesQuery({ ...query, limit, diagnostics: this.diagnostics })}`,
-            undefined,
-            // The attach in progress: the transcript outlives a reconnect.
-            this.controller?.signal,
-          );
-          return {
-            items: page.items,
-            ...(page.hasMore ? { next: {} } : {}),
-          };
-        },
-        { pageSize: 200 },
-      );
-      const transcript = this.transcript;
-      const from = transcript.resume?.from;
-      const response = await fetch(
-        this.endpoint(
-          `/events?conversationId=${conversationId}&diagnostics=${this.diagnostics}${from === undefined ? "" : `&from=${from}`}`,
-        ),
-        {
-          signal: controller.signal,
-          headers: {
-            accept: "text/event-stream",
-            ...(await this.authorizationHeaders()),
+      for (let attempt = 0; ; attempt++) {
+        const workspace = await this.request("", undefined, controller.signal);
+        const harness = workspace.harness === "agy" ? "agy" : "pi";
+        this.harness = harness;
+        let nextConversationId: number;
+        if (harness === "agy") {
+          this.role = "coding";
+          // Older runners omit conversationId on GET /; fall back to 1 so /events
+          // can surface their 409 AGY_AGENT refusal with the update hint.
+          nextConversationId = Number.isSafeInteger(workspace.conversationId)
+            ? (workspace.conversationId as number)
+            : 1;
+        } else {
+          if (!["coding", "bot"].includes(workspace.role))
+            throw new Error("Runner returned an invalid workspace role");
+          if (!Number.isSafeInteger(workspace.conversationId))
+            throw new Error("Runner returned no selected conversation");
+          this.role = workspace.role;
+          nextConversationId = workspace.conversationId as number;
+        }
+        if (nextConversationId !== this.conversationId) {
+          this.transcript = undefined;
+          this.replica = undefined;
+          this.view = undefined;
+        }
+        this.conversationId = nextConversationId;
+        this.workspaceName = workspace.name;
+        const cwd = workspace.cwd ?? workspace.localRoot;
+        if (typeof cwd === "string" && cwd.trim()) this.cwd = cwd;
+        this.activeBash = Array.isArray(workspace.activeBash)
+          ? workspace.activeBash
+          : [];
+        this.cacheWarming = workspace.cacheWarming;
+        const workspaceStatus =
+          workspace.status === "error"
+            ? harness === "agy"
+              ? `Error · ${workspace.error ?? "agy failed"}`
+              : `Provider error · ${workspace.error ?? "The provider request failed"}`
+            : String(workspace.status);
+        const conversationId = this.conversationId;
+        this.transcript ??= new ConversationTranscript(
+          async (query, limit) => {
+            const page = await this.request<{
+              items: ConversationView["entries"];
+              hasMore: boolean;
+            }>(
+              `/entries?${entriesQuery({ ...query, limit, diagnostics: this.diagnostics })}`,
+              undefined,
+              // The attach in progress: the transcript outlives a reconnect.
+              this.controller?.signal,
+            );
+            return {
+              items: page.items,
+              ...(page.hasMore ? { next: {} } : {}),
+            };
           },
-        },
-      );
-      if (!response.ok) {
-        let detail: any;
-        try {
-          detail = await response.json();
-        } catch {}
-        if (
-          harness === "agy" &&
-          response.status === 409 &&
-          detail?.error?.code === "AGY_AGENT"
-        ) {
-          const target = this.workspaceName || this.options.workspaceId;
+          { pageSize: 200 },
+        );
+        const transcript = this.transcript;
+        const from = transcript.resume?.from;
+        const response = await fetch(
+          this.endpoint(
+            `/events?conversationId=${conversationId}&diagnostics=${this.diagnostics}${from === undefined ? "" : `&from=${from}`}`,
+          ),
+          {
+            signal: controller.signal,
+            headers: {
+              accept: "text/event-stream",
+              ...(await this.authorizationHeaders()),
+            },
+          },
+        );
+        if (!response.ok) {
+          let detail: any;
+          try {
+            detail = await response.json();
+          } catch {}
+          if (
+            response.status === 409 &&
+            detail?.error?.code === "WORKSPACE_SESSION_CHANGED" &&
+            attempt < 3
+          ) {
+            this.conversationId = undefined;
+            this.transcript = undefined;
+            this.replica = undefined;
+            this.view = undefined;
+            continue;
+          }
+          if (
+            harness === "agy" &&
+            response.status === 409 &&
+            detail?.error?.code === "AGY_AGENT"
+          ) {
+            const target = this.workspaceName || this.options.workspaceId;
+            throw new Error(
+              `${target} needs a newer workspace image to open agy; run: adm update-workspace ${target}`,
+            );
+          }
           throw new Error(
-            `${target} needs a newer workspace image to open agy; run: adm update-workspace ${target}`,
+            detail?.error?.message ??
+              `Event stream returned HTTP ${response.status}`,
           );
         }
-        throw new Error(
-          detail?.error?.message ??
-            `Event stream returned HTTP ${response.status}`,
-        );
-      }
-      if (!response.headers.get("content-type")?.includes("text/event-stream"))
-        throw new Error("Runner did not return an event stream");
-      const keepaliveMs = Number(
-        response.headers.get("x-adm-events-keepalive-ms"),
-      );
-      if (!Number.isSafeInteger(keepaliveMs) || keepaliveMs < 1)
-        throw new Error("Runner did not declare its event-stream keepalive");
-      if (!response.body) throw new Error("Event stream has no response body");
-      const frames = sseFrames(response.body, keepaliveMs);
-      const first = await frames.next();
-      if (first.done || first.value.event !== "view")
-        throw new Error("Runner did not start the event stream with a view");
-      const opened = first.value.data as {
-        workspaceId: string;
-        conversationId: number;
-        value: ConversationView;
-      };
-      if (
-        opened.workspaceId !== this.options.workspaceId ||
-        opened.conversationId !== conversationId
-      )
-        throw new Error("Runner returned the view of another conversation");
-      this.replica = opened.value;
-      if (harness === "agy") {
-        const agentDoc = opened.value.docs["pi.agent"] as
-          { model?: { modelId?: unknown } } | undefined;
         if (
-          typeof agentDoc?.model?.modelId === "string" &&
-          agentDoc.model.modelId
+          !response.headers.get("content-type")?.includes("text/event-stream")
         )
-          this.agyModelId = agentDoc.model.modelId;
-        const workspaceDoc = opened.value.docs["adm.workspace"] as
-          { cwd?: unknown } | undefined;
-        if (typeof workspaceDoc?.cwd === "string" && workspaceDoc.cwd.trim())
-          this.cwd = workspaceDoc.cwd;
+          throw new Error("Runner did not return an event stream");
+        const keepaliveMs = Number(
+          response.headers.get("x-adm-events-keepalive-ms"),
+        );
+        if (!Number.isSafeInteger(keepaliveMs) || keepaliveMs < 1)
+          throw new Error("Runner did not declare its event-stream keepalive");
+        if (!response.body)
+          throw new Error("Event stream has no response body");
+        const frames = sseFrames(response.body, keepaliveMs);
+        const first = await frames.next();
+        if (first.done || first.value.event !== "view")
+          throw new Error("Runner did not start the event stream with a view");
+        const opened = first.value.data as {
+          workspaceId: string;
+          conversationId: number;
+          value: ConversationView;
+        };
+        if (
+          opened.workspaceId !== this.options.workspaceId ||
+          opened.conversationId !== conversationId
+        )
+          throw new Error("Runner returned the view of another conversation");
+        this.replica = opened.value;
+        if (harness === "agy") {
+          const agentDoc = opened.value.docs["pi.agent"] as
+            { model?: { modelId?: unknown } } | undefined;
+          if (
+            typeof agentDoc?.model?.modelId === "string" &&
+            agentDoc.model.modelId
+          )
+            this.agyModelId = agentDoc.model.modelId;
+          const workspaceDoc = opened.value.docs["adm.workspace"] as
+            { cwd?: unknown } | undefined;
+          if (typeof workspaceDoc?.cwd === "string" && workspaceDoc.cwd.trim())
+            this.cwd = workspaceDoc.cwd;
+        }
+        this.publish(transcript.merge(this.replica));
+        await this.loadWholeTranscript(transcript);
+        this.connected = true;
+        this.status = `Connected · ${workspaceStatus}`;
+        void this.follow(frames, controller, transcript);
+        return;
       }
-      this.publish(transcript.merge(this.replica));
-      await this.loadWholeTranscript(transcript);
-      this.connected = true;
-      this.status = `Connected · ${workspaceStatus}`;
-      void this.follow(frames, controller, transcript);
     } catch (error) {
       controller.abort();
       if (this.controller === controller) this.controller = undefined;

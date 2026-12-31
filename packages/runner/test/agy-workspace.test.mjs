@@ -160,7 +160,12 @@ test(
     // Before first input: no agy process yet, status and runtime-status are idle, history is empty.
     const statusBefore = await runner.request(base);
     assert.equal(statusBefore.status, 200);
-    assert.deepEqual(statusBefore.body, {
+    const { conversationId: initialConversationId, ...statusFields } =
+      statusBefore.body;
+    assert.ok(
+      Number.isSafeInteger(initialConversationId) && initialConversationId >= 1,
+    );
+    assert.deepEqual(statusFields, {
       id: workspaceId,
       name: "agy-coder",
       harness: "agy",

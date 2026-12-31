@@ -376,3 +376,167 @@ test(
     assert.match(errEntry?.errorMessage ?? "", /model quota exceeded/);
   },
 );
+
+test(
+  "conversationId stays stable across turns without restart, changes after runner restart and agy crash/restart, refuses old ID with 409, and ends open streams",
+  { timeout: 45_000 },
+  async (t) => {
+    const fx = await agyFixture(t);
+    const runner1 = await fx.start();
+
+    // First start with no saved session keeps one conversationId.
+    const status0 = await runner1.request(fx.base);
+    assert.equal(status0.status, 200);
+    const id0 = status0.body.conversationId;
+    assert.ok(
+      Number.isSafeInteger(id0) && id0 >= 1,
+      `expected safe positive integer conversationId, got ${JSON.stringify(status0.body)}`,
+    );
+
+    // Completed turn, interrupted turn, failed turn (adds an error entry), and another completed turn.
+    const t1 = await runner1.request(`${fx.base}/input`, "POST", {
+      message: "before-interrupt",
+      requestId: "rot-1",
+      waitMs: 5000,
+    });
+    assert.equal(t1.status, 200);
+    assert.equal(t1.body.turn.status, "completed");
+    assert.equal(
+      (await runner1.request(fx.base)).body.conversationId,
+      id0,
+      "first start with no saved session must keep its conversationId",
+    );
+
+    const held = await runner1.request(`${fx.base}/input`, "POST", {
+      message: "hold",
+      requestId: "rot-2",
+    });
+    assert.equal(held.status, 202);
+    await fx.waitForLog((e) => e.event === "prompt_held" && e.text === "hold");
+    assert.equal(
+      (await runner1.request(`${fx.base}/abort`, "POST", {})).status,
+      200,
+    );
+
+    const failed = await runner1.request(`${fx.base}/input`, "POST", {
+      message: "fail",
+      requestId: "rot-3",
+      waitMs: 5000,
+    });
+    assert.equal(failed.status, 200);
+    assert.equal(failed.body.turn.status, "failed");
+
+    const t4 = await runner1.request(`${fx.base}/input`, "POST", {
+      message: "after-interrupt",
+      requestId: "rot-4",
+      waitMs: 5000,
+    });
+    assert.equal(t4.status, 200);
+    assert.equal(t4.body.turn.status, "completed");
+    assert.equal(
+      (await runner1.request(fx.base)).body.conversationId,
+      id0,
+      "an agy that never restarted must keep one conversationId",
+    );
+
+    // Runner restart: session/load replays without the live error entry, so conversationId must change.
+    await runner1.stop();
+    const runner2 = await fx.start();
+    const view2 = await followView(runner2.url, fx.base, (view) => view);
+    const id2 = Number(view2.conversation.id);
+    assert.ok(Number.isSafeInteger(id2) && id2 >= 1);
+    assert.notEqual(
+      id2,
+      id0,
+      "conversationId must change after runner restart",
+    );
+    assert.equal((await runner2.request(fx.base)).body.conversationId, id2);
+
+    // Requesting /events with the old conversationId gets 409 WORKSPACE_SESSION_CHANGED.
+    const oldRes = await fetch(
+      `${runner2.url}${fx.base}/events?conversationId=${id0}`,
+    );
+    assert.equal(oldRes.status, 409);
+    const oldBody = await oldRes.json();
+    assert.equal(oldBody.error.code, "WORKSPACE_SESSION_CHANGED");
+
+    // Open a live /events stream on id2, then crash agy and start it again with the next message.
+    const streamController = new AbortController();
+    t.after(() => streamController.abort());
+    const liveRes = await fetch(
+      `${runner2.url}${fx.base}/events?conversationId=${id2}`,
+      { signal: streamController.signal },
+    );
+    assert.equal(liveRes.status, 200);
+    const reader = liveRes.body.getReader();
+    const firstChunk = await reader.read();
+    assert.equal(firstChunk.done, false);
+    assert.match(Buffer.from(firstChunk.value).toString(), /event: view/);
+
+    // Keep draining the open stream so we observe it ending once agy reloads.
+    const streamEnded = (async () => {
+      for (;;) {
+        const part = await reader.read();
+        if (part.done) return true;
+      }
+    })();
+
+    const crashed = await runner2.request(`${fx.base}/input`, "POST", {
+      message: "crash",
+      requestId: "rot-crash",
+      waitMs: 5000,
+    });
+    assert.equal(crashed.status, 200);
+    assert.equal(crashed.body.turn.status, "failed");
+
+    const restarted = await runner2.request(`${fx.base}/input`, "POST", {
+      message: "after-crash",
+      requestId: "rot-after-crash",
+      waitMs: 5000,
+    });
+    assert.equal(restarted.status, 200);
+    assert.equal(restarted.body.turn.status, "completed");
+
+    // The open stream on the old entry list must have ended.
+    const ended = await Promise.race([
+      streamEnded,
+      new Promise((resolve) => setTimeout(() => resolve(false), 5000)),
+    ]);
+    assert.equal(ended, true, "open /events stream must end when agy reloads");
+
+    const id3 = (await runner2.request(fx.base)).body.conversationId;
+    assert.ok(Number.isSafeInteger(id3) && id3 >= 1);
+    assert.notEqual(
+      id3,
+      id2,
+      "conversationId must change after agy crash/reload",
+    );
+    assert.notEqual(id3, id0);
+
+    const staleRes = await fetch(
+      `${runner2.url}${fx.base}/events?conversationId=${id2}`,
+    );
+    assert.equal(staleRes.status, 409);
+    assert.equal(
+      (await staleRes.json()).error.code,
+      "WORKSPACE_SESSION_CHANGED",
+    );
+
+    const view3 = await followView(runner2.url, fx.base, (view) => view, {
+      query: `?conversationId=${id3}`,
+    });
+    assert.equal(Number(view3.conversation.id), id3);
+    const texts = view3.entries.map((entry) => {
+      const m = entry.model?.[0];
+      if (m?.role === "user") return `u:${m.content}`;
+      if (m?.role === "assistant")
+        return `a:${m.content
+          .filter((p) => p.type === "text")
+          .map((p) => p.text)
+          .join("")}`;
+      return entry.kind;
+    });
+    assert.ok(texts.includes("u:before-interrupt"), JSON.stringify(texts));
+    assert.ok(texts.includes("a:echo: after-crash"), JSON.stringify(texts));
+  },
+);
