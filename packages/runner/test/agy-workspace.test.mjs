@@ -123,6 +123,7 @@ async function agyWorkspace(t, { config: extraConfig = {}, lifecycle } = {}) {
     );
     return text
       .split("\n")
+      .slice(0, -1) // a line still being written has no newline yet
       .filter((line) => line.trim())
       .map((line) => JSON.parse(line));
   };

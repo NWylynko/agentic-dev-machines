@@ -77,6 +77,7 @@ async function readLog(store) {
   const text = await readFile(join(store, "log.jsonl"), "utf8").catch(() => "");
   return text
     .split("\n")
+    .slice(0, -1) // a line still being written has no newline yet
     .filter((line) => line.trim())
     .map((line) => JSON.parse(line));
 }
