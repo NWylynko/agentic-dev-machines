@@ -114,6 +114,16 @@ export function watchDejavu(env) {
       const said = existsSync(verdicts) ? readFileSync(verdicts, "utf8").trimEnd().split("\n") : [];
       return said.length === suites && said.every((line) => /^dejavu-verdict-1 passed exit=0 ran=[1-9]\d* skipped=0$/.test(line));
     },
+    // Whether it gave a passing verdict for every suite and left at least one test out.
+    leftTestsOut(suites) {
+      if (!dejavu) return false;
+      const said = existsSync(verdicts) ? readFileSync(verdicts, "utf8").trimEnd().split("\n") : [];
+      return (
+        said.length === suites &&
+        said.every((line) => /^dejavu-verdict-1 passed exit=0 ran=\d+ skipped=\d+$/.test(line) && !line.endsWith(" ran=0 skipped=0")) &&
+        said.some((line) => / skipped=[1-9]\d*$/.test(line))
+      );
+    },
     stop: () => rmSync(folder, { recursive: true, force: true }),
   };
 }
@@ -137,7 +147,7 @@ export function runCi(steps, options) {
   if (useDejavu)
     for (const name of [...login, "DEV_IMAGE"]) if (process.env[name]) dejavuEnv[name] = process.env[name];
   const dejavu = watchDejavu(dejavuEnv);
-  let failed;
+  let failed, ending;
   try {
     for (const step of steps) {
       const command = step.dejavu && options.length ? `${step.run} -- ${options.join(" ")}` : step.run;
@@ -157,9 +167,15 @@ export function runCi(steps, options) {
     }
     if (!failed) {
       const { suites } = JSON.parse(readFileSync(join(root, "dejavu.json"), "utf8"));
-      if (dejavu.leftNothingOut(Object.keys(suites).filter((name) => !jobSuites.includes(name)).length)) {
+      const count = Object.keys(suites).filter((name) => !jobSuites.includes(name)).length;
+      if (dejavu.leftNothingOut(count)) {
         mkdirSync(join(root, "target"), { recursive: true });
         writeFileSync(record, tree);
+        ending = "ci passed, with every test run";
+      } else if (dejavu.leftTestsOut(count)) {
+        ending = "ci passed, without the tests that had passed on this code before";
+      } else {
+        ending = "ci passed, without a verdict from dejavu for every suite";
       }
     }
   } finally {
@@ -171,7 +187,7 @@ export function runCi(steps, options) {
     console.error(`\nci failed: ${failed}`);
     return 1;
   }
-  console.log(existsSync(record) ? "\nci passed, with every test run" : "\nci passed, without the tests that had passed on this code before");
+  console.log(`\n${ending}`);
   return 0;
 }
 
