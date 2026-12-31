@@ -2,6 +2,7 @@ mod agent_queue;
 mod agent_slots;
 mod agent_states;
 mod agents_file;
+mod agy_gateway;
 mod auto_name;
 mod bot_keys;
 mod bot_maker;

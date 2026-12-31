@@ -1,5 +1,7 @@
 #[path = "lifecycle/agent_states.rs"]
 mod agent_states;
+#[path = "lifecycle/agy_gateway.rs"]
+mod agy_gateway;
 #[path = "lifecycle/agy_login.rs"]
 mod agy_login;
 #[path = "lifecycle/bot_browser.rs"]
@@ -689,6 +691,32 @@ elif args[:3] == ['create','--raw','/apis/authentication.k8s.io/v1/tokenreviews'
     elif request['spec']['token']=='other-workspace-token':
         user={'username':'system:serviceaccount:adm-foreign:adm-runtime','extra':{'authentication.kubernetes.io/pod-uid':['f8a58e8d-91e7-4a5e-9da8-2591dfbb9fde']}}
         print(json.dumps({'status':{'authenticated':True,'audiences':['adm-lifecycle'],'user':user}}))
+    elif request['spec']['token']=='agy-gateway-token':
+        wanted=request['spec'].get('audiences',[])
+        if 'adm-lifecycle' in wanted:
+            user={'username':'system:serviceaccount:adm-system:adm-agy-gateway','extra':{'authentication.kubernetes.io/pod-uid':['9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d']}}
+            print(json.dumps({'status':{'authenticated':True,'audiences':['adm-lifecycle'],'user':user}}))
+        else:
+            print(json.dumps({'status':{'authenticated':False}}))
+    elif request['spec']['token'].startswith('agy-gateway-token:'):
+        _,namespace,sa,aud,uid=request['spec']['token'].split(':')
+        wanted=request['spec'].get('audiences',[])
+        if aud in wanted:
+            user={'username':'system:serviceaccount:'+namespace+':'+sa}
+            if uid: user['extra']={'authentication.kubernetes.io/pod-uid':[uid]}
+            print(json.dumps({'status':{'authenticated':True,'audiences':[aud],'user':user}}))
+        else:
+            print(json.dumps({'status':{'authenticated':False}}))
+    elif request['spec']['token'].startswith('agy-pod-token:'):
+        parts=request['spec']['token'].split(':')
+        namespace,sa,uid=(parts[1],'adm-runtime',parts[2]) if len(parts)==3 else (parts[1],parts[2],parts[3])
+        wanted=request['spec'].get('audiences',[])
+        if 'adm-agy-gateway' in wanted:
+            user={'username':'system:serviceaccount:'+namespace+':'+sa}
+            if uid: user['extra']={'authentication.kubernetes.io/pod-uid':[uid]}
+            print(json.dumps({'status':{'authenticated':True,'audiences':['adm-agy-gateway'],'user':user}}))
+        else:
+            print(json.dumps({'status':{'authenticated':False}}))
     else:
         print(json.dumps({'status':{'authenticated':False,'audiences':['adm-lifecycle']}}))
 elif args[:2] == ['create','--raw'] and args[2].endswith('/serviceaccounts/adm-runtime/token'):
@@ -775,6 +803,10 @@ elif args[:2] == ['get','pods']:
         if selector.startswith('adm.dev/workspace-id='): selected_workspace=selector.split('=',1)[1]
     runtime_ip=(root/'runtime-ip').read_text() if (root/'runtime-ip').exists() else None
     selected_namespace=args[args.index('-n')+1] if '-n' in args else None
+    if selected_namespace=='adm-system' and '-l' in args and args[args.index('-l')+1]=='app.kubernetes.io/name=adm-agy-gateway':
+        pods=json.loads((root/'gateway-pods.json').read_text()) if (root/'gateway-pods.json').exists() else []
+        print(json.dumps({'kind':'PodList','items':pods}))
+        sys.exit(0)
     for namespace, resource in state.items():
         if selected_namespace and namespace != selected_namespace: continue
         workspace_id=resource['metadata']['labels'].get('adm.dev/workspace-id')

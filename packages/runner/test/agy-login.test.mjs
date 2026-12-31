@@ -1202,3 +1202,59 @@ test(
     );
   },
 );
+
+test(
+  "POST /v1/agy/access-token returns 401 on permanent renewal refusal and not 401 on timeout",
+  { timeout: 30_000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "adm-agy-renew-status-"));
+    const fake = await createFakeAgy(directory);
+    const authPath = join(directory, "authority", "auth.json");
+    await mkdir(dirname(authPath), { recursive: true });
+    await writeFile(
+      authPath,
+      JSON.stringify({
+        agy: agySeed(
+          "agy-access-expiring-secret",
+          "agy-refresh-expiring-secret",
+          Date.now() + 5 * MINUTE,
+        ),
+      }),
+    );
+
+    const authority = await createProviderAuthAuthority({
+      authPath,
+      agyBin: fake.scriptPath,
+      agyRefreshTimeoutMs: 5_000,
+      refreshScheduler: createManualRefreshScheduler(),
+      log: () => {},
+    });
+    t.after(async () => {
+      await authority.close();
+      await rm(directory, { recursive: true, force: true });
+    });
+    await new Promise((resolve) =>
+      authority.server.listen(0, "127.0.0.1", resolve),
+    );
+    const url = `http://127.0.0.1:${authority.server.address().port}`;
+
+    // 1. A renewal that times out is transient, not a 401.
+    await fake.setConfig({ usageMode: "hang" });
+    const timedOut = await fetch(`${url}/v1/agy/access-token`, {
+      method: "POST",
+    });
+    assert.notEqual(timedOut.status, 401);
+    const timedOutBody = await timedOut.json();
+    assert.match(timedOutBody.error.message, /timed out/);
+
+    // 2. A login that Google permanently refused (invalid_grant) is a 401.
+    await fake.setConfig({ usageMode: "invalid_grant" });
+    const revoked = await fetch(`${url}/v1/agy/access-token`, {
+      method: "POST",
+    });
+    assert.equal(revoked.status, 401);
+    const revokedBody = await revoked.json();
+    assert.equal(revokedBody.error.code, "PROVIDER_AUTH_REQUIRED");
+    assert.match(revokedBody.error.message, /run adm login agy/);
+  },
+);
