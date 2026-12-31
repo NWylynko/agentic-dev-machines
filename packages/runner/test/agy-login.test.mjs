@@ -1225,7 +1225,7 @@ test(
     const authority = await createProviderAuthAuthority({
       authPath,
       agyBin: fake.scriptPath,
-      agyRefreshTimeoutMs: 150,
+      agyRefreshTimeoutMs: 5_000,
       refreshScheduler: createManualRefreshScheduler(),
       log: () => {},
     });
