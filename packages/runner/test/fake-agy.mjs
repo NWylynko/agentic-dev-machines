@@ -906,6 +906,7 @@ rl.on("line", (line) => {
           ],
           is_multi_select: true,
         },
+        { question: "What should the change note say?" },
       ];
       const tc = {
         sessionUpdate: "tool_call",

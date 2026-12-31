@@ -522,12 +522,11 @@ export function parsePendingQuestions(
   for (const item of raw) {
     if (!item || typeof item !== "object") continue;
     const candidate = item as Record<string, unknown>;
-    if (
-      typeof candidate.question !== "string" ||
-      !Array.isArray(candidate.options)
-    )
-      continue;
-    const options = candidate.options.flatMap((option) => {
+    if (typeof candidate.question !== "string") continue;
+    const rawOptions: unknown[] = Array.isArray(candidate.options)
+      ? candidate.options
+      : [];
+    const options = rawOptions.flatMap((option) => {
       if (typeof option === "string") return [{ label: option }];
       if (
         option &&

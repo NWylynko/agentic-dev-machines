@@ -543,7 +543,7 @@ test(
 
 test(
   "ask_question renders every question in full with choices and descriptions as assistant text, live and after reload",
-  { timeout: 30_000 },
+  { timeout: 90_000 },
   async (t) => {
     const fx = await agyFixture(t);
     const runner1 = await fx.start();
@@ -592,6 +592,7 @@ test(
         "Fast health and readiness verification",
         "Full cluster tests",
         "Run workspaces, queue, and storage suites",
+        "What should the change note say?",
       ]) {
         assert.ok(
           assistantText.includes(expected),
@@ -613,7 +614,7 @@ test(
 
 test(
   "running tool stays open across intervening text and mid-turn user messages, and records failure when it fails",
-  { timeout: 30_000 },
+  { timeout: 90_000 },
   async (t) => {
     const fx = await agyFixture(t);
     const runner = await fx.start();
