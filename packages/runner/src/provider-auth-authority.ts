@@ -5,6 +5,13 @@ import { dirname, join } from "node:path";
 import { RESPONSE_ALREADY_SENT } from "@hono/node-server/utils/response";
 import type { AuthCheck, AuthEvent, AuthPrompt } from "@earendil-works/pi-ai";
 import { createAgentsFileAuthority } from "./agents-file-authority.ts";
+import {
+  AGY_ACCESS_TOKEN_MIN_VALIDITY_MS,
+  AGY_PROVIDER_ID,
+  AGY_PROVIDER_NAME,
+  AgyPermanentRefreshError,
+  createAgyOAuth,
+} from "./agy-oauth.ts";
 import { createConnectorAuthority } from "./connector-authority.ts";
 import { createGithubAuthority } from "./github-authority.ts";
 import {
@@ -49,6 +56,10 @@ type AuthorityOptions = {
   pushClaudeLogin?: ReturnType<typeof claudeLoginPush>;
   /** The longest `adm mcp logout` waits for a server. Tests use a short one. */
   connectorLogoutWaitMs?: number;
+  /** The `agy` binary for `adm login agy` and renewals; defaults to `"agy"`. Tests inject a fake. */
+  agyBin?: string;
+  /** Time limit for `agy usage` renewals; defaults to 60s. Tests use a short one. */
+  agyRefreshTimeoutMs?: number;
 };
 
 /** Pushes through the lifecycle, which knows the workspaces (src/claude_login.rs). */
@@ -123,6 +134,22 @@ function registerClaudeCodeProvider(runtime: any, claudeOAuth?: any) {
           oauth.refresh(credential, signal),
         toAuth: (credential: any) => oauth.toAuth(credential),
       },
+    },
+    getModels: () => [],
+    stream: unsupported,
+    streamSimple: unsupported,
+  });
+}
+
+function registerAgyProvider(runtime: any, agyOAuth: any) {
+  const unsupported = () => {
+    throw new Error("the agy provider only holds Google Antigravity's login");
+  };
+  runtime.registerNativeProvider({
+    id: AGY_PROVIDER_ID,
+    name: AGY_PROVIDER_NAME,
+    auth: {
+      oauth: agyOAuth,
     },
     getModels: () => [],
     stream: unsupported,
@@ -224,8 +251,10 @@ function classifyProviderRefreshFailure(
     let current: unknown = error;
     current;
     current = (current as Error).cause
-  )
+  ) {
     if (current instanceof ProviderAuthFenceError) return "fence";
+    if (current instanceof AgyPermanentRefreshError) return "permanent";
+  }
   return PERMANENT_REFRESH_FAILURE.test(
     providerAuthCauseChain(error).join("\n"),
   )
@@ -587,6 +616,8 @@ export async function createProviderAuthAuthority({
   claudeProfileUrl = "https://api.anthropic.com/api/oauth/profile",
   pushClaudeLogin,
   connectorLogoutWaitMs,
+  agyBin,
+  agyRefreshTimeoutMs,
 }: AuthorityOptions) {
   const log = createProviderAuthLog(writeLog);
   // Never awaited by a refresh or login: a failed push is only logged, and a
@@ -634,7 +665,22 @@ export async function createProviderAuthAuthority({
     allowModelNetwork: false,
     refreshOnCreate: false,
   });
+  const agyCleanups = new Set<Promise<void>>();
+  const trackAgyCleanup = (cleanup: Promise<void>) => {
+    agyCleanups.add(cleanup);
+    void cleanup.finally(() => agyCleanups.delete(cleanup));
+  };
   registerClaudeCodeProvider(runtime, claudeOAuth);
+  registerAgyProvider(
+    runtime,
+    createAgyOAuth({
+      homeParent: authDirectory,
+      agyBin,
+      refreshTimeoutMs: agyRefreshTimeoutMs,
+      permanentFailurePattern: PERMANENT_REFRESH_FAILURE,
+      trackCleanup: trackAgyCleanup,
+    }),
+  );
   configure?.(runtime);
   const connectors = await createConnectorAuthority({
     statePath: join(authDirectory, "connectors.json"),
@@ -900,6 +946,33 @@ export async function createProviderAuthAuthority({
     };
   }
 
+  // The access token for the agy gateway (ADM-393, piece 5a): loopback-only
+  // on provider-auth, valid for at least 10 minutes (renews first if needed).
+  async function agyAccessToken() {
+    const stored = await readStoredCredential(AGY_PROVIDER_ID);
+    if (stored?.type !== "oauth") return undefined;
+    const credential =
+      stored.expires <= Date.now() + AGY_ACCESS_TOKEN_MIN_VALIDITY_MS
+        ? await refreshProviderCredential(
+            AGY_PROVIDER_ID,
+            "request",
+            AGY_ACCESS_TOKEN_MIN_VALIDITY_MS,
+          )
+        : stored;
+    if (credential?.type !== "oauth") return undefined;
+    if (credential.expires <= Date.now() + AGY_ACCESS_TOKEN_MIN_VALIDITY_MS)
+      throw new ProviderAuthRequestError(
+        "agy: renewed access token expires too soon; run adm login agy",
+      );
+    log("info", "agy_access_token_issued", {
+      expires: new Date(credential.expires).toISOString(),
+    });
+    return {
+      accessToken: credential.access as string,
+      expires: credential.expires as number,
+    };
+  }
+
   function publish(operation: LoginOperation, value: unknown) {
     const waiter = operation.waiters.shift();
     if (waiter) waiter(value);
@@ -1021,7 +1094,10 @@ export async function createProviderAuthAuthority({
   }
 
   async function sharedProviderCatalog(): Promise<SharedProviderCatalog> {
-    const providers = runtime.getProviders();
+    // Workspaces never see the agy login in their provider catalog.
+    const providers = runtime
+      .getProviders()
+      .filter((provider: { id: string }) => provider.id !== AGY_PROVIDER_ID);
     const stored = new Map<string, { type?: string; expires?: number }>();
     const catalog: SharedProviderCatalog = {};
     for (const provider of providers) {
@@ -1061,6 +1137,13 @@ export async function createProviderAuthAuthority({
   }
 
   async function answerResolved(c: AppContext, provider: string) {
+    if (provider === AGY_PROVIDER_ID)
+      return answer(c, 403, {
+        error: {
+          code: "PROVIDER_AUTH_FORBIDDEN",
+          message: "Provider agy is not available to workspaces",
+        },
+      });
     const resolved = await resolveSharedProviderAuth(provider);
     return resolved
       ? answer(c, 200, resolved)
@@ -1097,6 +1180,18 @@ export async function createProviderAuthAuthority({
   app.post("/v1/runtime/claude/credentials", async (c) =>
     answer(c, 200, await claudePodCredentials()),
   );
+  app.post("/v1/agy/access-token", async (c) => {
+    const token = await agyAccessToken();
+    return token
+      ? answer(c, 200, token)
+      : answer(c, 401, {
+          error: {
+            code: "PROVIDER_AUTH_REQUIRED",
+            message:
+              "Google Antigravity is not logged in to this installation: run adm login agy",
+          },
+        });
+  });
   // Providers that do not need a refresh finish before any refresh
   // takes the credential lock, and each call is bounded, so one hung
   // token refresh cannot drop the others (TASK-97).
@@ -1324,6 +1419,7 @@ export async function createProviderAuthAuthority({
       await Promise.allSettled(providerRefreshesInFlight.values());
       for (const operation of operations.values())
         operation.controller.abort(reason);
+      await Promise.allSettled(agyCleanups);
       if (server.listening)
         await new Promise<void>((resolve, reject) =>
           server.close((error) => (error ? reject(error) : resolve())),

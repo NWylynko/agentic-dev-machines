@@ -160,7 +160,7 @@ RUN set -eux; arch="${TARGETARCH:-amd64}"; case "$arch" in \
     echo "$sha  /tmp/infisical.tar.gz" | sha256sum --check; \
     tar -xzf /tmp/infisical.tar.gz -C /usr/local/bin --no-same-owner infisical; infisical --version
 
-# Google's Antigravity CLI, only in adm-code and adm-dev (ADM-392).
+# Google's Antigravity CLI, in adm-code, adm-dev and adm-control (ADM-392, ADM-393).
 FROM debian:bookworm-slim AS agy-build
 ARG TARGETARCH
 ARG AGY_VERSION=1.6.6
@@ -400,6 +400,8 @@ COPY --from=adm-build /src/target/release/adm /usr/local/bin/adm
 COPY --from=kubectl-build /usr/local/bin/kubectl /usr/local/bin/kubectl
 # gh runs `gh auth login --web` for `adm repos login github` (TASK-111).
 COPY --from=gh-build /usr/local/bin/gh /usr/bin/gh
+# agy runs `agy login --no-browser` and `agy usage` for `adm login agy` (ADM-393).
+COPY --from=agy-build /usr/local/bin/agy /usr/local/bin/agy
 COPY --from=js-build /out/provider-auth.mjs /opt/adm/provider-auth.mjs
 # The external MCP for Claude (TASK-238): runs this image's adm for approved connectors.
 COPY --from=js-build /out/external-mcp.mjs /opt/adm/external-mcp.mjs

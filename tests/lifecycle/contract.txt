@@ -347,8 +347,7 @@ POST /v1/provider-auth/resolve {}
     nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
     old-client: 426 {"error":{"code":"CLIENT_RELEASE_MISMATCH","message":"this is adm v0.0.1, but the cluster runs v9.9.9; run `adm update` to install the cluster's release"}}
-    coding, bot: 200 {"asked":"POST /v1/provider-auth/resolve","sent":{}}
-    bot-without-control: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `provider` at line 1 column 2"}}
+    coding, bot, bot-without-control: 400 {"error":{"code":"INVALID_REQUEST","message":"missing field `provider` at line 1 column 2"}}
 POST /v1/provider-auth/catalog {}
     nobody: 401 {"error":{"code":"UNAUTHORIZED","message":"valid lifecycle bearer token required"}}
     wrong-token, unknown-pod, operator: 403 {"error":{"code":"RUNTIME_FORBIDDEN","message":"runtime caller is not authorized for workspace"}}
