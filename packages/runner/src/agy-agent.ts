@@ -86,6 +86,7 @@ export type AgyInputResult = InputResult & {
 
 /** Pi-only routes an agy agent refuses (ADM-393). */
 export const agyAgentUnsupportedActions = new Set([
+  "bash",
   "goals",
   "loops",
   "wakeup",

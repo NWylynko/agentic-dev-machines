@@ -667,6 +667,8 @@ export class DurableInteractiveRuntime {
         return "agy does not support /compact.";
       case "images":
         return "agy takes text input only and does not support images.";
+      case "bash":
+        return `agy does not support !command; use adm shell ${this.connection.workspaceName || this.connection.workspaceId}.`;
       case "tree":
       case "fork":
         return "agy does not support branching or forking conversations.";
@@ -1486,6 +1488,7 @@ export class DurableInteractiveRuntime {
     onChunk?: (chunk: string) => void,
     options?: { excludeFromContext?: boolean; id?: string },
   ) {
+    if (this.isAgy) throw new Error(this.agyUnsupportedMessage("bash"));
     if (this.connection.role !== "coding")
       throw new Error("Bash is unavailable to bot workspaces");
     try {

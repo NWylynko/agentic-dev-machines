@@ -386,6 +386,20 @@ test(
       /does not support \/compact/i.test(visibleText(text)),
     );
 
+    // Refuse !command with one plain line pointing to adm shell NAME without calling /bash.
+    let sawBashRequest = false;
+    fx.setOverride((path) => {
+      if (path.includes("/bash")) sawBashRequest = true;
+      return undefined;
+    });
+    await terminal.submit("!echo hi");
+    await terminal.waitScreen(
+      "plain !command refusal pointing to adm shell",
+      (text) => new RegExp(`adm shell ${id}`).test(visibleText(text)),
+    );
+    assert.equal(sawBashRequest, false, "terminal must not call /bash for agy");
+    fx.setOverride(undefined);
+
     // Start a held turn, see Working, and interrupt with Escape.
     await terminal.submit("hold");
     await fx.waitForLog((e) => e.event === "prompt_held" && e.text === "hold");

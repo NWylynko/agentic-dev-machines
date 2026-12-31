@@ -430,6 +430,22 @@ test(
       assert.match(response.body.error.message, /agy/i, `${method} ${path}`);
     }
 
+    // /bash routes are refused for agy, pointing to adm shell NAME.
+    for (const [method, path, payload] of [
+      ["POST", `${base}/bash`, { command: "echo hi", requestId: "bash-1" }],
+      ["POST", `${base}/bash/op-1/abort`, {}],
+      ["GET", `${base}/bash/op-1/events`, undefined],
+    ]) {
+      const bashRes = await runner.request(path, method, payload);
+      assert.equal(bashRes.status, 409, `${method} ${path}`);
+      assert.equal(bashRes.body.error.code, "AGY_AGENT", `${method} ${path}`);
+      assert.match(
+        bashRes.body.error.message,
+        /adm shell agy-coder/,
+        `${method} ${path}: ${bashRes.body.error.message}`,
+      );
+    }
+
     // conversation: "clear" is refused with 409 naming agy.
     const cleared = await runner.request(`${base}/input`, "POST", {
       message: "start over",

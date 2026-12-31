@@ -498,6 +498,17 @@ await patch("dist/modes/interactive/interactive-mode.js", [
   ],
 ]);
 
+await patch("dist/modes/interactive/interactive-mode.js", [
+  [
+    "    async handleBashCommand(command, excludeFromContext = false) {",
+    `    async handleBashCommand(command, excludeFromContext = false) {
+        if (this.guardUnsupportedAction("bash")) {
+            this.editor.setText("");
+            return;
+        }`,
+  ],
+]);
+
 await patch("dist/modes/interactive/interactive-mode.d.ts", [
   [
     "        authActions: { login(): Promise<void> };",
