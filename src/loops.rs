@@ -331,6 +331,11 @@ fn print_stopped(count: usize) {
 fn running_workspace(cli: &Cli, name: &str) -> Result<Workspace> {
     let workspace = cli.active_workspace(name)?;
     crate::require_agent(&workspace)?;
+    ensure!(
+        !crate::is_agy(&workspace),
+        "{} runs agy, which has no goals, loops or wakeups",
+        workspace.name
+    );
     // A stopping workspace still has its Pod.
     ensure!(
         matches!(workspace.phase.as_str(), "ready" | "stopping"),

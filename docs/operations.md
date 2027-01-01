@@ -18,9 +18,15 @@ Setup creates the internal lifecycle credential in Kubernetes only when its Secr
 
 `adm storage` (`--json`) shows each node's room up to Longhorn's 85% line and what uses it (workspaces, repository bases, image cache, ADM system, container images, other), then the workspaces and repositories that can be removed, biggest first, with the command for each. It only reads. `adm nodes` (`--json`) does the same for memory and CPU: for each node its capacity, what Pods can use of it (allocatable), what is used now, what ADM's workspaces reserve (requests) and may use at most (limits), and how many workspaces it runs. Docker engines and `/repos` sidecars count. It warns when a node's limits add up to more than its allocatable, by the same rule as `adm create` and `adm resize`. Current use comes from metrics-server; without it that column says `metrics unavailable`. `adm images list` shows the cluster image cache (Docker Hub images are downloaded once and shared over the LAN) and each image unpacked in a workspace's Docker with its size and nodes; `adm images prune` empties the cache and `adm images prune --workspaces` removes images no container uses from every workspace's Docker. `adm status NAME` splits one workspace's disk into repos, agent history, Docker, caches and other. A workspace's size counts each of its volumes once: its work volume has a copy on every node, its scratch disks one copy on the node named.
 
-Make sure `$HOME/.local/bin` is on your shell's PATH. `adm doctor` reports local tools, cluster readiness, the default StorageClass, and the selected CLI state directory. Use `adm doctor --storage-class NAME` to inspect another class; node-local storage is labeled explicitly. Diagnostics do not allocate a workspace or install missing prerequisites. Its Workspaces section names each workspace that should run and doesn't, with the reason, and it shows whether GitHub still accepts the cluster's login. Its Failover section says whether the service that moves workspaces off a dead node is running, and on which release (see [node failover](node-failover.md)).
+Make sure `$HOME/.local/bin` is on your shell's PATH. `adm doctor` starts with [what ADM needs from the cluster](installation.md#what-the-cluster-needs), each as met, missing or not checked. It then reports local tools, cluster readiness, the default StorageClass, and the selected CLI state directory. Use `adm doctor --storage-class NAME` to inspect another class; node-local storage is labeled explicitly. Diagnostics do not allocate a workspace or install missing prerequisites. Its Workspaces section names each workspace that should run and doesn't, with the reason, and it shows whether GitHub still accepts the cluster's login. Its Failover section says whether the service that moves workspaces off a dead node is running, and on which release (see [node failover](node-failover.md)).
 
-Coding workspaces on the same node share one cache folder for Go's build and module caches, Cargo's registry and git checkouts, and npm's cache: `/var/lib/adm/node-cache` on the node, `/var/lib/adm-node-cache` in the workspace. A second workspace on the same repository starts with a warm build, and the cached files are on the node once instead of once per workspace. The `adm-node-cache` DaemonSet keeps each node's folder under 30Gi, deleting the least recently used entries first and never one used within the last day; change the cap with `ADM_NODE_CACHE_CAP` in `deploy/lifecycle/control-plane.yaml`, and read what it deleted with `adm system-log --service node-cache`. Bots never get the folder. Coding workspaces on the same node trust each other's build caches: Go's build cache, extracted Go modules and unpacked crates are not checked again when read, so a compromised workspace could plant build outputs that the others on its node then use. This is accepted because every coding workspace belongs to the same operator. A project image that sets its own cache location keeps it; when that location is on the replicated work volume, `adm status NAME` and `adm doctor` warn (see [custom images](custom-images.md#use-adms-shared-cache)).
+Coding workspaces on the same node share one cache folder for Go's build and module caches, Cargo's registry and git checkouts, npm's cache and pnpm's package store: `/var/lib/adm/node-cache` on the node, `/var/lib/adm-node-cache` in the workspace. A second workspace on the same repository starts with a warm build, and the cached files are on the node once instead of once per workspace. The `adm-node-cache` DaemonSet keeps each node's folder under 20Gi, deleting the least recently used entries first and never one used within the last day; change the cap with `ADM_NODE_CACHE_CAP` in `deploy/lifecycle/control-plane.yaml`, and read what it deleted with `adm system-log --service node-cache`. Bots never get the folder. Coding workspaces on the same node trust each other's build caches: Go's build cache, extracted Go modules, unpacked crates and pnpm's packages are not fully checked again when read, so a compromised workspace could tamper with cached packages and build outputs that the others on its node then use. This is accepted because every coding workspace belongs to the same operator. A project image that sets its own cache location keeps it; when that location is on the replicated work volume, `adm status NAME` and `adm doctor` warn (see [custom images](custom-images.md#use-adms-shared-cache)).
+
+**pnpm: saves disk and downloads, not time.** pnpm copies packages from the shared store into `node_modules` and never links them, so an edit in one workspace's `node_modules` reaches neither the store nor another workspace. Each further workspace on a node that installs the same packages needs no store of its own (0.9 GB for a large project) and downloads none of them (250 to 300 MB). An install takes as long as before, about 40 s for that project, because most of the time goes into writing the files.
+
+- `pnpm store prune` can empty the store for every workspace on the node. They download the packages again.
+- `pnpm install --offline` can still fail in a workspace that never installed the project: pnpm's package metadata is not shared.
+- A workspace gets the shared store when it is created or updated with `adm update-workspace`. If its `node_modules` is older than that, run `pnpm install` once; until then `pnpm add` stops and says so. One that was created before and uses pnpm 8 to 10 keeps a store of its own.
 
 `adm system-log` prints the last hour of logs from the cluster-owned ADM services (`lifecycle`, `provider-auth`, `failover`, `node-cache` and `external-mcp`), merged in time order with each line prefixed by its service. It reads them with `kubectl logs` through your kubeconfig and needs no lifecycle connection. `--service NAME` limits it to one service, `--since 6h` reads further back, and `--follow` keeps streaming (lines then appear in arrival order). provider-auth logs one JSON line per login, logout, refresh and error, never a token, so `adm system-log --service provider-auth` is the first place to look when agents can't authenticate.
 
@@ -30,7 +36,7 @@ Each harness has its own default model, an installation setting (see [Settings](
 
 A Claude Code agent also has an effort level: `adm create NAME --harness claude --effort LEVEL`, else the `default-claude-effort` setting (`medium` unless set). The levels are the pinned Claude Code's: `low`, `medium`, `high`, `xhigh` and `max`. An unknown level, or `--effort` with harness `pi` or `none`, fails and creates nothing; a bot's `createAgent` takes `effort` the same way. ADM passes it as `claude --effort` every time Claude starts, so restarts and `adm update-workspace` keep it, and `adm status` and `adm inspect` show it. To change it for a running session, use Claude Code's own `/effort` command in it (`adm NAME`); that lasts for the session, and the next start goes back to the workspace's level. `faux/faux-1` is a deterministic local test provider and is available only when explicitly selected. It does not call an external model.
 
-Workspace clocks use the installation's timezone, the `default-timezone` setting: `adm settings set default-timezone America/Toronto` (see [Settings](#settings)). It applies at once to every create from any client, the external MCP or a bot; `adm create --timezone ZONE` overrides it for one workspace. Unset, workspaces run in UTC. The lifecycle sets it as `TZ` in the agent container. A workspace keeps the zone it was made with until `adm update-workspace NAME` rolls it, which also applies the current setting. `adm manifest`, rendered on your machine without the installation's settings, uses that machine's zone unless you pass `--timezone`.
+Workspace clocks use the installation's timezone, the `default-timezone` setting: `adm settings set default-timezone America/Toronto` (see [Settings](#settings)). It applies at once to every create from any client, the external MCP or a bot; `adm create --timezone ZONE` overrides it for one workspace. Both take only names from the IANA list, aliases such as `US/Eastern` included, spelled as there; `Toronto` or a made-up zone is refused. Unset, workspaces run in UTC. The lifecycle sets it as `TZ` in the agent container. A workspace keeps the zone it was made with, also across `adm update-workspace NAME`; changing `default-timezone` applies to new workspaces only (a workspace with no zone at all still gets the default at its next update). `adm manifest`, rendered on your machine without the installation's settings, uses that machine's zone unless you pass `--timezone`.
 
 ```sh
 adm status my-project
@@ -98,26 +104,121 @@ ADM      1       12m (12m)  24s (24s)  1h 10m (1h 10m)  35m (35m)  — (—)    
 - **Idle** is any time without a turn, waiting for an answer included. ADM can't tell what an agent waits for (its CI, a review). A command Claude Code left running in the background counts as idle too.
 - Work is reported by the workspace's own runner, so an agent on an image from before this release shows its time up as **other** until `adm update-workspace`.
 - An agent whose node or Pod dies in the middle of a turn counts as working until its new Pod reports.
+
+#### How much of the Claude limits is used
+
+`adm usage` shows the 5-hour and the 7-day limit of the installation's Claude login (`adm login claude`), and `adm usage --json` the same for a script or a bot. It costs no tokens:
+
+```
+5-hour limit: 40 % used, resets in 2h 5m (2030-01-01 12:00Z)
+7-day limit:  15 % used, resets in 3d 4h (2030-01-04 14:00Z)
+Read 2m ago, by Claude in worker.
+```
+
+- Claude Code gets the numbers with each answer. `adm usage` shows the newest ones of all Claude Code agents and bots that run now, with their age. Anything used since then, also outside ADM, isn't in them.
+- A limit that has reset since the numbers were read is `unknown`, and so is one that Claude Code didn't give. In `--json` its `usedPercentage` is `null` and `unknown` says why.
+- `No numbers yet` means that no running agent has any: none runs, none has had an answer yet, or they are on an image from before this command (`adm update-workspace NAME`).
+- After `adm login claude` with another account, the old account's numbers stay until an agent gets its next answer.
+- They are for your information: ADM stops and starts nothing by them.
+- Your own status line (`/statusline`) keeps working in a workspace.
 - Only times, states, names and ticket numbers are kept: nothing an agent was told or wrote. ADM records from the update to this release on, and removes nothing.
+
+#### Which agent, ticket or model used the tokens
+
+`adm usage --by ticket`, `--by agent` and `--by model` show the tokens that agents and bots used in the last 7 days, destroyed ones included:
+
+```
+TICKET            REQUESTS   INPUT  CACHE WRITE   CACHE READ   OUTPUT
+ADM-1                  412   3,120    1,904,112   48,220,951  310,442
+no ticket (bots)       268   1,877    2,410,018   21,004,377   96,120
+TOTAL                  680   4,997    4,314,130   69,225,328  406,562
+```
+
+- `--since 24h` or `30d` picks another period. `--json` prints the same for a script, with the time of the oldest request on record in `recordedFromMs`.
+- Every model request counts once, and the four kinds of tokens stay apart because they weigh differently.
+- An agent or bot is counted once it runs on this release (`adm update-workspace NAME`, or a new build of its own image). It then also hands in what the conversations on its volume show from before. That older part is a little too low: Claude Code's transcripts leave out its compactions, prompt suggestions and titles.
+- What an agent used in its last second or two before `adm destroy` may be missing.
+- Only times, request IDs, model names, kinds and counts are kept, and nothing is removed. Work outside ADM isn't in them.
 
 ## Published builds
 
-`.github/workflows/build.yml` checks pull requests in full, tests on a throwaway cluster included, and publishes nothing from them. `main` publishes: it skips the tests when a green run in the last 7 days already tested exactly the same files, and otherwise runs them before it releases. Markdown-only changes skip the tests. FUSE repository tests stay on a machine with `/dev/fuse`. Pushes to `main` that change the build and version tags (`v*`) publish the `linux/amd64` image to `ghcr.io/nwylynko/agentic-dev-machines`:
+`.github/workflows/build.yml` tests pull requests in full, on a throwaway cluster too, and publishes nothing from them. A merge to `main` pushes `linux/amd64` images to `ghcr.io/nwylynko/agentic-dev-machines` and nothing else. ADM is released from `main` in windows, four times a day.
 
-| Git ref  | Image tags                                  |
-| -------- | ------------------------------------------- |
-| `main`   | `latest`, `sha-<commit>`                    |
-| `v0.1.0` | `0.1.0`, `v0.1.0`, `latest`, `sha-<commit>` |
+| Tag                           | Moves or appears when                          | Tested                                 |
+| ----------------------------- | ---------------------------------------------- | -------------------------------------- |
+| `sha-<commit>`                | a merge that changes more than Markdown        | **only built and smoke tested**        |
+| `sha-<commit>` with a release | a release run was green                        | in full                                |
+| `latest`                      | together with that GitHub release              | in full                                |
+| `0.1.0`, `v0.1.0`             | the Git tag `v0.1.0` was pushed                | in full, on images of its own          |
 
-After verification and image publishing pass on all native client runners, a `main` build automatically creates a GitHub release under `sha-<commit>` and marks it latest. The release includes native archives for Linux amd64/arm64 and macOS x86_64/arm64, plus checksums. Each archive contains the CLI, compiled runner/terminal, native production Node dependencies, and lifecycle deployment manifests; Linux archives also include the repository helper. Both controller images in the bundled manifests match the release image. Installation needs no checkout. The bundle records its matching `sha-<commit>` workspace image reference; setup can select a different image.
+**So take a `sha-` tag only from [Releases](https://github.com/NWylynko/agentic-dev-machines/releases).** No `adm` command picks another by itself: `adm update` and `install.sh` take the latest release, `adm update-workspace` the images of the installed one, and a custom image its own `latest`. Only `--image` can name one, and `adm list` then shows `beta`.
 
-The installer consumes the latest successful `main` release automatically. Optional `v*` tags also publish pinned releases; they do not change the installer's latest release. Rerunning the same build preserves published assets. An older or unrelated main build is published under its own tag and is not promoted over a newer published build. A draft left by a failed publish is not reused; delete that draft before rerunning the build. Markdown-only pushes skip publication, and a manual Build run tests but publishes nothing; the next push to `main` that changes the build includes them.
+A release includes native archives for Linux amd64/arm64 and macOS x86_64/arm64, plus checksums. Each archive contains the CLI, compiled runner/terminal, native production Node dependencies, and lifecycle deployment manifests; Linux archives also include the repository helper. Both controller images in the bundled manifests match the release image. Installation needs no checkout. The bundle records its matching `sha-<commit>` workspace image reference; setup can select a different image.
 
-Each release's notes start with **What's new**: the change notes (`changes/<id>.md`, format in `changes/README.md`) added since the previous release tag, grouped into New, Fixed, Changed and Removed. Internal notes are left out, and a release with none says "No user-facing changes." Because a release covers everything since the previous tag, docs-only merges and red builds in between are included. The full changelog of every release, newest first, is attached to each release as `CHANGELOG.md` (CI never commits it). Releases from before change notes existed are not in it. Render either locally with `node scripts/release-notes.mjs --tag NAME [--all]`. A pull request that touches `src/`, `packages/`, `image/`, `deploy/` or `install.sh` fails the `change-note` check until it adds a note.
+`v*` tags publish pinned releases; they change neither the installer's latest release nor the images' `latest`. Running a build again keeps published assets, and moves neither `latest` back. A draft left by a failed publish is not reused; delete that draft before running the build again.
 
-The client and the cluster must run the same release, because the client picks a new workspace's images. Once the cluster is updated, every other client gets ``this is adm sha-X, but the cluster runs sha-Y; run `adm update` ``. `adm update` always gets through. Clients from before this check send no release and get the same message.
+### Release runs
 
-Updating has two commands. `adm update` updates ADM itself: the CLI and the cluster's controller and shared services. Workspaces keep running on their images. `adm update-workspace NAME|ID [NAME|ID...]` then moves the named workspaces and bots, one at a time in the order given, to the images of the release that is already installed. It installs no CLI and doesn't touch the controller, but it is an ordinary command, so a client on another release than the cluster is told to run `adm update` first. Every name is resolved before the first update, so a typo updates nothing. A workspace that is already current is left running, and the command says so: it runs the same build of its image and nothing else the update applies (the init and repositories images, its size, timezone and other settings from this release) would change. It counts as not current when its last update failed or its Pod isn't ready. Any other update replaces the workspace's Pod, which interrupts its agent and ends its shell sessions and Docker state; its ID, volume and agent history are kept. A failed update prints `adm update-workspace ID --operation-id OP`, which resumes the same operation. A workspace on a custom role image (anything outside the release's `adm-code`/`adm-bot` repository) moves to the `latest` build of its own image's repository, pinned to its digest, and the release's init and repositories images. If that build can't be looked up, the workspace is left alone, the others still update and the command exits non-zero. `--image IMAGE` (one workspace only) names the build instead ([custom images](custom-images.md)). An older client's `adm update --workspace`, which still reaches the new release's controller update, skips such a workspace with a line saying so. `adm update --workspace` is refused with this advice. The `RELEASE` column of `adm list` (`release` in `--json`) is the tag of each workspace's `workspace_image`, so it shows which workspaces are behind, even under a custom role image.
+**Windows** start at 05:15, 11:15, 17:15 and 23:15 UTC. Each takes the newest commit on `main` that has images, runs every test on it with those images, and only then releases it. It takes about 20 minutes, or 40 with a second try.
+
+- **Nothing to release:** it stops after a minute if only Markdown, `docs/`, `changes/`, tests or CI changed since the last release.
+- **A commit whose images aren't there** is left for the next window, with a warning that names it.
+- **Who starts it:** the bot adm-dev, on time, with the command below. GitHub's own schedule comes hours late or not at all, so it is only the fallback.
+- **One release per window:** a second start stops, green, if the latest release was published after the window began, an urgent one included. What was merged since waits for the next window. If the first start failed or found nothing, a second one can still release.
+- **Missing:** the next window takes everything since the last release, and so do its notes.
+- **One at a time:** a release run waits for the one before it, and picks its commit when it really starts.
+
+**Start a window by hand,** only as the bot that merges, and without `release-reason`. Outside `main` it is refused:
+
+```sh
+gh workflow run build.yml --ref main -f planned-window=true
+```
+
+**Did it work?** Look about 45 minutes after the start. Windows are named `Release window`, whoever started them:
+
+```sh
+gh run list --workflow build.yml --branch main --limit 40 --json databaseId,displayTitle,event,createdAt,conclusion --jq '.[] | select(.displayTitle == "Release window")'
+gh run view ID
+```
+
+`gh run view` ends with one of these:
+
+| It says                         | Meaning                                                                    |
+| ------------------------------- | -------------------------------------------------------------------------- |
+| `Released sha-…`                | done                                                                       |
+| `Nothing to release`            | an empty window, or one that has its release already. The line above says which |
+| `Nothing was released. JOB: TEST` | red. The job and the test that failed, and a link to the log             |
+| no run at all                   | nobody started the window, and GitHub left it out                          |
+
+**When it is red,** nothing is released and `latest` stays where it is. The failed jobs start again once by themselves, on the same commit; if they fail again, that window is over. Then merge nothing but the fix or the revert until the cause is known. The next window starts from the newest commit.
+
+**A run that hangs gets no second try.** GitHub cancels a job that runs into its time limit, and only a failed run is started again. Start it again by hand with `gh run rerun ID --failed`, or leave it to the next window.
+
+**An urgent release** doesn't wait for a window:
+
+```sh
+gh workflow run build.yml --ref main -f release-reason="agents can't start since this morning"
+```
+
+- **The reason is public** and opens the release notes: one plain line, at most 200 characters, without `@ < > [ ]` or a backtick.
+- **It runs the same tests,** and none can be left out. It takes `main`'s newest commit, so wait until that commit's images are there, about 10 minutes after the merge.
+- **Look whether it really started,** with `gh run list --workflow build.yml --event workflow_dispatch`. It waits for a release run that is already going, and GitHub keeps only one waiting: a window that comes meanwhile takes its place, and the urgent run shows as cancelled. Start it again then: if the run that was going made a release, the window stops too, and doesn't bring the fix (ADM-359).
+- **If it stops because of the reason,** it is started once more by itself and refuses it again. That does no harm: the reason is checked before any other job. Start a new one with a better reason.
+
+Each release's notes start with **What's new**: the change notes (`changes/<id>.md`, format in `changes/README.md`) added since the previous release tag, grouped into New, Fixed, Changed and Removed. Internal notes are left out, and a release with none says "No user-facing changes." Because a release covers everything since the previous tag, docs-only merges, empty windows and red ones in between are included. The full changelog of every release, newest first, is attached to each release as `CHANGELOG.md` (CI never commits it). Releases from before change notes existed are not in it. Render either locally with `node scripts/release-notes.mjs --tag NAME [--all]`. A pull request that touches `src/`, `packages/`, `image/`, `deploy/` or `install.sh` fails the `change-note` check until it adds a note.
+
+The client and the cluster must run the same release, because the client picks a new workspace's images. Once the cluster is updated, every other client gets ``this is adm sha-X, but the cluster runs sha-Y; run `adm update` ``. `adm update` always gets through. Clients from before this check send no release and get the same message. When [Helm installed ADM](installation.md#when-helm-installed-adm), `adm update` installs the client of the cluster's release and leaves the cluster alone.
+
+Before `adm update`, or `adm setup` on an installed cluster, stops the running controller, every node that could take the new one downloads its image. The command says what it waits for. If a node can't get the image, or not within 10 minutes, the command names the node and the reason and ends, and the running controller stays. Nodes that are down, cordoned or tainted don't count. The download is done by a temporary DaemonSet, `adm-system/adm-control-image`. A second one, `adm-control-image-previous`, keeps the running controller's image on the nodes until the end, in case it is needed again; if that image can't be downloaded any more, the command warns and goes on. The command removes both. If one is still there, a command was cut off: the next `adm setup` or `adm update` removes it, or you can with `kubectl -n adm-system delete daemonset adm-control-image adm-control-image-previous`.
+
+**When the new controller doesn't start,** the command puts the whole previous release back and then fails with the reason. It gives up after 90 seconds, or earlier when the controller keeps crashing, because agents stop after 300 seconds without a controller. `adm update` also releases its maintenance window, and puts back the client that matches the cluster or says how.
+
+- **The new controller stays if it may have opened ADM's database,** and the error says so. An older release could lose data there that it doesn't know. Nothing is put back then: find the reason with `adm system-log`, and install a release that works with `install.sh --version RELEASE --no-setup` and `adm setup`.
+- **Volume claims, StorageClasses and Longhorn's settings stay as the new release set them.** So does anything that only the new release has.
+- **If the command is cut off while it puts the old release back,** no controller may be running. Run `adm update` again, which starts it first, or `kubectl -n adm-system scale deployment adm-lifecycle --replicas=1`. Both start the *new* controller. The command prints this before it stops anything, and also how to install the previous release.
+- A first `adm setup` has nothing to put back.
+
+Updating has two commands. `adm update` updates ADM itself: the CLI and the cluster's controller and shared services. Workspaces keep running on their images. `adm update-workspace NAME|ID [NAME|ID...]` then moves the named workspaces and bots, one at a time in the order given, to the images of the release that is already installed. It installs no CLI and doesn't touch the controller, but it is an ordinary command, so a client on another release than the cluster is told to run `adm update` first. Every name is resolved before the first update, so a typo updates nothing. A workspace that is already current is left running, and the command says so: it runs the same build of its image and nothing else the update applies (the init and repositories images, its size, timezone and other settings from this release) would change. It counts as not current when its last update failed or its Pod isn't ready. Any other update replaces the workspace's Pod, which interrupts its agent and ends its shell sessions and Docker state; its ID, volume and agent history are kept. A failed update prints `adm update-workspace ID --operation-id OP`, which resumes the same operation. A workspace on a custom role image (anything outside the release's `adm-code`/`adm-bot` repository) moves to the `latest` build of its own image's repository, pinned to its digest, and the release's init and repositories images. If that build can't be looked up, the workspace is left alone, the others still update and the command exits non-zero. `--image IMAGE` (one workspace only) names the build instead ([custom images](custom-images.md)). Pass `--browser` to give one or more existing bots a headless browser in its own isolated Pod (bots only; refused for coding workspaces before anything changes). Every `adm update-workspace` of a bot that already has a browser also moves its browser to the release's `adm-code` image, including when the bot runs a custom role image. An older client's `adm update --workspace`, which still reaches the new release's controller update, skips such a workspace with a line saying so. `adm update --workspace` is refused with this advice. The `RELEASE` column of `adm list` (`release` in `--json`) is the tag of each workspace's `workspace_image`, so it shows which workspaces are behind, even under a custom role image.
 
 The installer preserves settings and leaves services running on updates. Rerun `adm setup` and select the desired image to update the controller and its management connection. Setup retains its existing credential and PVC; its StorageClass cannot be changed in place. Existing workspace Pods keep their own image and storage settings.
 
@@ -131,7 +232,7 @@ docker build -f image/Dockerfile -t adm-dev:0.1.0 .
 
 For local image development, distribute that exact image to the cluster's nodes and pass `--image adm-dev:0.1.0`. Installed releases default to their matching published GHCR reference unless setup configured another image. Building it on the management host does not make it available to Kubernetes. ADM does not install node helpers or change container-runtime configuration.
 
-Configure a replicated StorageClass as described in [storage.md](../deploy/storage.md). The default is `adm-replicated`; this repository does not install a storage backend. The filesystem must support the required mount behavior. Include the lifecycle service's SQLite PVC and workspace volumes in the backup plan; SQLite WAL compatibility is required for the lifecycle state volume.
+ADM uses Longhorn, or [does less without it](../deploy/storage.md#without-longhorn). `adm setup` creates the default StorageClass `adm-replicated` on it, but doesn't install Longhorn itself. The filesystem must support the required mount behavior. Include the lifecycle service's SQLite PVC and workspace volumes in the backup plan; SQLite WAL compatibility is required for the lifecycle state volume.
 
 When a node stays not Ready for 3 minutes, the lifecycle moves each workspace Pod on it by force deleting that Pod. Its Deployment then starts a replacement on a healthy node, where the replicated volume reattaches. Any agent turn in progress on the dead node is lost and must be resumed. A node that keeps going down and coming back moves its workspaces each time. Kubernetes holds an RWO volume on an unreachable node for up to 6 more minutes (its force-detach timeout) before the replacement can mount it, so expect roughly 10 minutes from failure to a working workspace. The runtime lease ensures a returning old Pod never owns the workspace again. Nothing moves if the lifecycle Pod itself is on the dead node. Node-local volumes cannot move.
 
@@ -173,7 +274,7 @@ adm inspect my-project
 
 `adm prompt NAME TEXT --model PROVIDER/MODEL_ID` switches a Pi agent to that model before it sends the prompt, and the agent stays on it. It works for an agent that has no model yet, and is refused while the agent is working. A Claude Code agent changes its own model with `/model`.
 
-`adm prompt NAME TEXT --wait` waits for the turn the prompt starts to end and prints the agent's final reply (Pi or a Claude Code agent alike). A failed turn (provider error, aborted or interrupted) exits 1 with the error. `--timeout DURATION` (`90s`, `5m`, up to `1h`; default `10m`) bounds the wait: past it the command exits 1 with `still running`, and the turn carries on. A prompt sent while the agent is already busy joins that turn, so the reply is that turn's last one. A Claude Code agent stuck on its own question exits 1 with the question. Through the external MCP, `--wait` without `--timeout` gets one that fits the `execute` call's `timeoutSeconds` (15 s short of it).
+`adm prompt NAME TEXT --wait` waits for the turn the prompt starts to end and prints the agent's final reply (Pi or a Claude Code agent alike). A failed turn (provider error, aborted or interrupted) exits 1 with the error. `--timeout DURATION` (`90s`, `5m`, up to `1h`; default `10m`) bounds the wait: past it the command exits 1 with `still running`, and the turn carries on. A command that Claude Code left running in the background is no part of the turn: the reply comes when the turn ends, not when the command does. A prompt sent while the agent is already busy joins that turn, so the reply is that turn's last one. A Claude Code agent stuck on its own question exits 1 with the question. Through the external MCP, `--wait` without `--timeout` gets one that fits the `execute` call's `timeoutSeconds` (15 s short of it).
 
 `adm prompt --conversation clear|continue` chooses which conversation takes the prompt; `--clear` is short for `--conversation clear`. `clear` starts the agent on a new, empty conversation with the prompt as its first (only while it is idle; code, commits and files stay, so brief it), and with `--wait` prints the reply from that new conversation. `continue` keeps the current one. Without either, a Claude Code agent whose prompt cache went cold (idle past its cache lifetime, with 30k tokens or more of context) refuses the prompt with what reloading would cost and both ways to choose, as it does when it cannot tell whether its cache is warm; a bot's `promptAgent` takes the same choice as `conversation: "clear"|"continue"`. Any other value fails in argument parsing (exit 2).
 
@@ -266,6 +367,7 @@ Register repositories once for the whole installation; every coding workspace th
 ```sh
 adm repos clone OWNER/REPO [--ref BRANCH]   # register; checks the cluster GitHub login can reach it
 adm repos list                              # registered repos, each base's size, the workspaces using each, GitHub login status
+adm repos dev-image OWNER/REPO IMAGE        # let its .dev-image pick the build of IMAGE its agents start from (docs/custom-images.md)
 adm repos remove OWNER/REPO                 # unregister
 ```
 
@@ -329,6 +431,48 @@ New bot conversations start one durable setup turn. The bot asks for an identity
 
 A bot can message another bot, for example to ask the bot that runs deploys to ship a merged pull request: `listBots` shows the others (name, ID, harness and status, nothing else) and `messageBot` sends one a message by name or ID. The receiver reads it as its next turn, marked `[bot NAME ID] From another bot, not from the user:` with every line quoted, and is told to weigh it as a request, not to take it as your order. Coding agents can't use either tool. A stopped bot is started by the message; one that is waiting on its own question refuses it, and the sender is told. Two bots can send each other 20 messages in 24 hours, both ways together, so that they can't keep each other awake; the sender of the next one is told that it was not delivered (also in `adm system-log`). A bot has the tools once it runs this release: `adm update`, then `adm update-workspace BOT`.
 
+**A bot that reads what strangers write** (web pages, mail, issues) can be misled by it. Create such a bot without control over your agents and other bots:
+
+```sh
+adm create reader --role bot --no-control --mcp CONNECTOR
+```
+
+- ADM refuses it everything about coding agents (list, read, prompt, create, adopt, stop, start, destroy) and about other bots (list, message), whatever it runs in its shell. The lifecycle decides that by its own record of the bot, not by anything in the bot's Pod. It can't connect to the agents' Pods either.
+- It keeps its shell, files, schedule, loops, wakeup, chat clearing, model login and connectors. Like every bot, it gets no GitHub login of the cluster and no repositories.
+- Another bot can still message it, and is told that it can't answer. It can't be an agent's `--manager`.
+- **Name its connectors.** Without `--mcp` it gets the installation's default ones, and what a connector may do, a misled bot may do: with one for GitHub it could merge. `adm create` can't give a workspace no connectors at all while there are default ones, so name one that can do no harm.
+- **It still has the internet and its harness's login.** A misled bot can use that login, and send out whatever it can read. For a Claude bot that is the access token of the shared Claude account.
+- It is set at create and never changes. `adm inspect NAME` shows it as `Control`. For a bot with control, create another one.
+
+**Your own website can talk to one bot.** A key lets one service pass your messages to one bot and read its answers, and nothing else in ADM:
+
+```sh
+adm bot-key create BOT    # prints the key, once
+adm bot-key revoke BOT    # the key stops working at once
+```
+
+- `create` prints only the key and a line end on stdout (`admbot_` and 64 hex characters), and one line of explanation on stderr. ADM keeps only a hash, so it can't show the key again: revoke it and make another. A bot has one key at a time.
+- Keep the key on the service's server, never in a page: whoever has it speaks to the bot as you. The bot is told that these messages are yours, and only the lifecycle can mark a message so.
+- The key belongs to the bot, not to its name: a new bot with the same name needs a new one. It works for a bot without control too, and gives the bot nothing.
+- The service must run in the cluster and reach `http://adm-lifecycle.adm-system.svc.cluster.local:7433`. The calls are in [the lifecycle API](lifecycle-api.md#a-bots-key).
+- The bot needs this release: `adm update`, then `adm update-workspace BOT`, then make the key.
+- The service sees the last text of a Claude bot's turn, and what a Pi bot sent with `sendMessage`. A Claude bot that asks with its question screen waits for you at its terminal.
+
+**Your own website can make bots.** A bot maker's key lets one service make bots, list them and delete them, and nothing else in ADM:
+
+```sh
+adm bot-maker-key create NAME --connector-url https://bots.example.com/mcp/ [--max-bots 10]    # prints the key, once
+adm bot-maker-key list
+adm bot-maker-key revoke NAME    # the key stops working at once
+```
+
+- Every bot it makes is one without control, with a browser of its own, the release's image, the normal size and one MCP connector: at the address you give and one part more, with a token that the service made for that bot. It gets none of the installation's connectors, and `NAME` is the connector's name in the bot. Bots made before this release keep what they have until updated with `adm update-workspace NAME --browser`.
+- The service chooses the bot's name, harness, model, timezone and first message. It sees and deletes only bots that it made, and can't have more than `--max-bots` at once.
+- `create` prints only the key on stdout; ADM keeps a hash. Keep it on the service's server, never in a page.
+- After `revoke` its bots, their connectors and the bots' own keys keep working. It prints the `adm bot-key revoke BOT` for each bot, for when the service was broken into. A new key with the same name is for the same bots, and needs the same address.
+- Whoever deletes such a bot, also with `adm destroy`, erases its connector's token and its own key.
+- The service must run in the cluster. The calls are in [the lifecycle API](lifecycle-api.md#a-bot-makers-key).
+
 A message, an agent's report or a wakeup that finds a bot's prompt cache expired starts a new conversation with it, for Claude bots too. If a wakeup is still pending then, the first prompt also shows its time and prompt, because the bot's next `scheduleWakeup` replaces it. `adm prompt BOT TEXT --clear` does the same.
 
 A Pi bot that wakes after its provider's prompt cache has expired (anthropic and openai 5 min, xai 20 min since its last model call) starts that turn in a new conversation instead of resending its whole history uncached. Its active goals, loops and pending wakeup move with it, its profile and the files in `~` carry over, and its first message starts with `New conversation: the previous one went idle past its prompt cache.` The old conversation stays in `/resume`. Other providers keep the conversation. The runner logs each switch (`adm runner: bot NAME started a new conversation after N min idle …`).
@@ -349,7 +493,7 @@ Bots discover all live coding agents with `listAgents` (which names each agent's
 | Column | What it shows |
 | --- | --- |
 | `TICKET` | The agent's ticket. In a terminal that supports links, a click opens it, if the agent went through the [agent queue](#agent-queue-kueue), where ADM learns the address. |
-| `ACTIVITY` | What the agent is doing, for how long it has been idle, its place in the queue, or the phase of a workspace that isn't ready. |
+| `ACTIVITY` | What the agent is doing, for how long it has been idle, its place in the queue, or the phase of a workspace that isn't ready. `running` means a turn is going. A Claude Code agent whose turn is over shows `waiting 34m (command)` while a command it left in the background runs, and `waiting 5m (answer)` while it asks a question. An agent on an older release shows `running` and `waiting` there until `adm update-workspace NAME`. |
 | `AGE` | Since when the agent exists. |
 | `CPU`, `RAM` | Cores and memory in use now, with the workspace's Docker containers and its `/repos` service. Needs metrics-server; `—` without it, or for a Pod that has only just started. |
 | `DISK` | Space used on the Longhorn volumes. |
@@ -357,9 +501,9 @@ Bots discover all live coding agents with `listAgents` (which names each agent's
 | `NODE` | The node it runs on. |
 | `MANAGER` | The bot that manages the agent. |
 
-The harness, phase, runtime, exact release and ID are in `adm status NAME` and `adm list --json`, whose `runtime_status` also has `cpuCores`, `memoryBytes`, `version` and `idleSeconds`.
+The harness, phase, runtime, exact release and ID are in `adm status NAME` and `adm list --json`, whose `runtime_status` also has `cpuCores`, `memoryBytes`, `version`, `idleSeconds` and, for a waiting agent, `waitsFor` (`kind` `command` or `answer`, `seconds`, and the `commands` ADM could name). `activity.status` stays `running` while only a background command is left. `adm status NAME` lists those commands (`Waits for: …`).
 
-`adm list` combines the stored workspace phase with live Pod readiness and agent activity. The lifecycle service makes one bounded Pod-directory request and reads every Pod's runtime status at once under a 1-second collection bound, so one hung runtime delays a list by at most about a second. Runtime status (activity and selected model only) needs no token: the workspace NetworkPolicy admits port 7432 only from the lifecycle Pod and, for coding workspaces, bot Pods. A failed status read stays `unavailable` with its cause. `adm list --json` includes an `activity` object and `release` (the tag of the workspace's ADM image); add `--all` to include deleted workspaces. `adm status NAME` reports namespace, requested and selected model, resources, Pod readiness/node, activity, and available failure causes. `adm inspect NAME` provides the same labeled diagnostics, and JSON modes preserve the full payload. Deleted state takes precedence over any stale Pod/runtime report.
+`adm list` combines the stored workspace phase with live Pod readiness and agent activity. The lifecycle service lists the Pods once, for at most 5 seconds, and then reads every Pod's runtime status at once under a 3-second bound of its own, so one hung runtime delays a list by at most about 3 seconds. The list is done as soon as every runtime has answered. When Kubernetes doesn't list the Pods, the lines under the tables say `State unknown for NAME` with the reason: no agent was asked, and the agents may be working. A list takes about 8 seconds at most, or 13 while an agent is queued. One that takes over a second leaves a line in `adm system-log --service lifecycle`, `slow list`, that says how long each part took and which runtimes gave no answer. Runtime status (activity and selected model only) needs no token: the workspace NetworkPolicy admits port 7432 only from the lifecycle Pod and, for coding workspaces, bot Pods. A failed status read stays `unavailable` with its cause. `adm list --json` includes an `activity` object and `release` (the tag of the workspace's ADM image); add `--all` to include deleted workspaces. `adm status NAME` reports namespace, requested and selected model, resources, Pod readiness/node, activity, and available failure causes. `adm inspect NAME` provides the same labeled diagnostics, and JSON modes preserve the full payload. Deleted state takes precedence over any stale Pod/runtime report.
 
 ## Claude Code
 
@@ -421,7 +565,7 @@ adm settings set default-timezone America/Toronto   # clocks of workspaces creat
 | `default-model-pi` | `PROVIDER/MODEL_ID` from a logged-in provider | not set | The model of every Pi agent created without `--model`. Setting it checks the provider's login. |
 | `default-model-claude` | `opus`, `sonnet`, `haiku` or a `claude-*` id (`claude/ID` and `anthropic/claude-*` are accepted and stored as the id) | not set | The model of every Claude Code agent created without `--model`. |
 | `default-claude-effort` | `low`, `medium`, `high`, `xhigh`, `max` (the pinned Claude Code's levels) | `medium` | Claude Code's effort level for every Claude agent created without `--effort`. |
-| `default-timezone` | an IANA zone name | not set (UTC) | The clock of every workspace created without `--timezone`. Existing ones keep theirs until `adm update-workspace`. |
+| `default-timezone` | an IANA zone name that exists | not set (UTC) | The clock of every workspace created without `--timezone`. Existing workspaces keep theirs across `adm update-workspace`; only a workspace with no zone at all gets it at its next update. If an older ADM stored a zone that doesn't exist, creates without `--timezone` and updates of workspaces with no zone fail and say so, until you set a real one or unset it. |
 | `coding-agent-idle-stop` | a whole number with `s`, `m`, `h` or `d`; `off` or `0` | `2h` | How long a coding agent may be idle before it is stopped (see [Idle agents stop by themselves](#idle-agents-stop-by-themselves)). |
 | `bot-idle-clear` | a whole number with `s`, `m`, `h` or `d`; `off` or `0` | `1h` | How long a bot may be idle before ADM empties its chat. |
 | `egress-allowed-cidrs` | IPv4 ranges, separated by commas | not set | Private addresses every workspace may reach (see [What a workspace can reach](#what-a-workspace-can-reach)). |
@@ -533,7 +677,15 @@ The cluster owns the queue itself (ClusterQueue quotas for CPU, memory and `clau
 
 ## Built-in browser
 
-Every coding workspace runs the Playwright MCP server (`@playwright/mcp`, pinned in `package.json`) over stdio inside its `dev` container, with the image's system Chromium, headless and isolated (nothing persists between runs). The server starts on the first browser call, not when the workspace opens, so a workspace that never browses spends no memory on it; Chromium launches on that call too. Its tools reach the agent as `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_take_screenshot` and so on, through the same MCP path as connectors, and the agent's prompt says it has a browser. Screenshots and other output land in `/workspace/.adm/browser`. Chromium runs with `--no-sandbox`, as `adm browser` does, because the Pod drops the capabilities its sandbox needs. Bots never get it.
+Every coding workspace runs the Playwright MCP server (`@playwright/mcp`, pinned in `package.json`) over stdio inside its `dev` container, with the image's system Chromium, headless and isolated (nothing persists between runs). The server starts on the first browser call, not when the workspace opens, so a workspace that never browses spends no memory on it; Chromium launches on that call too. Its tools reach the agent as `browser_navigate`, `browser_snapshot`, `browser_click`, `browser_take_screenshot` and so on, through the same MCP path as connectors, and the agent's prompt says it has a browser. Screenshots and other output land in `/workspace/.adm/browser`. Chromium runs with `--no-sandbox`, as `adm browser` does, because the Pod drops the capabilities its sandbox needs.
+
+Bots get no browser by default. Give a bot a browser in any of three ways:
+
+- **New bot:** `adm create NAME --role bot --browser` (works with and without `--no-control`; refused for coding workspaces).
+- **Existing bot:** `adm update-workspace NAME [NAME...] --browser` (replaces each bot's Pod while keeping its files, conversation, schedule and own connector; refused for coding workspaces before anything is changed).
+- **Bot maker's key:** every bot made through a bot maker's key gets a browser automatically; bots made before that keep what they have until updated with `--browser`.
+
+The browser runs in a separate, unprivileged, user-namespaced Pod (`browser` Deployment and Service in the bot's namespace, no volumes, no ServiceAccount token, no ADM environment or Secrets). The bot reaches it over `http://browser:8931/mcp`. **What the browser can and can't reach:** `browser-isolation` accepts connections only from its own bot on port 8931, and allows egress only to cluster DNS (`kube-system`) and public IPv4 HTTP/HTTPS (TCP ports 80 and 443); it can never reach private IP ranges (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`), cluster node/Pod/Service addresses, `egress-allowed-cidrs`, the Kubernetes API, other workspaces, or ADM's lifecycle. Every `adm update-workspace` of a bot that has a browser moves the browser to the release's `adm-code` image too (also when the bot keeps a custom role image). `adm stop` scales the browser Deployment to 0 along with the bot, `adm start` brings it back, and `adm inspect` shows `Browser: yes` or `none`.
 
 If the server exits, the call in flight fails with `Browser tools stopped; they restart on the next browser call`, and the next browser call starts it again. A browser that cannot start never fails the workspace: the call fails with the cause, and `adm status NAME` prints `Browser tools unavailable for ...` with it. Memory measured on a development host: the idle stdio server (Node plus Playwright, no Chromium yet) is about 130 MB RSS; with one page open, server plus Chromium is about 1 GB RSS for the process tree. Viewing the browser yourself is not available yet.
 
@@ -557,6 +709,25 @@ adm mcp add github https://api.githubcopilot.com/mcp/ --client-id CLIENT_ID
 ```
 
 adm asks for the client secret with a hidden prompt (or reads stdin's first line when it is not a terminal; empty means a public client). The authority keeps the client with the connector, so `adm mcp login` reuses it and refreshes authenticate with it; `adm mcp list --json` shows `clientId`, never the secret. Adding again with another client replaces it and signs in afresh. The CLI also listens on a loopback port, so a browser on the same device finishes sign-in by itself and only the one-time code is passed to the authority. Over SSH the browser is on another device and cannot reach that port: when adm prints `Or paste the URL your browser ended up on:`, paste the full URL from the browser's address bar. Whichever arrives first finishes the sign-in. With stdin closed, adm waits on the loopback port only. The authority stores the grant on its persistent volume beside provider credentials, refreshes it centrally, and gives workspace Pods only access tokens after validating their projected identity. Refresh tokens never reach a Pod, and no token is written to ADM config, workspace files, logs or chat.
+
+A sign-in asks for every scope the server lists. To give agents less, name the scopes with `--scope` (repeat it, or separate them with spaces):
+
+```sh
+adm mcp add NAME URL --scope SCOPE
+```
+
+The connector keeps them, so `adm mcp login` asks for the same ones, and `adm mcp list --json` shows them as `scope`. Adding it again with other scopes signs it out and in again; without `--scope` it keeps the ones it has. To go back to everything the server lists, run `adm mcp remove NAME` and add it again. That doesn't revoke the old login at the server: run `adm mcp logout NAME` first for that.
+
+### Google Search Console
+
+Google's server has two read-only tools: `sites_list`, and `query` for clicks, impressions, click-through rate and position. It lists full access among its scopes, so name the read-only one. In a Google Cloud project, enable the Search Console API, set up the Google Auth Platform (for a Gmail account: External, then Publish app, because a sign-in to an app in Testing ends after 7 days) and create an OAuth client of type Desktop app. Then:
+
+```sh
+adm mcp add search-console https://searchconsole.googleapis.com/mcp --opt-in \
+  --client-id CLIENT_ID --scope https://www.googleapis.com/auth/webmasters.readonly
+```
+
+Google answers `tools/list` without a login, so the tools that `adm` prints don't prove the sign-in works. Ask an agent that has the connector to list the sites.
 
 ### GitHub Actions
 
@@ -602,6 +773,35 @@ Each name must be in `adm mcp list` (signed out is fine; it works once signed in
 The workspace's list is fixed at create, and `adm inspect NAME` shows it as `MCP connectors` (`none` when it is empty). So a connector you add later, or make `default` later, does not reach workspaces that already exist, and one you make `opt-in` stays with those that have it. Workspaces created without `--mcp` before connectors had an access have no list: they show `all` and keep getting every connector, opt-in and later ones included.
 
 The lifecycle enforces the list from the Pod's identity: the workspace's Pi and Claude Code see only those connectors, and a token request for any other one is refused (403). A listed connector removed later with `adm mcp remove` simply drops out. The built-in `browser`, `bot` and `manager` servers are not connectors and are unaffected.
+
+### A read-only sign-in by default, and one for changes
+
+An agent can do whatever a connector's sign-in allows, also when something it reads misleads it. If a server lets you choose permissions when you sign in, you can add it twice: a read-only sign-in that every new workspace gets, and one that can make changes, only for workspaces that need it. Each connector has its own login, so signing in, refreshing or `adm mcp logout` on one leaves the other alone, unless the server itself ends both.
+
+For Cloudflare, with names that you can choose yourself:
+
+| Connector | Access | What to choose at sign-in | Who gets it |
+| --- | --- | --- | --- |
+| `cloudflare-read` | `default` | Edit Permissions > **Read only** | Every new workspace |
+| `cloudflare` | `opt-in` | The permissions your agents need for changes | Workspaces that ask for it |
+
+```sh
+adm mcp add cloudflare-read https://mcp.cloudflare.com/mcp --opt-in
+adm mcp add cloudflare https://mcp.cloudflare.com/mcp --opt-in
+# Check what each sign-in may do, then:
+adm mcp set cloudflare-read --access default
+```
+
+- **Choose "Read only" at every sign-in of `cloudflare-read`**, also after `adm mcp login cloudflare-read`. Cloudflare selects every permission it is asked for, and ADM neither asks for fewer nor shows what was granted. Before you authorize, check that the permissions you can't turn off only read.
+- **Don't choose "Minimal".** It expects the client to ask for more permissions later, which ADM can't do, so agents would stay without them.
+- "Read only" can still read nearly everything in the account.
+- Cloudflare lists what it granted under Profile > Access Management > Connected Applications. Revoking access there may end both sign-ins.
+
+If you already have a `cloudflare` connector, keep it, add only `cloudflare-read`, and make `cloudflare` opt-in with `adm mcp set cloudflare --access opt-in`. Workspaces that have it keep it.
+
+A workspace that must change something gets the other sign-in when it is created: `adm create my-agent --with-mcp cloudflare`, or `withMcp: ["cloudflare"]` in a bot's `createAgent`.
+
+With the names `cloudflare` and `cloudflare-read`, Claude bots leave out the skills that Cloudflare's server offers, to save tokens. Under another name they are listed. Tools and access are the same either way.
 
 ## GitHub login
 
@@ -655,6 +855,8 @@ Claude on any device (the iOS app, claude.ai, Desktop, Claude Code) can drive th
 adm external-mcp url https://adm.example.com/mcp
 # Point the tunnel (e.g. Cloudflare Tunnel) at http://adm-external-mcp.adm-system.svc.cluster.local:8080
 ```
+
+When [Helm installed ADM](installation.md#when-helm-installed-adm), set the chart's value `externalMcp.url` instead.
 
 Then in Claude: Settings → Connectors → Add custom connector, with that URL and no client ID or secret. Claude opens a sign-in page that shows a one-time code such as `K7QD-M2XP` and the host it will return to. On a machine where you run `adm`:
 
@@ -775,18 +977,44 @@ ADM_LIVE_CLUSTER=1 ADM_LIFECYCLE_URL=http://127.0.0.1:7433 ADM_LIFECYCLE_TOKEN_F
 
 The suite checks that this image is present on every schedulable node before creating anything. Ordinary `npm test` does not mutate the cluster. Passing the local-path experiment does not prove cross-node storage durability, a sudden-node-failure loss window, live account refresh, or connectivity from client laptops.
 
-CI's cluster tests (`tests/cluster`) run on a machine of their own. After `npm run ci` passes and before opening a pull request, run them on your pushed branch on a GitHub machine:
+CI's cluster tests (`tests/cluster`) run on a machine of their own. After `npm run ci` passes and before opening a pull request, run them on your pushed branch on GitHub machines, in about 17 minutes:
 
 ```sh
 gh workflow run cluster-tests.yml --ref BRANCH
 ```
 
-It publishes nothing. The same command runs anywhere else: on a fresh Ubuntu 24.04 machine with Docker, this builds the checked-out commit and runs all of them in about 45 minutes. `CLUSTER_GITHUB_TOKEN` must hold a real GitHub token that can only read public repositories, because tests clone from github.com with it:
+It publishes nothing. The same command runs anywhere else: on a fresh Ubuntu 24.04 machine with Docker, this builds the checked-out commit and runs one of the three parts (`workspaces`, `queue` or `storage`). `CLUSTER_GITHUB_TOKEN` must hold a real GitHub token that can only read public repositories, because tests clone from github.com with it:
 
 ```sh
-tests/cluster/run-on-throwaway-machine.sh --throwaway-machine
+tests/cluster/run-on-throwaway-machine.sh --throwaway-machine --part storage
 ```
 
 It installs a cluster as root and doesn't clean up, so delete the machine afterwards. It refuses to run in an ADM workspace or where it finds a cluster. `--help` lists what the machine needs and the exit codes.
+
+### Try a release on a throwaway cluster
+
+`.github/workflows/throwaway-cluster.yml` installs a published release on a single-node cluster on a GitHub machine, runs your bash script on it and ends (ADM-262). Use it to break ADM on purpose, which the live cluster is no place for. **The script and everything it prints are public: never put anything private in it.**
+
+Write the script to a file, then start a run and find it:
+
+```sh
+gh api -X POST repos/NWylynko/agentic-dev-machines/actions/workflows/throwaway-cluster.yml/dispatches \
+  -f ref=main -f 'inputs[release]=sha-0123456789ab' -F 'inputs[script]=@script.sh'
+gh api 'repos/NWylynko/agentic-dev-machines/actions/workflows/throwaway-cluster.yml/runs?per_page=5' \
+  --jq '.workflow_runs[] | [.id, .status, .conclusion, .display_title, .created_at] | @tsv'
+```
+
+Read its log once the run has ended:
+
+```sh
+job=$(gh api repos/NWylynko/agentic-dev-machines/actions/runs/RUN_ID/jobs --jq '.jobs[0].id')
+gh api "repos/NWylynko/agentic-dev-machines/actions/jobs/$job/logs"
+```
+
+- **The result:** the run is green when the script exits 0. Bash carries on after a failed command, so use `set -e` or an `exit` of your own. The script's output comes after the line `==> The script starts`. A red run without that line says nothing about ADM: the release name, the script's syntax or the cluster was the problem, and the log says which.
+- **What the script has:** `adm` and `kubectl`, both connected to the cluster as its owner, `sudo`, and this repository's files in the current folder. `sudo systemctl stop k3s` takes the Kubernetes API away and leaves the Pods running, `sudo systemctl start k3s` brings it back. `sudo k3s crictl` shows the containers and images. `tests/cluster/diagnose.sh` prints the state of the whole cluster.
+- **What is real:** ADM, all of it from the published release. The log names the release it installed on the lines `adm --version:` and `in the cluster:`. GitHub's API and Anthropic are fakes, so there are no real logins and Claude gives made-up answers. ghcr.io and github.com are real.
+- **Storage** is k3s's own `local-path`, and ADM runs [without Longhorn](../deploy/storage.md#without-longhorn). For Longhorn, or a release from before ADM could do without it, add `-f 'inputs[storage]=longhorn'`.
+- **Limits:** one node with 4 CPUs, and 60 minutes for everything. The cluster is ready after about 2 minutes, or 3 with Longhorn. Create workspaces with `--no-attach --cpu 1 --memory 2Gi`, or only a few fit.
 
 On 2026-10-16, an isolated Kubernetes permission check verified the lifecycle role against a Pod using an older cached image: target Pod-bound `adm-runtime` TokenRequest succeeded, TokenReview confirmed the namespace, ServiceAccount, Pod UID, and audience, an unrelated audience was rejected, another ServiceAccount name and TokenRequest from the workspace ServiceAccount were forbidden, Pod exec ran as UID 1000, and a namespace apply retry succeeded. The temporary namespaces, ClusterRole, and binding were removed. This validates those API permissions only; it does not validate the new workspace image, full runtime startup, provider access, or persistence across a real Pod replacement.

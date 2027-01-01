@@ -22,11 +22,11 @@ On macOS (x86_64/arm64) or Linux (amd64/arm64) with Node.js 24+:
 curl -fsSL https://raw.githubusercontent.com/NWylynko/agentic-dev-machines/main/install.sh | sh
 ```
 
-This installs the release CLI, workspace runtime and terminal into `~/.local/bin`. Add that directory to your PATH. You don't need a clone, Rust, Go or npm. Run `adm update` later to update the CLI and controller. Running workspaces keep going; `adm update-workspace NAME` moves one onto the installed release. See [installation](docs/installation.md) for pinned versions, prerequisites and updates.
+This installs the release CLI, workspace runtime and terminal into `~/.local/bin`. Add that directory to your PATH. You don't need a clone, Rust, Go or npm. Run `adm update` later to update the CLI and controller; there is a new release up to four times a day, each after a full test run. Running workspaces keep going; `adm update-workspace NAME` moves one onto the installed release. See [installation](docs/installation.md) for pinned versions, prerequisites and updates.
 
 ## Quick start
 
-You need `kubectl` access to a cluster with a [StorageClass](deploy/storage.md) configured.
+You need `kubectl` access to a cluster with Kubernetes 1.33 or later, Longhorn (or [less without it](deploy/storage.md#without-longhorn)), and a network plugin that enforces network policy. [What the cluster needs](docs/installation.md#what-the-cluster-needs) has the whole list; `adm setup` checks it before it changes anything.
 
 ```sh
 adm setup                 # pick images and storage class; install the controller
@@ -42,6 +42,8 @@ adm create my-project --repo OWNER/REPO   # or just adm create: it asks for what
 adm list                     # every workspace, its node and what the agent is doing
 adm my-project               # talk to the agent (Pi or Claude Code); same as adm attach my-project
 adm timeline                 # where agents' time went: queued, starting, working, idle
+adm usage                    # how much of the Claude limits is used, and when they reset
+adm usage --by ticket        # tokens per ticket, agent or model, destroyed agents included
 adm shell my-project         # zsh in the workspace, starting in the repo
 adm login claude             # once: Claude Code's login for every workspace
 adm settings set default-harness claude  # optional: new agents run Claude Code instead of Pi
@@ -61,7 +63,7 @@ On another laptop, `adm connect` uses an existing installation without installin
 ![adm repos list and adm mcp list](docs/images/adm-shared-setup.png)
 
 - **Repositories:** `adm repos clone OWNER/REPO` registers a repo once and it shows up in every coding workspace under `/repos`, fetched the first time you open it. `adm create --repo OWNER/REPO --branch feature/x` starts on a branch, and `--new-repo OWNER/NAME` creates a new private GitHub repo. See [finding your repositories](docs/operations.md#find-your-repositories).
-- **Browser:** coding agents have a built-in headless Chromium they drive with `browser_*` Playwright tools (navigate, snapshot, click, screenshot), including your dev servers on `localhost`. Bots do not get it. See [Built-in browser](docs/operations.md#built-in-browser).
+- **Browser:** coding agents have a built-in headless Chromium they drive with `browser_*` Playwright tools (navigate, snapshot, click, screenshot), including your dev servers on `localhost`. Bots get no browser by default; `adm create NAME --role bot --browser` gives a bot an isolated browser Pod that can reach only the public internet. See [Built-in browser](docs/operations.md#built-in-browser).
 - **MCP servers:** `adm mcp add NAME URL` gives new workspaces a remote MCP server, signed in through your browser; `--opt-in` keeps it to the ones that ask. See [MCP connectors](docs/operations.md#mcp-connectors).
 - **Templates:** `adm template set coding --harness claude --memory 8Gi --mcp github,tracker` saves a set of create options, and `adm create my-project --template coding` uses it. A template can also hide single MCP tools from the agent. See [templates](docs/operations.md#templates).
 - **Shared instructions:** `adm agents-file` edits one `AGENTS.md` that is prepended for every coding agent. See [shared agents file](docs/operations.md#shared-agents-file).

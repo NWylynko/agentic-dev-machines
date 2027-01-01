@@ -1,8 +1,8 @@
 //! The shared per-node cache folder (TASK-176). Coding workspaces on a node
 //! share one host folder, mounted at [`NODE_CACHE_MOUNT`], for the language
 //! caches that are filed by content and written atomically: Go's build and
-//! module caches, Cargo's registry and git checkouts, and npm's cache. The
-//! image's ENV points them there (`image/Dockerfile`); the Pod sets nothing,
+//! module caches, Cargo's registry and git checkouts, npm's cache and pnpm's
+//! store, whose packages pnpm copies into `node_modules` (ADM-106). The image's ENV points them there (`image/Dockerfile`); the Pod sets nothing,
 //! so a project image that chose its own location keeps it, and `adm status`
 //! and `adm doctor` warn when that location is on the replicated work volume.
 //! Bots never get the folder.
@@ -28,7 +28,7 @@ pub const NODE_CACHE_MOUNT: &str = "/var/lib/adm-node-cache";
 pub const NODE_CACHE_HOST_PATH: &str = "/var/lib/adm/node-cache";
 /// The cap when `ADM_NODE_CACHE_CAP` is unset. The DaemonSet sets the same
 /// value in `deploy/lifecycle/control-plane.yaml`: change it there.
-const DEFAULT_CAP: &str = "30Gi";
+const DEFAULT_CAP: &str = "20Gi";
 /// An entry used this recently is never deleted, even past the cap. Use is
 /// read from files' atime and mtime; under the usual `relatime` mount a read moves
 /// atime at least once a day, so a day guarantees an entry being read right
@@ -134,7 +134,7 @@ fn sweep(root: &Path, cap: u64, now: i64) -> Result<Sweep> {
         );
     }
     let mut total = 0;
-    let mut entries: HashMap<PathBuf, Entry> = HashMap::new();
+    let mut entries = Vec::new();
     walk(root, root, &mut total, &mut entries);
     let mut sweep = Sweep {
         total,
@@ -143,8 +143,7 @@ fn sweep(root: &Path, cap: u64, now: i64) -> Result<Sweep> {
     if total <= cap {
         return Ok(sweep);
     }
-    let mut entries: Vec<Entry> = entries.into_values().collect();
-    entries.sort_by_key(|entry| entry.last_used);
+    entries.sort_unstable_by_key(|entry| entry.last_used);
     for entry in entries {
         if sweep.total <= cap || entry.last_used > now - GRACE_SECONDS {
             break;
@@ -203,8 +202,11 @@ fn allocated(metadata: &fs::Metadata) -> u64 {
 
 /// Adds every file's and folder's allocated bytes to `total` and files each
 /// deletable thing under one entry. Files may vanish mid-walk (Go trims its
-/// own cache), so anything unreadable is skipped.
-fn walk(root: &Path, dir: &Path, total: &mut u64, entries: &mut HashMap<PathBuf, Entry>) {
+/// own cache), so anything unreadable is skipped. A full cache has about a
+/// million files, so an entry keeps its path once and nothing more (ADM-106).
+fn walk(root: &Path, dir: &Path, total: &mut u64, entries: &mut Vec<Entry>) {
+    // A module version's .zip, .info, .mod and .ziphash go together.
+    let mut versions: HashMap<String, Entry> = HashMap::new();
     let Ok(listing) = fs::read_dir(dir) else {
         return;
     };
@@ -227,7 +229,7 @@ fn walk(root: &Path, dir: &Path, total: &mut u64, entries: &mut HashMap<PathBuf,
                 };
                 measure(&path, &metadata, &mut entry);
                 *total += entry.bytes;
-                entries.insert(path, entry);
+                entries.push(entry);
             } else {
                 *total += allocated(&metadata);
                 walk(root, &path, total, entries);
@@ -239,17 +241,20 @@ fn walk(root: &Path, dir: &Path, total: &mut u64, entries: &mut HashMap<PathBuf,
         if is_kept(name) {
             continue;
         }
-        // A module version's .zip, .info, .mod and .ziphash go together.
-        let key = if relative.len() >= 2 && relative[relative.len() - 2] == "@v" {
-            path.with_file_name(module_version(name))
+        if relative.len() >= 2 && relative[relative.len() - 2] == "@v" {
+            let entry = versions.entry(module_version(name)).or_default();
+            entry.paths.push(path);
+            entry.bytes += allocated(&metadata);
+            entry.last_used = entry.last_used.max(used(&metadata));
         } else {
-            path.clone()
-        };
-        let entry = entries.entry(key).or_default();
-        entry.paths.push(path);
-        entry.bytes += allocated(&metadata);
-        entry.last_used = entry.last_used.max(used(&metadata));
+            entries.push(Entry {
+                paths: vec![path],
+                bytes: allocated(&metadata),
+                last_used: used(&metadata),
+            });
+        }
     }
+    entries.extend(versions.into_values());
 }
 
 fn measure(path: &Path, metadata: &fs::Metadata, entry: &mut Entry) {
@@ -268,7 +273,7 @@ fn measure(path: &Path, metadata: &fs::Metadata, entry: &mut Entry) {
 
 /// Folders deleted whole, never file by file: an extracted Go module
 /// (`go-mod/PATH@VERSION`) or VCS checkout, an unpacked crate, a Cargo git
-/// database or checkout. A half-deleted one would look complete to its tool.
+/// database or checkout, a package installed in pnpm's store. A half-deleted one would look complete to its tool.
 fn is_whole_entry(relative: &[String]) -> bool {
     let parts: Vec<&str> = relative.iter().map(String::as_str).collect();
     match parts.as_slice() {
@@ -278,16 +283,21 @@ fn is_whole_entry(relative: &[String]) -> bool {
         ["cargo", "registry", "src", _, _] => true,
         ["cargo", "git", "db", _] => true,
         ["cargo", "git", "checkouts", _, _] => true,
+        // A package that pnpm installed in its store (SCOPE/NAME/VERSION/HASH), such as
+        // the pnpm version that a project pins.
+        ["pnpm", _, "links", _, _, _, _] => true,
         _ => false,
     }
 }
 
 /// Never deleted: lock files (another Pod may hold one) and the caches' own
-/// bookkeeping. All are empty or tiny.
+/// bookkeeping, such as pnpm's index, a database that another Pod may have open.
+/// All are small. pnpm downloads a package again when the index names a file that is gone.
 fn is_kept(name: &str) -> bool {
     name.ends_with(".lock")
         || name.starts_with(".package-cache")
         || name.starts_with(".global-cache")
+        || name.starts_with("index.db")
         || matches!(
             name,
             "README" | "trim.txt" | "testexpire.txt" | "CACHEDIR.TAG"
@@ -376,6 +386,7 @@ printf 'GOCACHE\t%s\n' "${GOCACHE:-${XDG_CACHE_HOME:-$h/.cache}/go-build}"
 g=${GOPATH:-$h/go}
 printf 'GOMODCACHE\t%s\n' "${GOMODCACHE:-${g%%:*}/pkg/mod}"
 printf 'npm cache\t%s\n' "${npm_config_cache:-${NPM_CONFIG_CACHE:-$h/.npm}}"
+printf 'pnpm store\t%s\n' "${pnpm_config_store_dir:-${XDG_DATA_HOME:-$h/.local/share}/pnpm/store}"
 r=${CARGO_HOME:-$h/.cargo}/registry
 if [ -L "$r" ]; then r=$(readlink "$r"); fi
 printf 'Cargo registry\t%s\n' "$r""#;
@@ -386,6 +397,7 @@ fn shared_location(name: &str) -> &'static str {
         "GOCACHE" => "set GOCACHE=/var/lib/adm-node-cache/go-build",
         "GOMODCACHE" => "set GOMODCACHE=/var/lib/adm-node-cache/go-mod",
         "npm cache" => "set npm_config_cache=/var/lib/adm-node-cache/npm",
+        "pnpm store" => "set pnpm_config_store_dir=/var/lib/adm-node-cache/pnpm",
         _ => {
             "leave CARGO_HOME unset or under /var/lib/adm-scratch, and ADM links its registry and git folders into /var/lib/adm-node-cache/cargo"
         }
@@ -481,6 +493,11 @@ mod tests {
         assert!(is_whole_entry(&parts(
             "cargo/git/checkouts/repo-abc/1a2b3c"
         )));
+        assert!(is_whole_entry(&parts(
+            "pnpm/v11/links/@/alpha/1.0.0/04056f"
+        )));
+        assert!(!is_whole_entry(&parts("pnpm/v11/links/@/alpha/1.0.0")));
+        assert!(!is_whole_entry(&parts("pnpm/v11/files/ab")));
         assert_eq!(module_version("v1.2.3.zip"), "v1.2.3.*");
         assert_eq!(module_version("v1.2.3.ziphash"), "v1.2.3.*");
         assert_eq!(module_version("v0.0.0-2024.mod"), "v0.0.0-2024.*");

@@ -13,6 +13,8 @@
 //       other than tags on HEAD itself) and HEAD, grouped by kind. Internal
 //       notes are left out. Commits that published no release of their own in
 //       between (docs-only pushes, red builds) are covered too.
+//       --reason TEXT puts a line above them that says why this release
+//       didn't wait for the next window.
 //   release-notes.mjs --all --tag NAME
 //       The full changelog: every release in HEAD's history, newest first,
 //       with NAME for HEAD. Releases that added no notes at all (from before
@@ -36,6 +38,7 @@ const { values: options } = parseArgs({
     all: { type: "boolean", default: false },
     check: { type: "string" },
     shipped: { type: "string" },
+    reason: { type: "string" },
     "notes-dir": { type: "string", default: "changes" },
   },
 });
@@ -122,7 +125,8 @@ function renderNotes(notes, heading) {
 
 function releaseNotes() {
   const head = commitOf("HEAD");
-  return renderNotes(notesBetween(previousTag(head), head), "## What's new").join("\n");
+  const notes = renderNotes(notesBetween(previousTag(head), head), "## What's new").join("\n");
+  return options.reason ? `**Urgent release:** ${options.reason}\n\n${notes}` : notes;
 }
 
 function changelog(tag) {

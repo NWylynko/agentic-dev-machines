@@ -147,7 +147,8 @@ test(
 
 test(
   "a pending wakeup survives the runner being killed and fires once after the restart",
-  { timeout: 30000 },
+  // Three runner starts, each seconds long on a busy machine (ADM-290).
+  { timeout: 90000 },
   async (t) => {
     const bot = await startBot(t, "wakeup-restart");
     const text = "Woke after the restart.";
@@ -287,7 +288,7 @@ test(
     });
     assert.equal(armed.status, 200, JSON.stringify(armed.body));
     let wakeup;
-    for (const started = Date.now(); Date.now() - started < 10000; ) {
+    for (const started = Date.now(); Date.now() - started < 10000;) {
       wakeup = (await bot.runner.request(bot.path)).body.wakeup;
       if (wakeup?.status === "failed") break;
       await new Promise((resolve) => setTimeout(resolve, 100));

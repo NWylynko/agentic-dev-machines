@@ -1,21 +1,31 @@
-import {
-  createServer,
-  type IncomingMessage,
-  type Server,
-  type ServerResponse,
-} from "node:http";
+import { createServer, type Server, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type {
-  AuthCheck,
-  AuthEvent,
-  AuthPrompt,
-  AuthType,
-} from "@earendil-works/pi-ai";
+import { RESPONSE_ALREADY_SENT } from "@hono/node-server/utils/response";
+import type { AuthCheck, AuthEvent, AuthPrompt } from "@earendil-works/pi-ai";
 import { createAgentsFileAuthority } from "./agents-file-authority.ts";
+import {
+  AGY_ACCESS_TOKEN_MIN_VALIDITY_MS,
+  AGY_FORCED_RENEWAL_COOLDOWN_MS,
+  AGY_PROVIDER_ID,
+  AGY_PROVIDER_NAME,
+  AgyPermanentRefreshError,
+  createAgyOAuth,
+  isHexSha256,
+  matchesAccessTokenSha256,
+  removeStaleAgyHomes,
+} from "./agy-oauth.ts";
 import { createConnectorAuthority } from "./connector-authority.ts";
 import { createGithubAuthority } from "./github-authority.ts";
+import {
+  answer,
+  type AppContext,
+  createApp,
+  lastSegment,
+  serveApp,
+} from "./http-app.ts";
+import { jsonBodyReader } from "./http-body.ts";
 import { createInfisicalAuthority } from "./infisical-authority.ts";
 
 export type SharedProviderCatalog = Record<
@@ -50,6 +60,10 @@ type AuthorityOptions = {
   pushClaudeLogin?: ReturnType<typeof claudeLoginPush>;
   /** The longest `adm mcp logout` waits for a server. Tests use a short one. */
   connectorLogoutWaitMs?: number;
+  /** The `agy` binary for `adm login agy` and renewals; defaults to `"agy"`. Tests inject a fake. */
+  agyBin?: string;
+  /** Time limit for `agy usage` renewals; defaults to 60s. Tests use a short one. */
+  agyRefreshTimeoutMs?: number;
 };
 
 /** Pushes through the lifecycle, which knows the workspaces (src/claude_login.rs). */
@@ -124,6 +138,22 @@ function registerClaudeCodeProvider(runtime: any, claudeOAuth?: any) {
           oauth.refresh(credential, signal),
         toAuth: (credential: any) => oauth.toAuth(credential),
       },
+    },
+    getModels: () => [],
+    stream: unsupported,
+    streamSimple: unsupported,
+  });
+}
+
+function registerAgyProvider(runtime: any, agyOAuth: any) {
+  const unsupported = () => {
+    throw new Error("the agy provider only holds Google Antigravity's login");
+  };
+  runtime.registerNativeProvider({
+    id: AGY_PROVIDER_ID,
+    name: AGY_PROVIDER_NAME,
+    auth: {
+      oauth: agyOAuth,
     },
     getModels: () => [],
     stream: unsupported,
@@ -225,8 +255,10 @@ function classifyProviderRefreshFailure(
     let current: unknown = error;
     current;
     current = (current as Error).cause
-  )
+  ) {
     if (current instanceof ProviderAuthFenceError) return "fence";
+    if (current instanceof AgyPermanentRefreshError) return "permanent";
+  }
   return PERMANENT_REFRESH_FAILURE.test(
     providerAuthCauseChain(error).join("\n"),
   )
@@ -279,16 +311,33 @@ function send(response: ServerResponse, status: number, value?: unknown) {
   response.end(value === undefined ? undefined : JSON.stringify(value));
 }
 
-async function body(request: IncomingMessage): Promise<any> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request) {
-    const bytes = Buffer.from(chunk);
-    size += bytes.length;
-    if (size > 64 * 1024) throw new Error("request body too large");
-    chunks.push(bytes);
-  }
-  return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+class BodyTooLargeError extends Error {}
+
+const body = jsonBodyReader(
+  {
+    tooLarge: () => new BodyTooLargeError("request body too large"),
+    notJson: () => new Error("request body must be JSON"),
+    emptyIsObject: false,
+  },
+  64 * 1024,
+);
+
+const optionalBody = jsonBodyReader(
+  {
+    tooLarge: () => new BodyTooLargeError("request body too large"),
+    notJson: () => new Error("request body must be JSON"),
+    notAnObject: () => new Error("request body must be a JSON object"),
+    emptyIsObject: true,
+  },
+  64 * 1024,
+);
+
+function sameStoredCredential(a: unknown, b: unknown): boolean {
+  return (
+    a !== undefined &&
+    b !== undefined &&
+    JSON.stringify(a) === JSON.stringify(b)
+  );
 }
 
 function cleanPrompt(prompt: AuthPrompt): Omit<AuthPrompt, "signal"> {
@@ -432,7 +481,7 @@ export async function createRearmingProviderAuth({
   if (initialEpoch !== undefined) await arm(initialEpoch);
 
   const server = createServer(async (request, response) => {
-    const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+    const path = URL.parse(request.url ?? "/", "http://127.0.0.1")?.pathname;
     const epoch = await readEpoch();
     let authority: ProviderAuthGeneration | undefined;
     try {
@@ -589,6 +638,8 @@ export async function createProviderAuthAuthority({
   claudeProfileUrl = "https://api.anthropic.com/api/oauth/profile",
   pushClaudeLogin,
   connectorLogoutWaitMs,
+  agyBin,
+  agyRefreshTimeoutMs,
 }: AuthorityOptions) {
   const log = createProviderAuthLog(writeLog);
   // Never awaited by a refresh or login: a failed push is only logged, and a
@@ -636,7 +687,22 @@ export async function createProviderAuthAuthority({
     allowModelNetwork: false,
     refreshOnCreate: false,
   });
+  const agyCleanups = new Set<Promise<void>>();
+  const agyClosing = new AbortController();
+  const trackAgyCleanup = (cleanup: Promise<void>) => {
+    agyCleanups.add(cleanup);
+    void cleanup.finally(() => agyCleanups.delete(cleanup));
+  };
   registerClaudeCodeProvider(runtime, claudeOAuth);
+  const agyOAuth = createAgyOAuth({
+    homeParent: authDirectory,
+    agyBin,
+    refreshTimeoutMs: agyRefreshTimeoutMs,
+    permanentFailurePattern: PERMANENT_REFRESH_FAILURE,
+    trackCleanup: trackAgyCleanup,
+    closing: agyClosing.signal,
+  });
+  registerAgyProvider(runtime, agyOAuth);
   configure?.(runtime);
   const connectors = await createConnectorAuthority({
     statePath: join(authDirectory, "connectors.json"),
@@ -667,30 +733,85 @@ export async function createProviderAuthAuthority({
     { cause: string; since: string }
   >();
   const providerRefreshAttempts = new Map<string, number>();
+  let lastForcedAgyRenewalAt: number | undefined;
 
   const readStoredCredential = (providerId: string): Promise<any> =>
     credentialStore.credentials.read(providerId);
 
   // Every refresh, from a request or the schedule, goes through Pi's normal
-  // path (`getAuth`, under the credential lock) and is logged here. One
-  // refresh per provider runs at a time; concurrent callers share it.
+  // path (`getAuth`, under the credential lock) except `agy`, which runs
+  // `agy usage` outside the shared credential lock so a slow renewal never
+  // blocks Claude or Pi, then saves under the lock only if the stored login
+  // is still the one it started from. One refresh per provider runs at a time;
+  // concurrent callers share it.
   function refreshProviderCredential(
     providerId: string,
     trigger: "request" | "scheduled",
     minOAuthValidityMs?: number,
     signal?: AbortSignal,
+    { force = false }: { force?: boolean } = {},
   ) {
     const pending = providerRefreshesInFlight.get(providerId);
     if (pending) return pending;
     const refresh = (async () => {
       const startedAt = Date.now();
+      let agyBefore: any;
       log("info", "refresh_started", { provider: providerId, trigger });
       try {
-        await runtime.getAuth(providerId, {
-          ...(minOAuthValidityMs === undefined ? {} : { minOAuthValidityMs }),
-          ...(signal ? { signal } : {}),
-        });
-        const credential = await readStoredCredential(providerId);
+        let credential: any;
+        if (providerId === AGY_PROVIDER_ID) {
+          if (ownerGuard && !(await ownerGuard())) {
+            log("warn", "fence_rejected", {
+              operation: "credential update",
+              provider: AGY_PROVIDER_ID,
+            });
+            throw new ProviderAuthFenceError();
+          }
+          agyBefore = await readStoredCredential(AGY_PROVIDER_ID);
+          if (agyBefore?.type !== "oauth") return undefined;
+          const minimumValidityMs = Math.max(
+            PI_OAUTH_REFRESH_WINDOW_MS,
+            minOAuthValidityMs ?? 0,
+          );
+          if (!force && agyBefore.expires > Date.now() + minimumValidityMs)
+            return agyBefore;
+          const renewed = await agyOAuth.refresh(
+            agyBefore,
+            new AbortController().signal,
+          );
+          let saved = false;
+          credential = await credentialStore.credentials.modify(
+            AGY_PROVIDER_ID,
+            async (current: unknown) => {
+              if (!sameStoredCredential(current, agyBefore)) return undefined;
+              saved = true;
+              return renewed;
+            },
+          );
+          if (!saved) {
+            log("info", "refresh_dropped", {
+              provider: AGY_PROVIDER_ID,
+              trigger,
+              reason:
+                credential === undefined ? "logged_out" : "credential_changed",
+              durationMs: Date.now() - startedAt,
+            });
+            return credential;
+          }
+          if (
+            minOAuthValidityMs !== undefined &&
+            Date.now() + minimumValidityMs >= renewed.expires
+          )
+            throw new Error(
+              `OAuth refresh returned a token that expires too soon for ${AGY_PROVIDER_ID}`,
+            );
+        } else {
+          await runtime.getAuth(providerId, {
+            ...(minOAuthValidityMs === undefined ? {} : { minOAuthValidityMs }),
+            ...(signal ? { signal } : {}),
+          });
+          credential = await readStoredCredential(providerId);
+        }
         log("info", "refresh_succeeded", {
           provider: providerId,
           trigger,
@@ -710,11 +831,21 @@ export async function createProviderAuthAuthority({
         const message =
           `${providerId}: token refresh failed (${cause})` +
           (kind === "permanent" ? `: run adm login ${providerId}` : "");
-        if (kind === "permanent")
-          providerLoginsExpired.set(providerId, {
-            cause,
-            since: new Date().toISOString(),
-          });
+        if (kind === "permanent") {
+          const stillSame =
+            providerId !== AGY_PROVIDER_ID ||
+            sameStoredCredential(
+              await readStoredCredential(AGY_PROVIDER_ID).catch(
+                () => undefined,
+              ),
+              agyBefore,
+            );
+          if (stillSame)
+            providerLoginsExpired.set(providerId, {
+              cause,
+              since: new Date().toISOString(),
+            });
+        }
         log("error", "refresh_failed", {
           provider: providerId,
           trigger,
@@ -902,6 +1033,71 @@ export async function createProviderAuthAuthority({
     };
   }
 
+  // The access token for the agy gateway (ADM-393, piece 5a): loopback-only
+  // on provider-auth, valid for at least 10 minutes (renews first if needed).
+  // With `refusedSha256`, forces renewal if it matches the stored token, at
+  // most once per 60 seconds; concurrent matching callers share the renewal.
+  async function agyAccessToken(
+    refusedSha256?: string,
+  ): Promise<
+    | { status: "ok"; token: { accessToken: string; expires: number } }
+    | { status: "unauthenticated" }
+    | { status: "cooldown" }
+  > {
+    const stored = await readStoredCredential(AGY_PROVIDER_ID);
+    if (stored?.type !== "oauth") return { status: "unauthenticated" };
+    const refusedCurrent =
+      refusedSha256 !== undefined &&
+      matchesAccessTokenSha256(stored.access, refusedSha256);
+    const needsExpiryRenewal =
+      stored.expires <= Date.now() + AGY_ACCESS_TOKEN_MIN_VALIDITY_MS;
+    let credential = stored;
+    if (refusedCurrent) {
+      if (!providerRefreshesInFlight.has(AGY_PROVIDER_ID)) {
+        const now = refreshScheduler.now();
+        if (
+          lastForcedAgyRenewalAt !== undefined &&
+          now - lastForcedAgyRenewalAt < AGY_FORCED_RENEWAL_COOLDOWN_MS
+        ) {
+          log("warn", "agy_forced_renewal_throttled", {
+            retryAfterMs:
+              AGY_FORCED_RENEWAL_COOLDOWN_MS - (now - lastForcedAgyRenewalAt),
+          });
+          return { status: "cooldown" };
+        }
+        lastForcedAgyRenewalAt = now;
+      }
+      credential = await refreshProviderCredential(
+        AGY_PROVIDER_ID,
+        "request",
+        AGY_ACCESS_TOKEN_MIN_VALIDITY_MS,
+        undefined,
+        { force: true },
+      );
+    } else if (needsExpiryRenewal) {
+      credential = await refreshProviderCredential(
+        AGY_PROVIDER_ID,
+        "request",
+        AGY_ACCESS_TOKEN_MIN_VALIDITY_MS,
+      );
+    }
+    if (credential?.type !== "oauth") return { status: "unauthenticated" };
+    if (credential.expires <= Date.now() + AGY_ACCESS_TOKEN_MIN_VALIDITY_MS)
+      throw new ProviderAuthRequestError(
+        "agy: renewed access token expires too soon; run adm login agy",
+      );
+    log("info", "agy_access_token_issued", {
+      expires: new Date(credential.expires).toISOString(),
+    });
+    return {
+      status: "ok",
+      token: {
+        accessToken: credential.access as string,
+        expires: credential.expires as number,
+      },
+    };
+  }
+
   function publish(operation: LoginOperation, value: unknown) {
     const waiter = operation.waiters.shift();
     if (waiter) waiter(value);
@@ -1023,7 +1219,10 @@ export async function createProviderAuthAuthority({
   }
 
   async function sharedProviderCatalog(): Promise<SharedProviderCatalog> {
-    const providers = runtime.getProviders();
+    // Workspaces never see the agy login in their provider catalog.
+    const providers = runtime
+      .getProviders()
+      .filter((provider: { id: string }) => provider.id !== AGY_PROVIDER_ID);
     const stored = new Map<string, { type?: string; expires?: number }>();
     const catalog: SharedProviderCatalog = {};
     for (const provider of providers) {
@@ -1062,267 +1261,300 @@ export async function createProviderAuthAuthority({
     return catalog;
   }
 
-  const server = createServer(async (request, response) => {
-    try {
-      const url = new URL(request.url ?? "/", "http://127.0.0.1");
-      if (ownerGuard && !(await ownerGuard())) {
-        log("warn", "fence_rejected", {
-          method: request.method,
-          path: url.pathname,
-        });
-        return send(response, 503, { status: "unavailable" });
-      }
-      if (request.method === "GET" && url.pathname === "/health")
-        return send(response, 200, { status: "ok" });
-      if (await agentsFile.handle(request, response, url)) return;
-      if (await github.handle(request, response, url)) return;
-      if (await infisical.handle(request, response, url)) return;
-      if (await connectors.handle(request, response, url)) return;
-      if (
-        request.method === "POST" &&
-        url.pathname === "/v1/runtime/claude/credentials"
-      )
-        return send(response, 200, await claudePodCredentials());
-      if (
-        request.method === "POST" &&
-        url.pathname === "/v1/provider-auth/catalog"
-      ) {
-        // Providers that do not need a refresh finish before any refresh
-        // takes the credential lock, and each call is bounded, so one hung
-        // token refresh cannot drop the others (TASK-97).
-        return send(response, 200, await sharedProviderCatalog());
-      }
-      if (
-        request.method === "GET" &&
-        url.pathname === "/v1/provider-auth/providers"
-      ) {
-        const credentials = new Map(
-          (await runtime.listCredentials()).map(({ providerId, type }: any) => [
-            providerId,
-            type,
-          ]),
-        );
-        return send(
-          response,
-          200,
-          runtime.getProviders().map((provider: any) => {
-            const expired = providerLoginsExpired.get(provider.id);
-            const authenticated = credentials.get(provider.id) ?? null;
-            return {
-              provider: provider.id,
-              name: provider.name,
-              authTypes: [
-                ...(provider.auth.apiKey?.login ? ["api_key"] : []),
-                ...(provider.auth.oauth ? ["oauth"] : []),
-              ],
-              authenticated,
-              // login_expired: the token endpoint rejected the stored
-              // refresh token; `cause` says why (TASK-109).
-              status: expired
-                ? "login_expired"
-                : authenticated
-                  ? "authenticated"
-                  : "unauthenticated",
-              ...(expired ? { cause: expired.cause } : {}),
-            };
-          }),
-        );
-      }
-      const resolveMatch = /^\/v1\/provider-auth\/resolve\/([^/]+)$/.exec(
-        url.pathname,
-      );
-      if (request.method === "GET" && resolveMatch) {
-        const provider = decodeURIComponent(resolveMatch[1]!);
-        const resolved = await resolveSharedProviderAuth(provider);
-        return resolved
-          ? send(response, 200, resolved)
-          : send(response, 401, {
-              error: {
-                code: "PROVIDER_AUTH_REQUIRED",
-                message: `Provider ${provider} is not authenticated`,
-              },
-            });
-      }
-      if (
-        request.method === "POST" &&
-        url.pathname === "/v1/provider-auth/resolve"
-      ) {
-        const value = await body(request);
-        if (typeof value.provider !== "string" || !value.provider)
-          return send(response, 400, {
-            error: { code: "INVALID_REQUEST", message: "provider is required" },
-          });
-        const resolved = await resolveSharedProviderAuth(value.provider);
-        return resolved
-          ? send(response, 200, resolved)
-          : send(response, 401, {
-              error: {
-                code: "PROVIDER_AUTH_REQUIRED",
-                message: `Provider ${value.provider} is not authenticated`,
-              },
-            });
-      }
-      if (
-        request.method === "POST" &&
-        url.pathname === "/v1/provider-auth/logout"
-      ) {
-        const value = await body(request);
-        if (typeof value.provider !== "string" || !value.provider)
-          return send(response, 400, {
-            error: { code: "INVALID_REQUEST", message: "provider is required" },
-          });
-        await runtime.logout(value.provider);
-        cancelProviderCredentialRefresh(value.provider);
-        providerRefreshAttempts.delete(value.provider);
-        providerLoginsExpired.delete(value.provider);
-        log("info", "logout", { provider: value.provider });
-        return send(response, 200, {});
-      }
-      if (
-        request.method === "POST" &&
-        url.pathname === "/v1/provider-auth/login"
-      ) {
-        const value = await body(request);
-        if (
-          typeof value.provider !== "string" ||
-          !value.provider ||
-          !["api_key", "oauth"].includes(value.type)
-        )
-          return send(response, 400, {
-            error: {
-              code: "INVALID_REQUEST",
-              message: "provider and a supported auth type are required",
-            },
-          });
-        const id = randomUUID();
-        const operation: LoginOperation = {
-          controller: new AbortController(),
-          events: [],
-          waiters: [],
-          prompts: new Map(),
-        };
-        operations.set(id, operation);
-        const provider = value.provider as string;
-        const loginStartedAt = Date.now();
-        log("info", "login_started", { provider, type: value.type });
-        void runtime
-          .login(value.provider, value.type as AuthType, {
-            signal: operation.controller.signal,
-            prompt: async (prompt: AuthPrompt) => {
-              const promptId = randomUUID();
-              return new Promise<string>((resolve, reject) => {
-                operation.prompts.set(promptId, resolve);
-                const aborted = () => {
-                  operation.prompts.delete(promptId);
-                  reject(new Error("login cancelled"));
-                };
-                operation.controller.signal.addEventListener("abort", aborted, {
-                  once: true,
-                });
-                publish(operation, {
-                  type: "prompt",
-                  promptId,
-                  prompt: cleanPrompt(prompt),
-                });
-              });
-            },
-            notify: (event: AuthEvent) => publish(operation, event),
-          })
-          .then(
-            async () => {
-              await chmod(authPath, 0o600);
-              log("info", "login_succeeded", {
-                provider,
-                type: value.type,
-                durationMs: Date.now() - loginStartedAt,
-              });
-              providerLoginsExpired.delete(provider);
-              pushLoginToClaudeWorkspaces(provider);
-              await scheduleProviderCredentialRefresh(provider);
-              publish(operation, { type: "complete" });
-            },
-            (error: unknown) => {
-              log("error", "login_failed", {
-                provider,
-                type: value.type,
-                durationMs: Date.now() - loginStartedAt,
-                cause: providerAuthCauseChain(error),
-              });
-              publish(operation, {
-                type: "error",
-                message: `${provider}: login failed (${providerAuthRootCause(error)})`,
-              });
-            },
-          );
-        return send(response, 202, { operationId: id });
-      }
-      const operationMatch =
-        /^\/v1\/provider-auth\/login\/([0-9a-f-]+)(?:\/(events|reply))?$/.exec(
-          url.pathname,
-        );
-      if (operationMatch) {
-        const operation = operations.get(operationMatch[1]!);
-        if (!operation)
-          return send(response, 404, {
-            error: {
-              code: "LOGIN_NOT_FOUND",
-              message: "login operation not found",
-            },
-          });
-        if (request.method === "DELETE" && !operationMatch[2]) {
-          operation.controller.abort();
-          operation.prompts.clear();
-          for (const waiter of operation.waiters.splice(0)) waiter(undefined);
-          operations.delete(operationMatch[1]!);
-          return send(response, 200, {});
-        }
-        if (request.method === "POST" && operationMatch[2] === "reply") {
-          const value = await body(request);
-          if (
-            typeof value.value !== "string" ||
-            typeof value.promptId !== "string"
-          )
-            return send(response, 400, {
-              error: {
-                code: "INVALID_REQUEST",
-                message: "promptId and value are required",
-              },
-            });
-          const resolve = operation.prompts.get(value.promptId);
-          if (!resolve)
-            return send(response, 409, {
-              error: {
-                code: "PROMPT_NOT_PENDING",
-                message: "prompt is no longer pending",
-              },
-            });
-          operation.prompts.delete(value.promptId);
-          resolve(value.value);
-          return send(response, 200, {});
-        }
-        if (request.method === "GET" && operationMatch[2] === "events") {
-          const event = await next(operation, response);
-          if (event === undefined) return;
-          const value = event as { type?: string };
-          const terminal = value.type === "complete" || value.type === "error";
-          if (terminal) operations.delete(operationMatch[1]!);
-          return send(response, 200, { event: value, done: terminal });
-        }
-      }
-      send(response, 404, {
-        error: { code: "NOT_FOUND", message: "provider auth route not found" },
+  async function answerResolved(c: AppContext, provider: string) {
+    if (provider === AGY_PROVIDER_ID)
+      return answer(c, 403, {
+        error: {
+          code: "PROVIDER_AUTH_FORBIDDEN",
+          message: "Provider agy is not available to workspaces",
+        },
       });
+    const resolved = await resolveSharedProviderAuth(provider);
+    return resolved
+      ? answer(c, 200, resolved)
+      : answer(c, 401, {
+          error: {
+            code: "PROVIDER_AUTH_REQUIRED",
+            message: `Provider ${provider} is not authenticated`,
+          },
+        });
+  }
+
+  /** The body's `provider`, or undefined when it names none. */
+  async function namedProvider(c: AppContext) {
+    const { provider } = await body(c.env.incoming);
+    return typeof provider === "string" && provider ? provider : undefined;
+  }
+  const providerRequired = (c: AppContext) =>
+    answer(c, 400, {
+      error: { code: "INVALID_REQUEST", message: "provider is required" },
+    });
+
+  const app = createApp();
+  app.use(async (c, next) => {
+    if (!ownerGuard || (await ownerGuard())) return next();
+    log("warn", "fence_rejected", {
+      method: c.env.incoming.method,
+      path: c.req.path,
+    });
+    return answer(c, 503, { status: "unavailable" });
+  });
+  app.get("/health", (c) => answer(c, 200, { status: "ok" }));
+  for (const area of [agentsFile, github, infisical, connectors])
+    app.route("/", area.routes);
+  app.post("/v1/runtime/claude/credentials", async (c) =>
+    answer(c, 200, await claudePodCredentials()),
+  );
+  app.post("/v1/agy/access-token", async (c) => {
+    const value = await optionalBody(c.env.incoming);
+    let refusedSha256: string | undefined;
+    if (value.refusedSha256 !== undefined) {
+      if (!isHexSha256(value.refusedSha256))
+        return answer(c, 400, {
+          error: {
+            code: "INVALID_REQUEST",
+            message: "refusedSha256 must be a 64-character hex SHA-256",
+          },
+        });
+      refusedSha256 = value.refusedSha256;
+    }
+    let result: Awaited<ReturnType<typeof agyAccessToken>>;
+    try {
+      result = await agyAccessToken(refusedSha256);
     } catch (error) {
-      const path = new URL(request.url ?? "/", "http://127.0.0.1").pathname;
+      if (error instanceof ProviderRefreshError && error.kind === "permanent")
+        return answer(c, 401, {
+          error: {
+            code: "PROVIDER_AUTH_REQUIRED",
+            message: error.message,
+          },
+        });
+      throw error;
+    }
+    if (result.status === "unauthenticated")
+      return answer(c, 401, {
+        error: {
+          code: "PROVIDER_AUTH_REQUIRED",
+          message:
+            "Google Antigravity is not logged in to this installation: run adm login agy",
+        },
+      });
+    if (result.status === "cooldown")
+      return answer(c, 503, {
+        error: {
+          code: "AGY_RENEWAL_COOLDOWN",
+          message:
+            "Google Antigravity access token was already renewed recently; try again shortly",
+        },
+      });
+    return answer(c, 200, result.token);
+  });
+  // Providers that do not need a refresh finish before any refresh
+  // takes the credential lock, and each call is bounded, so one hung
+  // token refresh cannot drop the others (TASK-97).
+  app.post("/v1/provider-auth/catalog", async (c) =>
+    answer(c, 200, await sharedProviderCatalog()),
+  );
+  app.get("/v1/provider-auth/providers", async (c) => {
+    const credentials = new Map(
+      (await runtime.listCredentials()).map(({ providerId, type }: any) => [
+        providerId,
+        type,
+      ]),
+    );
+    return answer(
+      c,
+      200,
+      runtime.getProviders().map((provider: any) => {
+        const expired = providerLoginsExpired.get(provider.id);
+        const authenticated = credentials.get(provider.id) ?? null;
+        return {
+          provider: provider.id,
+          name: provider.name,
+          authTypes: [
+            ...(provider.auth.apiKey?.login ? ["api_key"] : []),
+            ...(provider.auth.oauth ? ["oauth"] : []),
+          ],
+          authenticated,
+          // login_expired: the token endpoint rejected the stored
+          // refresh token; `cause` says why (TASK-109).
+          status: expired
+            ? "login_expired"
+            : authenticated
+              ? "authenticated"
+              : "unauthenticated",
+          ...(expired ? { cause: expired.cause } : {}),
+        };
+      }),
+    );
+  });
+  app.get("/v1/provider-auth/resolve/:provider", (c) =>
+    answerResolved(c, lastSegment(c)),
+  );
+  app.post("/v1/provider-auth/resolve", async (c) => {
+    const provider = await namedProvider(c);
+    return provider ? answerResolved(c, provider) : providerRequired(c);
+  });
+  app.post("/v1/provider-auth/logout", async (c) => {
+    const provider = await namedProvider(c);
+    if (!provider) return providerRequired(c);
+    await runtime.logout(provider);
+    cancelProviderCredentialRefresh(provider);
+    providerRefreshAttempts.delete(provider);
+    providerLoginsExpired.delete(provider);
+    if (provider === AGY_PROVIDER_ID) lastForcedAgyRenewalAt = undefined;
+    log("info", "logout", { provider });
+    return answer(c, 200, {});
+  });
+  app.post("/v1/provider-auth/login", async (c) => {
+    const value = await body(c.env.incoming);
+    if (
+      typeof value.provider !== "string" ||
+      !value.provider ||
+      (value.type !== "api_key" && value.type !== "oauth")
+    )
+      return answer(c, 400, {
+        error: {
+          code: "INVALID_REQUEST",
+          message: "provider and a supported auth type are required",
+        },
+      });
+    const id = randomUUID();
+    const operation: LoginOperation = {
+      controller: new AbortController(),
+      events: [],
+      waiters: [],
+      prompts: new Map(),
+    };
+    operations.set(id, operation);
+    const provider = value.provider;
+    const loginStartedAt = Date.now();
+    log("info", "login_started", { provider, type: value.type });
+    void runtime
+      .login(value.provider, value.type, {
+        signal: operation.controller.signal,
+        prompt: async (prompt: AuthPrompt) => {
+          const promptId = randomUUID();
+          return new Promise<string>((resolve, reject) => {
+            operation.prompts.set(promptId, resolve);
+            const aborted = () => {
+              operation.prompts.delete(promptId);
+              reject(new Error("login cancelled"));
+            };
+            operation.controller.signal.addEventListener("abort", aborted, {
+              once: true,
+            });
+            publish(operation, {
+              type: "prompt",
+              promptId,
+              prompt: cleanPrompt(prompt),
+            });
+          });
+        },
+        notify: (event: AuthEvent) => publish(operation, event),
+      })
+      .then(
+        async () => {
+          await chmod(authPath, 0o600);
+          log("info", "login_succeeded", {
+            provider,
+            type: value.type,
+            durationMs: Date.now() - loginStartedAt,
+          });
+          providerLoginsExpired.delete(provider);
+          if (provider === AGY_PROVIDER_ID) lastForcedAgyRenewalAt = undefined;
+          pushLoginToClaudeWorkspaces(provider);
+          await scheduleProviderCredentialRefresh(provider);
+          publish(operation, { type: "complete" });
+        },
+        (error: unknown) => {
+          log("error", "login_failed", {
+            provider,
+            type: value.type,
+            durationMs: Date.now() - loginStartedAt,
+            cause: providerAuthCauseChain(error),
+          });
+          publish(operation, {
+            type: "error",
+            message: `${provider}: login failed (${providerAuthRootCause(error)})`,
+          });
+        },
+      );
+    return answer(c, 202, { operationId: id });
+  });
+  const operationPath = "/v1/provider-auth/login/:id{[0-9a-f-]+}";
+  for (const path of [
+    operationPath,
+    `${operationPath}/events`,
+    `${operationPath}/reply`,
+  ])
+    app.use(path, async (c, next) => {
+      if (operations.has(c.req.param("id")!)) return next();
+      return answer(c, 404, {
+        error: {
+          code: "LOGIN_NOT_FOUND",
+          message: "login operation not found",
+        },
+      });
+    });
+  app.delete(operationPath, (c) => {
+    const id = c.req.param("id");
+    const operation = operations.get(id)!;
+    operation.controller.abort();
+    operation.prompts.clear();
+    for (const waiter of operation.waiters.splice(0)) waiter(undefined);
+    operations.delete(id);
+    return answer(c, 200, {});
+  });
+  app.post(`${operationPath}/reply`, async (c) => {
+    const operation = operations.get(c.req.param("id"))!;
+    const value = await body(c.env.incoming);
+    if (typeof value.value !== "string" || typeof value.promptId !== "string")
+      return answer(c, 400, {
+        error: {
+          code: "INVALID_REQUEST",
+          message: "promptId and value are required",
+        },
+      });
+    const resolve = operation.prompts.get(value.promptId);
+    if (!resolve)
+      return answer(c, 409, {
+        error: {
+          code: "PROMPT_NOT_PENDING",
+          message: "prompt is no longer pending",
+        },
+      });
+    operation.prompts.delete(value.promptId);
+    resolve(value.value);
+    return answer(c, 200, {});
+  });
+  app.get(`${operationPath}/events`, async (c) => {
+    const id = c.req.param("id");
+    const event = await next(operations.get(id)!, c.env.outgoing);
+    if (event === undefined) return RESPONSE_ALREADY_SENT;
+    const value = event as { type?: string };
+    const terminal = value.type === "complete" || value.type === "error";
+    if (terminal) operations.delete(id);
+    return answer(c, 200, { event: value, done: terminal });
+  });
+  app.notFound((c) =>
+    answer(c, 404, {
+      error: { code: "NOT_FOUND", message: "provider auth route not found" },
+    }),
+  );
+  const server = createServer(
+    serveApp(app, (error, { incoming: request }) => {
+      const path = request.url!.split("?")[0]!;
       const cause = providerAuthCauseChain(error);
+      const status = error instanceof BodyTooLargeError ? 413 : 400;
       log("error", "request_failed", {
         method: request.method,
         path,
-        status: 400,
+        status,
         cause,
       });
-      if (!response.headersSent)
-        send(response, 400, {
+      return Response.json(
+        {
           error: {
             code: "PROVIDER_AUTH_ERROR",
             message:
@@ -1330,10 +1562,17 @@ export async function createProviderAuthAuthority({
                 ? error.message
                 : `provider-auth: ${request.method} ${path} failed (${cause.join(": ")})`,
           },
-        });
-      else response.end();
-    }
-  });
+        },
+        { status },
+      );
+    }),
+  );
+  const removedAgyHomes = await removeStaleAgyHomes(
+    authDirectory,
+    ownerGuard ?? (async () => true),
+  );
+  if (removedAgyHomes > 0)
+    log("info", "agy_stale_homes_removed", { count: removedAgyHomes });
   await scheduleStoredProviderCredentialRefreshes();
   return {
     server,
@@ -1342,9 +1581,12 @@ export async function createProviderAuthAuthority({
       refreshSchedulingClosed = true;
       for (const providerId of [...providerRefreshTimers.keys()])
         cancelProviderCredentialRefresh(providerId);
+      // The next owner's authority waits for this one to close.
+      agyClosing.abort();
       await Promise.allSettled(providerRefreshesInFlight.values());
       for (const operation of operations.values())
         operation.controller.abort(reason);
+      await Promise.allSettled(agyCleanups);
       if (server.listening)
         await new Promise<void>((resolve, reject) =>
           server.close((error) => (error ? reject(error) : resolve())),

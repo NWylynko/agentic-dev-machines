@@ -20,6 +20,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
 import { startTuiFake } from "../../../image/claude-tui-fake-api.mjs";
 import { askIdle, followDrain } from "./drain-stream.mjs";
@@ -105,7 +106,7 @@ async function sessionRecordOf({ state }) {
   return { file: join(sessions, `${record.pid}.json`), record };
 }
 
-async function claudeWorkspace(t, { readyDeadlineMs } = {}) {
+async function claudeWorkspace(t, { readyDeadlineMs, role = "coding" } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "adm-runner-claude-"));
   const api = startTuiFake();
   const lifecycle = startFakeLifecycle();
@@ -118,7 +119,7 @@ async function claudeWorkspace(t, { readyDeadlineMs } = {}) {
   const config = {
     id,
     name: "claude-131",
-    role: "coding",
+    role,
     environment: "local",
     localRoot,
     cwd: checkout,
@@ -146,8 +147,13 @@ async function claudeWorkspace(t, { readyDeadlineMs } = {}) {
   };
   const tmux = (...args) =>
     run("tmux", args, { env }).then(({ stdout }) => stdout);
+  // Between two looks of a wait. It throws once the test is over, so a wait
+  // that ran out stops looking and never keeps the test process alive.
+  const over = new AbortController();
+  const pause = (ms) => sleep(ms, undefined, { signal: over.signal });
   let runner;
   t.after(async () => {
+    over.abort(new Error("the test is over"));
     await runner?.stop();
     const pid = (
       await tmux(
@@ -190,14 +196,15 @@ async function claudeWorkspace(t, { readyDeadlineMs } = {}) {
     const [code] = await once(child, "close");
     assert.equal(code, 0, `adm-claude ${args.join(" ")}: ${output}`);
   };
-  const activity = async () =>
-    (await runner.request(`/v1/workspaces/${id}/runtime-status`)).body.activity;
+  const runtimeStatus = async () =>
+    (await runner.request(`/v1/workspaces/${id}/runtime-status`)).body;
+  const activity = async () => (await runtimeStatus()).activity;
   // Status reads are cheap file reads: poll them until `test` holds.
   const activityUntil = async (test, what) => {
     for (;;) {
       const value = await activity();
       if (test(value)) return value;
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      await pause(50);
     }
   };
   return {
@@ -205,8 +212,10 @@ async function claudeWorkspace(t, { readyDeadlineMs } = {}) {
     runner,
     tmux,
     admClaude,
+    runtimeStatus,
     activity,
     activityUntil,
+    pause,
     state: env.ADM_CLAUDE_STATE,
     checkout,
     within: (promise, what) => within(promise, 20000, what),
@@ -292,22 +301,27 @@ test(
 );
 
 // TASK-309: when Claude exits at start, adm list/status say how, not just that
-// it "has not become ready 60 s after it started".
+// it "has not become ready 60 s after it started". Until then it is starting,
+// which is no problem to report (ADM-299).
 test(
-  "a Claude that exits at start reports that it exited, and its last screen",
+  "a Claude that starts says so, and one that exits then reports it and its last screen",
   { skip, timeout: 60000 },
   async (t) => {
     const c = await claudeWorkspace(t);
     const bin = join(c.state, "..", "fake-bin");
     await mkdir(bin, { recursive: true });
+    const held = join(bin, "held");
+    await writeFile(held, "");
     await writeFile(
       join(bin, "claude"),
-      "#!/bin/sh\n# A real Claude takes a second or so to give up.\nsleep 0.3\necho 'No conversation found to continue' >&2\nexit 1\n",
+      `#!/bin/sh\nwhile [ -e '${held}' ]; do sleep 0.1; done\necho 'No conversation found to continue' >&2\nexit 1\n`,
       { mode: 0o755 },
     );
     await c.admClaude(["start"], "", {
       PATH: `${bin}:${imageDir}:${process.env.PATH}`,
     });
+    assert.deepEqual(await c.activity(), { status: "starting" });
+    await rm(held);
     // tmux can mark the pane dead a moment before it has the status and the
     // last output, so wait for the report to settle.
     const exited = await c.within(
@@ -326,6 +340,129 @@ test(
   },
 );
 
+// ADM-343: adm create marks Claude enabled, then gets its connectors and login
+// before the tmux session exists. Until that start is over nothing has failed;
+// what did fail or end is reported as ever.
+for (const role of ["coding", "bot"])
+  test(
+    `a Claude that adm create is still starting says so, and a failed start or an ended Claude is still an error (${role})`,
+    { skip, timeout: 120000 },
+    async (t) => {
+      const c = await claudeWorkspace(t, { role });
+      const bin = join(c.state, "..", "fake-bin");
+      await mkdir(bin, { recursive: true });
+      const reached = join(bin, "reached");
+      const outcome = join(bin, "outcome");
+      // The step after the marker, held until `outcome` says how it ends.
+      await writeFile(
+        join(bin, "adm-claude-mcp"),
+        `#!/bin/sh\n[ "$1" = config ] || exec '${imageDir}adm-claude-mcp' "$@"\n: > '${reached}'\nwhile [ -e '${reached}' ] && [ ! -s '${outcome}' ]; do sleep 0.05; done\n[ "$(cat '${outcome}')" = ok ] || exit 7\nexec '${imageDir}adm-claude-mcp' "$@"\n`,
+        { mode: 0o755 },
+      );
+      const start = async () => {
+        await rm(reached, { force: true });
+        await rm(outcome, { force: true });
+        const ended = c
+          .admClaude(["start", "--task"], "the task", {
+            PATH: `${bin}:${imageDir}:${process.env.PATH}`,
+          })
+          .then(
+            () => "started",
+            (error) => error.message,
+          );
+        await c.within(
+          (async () => {
+            while (!(await readFile(reached).catch(() => undefined)))
+              await c.pause(20);
+          })(),
+          "the start under way",
+        );
+        return async (how) => {
+          await writeFile(outcome, how);
+          return c.within(ended, "the start is over");
+        };
+      };
+
+      let finish = await start();
+      assert.deepEqual(await c.activity(), { status: "starting" });
+      assert.match(await finish("fail"), /adm-claude start --task/);
+      assert.deepEqual(await c.activity(), {
+        status: "error",
+        error:
+          "Claude Code is not running: its tmux session claude ended. See why with adm claude-131",
+      });
+
+      finish = await start();
+      assert.deepEqual(await c.activity(), { status: "starting" });
+      assert.equal(await finish("ok"), "started");
+      await c.within(
+        c.activityUntil((a) => {
+          assert.notEqual(a.status, "error", a.error);
+          return a.status === "idle";
+        }),
+        "idle on the task",
+      );
+
+      // A Claude that ended is known to have, also while the next one starts,
+      // which may be at once: tmux's pane-died hook, which saves the exit, may
+      // be at work then, or never have run, because tmux can miss that a
+      // pane's process ended (ADM-357).
+      const pane = async () =>
+        (
+          await c.tmux(
+            "display-message",
+            "-p",
+            "-t",
+            "=claude:",
+            "#{pane_id} #{pane_pid}",
+          )
+        )
+          .trim()
+          .split(" ");
+      const isExit = (a) =>
+        a.status === "error" &&
+        /^Claude Code is not running: it exited[; ]/.test(a.error) &&
+        !/with status/.test(a.error); // a signal ended it: there is none
+      let earlier;
+      for (const hook of ["runs", "is lost"]) {
+        if (hook === "is lost")
+          await c.tmux("set-hook", "-u", "-w", "-t", "=claude:", "pane-died");
+        const [ended, pid] = await pane();
+        process.kill(Number(pid), "SIGKILL");
+        await c.within(
+          c.activityUntil(isExit),
+          `the exit is reported (the hook ${hook})`,
+        );
+        if (earlier) {
+          // The first Claude's hook, so late that the next one ended too.
+          await c.admClaude(["exited", earlier]);
+          assert.deepEqual(await pane(), [ended, pid]);
+        }
+        earlier = ended;
+        finish = await start();
+        const starting = await c.activity();
+        assert.ok(isExit(starting), `${hook}: ${JSON.stringify(starting)}`);
+        assert.equal(await finish("ok"), "started");
+        await c.within(
+          c.activityUntil((a) => a.status === "idle"),
+          `idle again (the hook ${hook})`,
+        );
+      }
+
+      // A hook that comes late leaves the Claude that runs by then alone.
+      const running = await pane();
+      await c.admClaude(["exited", earlier]);
+      assert.deepEqual(await pane(), running);
+      await c.within(
+        c.activityUntil((a) => {
+          assert.notEqual(a.status, "error", a.error);
+          return a.status === "idle";
+        }),
+        "the Claude that runs is left alone",
+      );
+    },
+  );
+
 test(
   "a Claude agent's status comes from Claude's session record, and Pi takes no turns",
   { skip, timeout: 120000 },
@@ -333,8 +470,12 @@ test(
     const c = await claudeWorkspace(t);
     assert.deepEqual(
       await c.activity(),
-      { status: "unavailable" },
-      "not started yet",
+      {
+        status: "unavailable",
+        error:
+          "Claude Code has not been started yet: adm create does that last, once the workspace is ready, and adm claude-131 does it too",
+      },
+      "never started: with its cause",
     );
 
     await c.admClaude(["start", "--task"], "first task HOLD");
@@ -540,6 +681,10 @@ test(
       ),
       { status: "waiting", pendingQuestions },
     );
+    // ADM-307: what it waits for, and for how long.
+    const { waitsFor } = await c.runtimeStatus();
+    assert.equal(waitsFor.kind, "answer");
+    assert.ok(waitsFor.seconds < 60, JSON.stringify(waitsFor));
     const status = await c.runner.request(`/v1/workspaces/${id}`);
     assert.equal(status.body.status, "waiting");
     assert.equal(status.body.waitingFor, "input needed");
@@ -571,7 +716,7 @@ test(
             page.body.events.at(-1)?.kind === "assistant"
           )
             return page;
-          await new Promise((resolve) => setTimeout(resolve, 50));
+          await c.pause(50);
         }
       })(),
       "the final reply in the transcript",
@@ -707,7 +852,7 @@ test(
           for (;;) {
             const records = await claudeSessionRecords(sessions);
             if (records.some((record) => record.status === status)) return;
-            await new Promise((resolve) => setTimeout(resolve, 50));
+            await c.pause(50);
           }
         })(),
         what,
@@ -766,6 +911,115 @@ test(
   },
 );
 
+// ADM-307, ADM-298: the turn is over, and only its background command runs on.
+for (const role of ["coding", "bot"])
+  test(
+    `a ${role} Claude with only a background command left says so, and a prompt's wait returns its reply`,
+    { skip, timeout: 120000 },
+    async (t) => {
+      const c = await claudeWorkspace(t, { role });
+      const ask = (message, extra) =>
+        c.within(
+          c.runner.request(`/v1/workspaces/${id}/input`, "POST", {
+            message,
+            ...extra,
+          }),
+          `an answer to ${message}`,
+        );
+      await c.admClaude(["start"]);
+      await c.within(
+        c.activityUntil((a) => a.status === "idle"),
+        "Claude is ready",
+      );
+      assert.equal((await c.runtimeStatus()).waitsFor, undefined);
+
+      const fifo = join(c.state, "release-fifo");
+      await run("mkfifo", [fifo]);
+      const call = JSON.stringify({
+        command: `cat ${fifo} >/dev/null`,
+        run_in_background: true,
+        description: "wait for the fifo",
+      });
+      const started = await ask(`go\nSAY:STARTING\nCALL:Bash ${call}`, {
+        waitMs: 15000,
+      });
+      assert.equal(started.status, 200, JSON.stringify(started.body));
+      assert.equal(started.body.turn.status, "completed");
+      assert.match(started.body.turn.reply, /^ECHO: /);
+
+      const waiting = await c.runtimeStatus();
+      // What scripts read stays as it was.
+      assert.deepEqual(waiting.activity, { status: "running" });
+      assert.equal(waiting.idleSeconds, undefined);
+      const { seconds, ...waitsFor } = waiting.waitsFor;
+      const command = `cat ${fifo} >/dev/null`;
+      assert.deepEqual(waitsFor, {
+        kind: "command",
+        commands: [command.length > 80 ? `${command.slice(0, 79)}…` : command],
+      });
+      assert.ok(seconds < 60, String(seconds));
+
+      // A turn beside the command is a turn.
+      assert.equal((await ask("HOLD on")).status, 202);
+      await c.within(
+        c.api.waitFor((line) => line.text === "HOLD on"),
+        "the turn",
+      );
+      const inTurn = await c.runtimeStatus();
+      assert.deepEqual(inTurn.activity, { status: "running" });
+      assert.equal(inTurn.waitsFor, undefined, JSON.stringify(inTurn));
+      c.api.release();
+      await c.within(
+        (async () => {
+          while (!(await c.runtimeStatus()).waitsFor) await c.pause(50);
+        })(),
+        "waiting again after the turn",
+      );
+
+      await writeFile(fifo, "done\n");
+      await c.within(
+        c.activityUntil((a) => a.status === "idle"),
+        "idle once the command ended",
+      );
+      assert.equal((await c.runtimeStatus()).waitsFor, undefined);
+
+      // Claude is restarted while a command is left. Its transcript still has
+      // the command open, but a Claude that comes up is starting (ADM-299) and
+      // waits for nothing, and the command ended with the one before.
+      await ask(`go again\nCALL:Bash ${call}`, { waitMs: 15000 });
+      assert.equal((await c.runtimeStatus()).waitsFor?.kind, "command");
+      const pid = (
+        await c.tmux("display-message", "-p", "-t", "=claude:", "#{pane_pid}")
+      ).trim();
+      await c.tmux("kill-server");
+      await run("tail", ["--pid", pid, "-f", "/dev/null"]);
+      // "r+" never blocks, whether or not the command outlived its Claude.
+      await writeFile(fifo, "done\n", { flag: "r+" });
+      const bin = join(c.state, "..", "held-bin");
+      const held = join(bin, "held");
+      await mkdir(bin, { recursive: true });
+      await writeFile(held, "");
+      const { stdout: claude } = await run("sh", ["-c", "command -v claude"]);
+      await writeFile(
+        join(bin, "claude"),
+        `#!/bin/sh\nwhile [ -e '${held}' ]; do sleep 0.1; done\nexec '${claude.trim()}' "$@"\n`,
+        { mode: 0o755 },
+      );
+      await c.admClaude(["boot"], "", {
+        PATH: `${bin}:${imageDir}:${process.env.PATH}`,
+      });
+      const starting = await c.runtimeStatus();
+      assert.deepEqual(starting.activity, { status: "starting" });
+      assert.equal(starting.waitsFor, undefined, JSON.stringify(starting));
+      await rm(held);
+      await c.within(
+        c.activityUntil((a) => a.status === "idle"),
+        "idle after the restart",
+      );
+      assert.equal((await c.runtimeStatus()).waitsFor, undefined);
+    },
+  );
+
 test(
   "a bot sees whether a Claude agent's prompt cache is warm, and must choose to reload or clear a cold one",
   { skip, timeout: 180000 },
@@ -799,7 +1053,7 @@ test(
           for (;;) {
             const value = await cache();
             if (test(value)) return value;
-            await new Promise((resolve) => setTimeout(resolve, 50));
+            await c.pause(50);
           }
         })(),
         what,
@@ -1223,7 +1477,7 @@ test(
           const { body } = await c.runner.request(`/v1/workspaces/${id}`);
           if (body.status === "idle" && body.promptCache?.state === "warm")
             return;
-          await new Promise((resolve) => setTimeout(resolve, 50));
+          await c.pause(50);
         }
       })(),
       "idle on a warm cache",
@@ -1280,7 +1534,7 @@ test(
           const cache = (await c.runner.request(`/v1/workspaces/${id}`)).body
             .promptCache;
           if (cache?.state === "warm") return;
-          await new Promise((resolve) => setTimeout(resolve, 50));
+          await c.pause(50);
         }
       })(),
       "the cache is warm after the task",
@@ -1363,6 +1617,86 @@ test(
   },
 );
 
+// ADM-343: Claude's session record says that it waits a moment before its
+// question is in the transcript, and a permission screen has no question.
+test(
+  "adm prompt --wait shows the question Claude asks, and nothing in its place when there is none",
+  { skip, timeout: 120000 },
+  async (t) => {
+    const c = await claudeWorkspace(t);
+    const adm = await admReachingRunner(t, c.runner.url);
+    await c.admClaude(["start", "--task"], "warm up");
+    await c.within(
+      c.api.waitFor((line) => line.text === "warm up"),
+      "the task",
+    );
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "idle after the task",
+    );
+    const waited = adm(["prompt", "claude-131", "go on HOLD", "--wait"]);
+    await c.within(
+      c.api.waitFor((line) => line.text?.endsWith("go on HOLD")),
+      "the turn streams",
+    );
+    const { file, record } = await sessionRecordOf(c);
+    await writeFile(
+      file,
+      JSON.stringify({
+        ...record,
+        status: "waiting",
+        waitingFor: "permission prompt",
+      }),
+    );
+    const unasked = await c.within(waited, "the wait ends");
+    assert.equal(unasked.code, 1, JSON.stringify(unasked));
+    assert.equal(
+      unasked.stderr,
+      "adm: claude-131 is waiting on its own question; answer it with adm claude-131\n",
+    );
+    c.api.release();
+    await c.within(
+      c.activityUntil((a) => a.status === "idle"),
+      "idle after the held turn",
+    );
+
+    // The answer with a question, from a stand-in for the runner: with Claude
+    // it is chance whether the question is in the transcript in time.
+    const turn = {
+      status: "waiting",
+      pendingQuestions: [
+        {
+          header: "Colour",
+          question: "Which colour?",
+          multiSelect: false,
+          options: [{ label: "Red", description: "red" }, { label: "Blue" }],
+        },
+      ],
+    };
+    const answering = createServer((request, response) => {
+      request.resume();
+      response
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ status: "admitted", turn }));
+    });
+    t.after(() => {
+      answering.closeAllConnections();
+      answering.close();
+    });
+    await new Promise((resolve) => answering.listen(0, "127.0.0.1", resolve));
+    const askingAdm = await admReachingRunner(
+      t,
+      `http://127.0.0.1:${answering.address().port}`,
+    );
+    const asked = await askingAdm(["prompt", "claude-131", "ASK", "--wait"]);
+    assert.equal(asked.code, 1, JSON.stringify(asked));
+    assert.equal(
+      asked.stderr,
+      "adm: claude-131 is waiting on its own question; answer it with adm claude-131:\n  Colour: Which colour?\n    - Red: red\n    - Blue\n",
+    );
+  },
+);
+
 test(
   "a Claude agent's history can be read from its newest events",
   { skip, timeout: 120000 },
@@ -1392,7 +1726,7 @@ test(
             `/v1/workspaces/${id}/history?last=3`,
           );
           if (value.body.events?.at(-1)?.text === "ECHO: three") return value;
-          await new Promise((resolve) => setTimeout(resolve, 50));
+          await c.pause(50);
         }
       })(),
       "the newest reply",
@@ -1547,8 +1881,7 @@ test(
     await c.within(
       (async () => {
         const status = () => c.runner.request(`/v1/workspaces/${id}`);
-        while (!(await status()).body.backgroundShell)
-          await new Promise((resolve) => setTimeout(resolve, 50));
+        while (!(await status()).body.backgroundShell) await c.pause(50);
       })(),
       "a background shell is left",
     );

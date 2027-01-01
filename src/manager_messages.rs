@@ -8,7 +8,9 @@
 //! `/v1/workspaces/MANAGER/agent-messages` (coding Pods cannot reach bot Pods).
 //! The coding Pod's token never leaves the lifecycle: the bot runner gets a
 //! one-delivery bearer instead, which it presents to `runtime/authorize` with
-//! action `message` to learn which agent is speaking.
+//! action `message` to learn which agent is speaking. Its answer is passed on:
+//! `waiting` when it keeps the text for a Claude that is starting (ADM-260,
+//! packages/runner/src/kept-messages.ts), as this file answers for a stopped bot.
 //!
 //! A bot adopts an agent whose manager bot was deleted (TASK-161,
 //! `adopt_agent`): `POST /v1/workspaces/AGENT/runtime/adopt` with the bot's
@@ -18,9 +20,12 @@
 //! the current manager.
 //!
 //! A bot messages another bot over the same route and delivery (ADM-185);
-//! `bot_messages.rs` has what is different.
+//! `bot_messages.rs` has what is different. The bot's owner does so through a
+//! service with the bot's key (ADM-379, `bot_keys.rs`).
 
 use crate::{
+    cluster::{KubernetesApiUnavailable, LIST_READ_LIMIT},
+    lifecycle::{PODS_NOT_LISTED, WORKSPACE_PODS, is_pod_of, pod_ip},
     lifecycle_http::{Answer, Call, Refusal},
     lifecycle_routes::{Authorized, Speaker},
     token_digest::TokenDigest,
@@ -29,20 +34,48 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, io::Read, net::IpAddr, sync::Mutex, time::Duration};
+use std::{
+    collections::BTreeMap,
+    io::Read,
+    net::IpAddr,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
 /// Prefix of the bearer a bot runner receives with one agent message.
 const AGENT_MESSAGE_DELIVERY_BEARER_PREFIX: &str = "adm-agent-message-delivery.";
-/// Under the 30 s that the sender waits. A receiver may first start a new
-/// conversation.
+/// Under the 30 s that the sender waits, the list of the receiver's Pods
+/// included. A receiver may first start a new conversation.
 const AGENT_MESSAGE_FORWARD_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_AGENT_MESSAGE_RESPONSE_BYTES: u64 = 64 * 1024;
 
 struct AgentMessageDelivery {
     receiver_id: String,
-    sender_id: String,
-    sender_name: String,
-    from_bot: bool,
+    sender: Sender,
+}
+
+/// Who a message is from, as the lifecycle knows it.
+#[derive(Clone)]
+pub(crate) struct Sender {
+    pub(crate) speaker: Speaker,
+    /// `agent`, `bot` or `owner`.
+    pub(crate) kind: &'static str,
+}
+
+impl Sender {
+    fn workspace(workspace: &Workspace) -> Self {
+        Self {
+            speaker: Speaker {
+                id: workspace.id.clone(),
+                name: workspace.name.clone(),
+            },
+            kind: if workspace.role == "bot" {
+                "bot"
+            } else {
+                "agent"
+            },
+        }
+    }
 }
 
 /// Deliveries in flight, by bearer. An entry lives only while its forward to
@@ -80,6 +113,11 @@ pub(crate) fn resolve_create_manager(store: &WorkspaceStore, operation: &mut Val
     ensure!(
         bot.phase != "deleting" && bot.phase != "deleted",
         "manager bot {} has been deleted",
+        bot.name
+    );
+    ensure!(
+        !bot.no_control,
+        "bot {} was created without control, so it can't manage an agent",
         bot.name
     );
     operation["spec"]["manager"] = json!(bot.id);
@@ -140,15 +178,30 @@ pub(crate) fn deliver_message(call: &Call) -> Answer<Value> {
         .filter(|id| !id.is_empty() && id.len() <= 128)
         .context("agent message needs a requestId of 1-128 characters")?;
     let mut store = cli.store()?;
-    let sender = crate::lifecycle::authorize_runtime_caller(cli, &store, call.authorization())?;
+    let sender = crate::lifecycle::authorize_runtime_caller(call, &store)?;
     if sender.role != "bot" {
         let manager = manager_of(&store, &sender, call.id())?;
-        return hand_over(call, store, &sender, &manager, text, request_id);
+        let text = crate::bot_keys::without_owner_marker(text);
+        return hand_over(
+            call,
+            store,
+            &Sender::workspace(&sender),
+            &manager,
+            &text,
+            request_id,
+        );
     }
     let receiver = crate::bot_messages::receiver(&store, &sender, call.id())?;
     let text = crate::bot_messages::as_the_receiver_reads_it(&sender, text)?;
     store.count_bot_message(&sender, &receiver, request_id)?;
-    let answer = hand_over(call, store, &sender, &receiver, &text, request_id);
+    let answer = hand_over(
+        call,
+        store,
+        &Sender::workspace(&sender),
+        &receiver,
+        &text,
+        request_id,
+    );
     let may_have_arrived = match &answer {
         Ok((status, _)) => !(400..500).contains(status),
         Err(error) => error
@@ -165,20 +218,25 @@ pub(crate) fn deliver_message(call: &Call) -> Answer<Value> {
 /// The receiver was reached, but hasn't said whether it took the message.
 const MESSAGE_UNCONFIRMED: u16 = 504;
 
-fn hand_over(
+/// Of the owner's message the runner's answer comes back as it is, for
+/// `bot_keys.rs` to put into words.
+pub(crate) fn hand_over(
     call: &Call,
     mut store: WorkspaceStore,
-    sender: &Workspace,
+    from: &Sender,
     receiver: &Workspace,
     text: &str,
     request_id: &str,
 ) -> Answer<Value> {
     let cli = call.cli();
-    let from_bot = sender.role == "bot";
-    let (speaker, called) = if from_bot {
-        ("bot", "bot")
+    let Sender {
+        speaker: sender,
+        kind: speaker,
+    } = from;
+    let called = if *speaker == "agent" {
+        "manager bot"
     } else {
-        ("agent", "manager bot")
+        "bot"
     };
     ensure!(
         receiver.phase != crate::workspace_power::STOPPING,
@@ -206,12 +264,16 @@ fn hand_over(
                 operation_id: uuid::Uuid::new_v4().to_string(),
                 workspace_id: receiver.id.clone(),
                 prompt: Some(crate::workspace_power::WaitingPrompt {
-                    message: if from_bot {
-                        text.to_owned()
-                    } else {
+                    message: if *speaker == "agent" {
                         format!("[agent {} {}] {text}", sender.name, sender.id)
+                    } else {
+                        text.to_owned()
                     },
-                    request_id: format!("{speaker}-message:{}:{request_id}", sender.id),
+                    request_id: if *speaker == "owner" {
+                        crate::bot_keys::runner_request_id(request_id)
+                    } else {
+                        format!("{speaker}-message:{}:{request_id}", sender.id)
+                    },
                     when_busy: Some("followUp".into()),
                     conversation,
                 }),
@@ -222,10 +284,11 @@ fn hand_over(
             sender.name, sender.id, receiver.name, receiver.id, receipt.operation_id
         );
         call.wake(&receipt.operation_id);
-        return Ok((
-            202,
-            json!({"status":"waiting","operationId":receipt.operation_id}),
-        ));
+        let mut answer = json!({"status":"waiting","operationId":receipt.operation_id});
+        if receiver.no_control {
+            answer["canAnswer"] = false.into();
+        }
+        return Ok((202, answer));
     }
     drop(store);
     let bearer = format!(
@@ -241,9 +304,7 @@ fn hand_over(
             digest,
             AgentMessageDelivery {
                 receiver_id: receiver.id.clone(),
-                sender_id: sender.id.clone(),
-                sender_name: sender.name.clone(),
-                from_bot,
+                sender: from.clone(),
             },
         );
     let _bearer = AgentMessageDeliveryBearer(digest);
@@ -259,14 +320,28 @@ fn hand_over(
             receiver.name, receiver.id
         ))
     };
-    let ip = workspace_pod_ip(cli, receiver).map_err(|error| not_running(format!("{error:#}")))?;
+    let asked_at = Instant::now();
+    let ip = workspace_pod_ip(cli, receiver, LIST_READ_LIMIT).map_err(|error| {
+        if !error.is::<KubernetesApiUnavailable>() {
+            return not_running(format!("{error:#}"));
+        }
+        // Kubernetes' own error can name cluster addresses: only for the log.
+        eprintln!(
+            "adm lifecycle: {speaker} {} ({}) message {request_id} not delivered to {called} {} ({}): {error:#}",
+            sender.name, sender.id, receiver.name, receiver.id
+        );
+        Refusal::new(410, "WORKSPACE_UNAVAILABLE").because(format!(
+            "{PODS_NOT_LISTED}, so this message was not delivered to {called} {} ({}), which may be running. If an earlier try got no answer, that one may still have arrived.",
+            receiver.name, receiver.id
+        ))
+    })?;
     let host = match ip {
         IpAddr::V4(ip) => ip.to_string(),
         IpAddr::V6(ip) => format!("[{ip}]"),
     };
     let response = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(2))
-        .timeout(AGENT_MESSAGE_FORWARD_TIMEOUT)
+        .timeout(AGENT_MESSAGE_FORWARD_TIMEOUT.saturating_sub(asked_at.elapsed()))
         .build()?
         .post(format!(
             "http://{host}:{}/v1/workspaces/{}/agent-messages",
@@ -296,6 +371,12 @@ fn hand_over(
         "adm lifecycle: {speaker} {} ({}) message {request_id} to {called} {} ({}): HTTP {status}",
         sender.name, sender.id, receiver.name, receiver.id
     );
+    if *speaker == "owner" {
+        return Ok((status, reply));
+    }
+    if receiver.no_control {
+        return crate::no_control::answer_for_the_sender(receiver, status, &reply);
+    }
     if status == 503 {
         return Err(not_running(
             reply["error"]["message"]
@@ -306,7 +387,7 @@ fn hand_over(
         .into());
     }
     // A runner from before ADM-185 takes messages only from agents.
-    if from_bot && status == 403 && reply["error"]["code"] == "AGENT_MESSAGE_FORBIDDEN" {
+    if *speaker == "bot" && status == 403 && reply["error"]["code"] == "AGENT_MESSAGE_FORBIDDEN" {
         return Err(Refusal::new(409, "BOT_RELEASE_TOO_OLD")
             .because(format!(
                 "bot {} runs an older ADM release that takes no messages from bots; ask the user to run adm update-workspace {}",
@@ -317,29 +398,16 @@ fn hand_over(
     Ok((status, reply))
 }
 
-/// The address of a workspace's one Pod.
-pub(crate) fn workspace_pod_ip(cli: &crate::Cli, workspace: &Workspace) -> Result<IpAddr> {
-    let pods: Value = serde_json::from_slice(&crate::workspaces::kubectl(
-        cli,
-        &[
-            "get",
-            "pods",
-            "-n",
-            &workspace.namespace,
-            "-l",
-            "app.kubernetes.io/managed-by=adm",
-            "-o",
-            "json",
-        ],
-        None,
-    )?)
-    .context("decode workspace Pod list")?;
-    let ips = pods["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|pod| pod["metadata"]["labels"]["adm.dev/workspace-id"] == workspace.id.as_str())
-        .filter_map(|pod| pod["status"]["podIP"].as_str()?.parse::<IpAddr>().ok())
+/// The address of a workspace's one Pod, listed within `limit`.
+pub(crate) fn workspace_pod_ip(
+    cli: &crate::Cli,
+    workspace: &Workspace,
+    limit: Duration,
+) -> Result<IpAddr> {
+    let ips = crate::cluster::pods(cli, limit, Some(&workspace.namespace), WORKSPACE_PODS)?
+        .iter()
+        .filter(|pod| is_pod_of(pod, workspace))
+        .filter_map(pod_ip)
         .collect::<Vec<_>>();
     match ips.as_slice() {
         [ip] => Ok(*ip),
@@ -365,14 +433,11 @@ pub(crate) fn authorize_agent_message_delivery(
         .remove(&TokenDigest::of(bearer));
     Some(match delivery {
         Some(delivery) if action == "message" && delivery.receiver_id == target_id => {
-            let speaker = Speaker {
-                id: delivery.sender_id,
-                name: delivery.sender_name,
-            };
-            Ok(if delivery.from_bot {
-                Authorized::message_from_bot(speaker)
-            } else {
-                Authorized::message_from_agent(speaker)
+            let Sender { speaker, kind } = delivery.sender;
+            Ok(match kind {
+                "owner" => Authorized::message_from_owner(),
+                "bot" => Authorized::message_from_bot(speaker),
+                _ => Authorized::message_from_agent(speaker),
             })
         }
         _ => Err(anyhow::anyhow!(
@@ -387,7 +452,7 @@ pub(crate) fn adopt_agent(call: &Call) -> Answer<AdoptedAgent> {
     call.cli().check_lifecycle_fence()?;
     let agent_id = call.id();
     let mut store = call.cli().store()?;
-    let bot = crate::lifecycle::authorize_runtime_caller(call.cli(), &store, call.authorization())?;
+    let bot = crate::lifecycle::authorize_runtime_caller(call, &store)?;
     ensure!(
         bot.role == "bot",
         "runtime caller is not authorized for workspace {agent_id}: only bots adopt agents"

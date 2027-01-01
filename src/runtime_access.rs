@@ -26,11 +26,36 @@ impl Drop for IdentityDirectory {
     }
 }
 
-fn pod_identity(cli: &Cli, workspace: &Workspace) -> Result<(String, String, String)> {
+/// `repeatable`: the same command can run twice without the agent doing its work twice.
+fn pod_identity(
+    cli: &Cli,
+    workspace: &Workspace,
+    repeatable: bool,
+) -> Result<(String, String, String)> {
     let status = workspace
         .runtime_status
         .as_ref()
         .context("workspace runtime status is unavailable; retry `adm status`")?;
+    // Nobody read its Pod, so it isn't known to be gone (ADM-317), or it can't
+    // answer before its node is back (ADM-295).
+    let unreachable = if status["waitsForNodes"].is_array() {
+        &status["activity"]["error"]
+    } else if status["podPhase"].is_null() {
+        &status["error"]
+    } else {
+        &Value::Null
+    };
+    if let Some(error) = unreachable.as_str() {
+        let advice = if repeatable {
+            "Trying again is safe.".to_owned()
+        } else {
+            format!(
+                "This request was not sent to it. If an earlier one may have arrived, check adm history {} before you run the command again.",
+                workspace.name
+            )
+        };
+        anyhow::bail!("could not reach {}: {error}. {advice}", workspace.name);
+    }
     let name = status["podName"]
         .as_str()
         .context("workspace runtime has no ready Pod; inspect `adm status`")?;
@@ -239,7 +264,7 @@ pub fn request_within(
     body: Option<&Value>,
     timeout: std::time::Duration,
 ) -> Result<Value> {
-    let (pod, _, container) = pod_identity(cli, workspace)?;
+    let (pod, _, container) = pod_identity(cli, workspace, method == "GET")?;
     let token = projected_token(cli, workspace, &pod, &container)?;
     let (forward, url) = forward(cli, workspace, &pod)?;
     let result = runner::request_authenticated_within(&url, method, path, body, &token, timeout);
@@ -256,7 +281,7 @@ pub struct AttachOptions {
 }
 
 pub fn attach(cli: &Cli, workspace: &Workspace, options: AttachOptions) -> Result<()> {
-    let (pod_name, pod_uid, container) = pod_identity(cli, workspace)?;
+    let (pod_name, pod_uid, container) = pod_identity(cli, workspace, true)?;
     let (forward, url) = forward(cli, workspace, &pod_name)?;
     let directory =
         std::env::temp_dir().join(format!("adm-runtime-identity-{}", uuid::Uuid::new_v4()));
@@ -322,7 +347,7 @@ pub fn managed_shell(
     cwd: &str,
     shell_command: &[String],
 ) -> Result<()> {
-    let (pod_name, pod_uid, container) = pod_identity(cli, workspace)?;
+    let (pod_name, pod_uid, container) = pod_identity(cli, workspace, true)?;
     let (forward, url) = forward(cli, workspace, &pod_name)?;
     let directory =
         std::env::temp_dir().join(format!("adm-runtime-identity-{}", uuid::Uuid::new_v4()));

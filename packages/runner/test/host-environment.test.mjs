@@ -11,7 +11,11 @@ import { test } from "node:test";
 // process.env.
 test("every runner and terminal test file imports host-environment.ts first", async () => {
   const suites = [
-    { directory: new URL(".", import.meta.url), suffix: ".test.mjs", line: 'import "./host-environment.ts";' },
+    {
+      directory: new URL(".", import.meta.url),
+      suffix: ".test.mjs",
+      line: 'import "./host-environment.ts";',
+    },
     {
       directory: new URL("../../terminal/test/", import.meta.url),
       suffix: ".test.ts",
@@ -20,11 +24,14 @@ test("every runner and terminal test file imports host-environment.ts first", as
   ];
   const missing = [];
   for (const { directory, suffix, line } of suites) {
-    const files = (await readdir(directory)).filter((name) => name.endsWith(suffix));
+    const files = (await readdir(directory)).filter((name) =>
+      name.endsWith(suffix),
+    );
     assert.ok(files.length > 1, directory.pathname);
     for (const name of files) {
       const source = await readFile(new URL(name, directory), "utf8");
-      if (source.match(/^import\b.*$/m)?.[0] !== line) missing.push(`${name}: start it with ${line}`);
+      if (source.match(/^import\b.*$/m)?.[0] !== line)
+        missing.push(`${name}: start it with ${line}`);
     }
   }
   assert.deepEqual(missing, []);
@@ -37,6 +44,8 @@ test("importing host-environment.ts removes the Pod's connection variables", () 
     "ADM_POD_UID",
     "ADM_GITHUB_API_URL",
     "ADM_INFISICAL_TOKEN_FROM_ADM",
+    "ADM_AGY_GATEWAY_URL",
+    "ADM_AGY_GATEWAY_TOKEN_FILE",
   ]) {
     assert.equal(process.env[name], undefined, name);
   }

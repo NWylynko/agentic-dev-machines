@@ -2,21 +2,31 @@ mod agent_queue;
 mod agent_slots;
 mod agent_states;
 mod agents_file;
+mod agy_gateway;
 mod auto_name;
+mod bot_keys;
+mod bot_maker;
 mod bot_messages;
 mod claude_agents;
 mod claude_login;
+mod claude_usage;
 mod client_release;
+mod cluster;
+mod cluster_requirements;
 mod connectors;
+mod controller_rollout;
 mod create_dialogue;
+mod dev_images;
 mod diagnostics;
 mod external_mcp;
 mod failover;
+mod helm_install;
 mod herdr;
 mod image_builds;
 mod images;
 mod infisical;
 mod installation_defaults;
+mod last_restart;
 mod lease;
 mod lifecycle;
 mod lifecycle_http;
@@ -26,13 +36,16 @@ mod loops;
 mod lost_agents;
 mod manager_messages;
 mod models;
+mod no_control;
 mod node_cache;
+mod node_files;
 mod node_report;
 mod pod_wait;
 mod port_forward;
 mod provider_auth;
 mod provider_auth_routes;
 mod published_releases;
+mod refused_prompt;
 mod registry_pull;
 mod repo_registry;
 mod repos;
@@ -43,11 +56,14 @@ mod setup;
 mod setup_connection;
 mod setup_control_plane;
 mod shell_sessions;
+mod storage_classes;
 mod storage_report;
 mod system_log;
 mod templates;
 mod termination;
 mod token_digest;
+mod token_use;
+mod turned_away;
 mod update;
 mod update_check;
 mod workspace_egress;
@@ -187,9 +203,9 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
-    /// Open an agent in its own harness (Pi or Claude Code), like adm NAME.
+    /// Open an agent in its own harness (Pi, Claude Code or agy), like adm NAME.
     ///
-    /// Leaving: in Claude Code, Ctrl-b d detaches and leaves it running. Ctrl-C goes to Claude Code, and twice quits it. In Pi, Ctrl-C detaches and the agent keeps running.
+    /// Leaving: in Claude Code, Ctrl-b d detaches and leaves it running. Ctrl-C goes to Claude Code, and twice quits it. In Pi and agy, Ctrl-C detaches and the agent keeps running.
     Attach {
         name: String,
         /// Show runtime diagnostics (Pi only).
@@ -406,6 +422,21 @@ pub enum Action {
         #[arg(long)]
         json: bool,
     },
+    /// Show how much of the Claude 5-hour and 7-day limits is used, and when they reset.
+    ///
+    /// The newest numbers any running Claude Code agent or bot got, with their age.
+    /// With --by, the tokens that agents and bots used instead, destroyed ones included.
+    Usage {
+        /// Show the tokens used per ticket, agent or model.
+        #[arg(long, value_enum)]
+        by: Option<token_use::By>,
+        /// With --by: tokens used within this time, such as 24h or 30d [default: 7d]
+        #[arg(long, value_parser = loops::parse_interval, requires = "by")]
+        since: Option<u64>,
+        /// Print the numbers as JSON; one that isn't known is null.
+        #[arg(long)]
+        json: bool,
+    },
     /// The cluster image cache and the images in each workspace's Docker.
     Images {
         #[command(subcommand)]
@@ -424,7 +455,7 @@ pub enum Action {
         follow: bool,
     },
     /// Configure workspace defaults and optionally install the cluster controller.
-    Setup,
+    Setup(storage_classes::StorageOptions),
     /// Connect this client to an already-installed cluster without changing it.
     Connect,
     /// Update the managed CLI and the cluster's controller; workspaces keep their images.
@@ -468,6 +499,9 @@ pub enum Action {
         /// Role image to run instead of the release's adm-code/adm-bot or a custom image's `latest` build (one workspace only).
         #[arg(long, value_name = "IMAGE")]
         image: Option<String>,
+        /// Bot only: give the bot a headless Chromium browser in a separate, isolated Pod that can reach only the public internet.
+        #[arg(long)]
+        browser: bool,
     },
     #[command(name = "__update-services", hide = true)]
     UpdateServices {
@@ -507,6 +541,18 @@ pub enum Action {
     ExternalMcp {
         #[command(subcommand)]
         command: external_mcp::ExternalMcpAction,
+    },
+    /// Let one service, such as your own website, pass your messages to one bot and read its answers.
+    #[command(name = "bot-key")]
+    BotKey {
+        #[command(subcommand)]
+        command: bot_keys::BotKeyAction,
+    },
+    /// Let one service, such as your own website, make bots without control, and list and delete those.
+    #[command(name = "bot-maker-key")]
+    BotMakerKey {
+        #[command(subcommand)]
+        command: bot_maker::BotMakerKeyAction,
     },
     /// Edit the installation-wide AGENTS.md shared by every coding agent.
     #[command(name = "agents-file")]
@@ -1030,10 +1076,16 @@ fn finish_prompt_wait(name: &str, turn: &Value, timeout: Duration, json: bool) -
             "{name} is still running after {}; the turn continues. Follow it with adm status {name} and adm history {name}",
             format_wait(timeout)
         ),
-        Some("waiting") => anyhow::bail!(
-            "{name} is waiting on its own question; answer it with adm {name}: {}",
-            serde_json::to_string(&turn["pendingQuestions"]).unwrap_or_default()
-        ),
+        Some("waiting") => {
+            // None while Claude hasn't written its question down yet, and for
+            // a screen that isn't a question (ADM-343).
+            let question = question_lines(turn);
+            let separator = if question.is_empty() { "" } else { ":\n" };
+            anyhow::bail!(
+                "{name} is waiting on its own question; answer it with adm {name}{separator}{}",
+                question.join("\n")
+            )
+        }
         _ => anyhow::bail!(
             "the workspace runtime did not report how the turn ended (it may predate adm prompt --wait; run adm update-workspace {name}): {turn}"
         ),
@@ -1146,8 +1198,10 @@ fn workspace_list_value(
 /// `claude+pi` workspace exists (TASK-255). `none` is a workspace with no
 /// agent, just a shell (TASK-268).
 fn workspace_harness(workspace: &Value) -> &'static str {
-    if workspace["harness"] == "claude" {
-        "claude"
+    if workspace["harness"] == claude_agents::CLAUDE_HARNESS {
+        claude_agents::CLAUDE_HARNESS
+    } else if workspace["harness"] == claude_agents::AGY_HARNESS {
+        claude_agents::AGY_HARNESS
     } else if workspace["harness"] == claude_agents::NO_AGENT_HARNESS {
         claude_agents::NO_AGENT_HARNESS
     } else if workspace["runtime_status"]["claudeCode"] == true {
@@ -1237,6 +1291,7 @@ fn workspace_summary(workspace: &Value, activity: &Value) -> [String; 12] {
         match workspace["runtime_status"]["diskBytes"].as_u64() {
             _ if phase == "deleted" => "—".to_owned(),
             Some(bytes) => longhorn_storage::gib(bytes),
+            None if workspace["runtime_status"]["diskUnavailable"].is_string() => "—".to_owned(),
             None => "unknown".to_owned(),
         },
         workspace["workspace_image"]
@@ -1333,6 +1388,7 @@ fn workspace_status(cli: &Cli, name: &str) -> Result<Value> {
             "status": activity["status"],
             "error": activity["error"],
             "pendingQuestions": activity.get("pendingQuestions"),
+            "waitsFor": workspace.runtime_status.as_ref().and_then(|status| status.get("waitsFor")),
             "selectedModel": workspace.runtime_status.as_ref().and_then(|status| status.get("selectedModel")),
             "wakeup": workspace.runtime_status.as_ref().and_then(|status| status.get("wakeup")).filter(|wakeup| !wakeup.is_null()),
             "loops": workspace.runtime_status.as_ref().and_then(|status| status.get("loops")).filter(|loops| !loops.is_null()),
@@ -1435,6 +1491,9 @@ fn print_status(status: &Value) {
         Some("claude") => println!(
             "Harness: claude (Claude Code in tmux session claude, not Pi; open it with adm {name})"
         ),
+        Some(claude_agents::AGY_HARNESS) => println!(
+            "Harness: agy (Antigravity CLI over ACP, not Pi; use adm prompt {name}, adm history {name} and adm status {name})"
+        ),
         Some(claude_agents::NO_AGENT_HARNESS) => {
             println!("Harness: none (no agent; open a shell with adm {name})")
         }
@@ -1473,6 +1532,9 @@ fn print_status(status: &Value) {
         && kind != "stop"
     {
         println!("In progress: {kind}, {stage}");
+    }
+    if let Some(line) = last_restart::status_line(&status["workspace"]) {
+        println!("{line}");
     }
     for line in agent_queue::status_lines(&status["workspace"], &status["activity"]) {
         println!("{line}");
@@ -1585,17 +1647,24 @@ fn chat_cleared_line(clear: &Value) -> Option<String> {
     })
 }
 
-/// What a waiting Claude Code agent asks (TASK-161): its AskUserQuestion,
-/// read from Claude's transcript by the runner.
+/// What a waiting Claude Code agent asks (TASK-161), with its heading.
 fn pending_question_lines(workspace: &Value, activity: &Value) -> Vec<String> {
-    let Some(questions) = activity["pendingQuestions"].as_array() else {
-        return Vec::new();
-    };
-    let name = workspace["name"].as_str().unwrap_or("NAME");
-    let mut lines = vec![format!(
-        "Waiting on its own question (answer it with adm {name}):"
-    )];
-    for question in questions {
+    let mut lines = question_lines(activity);
+    if !lines.is_empty() {
+        let name = workspace["name"].as_str().unwrap_or("NAME");
+        lines.insert(
+            0,
+            format!("Waiting on its own question (answer it with adm {name}):"),
+        );
+    }
+    lines
+}
+
+/// The `pendingQuestions` of an activity or a waited-for turn: Claude's
+/// AskUserQuestion, read from its transcript by the runner.
+fn question_lines(waiting: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    for question in waiting["pendingQuestions"].as_array().into_iter().flatten() {
         let header = question["header"]
             .as_str()
             .map(|header| format!("{header}: "))
@@ -1628,9 +1697,15 @@ fn print_summary_errors(status: &Value) {
         workspace["name"].as_str().unwrap_or("unknown"),
         workspace["id"].as_str().unwrap_or("unknown")
     );
+    // The Pod wasn't read, so nothing is known about the agent either (ADM-315).
+    let unread = activity["status"] == "unavailable"
+        && activity["error"].is_string()
+        && activity["error"] == workspace["runtime_status"]["error"];
     if workspace["phase"] != "deleted" {
         if let Some(error) = workspace["runtime_status"]["error"].as_str() {
-            if workspace["runtime_status"]["podPhase"] == "Failed" {
+            if unread {
+                println!("State unknown for {identity}: {error}");
+            } else if workspace["runtime_status"]["podPhase"] == "Failed" {
                 println!("Runtime failure for {identity}: {error}");
             } else {
                 println!("Runtime unavailable for {identity}: {error}");
@@ -1641,13 +1716,13 @@ fn print_summary_errors(status: &Value) {
             println!("Runtime unavailable for {identity}: workspace Pod is missing");
         }
     }
-    if let Some(error) = activity["error"].as_str() {
+    if let Some(error) = activity["error"].as_str().filter(|_| !unread) {
         match activity["status"].as_str() {
             Some("unavailable") => println!("Agent unavailable for {identity}: {error}"),
             Some("error") => println!("Agent failure for {identity}: {error}"),
             _ => println!("Agent error for {identity}: {error}"),
         }
-    } else if activity["status"] == "unavailable" {
+    } else if activity["status"] == "unavailable" && !unread {
         println!("Agent unavailable for {identity}: workspace runtime did not report a cause");
     }
     if let Some(agents_file) = workspace["runtime_status"].get("agentsFile") {
@@ -1692,6 +1767,9 @@ fn print_summary_errors(status: &Value) {
     if let Some(error) = workspace["last_error"].as_str() {
         println!("Workspace failure for {identity}: {error}");
     }
+    if let Some(line) = refused_prompt::summary_line(workspace) {
+        println!("{line}");
+    }
 }
 
 /// A stored model as `PROVIDER/ID`.
@@ -1723,6 +1801,8 @@ fn print_inspect(status: &Value) -> Result<()> {
         ("Pi model", "model"),
         ("Herdr space", "herdr_space"),
         ("Manager", "manager"),
+        ("Control", "no_control"),
+        ("Browser", "browser_image"),
         ("Harness", "harness"),
         ("Effort", "effort"),
         ("MCP connectors", "connectors"),
@@ -1731,14 +1811,25 @@ fn print_inspect(status: &Value) -> Result<()> {
         ("Created at", "created_at"),
         ("Last error", "last_error"),
     ] {
-        // A Claude Code agent's model is Claude's.
-        let label = if key == "model" && workspace["harness"] == "claude" {
+        // A Claude Code or agy agent's model is its own harness's.
+        let label = if key == "model"
+            && matches!(
+                workspace["harness"].as_str(),
+                Some(claude_agents::CLAUDE_HARNESS | claude_agents::AGY_HARNESS)
+            ) {
             "Model"
         } else {
             label
         };
         let value = &workspace[key];
+        let own = &workspace["own_connector"];
         let rendered = match value {
+            // Only this bot has it (ADM-386).
+            Value::Array(_) if key == "connectors" && own.is_object() => format!(
+                "{}, its own ({})",
+                own["name"].as_str().unwrap_or("?"),
+                own["url"].as_str().unwrap_or("?")
+            ),
             // Created before ADM-218 without --mcp: every installation connector.
             Value::Null if key == "connectors" => "all".to_owned(),
             Value::Array(names) if key == "connectors" && names.is_empty() => "none".to_owned(),
@@ -1758,6 +1849,14 @@ fn print_inspect(status: &Value) -> Result<()> {
                 Some(name) => format!("{name} ({id})"),
                 None => id.clone(),
             },
+            Value::Bool(true) if key == "no_control" => "none (--no-control)".to_owned(),
+            Value::Null if key == "no_control" && workspace["role"] == "bot" => {
+                "coding agents and other bots".to_owned()
+            }
+            Value::String(_) if key == "browser_image" => "yes".to_owned(),
+            Value::Null if key == "browser_image" && workspace["role"] == "bot" => {
+                "none".to_owned()
+            }
             Value::Null => "—".to_owned(),
             Value::String(text) => text.clone(),
             _ => serde_json::to_string(value)?,
@@ -1849,6 +1948,10 @@ fn is_claude(workspace: &workspaces::Workspace) -> bool {
     workspace.harness.as_deref() == Some(claude_agents::CLAUDE_HARNESS)
 }
 
+fn is_agy(workspace: &workspaces::Workspace) -> bool {
+    workspace.harness.as_deref() == Some(claude_agents::AGY_HARNESS)
+}
+
 fn has_no_agent(workspace: &workspaces::Workspace) -> bool {
     workspace.harness.as_deref() == Some(claude_agents::NO_AGENT_HARNESS)
 }
@@ -1926,6 +2029,9 @@ fn create_workspace(cli: &Cli, options: &CreateOptions) -> Result<workspaces::Wo
         })),
     )?;
     print_warnings(&receipt);
+    if let Some(image) = receipt["image"].as_str() {
+        eprintln!("adm: image {image}");
+    }
     let operation_id = receipt["operationId"]
         .as_str()
         .context("lifecycle receipt omitted operationId")?;
@@ -2067,6 +2173,20 @@ fn open_agent(
         }
         return open_no_agent_shell(cli, &workspace_power::awake(cli, workspace.clone())?);
     }
+    if is_agy(workspace) {
+        for (given, option) in [
+            (options.new_conversation, "--new"),
+            (options.diagnostics, "--diagnostics"),
+        ] {
+            anyhow::ensure!(
+                !given,
+                "{option} is for a Pi agent; {} runs agy, which has one conversation per workspace",
+                workspace.name
+            );
+        }
+        let workspace = workspace_power::awake(cli, workspace.clone())?;
+        return runtime_access::attach(cli, &workspace, runtime_access::AttachOptions::default());
+    }
     if !is_claude(workspace) {
         let workspace = workspace_power::awake(cli, workspace.clone())?;
         return runtime_access::attach(cli, &workspace, options);
@@ -2154,6 +2274,27 @@ fn run(cli: &Cli) -> Result<()> {
                     return print_created(&workspace, options.json);
                 }
                 return attach_claude(cli, &workspace);
+            }
+            // An agy agent opens in ADM's terminal when created at a terminal.
+            if is_agy(&workspace) {
+                if !attaches_terminal(options) {
+                    return print_created(&workspace, options.json);
+                }
+                eprintln!(
+                    "adm: workspace {} is ready; attaching to its agy agent",
+                    workspace.name
+                );
+                return runtime_access::attach(
+                    cli,
+                    &workspace,
+                    runtime_access::AttachOptions::default(),
+                )
+                .with_context(|| {
+                    format!(
+                        "workspace {} was created with ID {}, but attach failed; recover with `adm attach {}`",
+                        workspace.name, workspace.id, workspace.id
+                    )
+                });
             }
             // No agent (TASK-268): a terminal gets the workspace's shell.
             if has_no_agent(&workspace) {
@@ -2496,6 +2637,11 @@ fn run(cli: &Cli) -> Result<()> {
                         workspace.name,
                         workspace.name
                     );
+                    anyhow::ensure!(
+                        !is_agy(&workspace),
+                        "{} runs agy, whose model is fixed at create (adm create --harness agy --model ID)",
+                        workspace.name
+                    );
                     models::fit_to_harness("pi", &models::typed_model(model))
                 })
                 .transpose()?;
@@ -2654,13 +2800,19 @@ fn run(cli: &Cli) -> Result<()> {
         Action::Storage { json } => storage_report::run_storage(cli, *json),
         Action::Nodes { json } => node_report::run(cli, *json),
         Action::Timeline { names, since, json } => agent_states::run(cli, names, *since, *json),
+        Action::Usage {
+            by: Some(by),
+            since,
+            json,
+        } => token_use::run(cli, *by, *since, *json),
+        Action::Usage { json, .. } => claude_usage::run(cli, *json),
         Action::Images { command } => images::run_images(cli, command),
         Action::SystemLog {
             service,
             since,
             follow,
         } => system_log::run(cli, service.as_deref(), since, *follow),
-        Action::Setup => setup::run(cli),
+        Action::Setup(options) => setup::run(cli, options),
         Action::Connect => setup::connect(cli),
         Action::Update {
             version,
@@ -2682,7 +2834,14 @@ fn run(cli: &Cli) -> Result<()> {
             workspaces,
             operation_id,
             image,
-        } => update::update_workspaces(cli, workspaces, operation_id.as_deref(), image.as_deref()),
+            browser,
+        } => update::update_workspaces(
+            cli,
+            workspaces,
+            operation_id.as_deref(),
+            image.as_deref(),
+            *browser,
+        ),
         Action::Resize {
             workspace,
             cpu,
@@ -2728,6 +2887,8 @@ fn run(cli: &Cli) -> Result<()> {
         Action::Repos { command } => repos::run(cli, command),
         Action::Infisical { command } => infisical::run(cli, command),
         Action::ExternalMcp { command } => external_mcp::run(cli, command),
+        Action::BotKey { command } => bot_keys::run(cli, command),
+        Action::BotMakerKey { command } => bot_maker::run(cli, command),
         Action::AgentsFile { show } => agents_file::run(cli, *show),
         Action::Settings { action } => settings::run(cli, action.as_ref()),
         Action::Template { action } => templates::run(cli, action),
@@ -3213,7 +3374,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
         || !matches!(
             cli.command,
             Action::Completions { .. }
-                | Action::Setup
+                | Action::Setup(_)
                 | Action::Update { .. }
                 | Action::UpdateServices { .. }
                 | Action::LifecycleServe { .. }
@@ -3274,6 +3435,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
     let bot_default = setup::create_image(cli, &config, "bot")?;
     let workspace_default = setup::default_role_image(cli, "WORKSPACE_IMAGE")?;
     let repositories_default = setup::default_role_image(cli, "REPOSITORIES_IMAGE")?;
+    let browser_default = setup::default_role_image(cli, "CODE_IMAGE")?;
     let renders_manifest = matches!(cli.command, Action::Manifest(_));
     match &mut cli.command {
         Action::Create(options) | Action::Manifest(options) => {
@@ -3302,6 +3464,7 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
             }
             options.workspace_image = workspace_default;
             options.repositories_image = repositories_default;
+            options.browser_image = browser_default;
             if arguments.value_source("storage_class") == Some(ValueSource::DefaultValue)
                 && let Some(storage_class) = config.storage_class
             {

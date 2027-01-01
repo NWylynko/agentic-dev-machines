@@ -1,5 +1,12 @@
 {
   "suites": {
+    "pi-patch": {
+      "command": [
+        "node",
+        "scripts/test-pi-interactive-patch.mjs"
+      ],
+      "language": "node@24.18.0"
+    },
     "rust": {
       "command": [
         "cargo",
@@ -19,7 +26,8 @@
         "tests/lifecycle-rbac.test.mjs",
         "tests/cluster/status-row.test.mjs",
         "tests/cluster/wait.test.mjs",
-        "tests/cluster/run-on-throwaway-machine.test.mjs"
+        "tests/cluster/run-on-throwaway-machine.test.mjs",
+        "tests/cluster/throwaway-cluster.test.mjs"
       ],
       "language": "node@24.18.0"
     },
@@ -49,11 +57,73 @@
         "tests/image-layers.test.mjs",
         "tests/ci-plan.test.mjs",
         "tests/publish.test.mjs",
+        "tests/repositories-suite.test.mjs",
         "tests/assemble-release.test.mjs",
         "tests/release-notes.test.mjs",
+        "tests/release-pick.test.mjs",
+        "tests/release-report.test.mjs",
+        "tests/cluster/download.test.mjs",
         "tests/dejavu.test.mjs"
       ],
       "language": "node@24.18.0"
+    },
+    "workspaces": {
+      "command": [
+        "node",
+        "--test",
+        "--test-concurrency=1",
+        "tests/cluster/cluster.test.mjs"
+      ],
+      "language": "node@24.18.0",
+      "one_result": true,
+      "max_age_hours": 24
+    },
+    "queue": {
+      "command": [
+        "node",
+        "--test",
+        "--test-concurrency=1",
+        "tests/cluster/agent-queue.test.mjs"
+      ],
+      "language": "node@24.18.0",
+      "one_result": true,
+      "max_age_hours": 24
+    },
+    "storage": {
+      "command": [
+        "node",
+        "--test",
+        "--test-concurrency=1",
+        "tests/cluster/storage.test.mjs"
+      ],
+      "language": "node@24.18.0",
+      "max_age_hours": 24
+    },
+    "images": {
+      "command": [
+        "image/smoke-every-role.sh"
+      ],
+      "language": "node@24.18.0",
+      "one_result": true,
+      "max_age_hours": 24
+    },
+    "repositories": {
+      "command": [
+        "docker",
+        "run",
+        "--rm",
+        "--init",
+        "--privileged",
+        "--device",
+        "/dev/fuse",
+        "--user",
+        "1000:1000",
+        "repositories-test:ci",
+        "1"
+      ],
+      "language": "node@24.18.0",
+      "one_result": true,
+      "max_age_hours": 24
     }
   }
 }

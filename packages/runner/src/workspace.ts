@@ -66,7 +66,13 @@ import {
   workspaceBranchList,
   workspaceBranches,
 } from "./navigation.ts";
+import {
+  countCompactions,
+  readPiTokenUse,
+  recordPiCommit,
+} from "./pi-token-use.ts";
 import { clearWorkspaceInputQueue, workspaceInputQueue } from "./queue.ts";
+import type { TokenUse } from "./token-use.ts";
 import type { Message } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
 import type {
@@ -82,6 +88,7 @@ import { dockerResetExtension } from "./docker-reset.ts";
 import { clockExtension } from "./clock.ts";
 import { diskFullExtension } from "./disk-full.ts";
 import { managerMessageExtension } from "./manager-messages.ts";
+import { AgySession, agyAgentUnsupported } from "./agy-agent.ts";
 import {
   CLAUDE_INPUT_BOX_IN_USE,
   ClaudeCodeSession,
@@ -113,6 +120,15 @@ import {
 } from "./fresh-conversation.ts";
 import { coalesced } from "./coalesce.ts";
 import { shortReason } from "./drain.ts";
+import {
+  isOwnerRequest,
+  OWNER_MESSAGES_KEPT,
+  OWNER_REQUEST_PREFIX,
+  OwnerMessagesDocument,
+  ownerRequestId,
+  type OwnerTurn,
+  type OwnerTurnAnswer,
+} from "./owner-messages.ts";
 import {
   type ChatClear,
   cameFirst,
@@ -203,6 +219,60 @@ export function entryEvent(
       },
     };
   return undefined;
+}
+
+/** `resume()`'s prompt, which goes on with the turn whose model call failed. */
+const RESUMED_REQUEST =
+  /^Continue the unanswered request from assistant error entry (\d+)\.$/;
+
+/**
+ * The last turn in `entries`, or the last one that read `requestId`. A prompt
+ * begins a turn when nothing was left to do after the model's last answer;
+ * else it goes on with the one before. Without the chat's start (`whole`), the
+ * first turn of the list may have begun earlier, so it is not told.
+ */
+function ownerTurnIn(
+  entries: EntryRecord[],
+  requestId: string | undefined,
+  whole: boolean,
+): OwnerTurn | undefined {
+  let turn: (OwnerTurn & { sent: string[] }) | undefined;
+  let found: typeof turn;
+  let ended = whole;
+  for (const entry of entries) {
+    if (entry.kind === "adm.message")
+      turn?.sent.push(String((entry.data as { text?: unknown })?.text ?? ""));
+    const message = entry.model?.[0];
+    if (message?.role === "user") {
+      const text = textContent(message.content);
+      if (ended && !(turn && RESUMED_REQUEST.test(text))) {
+        turn = {
+          id: String(Number(entry.id)),
+          requestIds: [],
+          state: "working",
+          text: null,
+          sent: [],
+        };
+        if (!requestId) found = turn;
+      }
+      ended = false;
+      const id = ownerRequestId(text);
+      if (id) turn?.requestIds.push(id);
+      if (id && id === requestId) found = turn;
+    } else if (message?.role === "assistant") {
+      const { stopReason } = message;
+      ended = stopReason !== "toolUse";
+      if (turn)
+        turn.state = !ended
+          ? "working"
+          : stopReason === "error" || stopReason === "aborted"
+            ? "failed"
+            : "finished";
+    }
+  }
+  if (!found) return undefined;
+  const { sent, ...told } = found;
+  return { ...told, text: sent.length ? sent.join("\n\n") : null };
 }
 
 /** What a loop's run waits for, by the code its delivery was refused with. */
@@ -297,11 +367,18 @@ export class Workspace {
     typeof createScheduleExtension
   >["wakeupTask"];
   private commitObservation: { detach(): void };
+  private tokenUse?: TokenUse;
   private sandbox?: CodemodeSandbox;
   private connectors?: WorkspaceConnectors;
   browser?: WorkspaceBrowser;
   /** Claude Code in tmux, for harness claude: Pi takes no turns (TASK-141). */
   claudeCode?: ClaudeCodeSession;
+  /** Antigravity CLI over ACP, for harness agy: Pi takes no turns (ADM-393). */
+  agy?: AgySession;
+  /** Non-Pi agent driving this workspace (Claude Code or agy), if any. */
+  get externalAgent(): ClaudeCodeSession | AgySession | undefined {
+    return this.claudeCode ?? this.agy;
+  }
   private constructor(
     config: WorkspaceConfig,
     harness: Workspace["harness"],
@@ -314,6 +391,9 @@ export class Workspace {
     loopTask: Workspace["loopTask"],
     wakeupTask: Workspace["wakeupTask"],
     connectors?: WorkspaceConnectors,
+    agentsFile?: WorkspaceAgentsFile,
+    connectorLifecycle?: ConnectorLifecycle,
+    runnerStateDirectory?: string,
   ) {
     this.config = config;
     if (config.harness === "claude") {
@@ -355,6 +435,14 @@ export class Workspace {
           pendingWakeupNote(wakeup, wakeup?.pendingRequestId || undefined),
         );
       };
+    } else if (config.harness === "agy") {
+      this.agy = new AgySession(config, {
+        runnerStateDirectory,
+        connectors,
+        agentsFile,
+        connectorLifecycle,
+        assertActive,
+      });
     }
     this.harness = harness;
     this.conversation = conversation;
@@ -371,6 +459,7 @@ export class Workspace {
     this.commitObservation = harness.observeCommits({
       advance: (publication) => {
         this.events.emit("commit");
+        if (this.tokenUse) recordPiCommit(this.tokenUse, publication);
         return this.cacheWarming.observeCommit(publication);
       },
       // The Session ended: close() is already under way or the storage failed,
@@ -487,7 +576,14 @@ export class Workspace {
     runtimeProvider?: string,
     availability?: LifecycleAuthorityAvailability,
     connectorLifecycle?: ConnectorLifecycle,
+    tokenUse?: TokenUse,
   ): Promise<Workspace> {
+    if (config.harness === "agy" && config.role !== "coding")
+      throw new ApiError(
+        400,
+        "INVALID_HARNESS",
+        "harness agy is only for coding workspaces; agy bots are not supported yet",
+      );
     if (!passive) await assertActive();
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await chmod(directory, 0o700);
@@ -542,6 +638,7 @@ export class Workspace {
     );
     const schedule = createScheduleExtension(
       config.role === "bot",
+      config.noControl === true,
       (loopId, requestId, generation, conversationId, call) => {
         if (!openedWorkspace)
           throw new Error("Workspace is not ready to admit scheduled input");
@@ -593,27 +690,37 @@ export class Workspace {
         // workspace's connectors.
         connectors = new WorkspaceConnectors(
           connectorLifecycle,
-          // Claude Code connects by itself; its runner only reads the catalog.
-          config.harness === "claude" ? undefined : registry,
+          // Claude Code and agy do not use Pi's connector tools.
+          config.harness === "claude" || config.harness === "agy"
+            ? undefined
+            : registry,
           assertActive,
           config.hiddenTools,
         );
         await connectors.reconcile();
       }
       if (
-        config.role === "coding" &&
         config.environment === "pod" &&
-        !passive
+        !passive &&
+        (config.role === "coding" ||
+          (config.role === "bot" && Boolean(config.browserUrl)))
       ) {
-        // Pod coding workspaces only: bots never get a browser.
         browser = new WorkspaceBrowser(
-          config.localRoot!,
+          config.role === "bot"
+            ? { url: config.browserUrl! }
+            : { workspaceRoot: config.localRoot! },
           registry,
           assertActive,
         );
         browser.open();
-        if (config.repositories) registry.install(ignoredFilesExtension);
       }
+      if (
+        config.role === "coding" &&
+        config.environment === "pod" &&
+        !passive &&
+        config.repositories
+      )
+        registry.install(ignoredFilesExtension);
       if (config.environment === "pod" && !passive)
         registry.install(workspaceStorageExtension(config.role));
       if (config.environment === "pod" && !passive)
@@ -730,7 +837,10 @@ export class Workspace {
             ? Number(openedWorkspace.conversation.id)
             : undefined,
       );
-      const harnessModels = cacheWarming.wrapModels();
+      const warmingModels = cacheWarming.wrapModels();
+      const harnessModels = tokenUse
+        ? countCompactions(tokenUse, warmingModels)
+        : warmingModels;
       const fencedStorage = new Proxy(storage, {
         get(target, property) {
           if (property === "commit")
@@ -801,8 +911,16 @@ export class Workspace {
         schedule.loopTask,
         schedule.wakeupTask,
         connectors,
+        agentsFile,
+        connectorLifecycle,
+        directory,
       );
       openedWorkspace = workspace;
+      if (tokenUse) {
+        workspace.tokenUse = tokenUse;
+        // Not awaited: an agent never waits for its old counts.
+        void readPiTokenUse(tokenUse, storage);
+      }
       workspace.resources = resources;
       workspace.agentsFile = agentsFile;
       workspace.browser = browser;
@@ -946,7 +1064,7 @@ export class Workspace {
     message: UserInput,
     requestId?: string,
     whenBusy: "steer" | "followUp" | "reject" = "steer",
-  ) {
+  ): Promise<{ submissionId?: number; status: string }> {
     // Before the connector refresh, so a prompt that can't run fails at once,
     // but admitted, so a runner that lost the workspace says that instead.
     if (!this.config.model)
@@ -955,6 +1073,10 @@ export class Workspace {
     await this.connectors?.refresh();
     return this.withAdmission(async () => {
       this.requireModel();
+      // Pi knows a request ID only in its own conversation.
+      const owners = isOwnerRequest(requestId);
+      if (owners && (await this.chatOfOwnerMessage(requestId!)))
+        return { status: "admitted" };
       await this.freshConversationIfCacheExpired(this.conversation.id);
       const submissionId = await this.submitTurn(
         this.conversation,
@@ -965,9 +1087,99 @@ export class Workspace {
           whenBusy,
         },
         context,
+        owners
+          ? async (tx) => {
+              const { messages } = await tx.doc(OwnerMessagesDocument);
+              messages.push({
+                requestId: requestId!,
+                conversationId: Number(this.conversation.id),
+              });
+              if (messages.length > OWNER_MESSAGES_KEPT) messages.shift();
+            }
+          : undefined,
       );
       return { submissionId: Number(submissionId), status: "admitted" };
     });
+  }
+
+  /** The conversation that took one of the owner's messages (ADM-379). */
+  private async chatOfOwnerMessage(requestId: string) {
+    const taken = await this.harness.snapshot(OwnerMessagesDocument, context);
+    return taken?.messages.find((message) => message.requestId === requestId)
+      ?.conversationId;
+  }
+
+  /**
+   * What the owner's website sees (ADM-379): what the bot does now, and its
+   * last turn, or the one that read the message `requestId`. Of a turn only
+   * what the bot sent the user, since its other output is private.
+   */
+  async ownerTurn(requestId?: string): Promise<OwnerTurnAnswer> {
+    let conversation = this.conversation;
+    let known = true;
+    if (requestId) {
+      const id = await this.chatOfOwnerMessage(
+        `${OWNER_REQUEST_PREFIX}${requestId}`,
+      );
+      const chat =
+        id !== undefined &&
+        (await this.harness.conversation(
+          id as unknown as ConversationId,
+          context,
+        ));
+      if (chat) conversation = chat;
+      else known = false;
+    }
+    for (;;) {
+      const turn = known
+        ? await this.readOwnerTurn(conversation, requestId)
+        : undefined;
+      const { status } = await this.status();
+      const answer = {
+        status:
+          status === "running"
+            ? ("working" as const)
+            : status === "idle"
+              ? ("idle" as const)
+              : ("error" as const),
+        known,
+      };
+      if (!turn) return { ...answer, turn: null };
+      const { newest, ...told } = turn;
+      if (told.state === "working" && status !== "running") {
+        // It ended since it was read, unless nothing was written.
+        const now = await this.readOwnerTurn(conversation, requestId);
+        if (now?.newest !== newest) continue;
+        told.state = "failed";
+      }
+      if (told.state === "working") told.text = null;
+      return { ...answer, turn: told };
+    }
+  }
+
+  /** From the newest entry back to the prompt that began the turn. */
+  private async readOwnerTurn(conversation: Conversation, requestId?: string) {
+    const entries: EntryRecord[] = [];
+    let cursor: Parameters<typeof conversation.entries>[2];
+    for (;;) {
+      const page = await conversation.entries(
+        { order: "descending" },
+        1000,
+        cursor,
+        context,
+      );
+      entries.unshift(...page.items.toReversed());
+      cursor = page.next;
+      const found = ownerTurnIn(entries, requestId, cursor === undefined);
+      if (found || cursor === undefined)
+        return (
+          found && {
+            ...found,
+            id: `${Number(conversation.id)}:${found.id}`,
+            newest: Number(entries.at(-1)!.id),
+          }
+        );
+    }
   }
 
   /**
@@ -977,7 +1189,7 @@ export class Workspace {
   renamed(name: string) {
     if (this.config.name === name) return;
     this.config = { ...this.config, name };
-    if (this.claudeCode) this.claudeCode.config.name = name;
+    if (this.externalAgent) this.externalAgent.config.name = name;
   }
 
   private requireModel() {
@@ -997,7 +1209,7 @@ export class Workspace {
    * from. Returns whether it switched. Runs while admitted.
    */
   private async freshConversationIfCacheExpired(from: ConversationId) {
-    if (this.config.role !== "bot" || this.claudeCode) return false;
+    if (this.config.role !== "bot" || this.externalAgent) return false;
     if (Number(from) !== Number(this.conversation.id)) return false;
     const inspection = await this.harness.inspect(context);
     if (
@@ -1043,8 +1255,8 @@ export class Workspace {
    * before it. Before any, when this runner started.
    */
   async lastWorkedAt() {
-    if (this.claudeCode)
-      return (await this.claudeCode.lastWorkedAt()) ?? this.openedAt;
+    if (this.externalAgent)
+      return (await this.externalAgent.lastWorkedAt()) ?? this.openedAt;
     const at = await this.lastAnswerAt(this.conversation);
     if (at !== undefined) return at;
     const { branches } = await workspaceBranches(this.harness);
@@ -1140,6 +1352,7 @@ export class Workspace {
    */
   async clearChat(by: ChatClear["by"]) {
     this.requireBotChat();
+    if (this.agy) throw agyAgentUnsupported("clear");
     const cleared = this.claudeCode
       ? // Admitted, so no wakeup is typed into the clear.
         await this.withAdmission(() => this.claudeCode!.clearChat(by))
@@ -1199,6 +1412,7 @@ export class Workspace {
   /** The newest message the bot has read, unless its chat began with it. */
   async newestMessage() {
     if (this.claudeCode) return this.claudeCode.newestMessage();
+    if (this.agy) throw agyAgentUnsupported("clear");
     const { items } = await this.conversation.entries(
       { order: "descending" },
       1000,
@@ -1377,7 +1591,7 @@ export class Workspace {
 
   private clearedInputs = new Map<
     string,
-    { submissionId: number; status: string }
+    { submissionId?: number; status: string }
   >();
 
   // The conversation's own model; reads no catalogue and makes no provider
@@ -1530,16 +1744,17 @@ export class Workspace {
     return (
       !this.passive &&
       !this.closed &&
+      !this.agy &&
       (!!this.config.model || !!this.claudeCode)
     );
   }
 
-  /** Pi onboards a new bot; a Claude bot's Claude takes its own first turn. */
+  /** Pi onboards a new bot; a non-Pi bot takes its own first turn. */
   private onboardsPi() {
     return (
       this.config.role === "bot" &&
       !!this.config.onboardingRequired &&
-      !this.claudeCode
+      !this.externalAgent
     );
   }
 
@@ -1550,6 +1765,10 @@ export class Workspace {
   }
 
   async activate() {
+    if (this.agy && !this.passive && !this.closed) {
+      if (await this.agy.hasSavedSession()) this.agy.startBackground();
+      return;
+    }
     if (!this.startsDurableWork()) return;
     if (this.onboardsPi()) await this.admitOnboarding();
     this.harness.resume();
@@ -1825,10 +2044,7 @@ export class Workspace {
       const latestTurn = entries[latestTurnIndex];
       const message = latestTurn?.model?.[0];
       if (message?.role === "user" && typeof message.content === "string") {
-        const match =
-          /^Continue the unanswered request from assistant error entry (\d+)\.$/.exec(
-            message.content,
-          );
+        const match = RESUMED_REQUEST.exec(message.content);
         if (match) {
           const sourceEntryId = match[1]!;
           const submission = await this.conversation.submit(
@@ -2769,7 +2985,7 @@ export class Workspace {
   /** Calls `changed` whenever `unfinishedWork` may have a new answer. */
   async whenWorkChanges(changed: () => void) {
     this.events.on("commit", changed);
-    const unwatch = await this.claudeCode?.whenSessionChanges(changed);
+    const unwatch = await this.externalAgent?.whenSessionChanges(changed);
     return () => {
       this.events.off("commit", changed);
       unwatch?.();
@@ -2778,14 +2994,14 @@ export class Workspace {
 
   /**
    * What a stop still waits for (ADM-68): the turn, a user's shell command,
-   * active goals, Claude Code's own question. A loop or wakeup waiting for its
-   * time is none. With `force`, aborts it all first and leaves goals open.
+   * active goals, Claude Code's or agy's own question. A loop or wakeup waiting
+   * for its time is none. With `force`, aborts it all first and leaves goals open.
    */
   async unfinishedWork(force: boolean): Promise<string[]> {
-    if (this.claudeCode)
+    if (this.externalAgent)
       return force
-        ? await this.claudeCode.abort().then(() => [])
-        : await this.claudeCode.unfinishedWork();
+        ? await this.externalAgent.abort().then(() => [])
+        : await this.externalAgent.unfinishedWork();
     // Admitted work is in the harness once its admission is over.
     return this.withAdmission(async () => {
       const { tasks } = await this.harness.inspect(context);
@@ -2815,12 +3031,17 @@ export class Workspace {
   /** For adm timeline (ADM-248); undefined while it can't be told. */
   async activity(): Promise<AgentActivity | undefined> {
     if (this.closed) return undefined;
-    if (this.claudeCode) {
-      const { status, backgroundShell } = await this.claudeCode.status();
-      if (status === "unavailable") return undefined;
-      if (status === "waiting") return "waiting";
+    if (this.externalAgent) {
+      const status = await this.externalAgent.status();
+      if (status.status === "unavailable" || status.status === "starting")
+        return undefined;
+      if (status.status === "waiting") return "waiting";
       // As everywhere else, a background shell is no turn.
-      return status === "running" && !backgroundShell ? "working" : "idle";
+      const backgroundShell =
+        "backgroundShell" in status && status.backgroundShell;
+      return status.status === "running" && !backgroundShell
+        ? "working"
+        : "idle";
     }
     const { tasks } = await this.harness.inspect(context);
     return tasks.some(agentIsBusy) ? "working" : "idle";
@@ -2832,7 +3053,7 @@ export class Workspace {
    * stopped for it but gets a new chat, and they move along (ADM-201).
    */
   async idleBlockers(): Promise<string[]> {
-    if (this.claudeCode) return this.claudeCode.idleBlockers();
+    if (this.externalAgent) return this.externalAgent.idleBlockers();
     const work = await this.unfinishedWork(false);
     if (this.config.role === "bot") return work;
     const { loops, wakeup } = await this.schedule();
@@ -2962,6 +3183,8 @@ export class Workspace {
         this.conversation.abort(context, { background: true }),
       );
     for (const cleanup of [
+      // For good: nothing may start agy on this conversation again here.
+      () => this.agy?.shutdown(),
       () => this.kubeEnv?.cleanup(context),
       () => this.localEnv?.cleanup(context),
       () => this.harness.close(context),

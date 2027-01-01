@@ -355,6 +355,7 @@ test(
     const answer = await a.input("NEW JOB", { whenBusy: "reject" });
     assert.equal(answer.status, 202, JSON.stringify(answer.body));
     await a.asked("NEW JOB");
+    await a.saved("NEW JOB");
     await a.idle();
     assert.deepEqual(promptsOf(await a.history()), [
       "FIRST JOB",

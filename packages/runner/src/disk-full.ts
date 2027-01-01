@@ -92,7 +92,7 @@ export function diskFullNote(
           join(scratch, "cache"),
           join(scratch, "ignored"),
         ]);
-        return `This workspace's scratch disk is ${percent}% full (${used} of ${total}): caches and node_modules, which can all be rebuilt.${biggest ? ` Largest: ${biggest}.` : ""} Clear caches (npm cache clean --force, pnpm store prune, go clean -cache -modcache) or delete node_modules you no longer need.`;
+        return `This workspace's scratch disk is ${percent}% full (${used} of ${total}): caches and node_modules, which can all be rebuilt.${biggest ? ` Largest: ${biggest}.` : ""} Delete caches in ${join(scratch, "cache")} or node_modules you no longer need.`;
       }),
     ].filter(Boolean);
     return notes.length ? notes.join("\n") : undefined;

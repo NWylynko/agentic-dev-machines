@@ -288,10 +288,10 @@ fn start_runner_stub(upstreams: PathBuf) -> (String, u16, std::thread::JoinHandl
             } else if first_line.starts_with("GET /health ") {
                 ("200 OK", r#"{"status":"ok"}"#.to_owned())
             } else if first_line.starts_with("GET /v1/provider-auth/providers ") {
-                // Claude Code is logged in, so `--harness claude` is admitted.
+                // Claude Code and agy are logged in, so `--harness claude` and `--harness agy` are admitted.
                 (
                     "200 OK",
-                    r#"[{"provider":"claude","name":"Claude Code","authTypes":["oauth"],"status":"authenticated"}]"#
+                    r#"[{"provider":"claude","name":"Claude Code","authTypes":["oauth"],"status":"authenticated"},{"provider":"agy","name":"Antigravity","authTypes":["oauth"],"status":"authenticated"}]"#
                         .to_owned(),
                 )
             } else if first_line.starts_with("GET /v1/connectors ") {
@@ -622,8 +622,10 @@ fn fixture_with_runner(runner_override: Option<&str>) -> TestFixture {
     fs::write(root.path().join("runner-url"), runner_url).unwrap();
     let kubectl = root.path().join("kubectl");
     fs::write(root.path().join("offline-token"), "fixture-token\n").unwrap();
-    fs::write(&kubectl, r##"#!/usr/bin/env python3
-import fcntl, json, os, pathlib, subprocess, sys
+    support::write_python_kubectl(
+        &kubectl,
+        r##"#!/usr/bin/env python3
+import fcntl, json, os, pathlib, sys
 path = pathlib.Path(__file__).parent / 'cluster.json'
 # The lifecycle renews its Lease while other calls run, and every call reads
 # cluster.json, so files are replaced whole: a half-written one would fail the
@@ -648,11 +650,7 @@ with open(pathlib.Path(__file__).parent / 'kubectl-all-calls', 'a') as calls: ca
 # A test may give nodes, the Pods on them and their metrics (ADM-173).
 # The cluster's own addresses, which workspaces are kept from (ADM-161).
 if args[:2] == ['get','nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services']:
-    print('{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}'); sys.exit(0)
-# The fixture's lifecycle follows them; nothing changes here.
-if args[0] == 'get' and '--watch' in args and args[1] in ('nodes','endpointslices.discovery.k8s.io'):
-    while os.getppid() != 1: __import__('time').sleep(.05)
-    sys.exit(0)
+    print((pathlib.Path(__file__).parent / 'cluster-addresses.json').read_text()); sys.exit(0)
 for resource, name in [('nodes','nodes.json'),('nodes.metrics.k8s.io','node-metrics.json'),('pods','node-pods.json')]:
     given = pathlib.Path(__file__).parent / name
     if args[:2] == ['get',resource] and given.exists() and (resource != 'pods' or '-A' in args):
@@ -669,21 +667,7 @@ def wait_for_release(stage):
     entered.write_text('waiting')
     while not release.exists():
         __import__('time').sleep(0.01)
-if args[:2] == ['get','lease']:
-    lease=pathlib.Path(__file__).parent / 'lease.json'
-    if not lease.exists(): print('Error from server (NotFound): leases not found',file=sys.stderr);sys.exit(1)
-    print(lease.read_text())
-elif args[:2] == ['create','-f']:
-    lease=json.load(sys.stdin); lease['metadata']['resourceVersion']='1'
-    put(pathlib.Path(__file__).parent / 'lease.json', json.dumps(lease));print(json.dumps(lease))
-elif args[:2] == ['replace','-f']:
-    lease=json.load(sys.stdin); leasepath=pathlib.Path(__file__).parent / 'lease.json'
-    current=json.loads(leasepath.read_text())
-    if lease['metadata'].get('resourceVersion') != current['metadata']['resourceVersion']:
-        print('Error from server (Conflict): resourceVersion conflict',file=sys.stderr);sys.exit(1)
-    lease['metadata']['resourceVersion']=str(int(current['metadata']['resourceVersion'])+1)
-    put(leasepath, json.dumps(lease));print(json.dumps(lease))
-elif args[:2] == ['get','pods'] and '-n' in args:
+if args[:2] == ['get','pods'] and '-n' in args:
     ready = (pathlib.Path(__file__).parent / 'ready-pod').exists()
     init_waiting = (pathlib.Path(__file__).parent / 'init-waiting').exists()
     condition = {'type':'Ready','status':'True' if ready else 'False','reason':'ContainersNotReady'}
@@ -708,6 +692,10 @@ elif args[:2] == ['get','pods']:
             metadata['uid']='8b7dcaa0-fb7b-4e43-a668-23a2ae131a0a'
             spec['serviceAccountName']='adm-runtime'
             status.update({'podIP':'127.0.0.1','conditions':[{'type':'Ready','status':'True'}],'containerStatuses':[{'name':'dev','ready':True,'state':{'running':{}}}]})
+        # The Pod's containers as a test writes them (ADM-314).
+        containers=pathlib.Path(__file__).parent / 'pod-containers.json'
+        if containers.exists():
+            status['containerStatuses']=json.loads(containers.read_text())
         if pathlib.Path(__file__).parent.joinpath('runtime-status-'+str(workspace_id)+'.json').exists():
             # A runner answers this Pod's runtime status (TASK-161).
             status['podIP']='127.0.0.1'
@@ -720,10 +708,20 @@ elif args[:2] == ['get','pod']:
 # No Kueue in this cluster (ADM-184): coding agents start straight away.
 elif args[:2] == ['get','clusterqueues.kueue.x-k8s.io']:
     print('error: the server doesn\'t have a resource type "clusterqueues"',file=sys.stderr); sys.exit(1)
+elif args[:3] == ['get','storageclass','adm-scratch']:
+    # Its provisioner says whether ADM runs with Longhorn (ADM-295).
+    # The read must have a time limit: a hanging API can't hold up a create.
+    if not any(arg.startswith('--request-timeout=') for arg in sys.argv): sys.exit('no time limit')
+    answer=pathlib.Path(__file__).parent / 'scratch-class'
+    text=answer.read_text() if answer.exists() else '{"provisioner":"driver.longhorn.io"}'
+    if not text.startswith('{'): print(text,file=sys.stderr);sys.exit(1)
+    print(text)
 elif args[:2] == ['get', 'storageclass']:
     if (pathlib.Path(__file__).parent / 'missing-storage').exists():
         print('Error from server (NotFound): storageclass adm-replicated not found',file=sys.stderr);sys.exit(1)
     print(json.dumps({'provisioner':'driver.longhorn.io','metadata':{'name':args[2]}}))
+elif args[:2] == ['get','networkpolicies']:
+    print('{"items":[]}')
 elif args[:2] == ['get','nodes.longhorn.io']:
     # Three nodes with room: create checks Longhorn's 85% line first (TASK-87).
     nodes=pathlib.Path(__file__).parent / 'longhorn-nodes.json'
@@ -733,6 +731,8 @@ elif args[:2] == ['get','replicas.longhorn.io']:
     print(replicas.read_text() if replicas.exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','--raw'] and args[2].startswith('/apis/metrics.k8s.io/v1beta1/pods?'):
     metrics=pathlib.Path(__file__).parent / 'pod-metrics.json'
+    if (pathlib.Path(__file__).parent / 'no-metrics-server').exists():
+        print('Error from server (NotFound): the server could not find the requested resource',file=sys.stderr); sys.exit(1)
     print(metrics.read_text() if metrics.exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','--raw'] and args[2].endswith('/proxy/stats/summary'):
     images=pathlib.Path(__file__).parent / 'node-images.json'
@@ -744,9 +744,11 @@ elif args[:2] == ['get','volumes.longhorn.io']:
     volumes=pathlib.Path(__file__).parent / 'longhorn-volumes.json'
     print(volumes.read_text() if volumes.exists() else json.dumps({'items':[]}))
 elif args[:3] == ['get','pvc','adm-repository-bases']:
-    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
+    modes=pathlib.Path(__file__).parent / 'bases-access-modes'
+    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'accessModes':[modes.read_text() if modes.exists() else 'ReadWriteMany'],'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
 elif args[:3] == ['get','pv','pvc-bases']:
-    print(json.dumps({'metadata':{'name':'pvc-bases'},'spec':{'csi':{'driver':'driver.longhorn.io','volumeHandle':'pvc-bases'}}}))
+    driver=pathlib.Path(__file__).parent / 'bases-driver'
+    print(json.dumps({'metadata':{'name':'pvc-bases'},'spec':{'csi':{'driver':driver.read_text() if driver.exists() else 'driver.longhorn.io','volumeHandle':'pvc-bases'}}}))
 elif args[:2] == ['delete','pv']:
     print('deleted')
 elif args[0] == 'apply':
@@ -765,6 +767,7 @@ elif args[:2] == ['delete','namespace']:
 elif args[0] == 'wait':
     if '--for=jsonpath=' in ' '.join(args) and pathlib.Path(__file__).parent.joinpath('real-kubectl-parser').exists():
         parser = pathlib.Path(__file__).parent.joinpath('real-kubectl-parser').read_text().strip()
+        import subprocess
         result = subprocess.run([parser, '--server=http://127.0.0.1:9', '--request-timeout=1s', *args], text=True, capture_output=True)
         pathlib.Path(__file__).parent.joinpath('real-kubectl-result').write_text(repr(args) + '\n' + result.stderr)
         if 'unexpected path string' in result.stderr.lower() or 'connection refused' not in result.stderr.lower():
@@ -866,6 +869,7 @@ elif args and args[0] == 'exec':
         # in a real Pod.
         workdir = pathlib.Path(exec_root) / namespace / 'workspace'
         workdir.mkdir(parents=True, exist_ok=True)
+        import subprocess
         result = subprocess.run(command, cwd=workdir, env=env)
         sys.exit(result.returncode)
 elif args and args[0] == 'port-forward':
@@ -913,8 +917,8 @@ elif args and args[0] == 'port-forward':
             os._exit(1)
         time.sleep(0.05)
 else: print('unexpected kubectl arguments: '+repr(args),file=sys.stderr);sys.exit(2)
-"##).unwrap();
-    fs::set_permissions(kubectl, fs::Permissions::from_mode(0o755)).unwrap();
+"##,
+    );
     fs::write(
         root.path().join("lifecycle-token"),
         "fixture-lifecycle-token\n",
@@ -925,6 +929,8 @@ else: print('unexpected kubectl arguments: '+repr(args),file=sys.stderr);sys.exi
         .arg(root.path().join("lifecycle-state"))
         .args(["--kubectl"])
         .arg(root.path().join("kubectl"))
+        .arg("--kubeconfig")
+        .arg(support::lease_stub::serve(root.path()))
         .args(["--runner-url", runner_url])
         .args(["--lifecycle-token-file"])
         .arg(root.path().join("lifecycle-token"))
@@ -2694,16 +2700,6 @@ fn public_cli_rejects_unsafe_names_before_touching_the_cluster() {
     }
 }
 
-/// A free loopback port for a test's `--local-port` (TASK-317: `adm port`
-/// binds it itself).
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// A running `adm port`, killed when dropped; its stderr goes to a file.
 struct PortSession {
     child: std::process::Child,
@@ -2712,7 +2708,7 @@ struct PortSession {
 
 impl PortSession {
     fn start(root: &Path, arguments: &[&str]) -> Self {
-        let stderr = root.join(format!("port-stderr-{}", free_port()));
+        let stderr = root.join(format!("port-stderr-{}", uuid::Uuid::new_v4()));
         let child = adm_in(root, None, arguments)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -2819,7 +2815,7 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
     ));
 
     // adm binds the address itself; kubectl only forwards on loopback behind it.
-    let local = free_port();
+    let local = support::held_port();
     let local_arg = local.to_string();
     let mut lan = PortSession::start(
         root.path(),
@@ -2860,7 +2856,7 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
     );
     drop(lan);
 
-    let local = free_port();
+    let local = support::held_port();
     let local_arg = local.to_string();
     let mut bound = PortSession::start(
         root.path(),
@@ -2884,7 +2880,7 @@ fn port_lan_publishes_non_loopback_urls_and_bind_is_passed_through() {
     });
     drop(bound);
 
-    let local = free_port();
+    let local = support::held_port();
     let local_arg = local.to_string();
     // Its own remote port, to tell its kubectl from the earlier sessions'.
     let mut default = PortSession::start(
@@ -2916,7 +2912,7 @@ fn port_docker_forwards_from_the_docker_engine_not_the_workspace() {
         root.path(),
         &["create", "--json", "preview", "--no-repositories"],
     ));
-    let local = free_port().to_string();
+    let local = support::held_port().to_string();
     let mut docker = PortSession::start(
         root.path(),
         &[
@@ -2954,13 +2950,13 @@ fn port_survives_a_refused_connection_and_a_dropped_stream_and_stops_when_the_wo
         &["create", "--json", "preview", "--no-repositories"],
     ));
     // Nothing listens on the "Pod" port yet: the dev server is restarting.
-    let pod_port = free_port();
+    let pod_port = support::held_port();
     fs::write(
         root.path().join("port-forward-target"),
         pod_port.to_string(),
     )
     .unwrap();
-    let local = free_port();
+    let local = support::held_port();
     let local_arg = local.to_string();
     let mut session = PortSession::start(
         root.path(),
@@ -3220,6 +3216,123 @@ fn status_shows_a_bots_pending_overdue_and_failed_wakeup() {
 }
 
 #[test]
+fn usage_shows_the_newest_claude_limits_and_never_an_old_number_as_current() {
+    // ADM-320: runners report what Claude Code's status line got.
+    let root = fixture();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let usage = || {
+        let json = assert_ok(adm(root.path(), &["usage", "--json"]));
+        (json, assert_ok_text(adm(root.path(), &["usage"])))
+    };
+    // None yet is an answer of its own.
+    let (json, text) = usage();
+    assert!(json["ageSeconds"].is_null(), "{json}");
+    assert!(json["fiveHour"]["usedPercentage"].is_null(), "{json}");
+    assert!(json["sevenDay"]["usedPercentage"].is_null(), "{json}");
+    assert!(text.starts_with("No numbers yet"), "{text}");
+    assert!(!text.contains('%'), "{text}");
+
+    let mut reports = Vec::new();
+    for name in ["one", "two"] {
+        let bot = assert_ok(adm(
+            root.path(),
+            &["create", "--json", name, "--role", "bot"],
+        ));
+        let id = bot["id"].as_str().unwrap().to_owned();
+        reports.push(root.path().join(format!("runtime-status-{id}.json")));
+    }
+    let report = |bot: usize, usage: Value| {
+        let status = serde_json::json!({"activity":{"status":"idle"},"claudeUsage":usage});
+        fs::write(&reports[bot], status.to_string()).unwrap();
+    };
+    let window =
+        |used: f64, resets_at: u64| serde_json::json!({"usedPercentage":used,"resetsAt":resets_at});
+
+    // Fresh: the newest reading of all agents, and nothing else they sent.
+    let (five, seven) = (now + 7_230, now + 259_300);
+    report(
+        0,
+        serde_json::json!({"ageSeconds":3_000,"fiveHour":window(11.0, five),"sevenDay":window(12.0, seven)}),
+    );
+    report(
+        1,
+        serde_json::json!({"ageSeconds":5,"fiveHour":window(21.5, five),"sevenDay":window(22.0, seven),"email":"someone"}),
+    );
+    let (json, text) = usage();
+    assert_eq!(json["workspace"], "two", "{json}");
+    assert!(json["ageSeconds"].as_u64().unwrap() < 60, "{json}");
+    assert_eq!(json["fiveHour"]["usedPercentage"], 21.5);
+    assert_eq!(json["fiveHour"]["resetsAt"], five);
+    assert_eq!(json["sevenDay"]["usedPercentage"], 22.0);
+    assert!(
+        text.contains("5-hour limit: 21.5 % used, resets in 2h"),
+        "{text}"
+    );
+    assert!(
+        text.contains("7-day limit:  22 % used, resets in 3d"),
+        "{text}"
+    );
+    assert!(text.contains("s ago, by Claude in two"), "{text}");
+    assert!(!text.contains("isn't in them"), "{text}");
+    let listed = assert_ok(adm(root.path(), &["list", "--json"]));
+    assert!(!listed.to_string().contains("someone"), "{listed}");
+
+    // Wrong numbers are dropped, and the agent's status stays.
+    for wrong in [
+        serde_json::json!({"ageSeconds":0,"fiveHour":window(101.0, five)}),
+        serde_json::json!({"ageSeconds":0,"fiveHour":window(-1.0, five)}),
+        serde_json::json!({"ageSeconds":0,"fiveHour":window(1.0, now + 9 * 3_600)}),
+        serde_json::json!({"ageSeconds":0,"sevenDay":window(1.0, now + 9 * 86_400)}),
+        serde_json::json!({"ageSeconds":0,"fiveHour":window(1.0, 5)}),
+        serde_json::json!({"ageSeconds":-5,"fiveHour":window(1.0, five)}),
+        serde_json::json!({"ageSeconds":u64::MAX,"fiveHour":window(1.0, five)}),
+        serde_json::json!({"ageSeconds":0,"fiveHour":{"usedPercentage":"1","resetsAt":five}}),
+        serde_json::json!({"ageSeconds":0}),
+        serde_json::json!("nonsense"),
+    ] {
+        report(1, wrong.clone());
+        let (json, _) = usage();
+        assert_eq!(json["workspace"], "one", "{wrong}: {json}");
+        let status = assert_ok(adm(root.path(), &["status", "two", "--json"]));
+        assert_eq!(status["agent"]["status"], "idle", "{wrong}: {status}");
+    }
+
+    // Old: the number stays, with its age and what that means.
+    let (json, text) = usage();
+    assert!(json["ageSeconds"].as_u64().unwrap() >= 3_000, "{json}");
+    assert!(text.contains("Read 50m ago, by Claude in one"), "{text}");
+    assert!(text.contains("isn't in them"), "{text}");
+
+    // Past its reset, and a window Claude Code left out: unknown, not 0 %.
+    report(
+        1,
+        serde_json::json!({"ageSeconds":600,"fiveHour":window(80.0, now - 60)}),
+    );
+    let (json, text) = usage();
+    assert_eq!(json["workspace"], "two", "{json}");
+    for (window, reason) in [
+        ("fiveHour", "it has reset since"),
+        ("sevenDay", "Claude Code didn't give it"),
+    ] {
+        assert!(json[window]["usedPercentage"].is_null(), "{json}");
+        assert!(json[window]["resetsAt"].is_null(), "{json}");
+        assert_eq!(json[window]["unknown"], reason, "{json}");
+    }
+    assert!(
+        text.contains("5-hour limit: unknown, it has reset since"),
+        "{text}"
+    );
+    assert!(
+        text.contains("7-day limit:  unknown, Claude Code didn't give it"),
+        "{text}"
+    );
+    assert!(!text.contains('%'), "{text}");
+}
+
+#[test]
 fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_bot() {
     let root = fixture();
     let bot = assert_ok(adm(
@@ -3287,6 +3400,56 @@ fn create_manager_records_the_bot_immutable_id_and_refuses_anything_but_a_live_b
         ),
         "{waiting}"
     );
+    // ADM-307: a turn that is over while its background command runs on. The
+    // status scripts read stays `running`.
+    let runtime_status = root.path().join(format!(
+        "runtime-status-{}.json",
+        worker["id"].as_str().unwrap()
+    ));
+    let waits_for = json!({"kind":"command","seconds":2100,"commands":["gh pr checks 14 --watch"]});
+    fs::write(
+        &runtime_status,
+        json!({"activity":{"status":"running"},"waitsFor":waits_for}).to_string(),
+    )
+    .unwrap();
+    let status = assert_ok(adm(root.path(), &["status", "worker", "--json"]));
+    assert_eq!(status["agent"]["status"], "running", "{status}");
+    assert_eq!(status["agent"]["waitsFor"], waits_for, "{status}");
+    let listed = listed_workspace(root.path(), "worker");
+    assert_eq!(listed["activity"]["status"], "running", "{listed}");
+    assert_eq!(listed["runtime_status"]["waitsFor"], waits_for, "{listed}");
+    let status = assert_ok_text(adm(root.path(), &["status", "worker"]));
+    assert!(
+        status.contains("waiting 35m (command)")
+            && status.contains(
+                "Waits for: a background command, its turn has been over for 35m: gh pr checks 14 --watch\n"
+            ),
+        "{status}"
+    );
+    let table = assert_ok_text(adm(root.path(), &["list"]));
+    assert!(table.contains("  waiting 35m (command)  "), "{table}");
+    // Its Claude is restarted (ADM-299): starting, and it waits for nothing.
+    fs::write(
+        &runtime_status,
+        json!({"activity":{"status":"starting"},"idleSeconds":2100}).to_string(),
+    )
+    .unwrap();
+    let status = assert_ok(adm(root.path(), &["status", "worker", "--json"]));
+    assert_eq!(status["agent"]["status"], "starting", "{status}");
+    assert!(status["agent"]["waitsFor"].is_null(), "{status}");
+    let listed = listed_workspace(root.path(), "worker");
+    assert!(
+        listed["runtime_status"].get("waitsFor").is_none(),
+        "{listed}"
+    );
+    for command in [&["status", "worker"][..], &["list"]] {
+        let shown = assert_ok_text(adm(root.path(), command));
+        let row = shown.lines().find(|line| line.starts_with("worker"));
+        assert!(row.is_some_and(|row| row.contains(" starting ")), "{shown}");
+        for wrong in ["35m", "Waits for", "Agent unavailable for worker ("] {
+            assert!(!shown.contains(wrong), "{wrong}: {shown}");
+        }
+    }
     let unmanaged = assert_ok(adm(
         root.path(),
         &["create", "--json", "solo", "--no-repositories"],
@@ -3474,11 +3637,11 @@ fn list_and_status_show_what_a_workspace_is_and_uses() {
         ["1.4", "1.8Gi", "1.5Gi", "latest", "node-a", "—"]
     );
     // Without metrics-server there are dashes and the reason, and still a list.
-    fs::write(root.path().join("pod-metrics.json"), "no metrics").unwrap();
+    fs::write(root.path().join("no-metrics-server"), "").unwrap();
     let blind = assert_ok_text(adm(root.path(), &["list"]));
     assert_eq!(table(&blind)[1][4..7], ["—", "—", "1.5Gi"], "{blind}");
     assert!(
-        blind.contains("CPU and RAM are unavailable: decode Pod metrics"),
+        blind.contains("CPU and RAM are unavailable: read Pod metrics"),
         "{blind}"
     );
     let listed = assert_ok(adm(root.path(), &["list", "--json"]));
@@ -3493,6 +3656,70 @@ fn list_and_status_show_what_a_workspace_is_and_uses() {
         "the shared summary must use the lifecycle directory observation"
     );
     assert_eq!(details["agent"]["status"], "unavailable");
+}
+
+/// ADM-295: only an `adm-scratch` that was read, and isn't Longhorn's, turns
+/// off what needs Longhorn. Any doubt keeps it on.
+#[test]
+fn without_longhorn_a_create_checks_no_disk_and_the_disk_column_is_empty() {
+    let root = fixture();
+    let scratch_class = root.path().join("scratch-class");
+    let calls = root.path().join("kubectl-all-calls");
+    // No node has room, so a create gets past the check only if there is none.
+    let gib = 1u64 << 30;
+    fs::write(
+        root.path().join("longhorn-nodes.json"),
+        json!({"items":[{"metadata":{"name":"node-a"},"status":{"diskStatus":{"d":{"storageMaximum":100 * gib,"storageAvailable":gib}}}}]})
+            .to_string(),
+    )
+    .unwrap();
+    for doubt in [
+        r#"{"provisioner":"driver.longhorn.io"}"#,
+        "{}",
+        r#"Error from server (NotFound): storageclasses.storage.k8s.io "adm-scratch" not found"#,
+        r#"Error from server (Forbidden): storageclasses.storage.k8s.io "adm-scratch" is forbidden"#,
+        "Unable to connect to the server: net/http: request canceled (Client.Timeout exceeded while awaiting headers)",
+    ] {
+        fs::write(&scratch_class, doubt).unwrap();
+        let refused = adm(root.path(), &["create", "full", "--no-repositories"]);
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "{doubt}: {stderr}");
+        assert!(
+            stderr.contains("no room for a new workspace"),
+            "{doubt}: {stderr}"
+        );
+    }
+    fs::write(&scratch_class, r#"{"provisioner":"rancher.io/local-path"}"#).unwrap();
+    fs::remove_file(&calls).unwrap();
+    assert_ok(adm(
+        root.path(),
+        &["create", "--json", "demo", "--no-repositories"],
+    ));
+    assert!(
+        !fs::read_to_string(&calls)
+            .unwrap()
+            .contains("nodes.longhorn.io")
+    );
+    let runtime =
+        |root: &Path| assert_ok(adm(root, &["list", "--json"]))[0]["runtime_status"].clone();
+    let status = runtime(root.path());
+    assert_eq!(status["diskUnavailable"], "needs Longhorn", "{status}");
+    assert!(status["diskBytes"].is_null(), "{status}");
+    assert!(status["diskError"].is_null(), "{status}");
+    let table = assert_ok_text(adm(root.path(), &["status", "demo"]));
+    let row = table.lines().nth(1).unwrap();
+    assert!(!row.contains("unknown"), "{table}");
+
+    // With Longhorn, or in doubt, the disk use shows as before.
+    for doubt in [
+        r#"{"provisioner":"driver.longhorn.io"}"#,
+        "Unable to connect to the server: Client.Timeout exceeded",
+    ] {
+        fs::write(&scratch_class, doubt).unwrap();
+        let status = runtime(root.path());
+        assert_eq!(status["diskBytes"], 0, "{doubt}: {status}");
+        assert!(status["diskUnavailable"].is_null(), "{doubt}: {status}");
+    }
 }
 
 /// TASK-171 (TASK-114's remaining part): `adm status NAME` splits a
@@ -3575,6 +3802,132 @@ fn failed_pod_summary_keeps_observed_node_and_failure_cause() {
     assert!(
         !output.contains("Runtime unavailable:"),
         "a reported Failed Pod is an observed runtime state: {output}"
+    );
+}
+
+/// ADM-314: what ended the agent's container is read from the Pod that the
+/// lifecycle lists anyway. Nothing reads a log or asks once more.
+#[test]
+fn status_says_when_the_agents_container_restarted_and_why() {
+    let root = fixture();
+    assert_ok(adm(
+        root.path(),
+        &["create", "--json", "helper", "--role", "bot"],
+    ));
+    // The agent's container next to a sidecar that restarted later and for
+    // another reason, which is not the agent's.
+    let pod = |state: Value, ended: Value, restarts: u64| {
+        fs::write(
+            root.path().join("pod-containers.json"),
+            json!([
+                {"name":"repositories","ready":true,"restartCount":7,"state":{"running":{"startedAt":"2026-12-24T18:00:00Z"}},
+                 "lastState":{"terminated":{"exitCode":3,"reason":"Error","finishedAt":"2026-12-24T17:59:59Z"}}},
+                {"name":"bot","ready":true,"restartCount":restarts,"state":state,"lastState":ended}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+    };
+    let running = json!({"running":{"startedAt":"2026-12-24T16:18:09Z"}});
+    let ended = |reason: &str, code: i64| {
+        json!({"terminated":{"exitCode":code,"reason":reason,"message":"TOKEN=made-up",
+            "startedAt":"2026-12-24T09:00:00Z","finishedAt":"2026-12-24T16:17:58Z"}})
+    };
+    let status = || {
+        let json = assert_ok(adm(root.path(), &["status", "helper", "--json"]));
+        let text = assert_ok_text(adm(root.path(), &["status", "helper"]));
+        assert!(!text.contains("made-up"), "{text}");
+        let line = text
+            .lines()
+            .find(|line| line.starts_with("Restarted: ") || line.starts_with("Not running: "))
+            .map(str::to_owned);
+        (
+            json["workspace"]["runtime_status"]["lastRestart"].clone(),
+            line,
+        )
+    };
+
+    pod(running.clone(), json!({}), 0);
+    assert_eq!(status(), (Value::Null, None));
+
+    // Over the container's memory limit.
+    pod(running.clone(), ended("OOMKilled", 137), 1);
+    let (json, line) = status();
+    assert_eq!(
+        json,
+        json!({"endedAt":"2026-12-24T16:17:58Z","startedAt":"2026-12-24T16:18:09Z",
+            "reason":"out of memory","exitCode":137,"restarts":1})
+    );
+    let line = line.unwrap();
+    assert!(
+        line.starts_with("Restarted: 2026-12-24 16:18Z (") && line.ends_with("): out of memory"),
+        "{line}"
+    );
+
+    // Node's own heap limit: a Pod shows only the exit code of an abort.
+    let heap = "probably out of memory: exit code 134, as when Node reaches its own memory limit";
+    pod(running.clone(), ended("Error", 134), 2);
+    let (json, line) = status();
+    assert_eq!(json["reason"], heap);
+    let line = line.unwrap();
+    assert!(
+        line.ends_with(&format!("{heap} (2 restarts of this Pod)")),
+        "{line}"
+    );
+
+    // One process went out of memory, but the container ended another way.
+    pod(running.clone(), ended("OOMKilled", 1), 1);
+    assert_eq!(status().0["reason"], "probably out of memory: exit code 1");
+
+    // Anything else is told as it is, without a guess.
+    for (reason, code, words) in [
+        ("Error", 137, "killed: exit code 137"),
+        ("Error", 1, "exit code 1"),
+        ("Completed", 0, "exit code 0"),
+        ("StartError", 128, "exit code 128 (StartError)"),
+    ] {
+        pod(running.clone(), ended(reason, code), 1);
+        assert_eq!(status().0["reason"], words);
+    }
+
+    // Not back yet, so it hasn't restarted.
+    pod(
+        json!({"waiting":{"reason":"CrashLoopBackOff"}}),
+        ended("OOMKilled", 137),
+        3,
+    );
+    let (json, line) = status();
+    assert_eq!(json["startedAt"], Value::Null);
+    let line = line.unwrap();
+    assert!(
+        line.starts_with("Not running: ended 2026-12-24 16:17Z (")
+            && line.ends_with("): out of memory (3 restarts of this Pod)"),
+        "{line}"
+    );
+
+    // A list has it too, from its one read of all Pods.
+    let calls = root.path().join("kubectl-all-calls");
+    fs::remove_file(&calls).unwrap();
+    let listed = assert_ok(adm(root.path(), &["list", "--json"]));
+    assert_eq!(
+        listed[0]["runtime_status"]["lastRestart"]["reason"],
+        "out of memory"
+    );
+    let calls = fs::read_to_string(&calls).unwrap();
+    let calls: Vec<Value> = calls
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let of = |verb: &str, what: &str| {
+        calls
+            .iter()
+            .filter(|call| call["args"][0] == verb && call["args"][1] == what)
+            .count()
+    };
+    assert_eq!(of("get", "pods"), 1, "{calls:?}");
+    assert!(
+        calls.iter().all(|call| call["args"][0] != "logs"),
+        "{calls:?}"
     );
 }
 
@@ -5370,6 +5723,15 @@ fn no_pod_has_an_empty_dir_that_would_stop_kubectl_drain() {
             let pod = &item["spec"]["template"]["spec"];
             no_empty_dir(pod, &format!("{role} {}", item["metadata"]["name"]));
             if item["metadata"]["name"] == "workspace" {
+                // ADM-303: only coding workspaces run a repo's tests.
+                assert_eq!(
+                    pod["containers"][0]["env"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|entry| entry["name"] == "DEV_IMAGE"),
+                    role == "coding"
+                );
                 // Browsers an agent starts itself need more than the 64Mi a
                 // container has by default, without using its memory.
                 assert!(
@@ -6067,7 +6429,22 @@ fn manifest_sets_the_workspace_timezone_from_the_flag_then_this_machine() {
             .unwrap(),
     );
     assert_eq!(tz(&local), Some(Value::from("Asia/Tokyo")));
-    for invalid in ["Bad Zone", "../etc/passwd", "America//Toronto", "/UTC"] {
+    // Every machine takes the same names, whatever zones it has itself.
+    for real in ["US/Eastern", "UTC", "Etc/UTC"] {
+        let output = adm(root.path(), &["manifest", "example", "--timezone", real]);
+        assert_eq!(tz(&assert_ok(output)), Some(Value::from(real)));
+    }
+    for invalid in [
+        "Bad Zone",
+        "../etc/passwd",
+        "America//Toronto",
+        "/UTC",
+        "Mars/Base",
+        "Toronto",
+        "america/toronto",
+        "Factory",
+        "",
+    ] {
         let output = adm(root.path(), &["manifest", "example", "--timezone", invalid]);
         assert!(!output.status.success(), "{invalid} accepted");
         assert!(
@@ -6307,6 +6684,8 @@ fn manifest_runs_docker_in_a_separate_user_namespaced_engine_pod() {
         "unix:///workspace/.adm/docker/docker.sock"
     );
     assert_eq!(value("TESTCONTAINERS_HOST_OVERRIDE"), "docker");
+    // ADM-303: the workspace knows the image build it runs.
+    assert_eq!(value("DEV_IMAGE"), dev["image"]);
 
     // Published ports answer at docker:PORT from the dev container.
     let service = find("Service", "docker");
@@ -6390,6 +6769,7 @@ fn coding_workspaces_share_the_node_cache_folder_and_bots_never_get_it() {
         "GOMODCACHE",
         "CARGO_HOME",
         "npm_config_cache",
+        "pnpm_config_store_dir",
         "XDG_CACHE_HOME",
     ] {
         assert!(
@@ -6448,6 +6828,7 @@ fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
             "GOCACHE": "/workspace/.adm/go-build-cache",
             "GOMODCACHE": "/var/lib/adm-node-cache/go-mod",
             "npm_config_cache": "/var/lib/adm-node-cache/npm",
+            "pnpm_config_store_dir": "/var/lib/adm-node-cache/pnpm",
             "CARGO_HOME": cargo_home,
         })
         .to_string(),
@@ -6460,6 +6841,7 @@ fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
             {"name":"GOCACHE","path":"/workspace/.adm/go-build-cache","placement":"replicated"},
             {"name":"GOMODCACHE","path":"/var/lib/adm-node-cache/go-mod","placement":"shared"},
             {"name":"npm cache","path":"/var/lib/adm-node-cache/npm","placement":"shared"},
+            {"name":"pnpm store","path":"/var/lib/adm-node-cache/pnpm","placement":"shared"},
             {"name":"Cargo registry","path":cargo_home.join("registry"),"placement":"local"},
         ])
     );
@@ -6500,6 +6882,7 @@ fn status_and_doctor_warn_about_a_cache_on_the_replicated_work_volume() {
             "GOCACHE": "/var/lib/adm-node-cache/go-build",
             "GOMODCACHE": "/var/lib/adm-node-cache/go-mod",
             "npm_config_cache": "/var/lib/adm-node-cache/npm",
+            "pnpm_config_store_dir": "/var/lib/adm-node-cache/pnpm",
             "CARGO_HOME": "",
         })
         .to_string(),
@@ -6578,9 +6961,26 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
     // D: an npm content blob, used three days ago.
     let blob = write("npm/_cacache/content-v2/sha512/ab/cd/abcdef", mib);
     age(&blob, days_ago(3));
+    // D2 (ADM-106): in pnpm's store, a package file, and a package that pnpm installed in the
+    // store itself, which goes whole although one of its files is newer than the other.
+    let pnpm_file = write("pnpm/v11/files/ab/cdef", mib);
+    age(&pnpm_file, days_ago(7));
+    let linked = cache.join("pnpm/v11/links/@/tool/1.0.0/0123abcd");
+    let linked_package = "pnpm/v11/links/@/tool/1.0.0/0123abcd/node_modules/tool";
+    let older = write(&format!("{linked_package}/index.js"), mib);
+    let newer = write(&format!("{linked_package}/package.json"), 10);
+    age(&linked, days_ago(20));
+    age(&older, days_ago(20));
+    age(&newer, days_ago(6));
     // E: a Go build output used just now.
     let fresh = write("go-build/ef/ef01-d", mib);
-    // Never evicted: Go's trim stamp and Cargo's package cache lock.
+    // Never evicted: Go's trim stamp, Cargo's package cache lock and pnpm's index, which another
+    // workspace may have open.
+    let pnpm_index = ["index.db", "index.db-wal", "index.db-shm"].map(|name| {
+        let path = write(&format!("pnpm/v11/{name}"), 10);
+        age(&path, days_ago(30));
+        path
+    });
     let trim = write("go-build/trim.txt", 10);
     age(&trim, days_ago(30));
     let lock = write("cargo/.package-cache", 0);
@@ -6614,7 +7014,7 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
     let output = sweep(&(5 * mib / 2).to_string());
     let log = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{log}");
-    assert!(log.contains("evicted 3 entries"), "{log}");
+    assert!(log.contains("evicted 5 entries"), "{log}");
     let download = cache.join("go-mod/cache/download/example.com/old/@v");
     for gone in [
         download.join("v1.0.0.zip"),
@@ -6622,6 +7022,8 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
         download.join("v1.0.0.mod"),
         module.clone(),
         krate.clone(),
+        pnpm_file,
+        linked,
     ] {
         assert!(
             !gone.exists(),
@@ -6647,6 +7049,9 @@ fn the_node_cache_evicts_the_least_recently_used_entries_past_its_cap() {
     assert!(fresh.exists(), "{log}");
     assert!(log.contains("over the cap"), "{log}");
     assert!(log.contains("used within the last 24h"), "{log}");
+    for kept in pnpm_index {
+        assert!(kept.exists(), "{} should be kept: {log}", kept.display());
+    }
 }
 
 #[test]
@@ -6670,6 +7075,261 @@ fn bots_get_no_docker_engine() {
     assert!(bot["volumeMounts"].as_array().unwrap().iter().any(|mount| {
         mount["name"] == "scratch" && mount["mountPath"] == "/var/lib/adm-scratch"
     }));
+}
+
+/// ADM-404: a bot with `--browser` gets its own tightly isolated browser Pod
+/// (running `adm-browser-mcp --serve 8931 browser`), Service, `browserUrl` in
+/// `workspace.json`, and three NetworkPolicies that keep the browser Pod from
+/// ADM's lifecycle, private/cluster addresses and everything else. Bots without
+/// `--browser` and coding agents keep the exact manifest they had before.
+#[test]
+fn a_bot_with_browser_gets_its_own_isolated_browser_pod_and_others_are_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+
+    // --browser is only for bots.
+    let refused = adm(root.path(), &["manifest", "coder", "--browser"]);
+    assert!(!refused.status.success(), "coding --browser must fail");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("--browser is only for bots"), "{stderr}");
+
+    // Both ordinary bots and --no-control bots can have a browser.
+    for extra in [&[][..], &["--no-control"][..]] {
+        let mut args = vec!["manifest", "helper", "--role", "bot", "--browser"];
+        args.extend_from_slice(extra);
+        let manifest = assert_ok(adm(root.path(), &args));
+        let items = manifest["items"].as_array().unwrap();
+        let find = |kind: &str, name: &str| {
+            items
+                .iter()
+                .find(|item| item["kind"] == kind && item["metadata"]["name"] == name)
+                .unwrap_or_else(|| panic!("missing {kind} {name} for {extra:?}"))
+        };
+
+        let workspace = find("Deployment", "workspace");
+        let id = workspace["metadata"]["labels"]["adm.dev/workspace-id"]
+            .as_str()
+            .unwrap();
+        let namespace = workspace["metadata"]["namespace"].as_str().unwrap();
+        let bot_labels = json!({
+            "app.kubernetes.io/managed-by": "adm",
+            "adm.dev/workspace-id": id,
+            "adm.dev/role": "bot",
+        });
+        let browser_labels = json!({
+            "app.kubernetes.io/managed-by": "adm",
+            "adm.dev/browser-of": id,
+        });
+
+        // Deployment "browser".
+        let browser = find("Deployment", "browser");
+        assert_eq!(browser["metadata"]["namespace"], namespace);
+        assert_eq!(browser["metadata"]["labels"], browser_labels);
+        assert_eq!(browser["spec"]["replicas"], 1);
+        assert_eq!(browser["spec"]["strategy"]["type"], "Recreate");
+        assert_eq!(browser["spec"]["selector"]["matchLabels"], browser_labels);
+        let template_labels = &browser["spec"]["template"]["metadata"]["labels"];
+        assert_eq!(*template_labels, browser_labels);
+        assert!(template_labels.get("adm.dev/workspace-id").is_none());
+        assert!(template_labels.get("adm.dev/role").is_none());
+
+        let pod = &browser["spec"]["template"]["spec"];
+        assert_eq!(pod["hostUsers"], false);
+        assert_eq!(pod["automountServiceAccountToken"], false);
+        assert_eq!(pod["enableServiceLinks"], false);
+        assert!(pod.get("volumes").is_none(), "{pod}");
+        assert!(pod.get("initContainers").is_none(), "{pod}");
+        assert!(pod.get("serviceAccountName").is_none(), "{pod}");
+        assert!(pod.get("imagePullSecrets").is_none(), "{pod}");
+        assert!(!browser.to_string().contains("emptyDir"), "{browser}");
+
+        let containers = pod["containers"].as_array().unwrap();
+        assert_eq!(containers.len(), 1, "{containers:?}");
+        let container = &containers[0];
+        assert_eq!(container["name"], "browser");
+        let command = container["command"].as_array().unwrap();
+        let joined = command
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            joined.ends_with("adm-browser-mcp /tmp/browser --serve 8931 browser"),
+            "{command:?}"
+        );
+        assert!(container.get("env").is_none(), "{container}");
+        assert!(container.get("envFrom").is_none(), "{container}");
+        assert!(container.get("volumeMounts").is_none(), "{container}");
+        assert!(!browser.to_string().contains("ADM_LIFECYCLE_URL"));
+        assert!(!browser.to_string().contains("adm-lifecycle"));
+
+        let security = &container["securityContext"];
+        assert_eq!(security["runAsUser"], 1000);
+        assert_eq!(security["runAsGroup"], 1000);
+        assert_eq!(security["runAsNonRoot"], true);
+        assert_eq!(security["allowPrivilegeEscalation"], false);
+        assert_eq!(security["capabilities"], json!({"drop": ["ALL"]}));
+        assert_eq!(
+            security["seccompProfile"],
+            json!({"type": "RuntimeDefault"})
+        );
+
+        let resources = &container["resources"];
+        assert_eq!(
+            resources["requests"],
+            json!({"cpu": "50m", "memory": "128Mi"})
+        );
+        assert_eq!(
+            resources["limits"],
+            json!({"cpu": "1", "memory": "1536Mi", "ephemeral-storage": "2Gi"})
+        );
+
+        // Service "browser", port 8931.
+        let service = find("Service", "browser");
+        assert_eq!(service["metadata"]["namespace"], namespace);
+        assert_eq!(service["metadata"]["labels"], browser_labels);
+        assert_eq!(service["spec"]["selector"], browser_labels);
+        let ports = service["spec"]["ports"].as_array().unwrap();
+        assert_eq!(ports.len(), 1);
+        assert_eq!(ports[0]["port"], 8931);
+        assert_eq!(ports[0]["targetPort"], 8931);
+
+        // browserUrl in workspace.json.
+        let config: Value = serde_json::from_str(
+            find("ConfigMap", "workspace-runtime")["data"]["workspace.json"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(config["browserUrl"], "http://browser:8931/mcp");
+
+        // NetworkPolicy "workspace-isolation" excludes the browser Pod.
+        let isolation = find("NetworkPolicy", "workspace-isolation");
+        assert_eq!(
+            isolation["spec"]["podSelector"],
+            json!({"matchExpressions": [{"key": "adm.dev/browser-of", "operator": "DoesNotExist"}]})
+        );
+
+        // The browser's policies come first, so its Pod never runs without them.
+        let position = |kind: &str, name: &str| {
+            items
+                .iter()
+                .position(|item| item["kind"] == kind && item["metadata"]["name"] == name)
+                .unwrap()
+        };
+        for policy in ["browser-isolation", "browser-access"] {
+            assert!(position("NetworkPolicy", policy) < position("Deployment", "browser"));
+        }
+
+        // NetworkPolicy "browser-isolation": Ingress only from bot's Pod on 8931;
+        // Egress only DNS in kube-system and TCP 80/443 to public addresses.
+        let browser_isolation = find("NetworkPolicy", "browser-isolation");
+        assert_eq!(browser_isolation["metadata"]["namespace"], namespace);
+        assert_eq!(browser_isolation["metadata"]["labels"], browser_labels);
+        assert_eq!(
+            browser_isolation["spec"]["podSelector"],
+            json!({"matchLabels": browser_labels})
+        );
+        assert_eq!(
+            browser_isolation["spec"]["policyTypes"],
+            json!(["Ingress", "Egress"])
+        );
+        assert_eq!(
+            browser_isolation["spec"]["ingress"],
+            json!([{
+                "from": [{"podSelector": {"matchLabels": bot_labels}}],
+                "ports": [{"protocol": "TCP", "port": 8931}]
+            }])
+        );
+        let browser_egress = browser_isolation["spec"]["egress"].as_array().unwrap();
+        assert_eq!(browser_egress.len(), 2, "{browser_isolation}");
+        assert_eq!(
+            browser_egress[0],
+            json!({
+                "to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "kube-system"}}}],
+                "ports": [{"protocol": "UDP", "port": 53}, {"protocol": "TCP", "port": 53}]
+            })
+        );
+        assert_eq!(browser_egress[1]["to"][0]["ipBlock"]["cidr"], "0.0.0.0/0");
+        assert_eq!(
+            browser_egress[1]["ports"],
+            json!([{"protocol": "TCP", "port": 80}, {"protocol": "TCP", "port": 443}])
+        );
+        let excepted = browser_egress[1]["to"][0]["ipBlock"]["except"]
+            .as_array()
+            .unwrap();
+        for private in [
+            "10.0.0.0/8",
+            "100.64.0.0/10",
+            "169.254.0.0/16",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+        ] {
+            assert!(
+                excepted.iter().any(|range| range == private),
+                "missing {private} in {excepted:?}"
+            );
+        }
+        // Same excepted ranges as workspace-isolation's first ipBlock rule.
+        let workspace_public = isolation["spec"]["egress"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|rule| rule["to"][0]["ipBlock"]["cidr"] == "0.0.0.0/0")
+            .unwrap();
+        assert_eq!(
+            browser_egress[1]["to"], workspace_public["to"],
+            "browser-isolation must except the exact same private and cluster ranges"
+        );
+
+        // NetworkPolicy "browser-access": bot's Pod may connect to browser on 8931.
+        let browser_access = find("NetworkPolicy", "browser-access");
+        assert_eq!(browser_access["metadata"]["namespace"], namespace);
+        assert_eq!(browser_access["metadata"]["labels"], browser_labels);
+        assert_eq!(
+            browser_access["spec"]["podSelector"],
+            json!({"matchLabels": bot_labels})
+        );
+        assert_eq!(browser_access["spec"]["policyTypes"], json!(["Egress"]));
+        assert_eq!(
+            browser_access["spec"]["egress"],
+            json!([{
+                "to": [{"podSelector": {"matchLabels": browser_labels}}],
+                "ports": [{"protocol": "TCP", "port": 8931}]
+            }])
+        );
+    }
+
+    // Bots without --browser and coding agents are completely unchanged.
+    for args in [
+        &["manifest", "plain-bot", "--role", "bot"][..],
+        &["manifest", "plain-coder"][..],
+    ] {
+        let manifest = assert_ok(adm(root.path(), args));
+        let items = manifest["items"].as_array().unwrap();
+        assert!(
+            items.iter().all(|item| {
+                let name = item["metadata"]["name"].as_str().unwrap_or_default();
+                !matches!(name, "browser" | "browser-isolation" | "browser-access")
+            }),
+            "{args:?}: {manifest}"
+        );
+        let isolation = items
+            .iter()
+            .find(|item| {
+                item["kind"] == "NetworkPolicy" && item["metadata"]["name"] == "workspace-isolation"
+            })
+            .unwrap();
+        assert_eq!(isolation["spec"]["podSelector"], json!({}), "{args:?}");
+        let runtime = items
+            .iter()
+            .find(|item| {
+                item["kind"] == "ConfigMap" && item["metadata"]["name"] == "workspace-runtime"
+            })
+            .unwrap();
+        let config: Value =
+            serde_json::from_str(runtime["data"]["workspace.json"].as_str().unwrap()).unwrap();
+        assert!(config.get("browserUrl").is_none(), "{args:?}: {config}");
+    }
 }
 
 #[test]
@@ -6720,6 +7380,7 @@ fn zsh_completions_load_and_complete_cli_commands_and_flags_offline() {
     assert!(script.contains("_adm"), "{script}");
     assert!(script.contains("herdr"), "{script}");
     assert!(script.contains("--branch"), "{script}");
+    assert!(script.contains("--browser"), "{script}");
     assert!(script.contains("--base"), "{script}");
     assert!(!root.path().join("data/adm").exists());
     assert!(!root.path().join("state").exists());
@@ -6742,7 +7403,7 @@ zpty adm-completion zsh -f -i
 zpty -w adm-completion $'stty -echo\nfpath=("$ADM_TEST_INSECURE_COMPLETIONS" $fpath)\nautoload -Uz compinit\ncompinit -D -i\nsource "$ADM_TEST_COMPLETION_SCRIPT"\ncompdef _adm adm\nfunction adm() { print -r -- "__ADM_RESULT__:$*"; }\nprint __ADM_READY__\n'
 zpty -r -m adm-completion output '*__ADM_READY__*'
 print -r -- "$output"
-for input in $'adm li\t' $'adm herdr b\t' $'adm list --j\t' $'adm --state-d\t' $'adm create complete --br\t' $'adm create complete --ba\t' $'adm system-l\t' $'adm system-log --fo\t'; do
+for input in $'adm li\t' $'adm herdr b\t' $'adm list --j\t' $'adm --state-d\t' $'adm create complete --bra\t' $'adm create complete --bro\t' $'adm create complete --ba\t' $'adm system-l\t' $'adm system-log --fo\t'; do
   zpty -w adm-completion "$input"
   zpty -r -m adm-completion output '*__ADM_RESULT__*'
   print -r -- "$output"
@@ -6772,6 +7433,7 @@ zpty -d adm-completion
         "adm list --json",
         "adm --state-dir",
         "adm create complete --branch",
+        "adm create complete --browser",
         "adm create complete --base",
         "adm system-log",
         "adm system-log --follow",
@@ -6804,6 +7466,7 @@ lines = {
     'failover': ['2026-10-30T14:00:02.5Z adm failover: sweeping'],
     'external-mcp': ['2026-10-30T14:00:02.75Z {"event":"execute"}'],
     'node-cache': ['2026-10-30T14:00:03Z adm node-cache: evicted 3 entries'],
+    'agy-gateway': ['2026-10-30T14:00:03.25Z {"status":200}'],
 }[container]
 for line in lines:
     print(line, flush=True)
@@ -6851,15 +7514,20 @@ for line in lines:
             "failover      2026-10-30T14:00:02.5Z adm failover: sweeping\n",
             "external-mcp  2026-10-30T14:00:02.75Z {\"event\":\"execute\"}\n",
             "node-cache    2026-10-30T14:00:03Z adm node-cache: evicted 3 entries\n",
+            "agy-gateway   2026-10-30T14:00:03.25Z {\"status\":200}\n",
             "lifecycle     2026-10-30T14:00:03.5Z lease renewed\n",
         )
     );
     let calls = invocations();
-    assert_eq!(calls.len(), 5, "{calls:?}");
-    // adm-failover and adm-external-mcp run two replicas (TASK-91, TASK-238)
-    // and adm-node-cache one per node (TASK-176), so they are read by label,
-    // not one Pod.
+    assert_eq!(calls.len(), 6, "{calls:?}");
+    // adm-failover, adm-external-mcp and adm-agy-gateway run two replicas
+    // (TASK-91, TASK-238, ADM-393) and adm-node-cache one per node (TASK-176),
+    // so they are read by label, not one Pod.
     for (call, (workload, container)) in calls.iter().zip([
+        (
+            "--selector=app.kubernetes.io/name=adm-agy-gateway",
+            "agy-gateway",
+        ),
         (
             "--selector=app.kubernetes.io/name=adm-external-mcp",
             "external-mcp",
@@ -7519,6 +8187,137 @@ fn images_lists_cached_and_unpacked_images_and_prune_frees_them() {
     assert_eq!(listed["cache"]["repositories"], json!([]));
 }
 
+/// ADM-295: workspaces share the lifecycle's repository bases only on
+/// Longhorn, and only when the claim itself is Longhorn's and shared.
+#[test]
+fn without_longhorn_or_a_shared_claim_a_workspace_keeps_its_own_repositories() {
+    let root = fixture();
+    let root = root.path();
+    let mounts_bases = |name: &str| {
+        assert_ok(adm(root, &["create", "--json", name]));
+        let applied: Value =
+            serde_json::from_slice(&fs::read(root.join("last-manifest.json")).unwrap()).unwrap();
+        let items = applied["items"].as_array().unwrap();
+        let pod = &items
+            .iter()
+            .find(|item| item["kind"] == "Deployment" && item["metadata"]["name"] == "workspace")
+            .unwrap()["spec"]["template"]["spec"];
+        assert!(
+            pod["containers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|container| container["name"] == "repositories"),
+            "{name} has /repos either way"
+        );
+        let volume = items.iter().any(|item| item["kind"] == "PersistentVolume");
+        assert_eq!(volume, pod.to_string().contains("repository-bases"));
+        volume
+    };
+    let local = r#"{"provisioner":"rancher.io/local-path"}"#;
+    let longhorn = r#"{"provisioner":"driver.longhorn.io"}"#;
+    let refused = "Error from server (Forbidden): adm-scratch is forbidden";
+    for (name, class, mode, driver, shares) in [
+        (
+            "shared",
+            longhorn,
+            "ReadWriteMany",
+            "driver.longhorn.io",
+            true,
+        ),
+        (
+            "doubt",
+            refused,
+            "ReadWriteMany",
+            "driver.longhorn.io",
+            true,
+        ),
+        ("local", local, "ReadWriteOnce", "driver.longhorn.io", false),
+        // Longhorn was added later: the claim is still on the old storage.
+        (
+            "later",
+            longhorn,
+            "ReadWriteOnce",
+            "driver.longhorn.io",
+            false,
+        ),
+        ("nfs", longhorn, "ReadWriteMany", "nfs.csi.k8s.io", false),
+    ] {
+        fs::write(root.join("scratch-class"), class).unwrap();
+        fs::write(root.join("bases-access-modes"), mode).unwrap();
+        fs::write(root.join("bases-driver"), driver).unwrap();
+        assert_eq!(mounts_bases(name), shares, "{name}");
+    }
+}
+
+/// ADM-295: each disk report says that it needs Longhorn, instead of failing
+/// or showing zero.
+#[test]
+fn without_longhorn_the_disk_reports_say_that_they_need_it() {
+    let root = fixture();
+    let root = root.path();
+    fs::write(
+        root.join("scratch-class"),
+        r#"{"provisioner":"rancher.io/local-path"}"#,
+    )
+    .unwrap();
+    assert_ok(adm(
+        root,
+        &["create", "--json", "demo", "--no-repositories"],
+    ));
+    fs::write(
+        root.join("cache-catalog.json"),
+        r#"{"repositories":["library/busybox"]}"#,
+    )
+    .unwrap();
+    fs::remove_file(root.join("kubectl-all-calls")).unwrap();
+
+    let storage = adm(root, &["storage"]);
+    let stderr = String::from_utf8_lossy(&storage.stderr);
+    assert!(!storage.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("adm storage needs Longhorn, and this installation runs without it"),
+        "{stderr}"
+    );
+
+    let status = assert_ok_text(adm(root, &["status", "demo"]));
+    assert!(
+        status.contains("Disk: not available without Longhorn"),
+        "{status}"
+    );
+    let status = assert_ok(adm(root, &["status", "demo", "--json"]));
+    assert_eq!(status["disk"], json!({"diskUnavailable":"needs Longhorn"}));
+
+    let doctor = assert_ok_text(adm(root, &["doctor"]));
+    assert!(
+        doctor.contains(
+            "Disk:\n  not available: disk reports need Longhorn (deploy/storage.md)\nCaches:"
+        ),
+        "{doctor}"
+    );
+
+    let images = assert_ok_text(adm(root, &["images", "list"]));
+    assert!(
+        images.contains("Image cache: size unknown without Longhorn, 1 repositories"),
+        "{images}"
+    );
+    let images = assert_ok(adm(root, &["images", "list", "--json"]));
+    assert_eq!(images["cache"]["diskUnavailable"], "needs Longhorn");
+    assert!(images["cache"]["bytes"].is_null(), "{images}");
+    let pruned = assert_ok_text(adm(root, &["images", "prune"]));
+    assert_eq!(
+        pruned.trim(),
+        "Emptied the image cache. It refills as workspaces pull."
+    );
+
+    let calls = fs::read_to_string(root.join("kubectl-all-calls")).unwrap();
+    // `adm list` and doctor read volumes and nodes beside the question, to be
+    // no slower with Longhorn. The rest waits for the answer.
+    for kind in ["replicas", "settings", "recurringjobs"] {
+        assert!(!calls.contains(&format!("{kind}.longhorn.io")), "{kind}");
+    }
+}
+
 #[test]
 fn repos_clone_of_a_repository_the_github_login_cannot_reach_registers_nothing() {
     let root = fixture();
@@ -7964,6 +8763,53 @@ fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
     assert!(!root.path().join("last-manifest.json").exists());
 }
 
+// ADM-393 (piece 6): `adm NAME`, `adm attach NAME`, and `adm create --harness agy`
+// at a terminal open ADM's terminal on the agy workspace; `--new` and
+// `--diagnostics` are refused with a plain message.
+#[test]
+fn adm_name_opens_an_agy_agent_and_refuses_pi_attach_flags() {
+    let root = fixture();
+    let project = install_terminal_fixture(root.path());
+
+    // Creating an agy workspace at a terminal opens it right away.
+    let (status, stderr) = interactive_cli(
+        root.path(),
+        &project,
+        &["create", "agy-dev", "--no-repositories", "--harness", "agy"],
+    );
+    assert!(status.success(), "{stderr}");
+    let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
+    assert_eq!(
+        attached.lines().count(),
+        1,
+        "create at a terminal must open the terminal: {attached}"
+    );
+
+    // `adm NAME` and `adm attach NAME` both open the terminal.
+    for command in [&["agy-dev"][..], &["attach", "agy-dev"][..]] {
+        let (status, stderr) = interactive_cli(root.path(), &project, command);
+        assert!(status.success(), "{command:?}: {stderr}");
+    }
+    let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
+    assert_eq!(attached.lines().count(), 3, "{attached}");
+
+    // `--new` and `--diagnostics` are refused with a plain message and never start the terminal.
+    for flag in ["--new", "--diagnostics"] {
+        let (status, stderr) = interactive_cli(root.path(), &project, &["attach", "agy-dev", flag]);
+        assert!(!status.success(), "{flag} must be refused");
+        assert!(
+            stderr.contains(&format!("{flag} is for a Pi agent")) && stderr.contains("agy"),
+            "{flag}: {stderr}"
+        );
+    }
+    let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
+    assert_eq!(
+        attached.lines().count(),
+        3,
+        "refused flags must not start the terminal: {attached}"
+    );
+}
+
 /// Replaces a file whole, so the fake kubectl never reads half of it.
 fn replace_file(path: &Path, content: &[u8]) {
     let scratch = path.with_extension("tmp");
@@ -8133,6 +8979,43 @@ fn interactive_create_asks_only_for_what_flags_left_out_and_offers_recent_images
         fs::read_to_string(root.path().join("attach-invocations.jsonl")).is_ok(),
         "then it attaches, as before"
     );
+
+    // ADM-303: a repository that may name its own image is offered that first,
+    // so taking the release image is a choice.
+    assert_ok_text(adm(
+        root.path(),
+        &["repos", "dev-image", "owner/project", "ghcr.io/me/dev"],
+    ));
+    let (status, screen) = dialogue_cli(
+        root.path(),
+        &project,
+        json!([["Model?", "faux/faux-1\r"], ["Image?", "2\r"]]),
+        &[
+            "create",
+            "released",
+            "--harness",
+            "pi",
+            "--repo",
+            "owner/project",
+        ],
+    );
+    assert!(status.success(), "{screen}");
+    assert!(
+        screen.contains("1. ghcr.io/me/dev, the build the repository's .dev-image names (default)"),
+        "{screen}"
+    );
+    let released = listed_workspace(root.path(), "released");
+    assert!(
+        screen.contains(&format!(
+            "2. {} (release image)",
+            released["image"].as_str().unwrap()
+        )),
+        "{released}: {screen}"
+    );
+    assert_ok_text(adm(
+        root.path(),
+        &["repos", "dev-image", "owner/project", "--clear"],
+    ));
 
     // Flags answer their questions. A Claude agent is asked for a Claude
     // model, offered default-model-claude (TASK-255).
@@ -8526,9 +9409,7 @@ else:
     assert!(text.contains(&format!("  Why: {down}")), "{text}");
 
     // An explicit URL that refuses connections gets the same explanation.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    drop(listener);
+    let url = format!("http://127.0.0.1:{}", support::held_port());
     let list = invoke(&["--lifecycle-url", &url, "list"]);
     assert!(!list.status.success());
     let error = String::from_utf8_lossy(&list.stderr);
@@ -8780,11 +9661,11 @@ fn adm_name_opens_a_shell_in_a_workspace_with_no_agent() {
     let (status, screen) = dialogue_cli(
         root.path(),
         &project,
-        json!([["Harness?", "3\r"], ["Image?", "\r"]]),
+        json!([["Harness?", "4\r"], ["Image?", "\r"]]),
         &["create", "shell-two", "--no-repositories"],
     );
     assert!(status.success(), "{screen}");
-    assert!(screen.contains("3. none"), "{screen}");
+    assert!(screen.contains("4. none"), "{screen}");
     assert!(!screen.contains("Model?"), "{screen}");
     assert_eq!(
         listed_workspace(root.path(), "shell-two")["harness"],

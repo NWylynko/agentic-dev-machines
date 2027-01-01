@@ -1,6 +1,6 @@
 // `adm clear BOT` (ADM-201): empties an idle bot's chat, for a Claude and a Pi
 // bot. What it must never do: cut off work, or send or lose text someone left
-// unsent in Claude's input box. The idle clear is in bot-idle-clear.test.mjs.
+// unsent in Claude's input box (more in bot-draft-and-clear.test.mjs). The idle clear is in bot-idle-clear.test.mjs.
 import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -137,7 +137,7 @@ test(
 );
 
 test(
-  "adm clear refuses a Claude bot that works, asks or has unsent text, and none of it is sent or lost",
+  "adm clear refuses a Claude bot that works or asks, and sends or loses none of the text left in its input box",
   { skip: noClaude, timeout: 120_000 },
   async (t) => {
     const id = "c1ea0000000000000000000000000002";
@@ -169,11 +169,10 @@ test(
     await press("Escape");
     await bot.idle();
 
-    const asked = bot.api.requests.length;
-    const unsent = async (what, pattern, write, undo) => {
+    const unsent = async (what, pattern, write, undo, check) => {
       await write();
       await shows(pattern);
-      await refused("CLAUDE_CODE_UNSENT_TEXT", what);
+      await check(what);
       assert.match(await screen(), pattern, `${what}: still there`);
       await undo();
       await until(
@@ -181,18 +180,39 @@ test(
         `${what} is gone again`,
       );
     };
+    const goesPast = (...draft) =>
+      unsent(...draft, async (what) => {
+        const { sessionId } = await bot.status();
+        const cleared = await clear();
+        assert.equal(cleared.body.cleared, true, JSON.stringify(cleared.body));
+        assert.notEqual((await bot.status()).sessionId, sessionId, what);
+        // An empty chat has nothing to clear: the next one needs a turn, which
+        // also goes past the draft.
+        await say(bot, id, `after ${what}`);
+        await within(
+          bot.api.waitFor((entry) => entry.text?.endsWith(`| after ${what}`)),
+          `Claude reads the prompt after ${what}, and nothing else`,
+        );
+        await bot.idle();
+        await until(
+          async () => (await bot.status()).promptCache.state === "warm",
+          "the reply is in the transcript",
+        );
+      });
+    const inTheWay = (...screens) =>
+      unsent(...screens, (what) => refused("CLAUDE_CODE_UNSENT_TEXT", what));
     const erase = () => press("C-u", "C-u", "C-u", "C-u");
-    await unsent("a draft", /❯\smy draft/, () => type("my draft"), erase);
-    await unsent(
+    await goesPast("a draft", /❯\smy draft/, () => type("my draft"), erase);
+    await goesPast(
       "a draft with the cursor at its start",
       /❯\sother draft/,
       async () => {
         await type("other draft");
         await press("Home");
       },
-      () => press("C-k"),
+      erase, // Claude puts it back with the cursor at its end
     );
-    await unsent(
+    await goesPast(
       "two lines",
       /❯\sone line\n\s+another line/,
       async () => {
@@ -202,7 +222,7 @@ test(
       },
       erase,
     );
-    await unsent(
+    await goesPast(
       "a paste",
       /Pasted text #1/,
       async () => {
@@ -211,13 +231,14 @@ test(
       },
       erase,
     );
-    await unsent(
+    const asked = bot.api.requests.length;
+    await inTheWay(
       "shell mode",
       /! for shell mode/,
       () => type("!"),
       () => press("BSpace"),
     );
-    await unsent(
+    await inTheWay(
       "the transcript view",
       /Showing detailed transcript/,
       () => press("C-o"),

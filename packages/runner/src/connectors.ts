@@ -12,8 +12,11 @@
 // UserPromptSubmit hook delivers (`/notes`, image/adm-claude-notes).
 import { readFile } from "node:fs/promises";
 import {
+  JSON_RPC_ERROR_CODES,
   McpClient,
   McpConnectionClosedError,
+  McpError,
+  McpHttpError,
   McpSessionExpiredError,
   StreamableHttpTransport,
   toLlmContent,
@@ -73,6 +76,49 @@ export type ConnectorStatus = {
   error?: string;
 };
 
+/** Current catalog view of a connector, for agy's MCP proxy (ADM-393). */
+export type ConnectorCatalogView = {
+  name: string;
+  url: string;
+  revision: number;
+  status: ConnectorConnection["status"];
+  error?: string;
+};
+
+/** Whether an MCP call error means the transport or server session is gone. */
+export function isMcpConnectionLost(error: unknown): boolean {
+  if (
+    error instanceof McpSessionExpiredError ||
+    error instanceof McpConnectionClosedError ||
+    error instanceof TypeError ||
+    (error instanceof McpHttpError && error.status === 404)
+  )
+    return true;
+  return (
+    error instanceof McpError &&
+    error.code === JSON_RPC_ERROR_CODES.internalError &&
+    error.message.startsWith("MCP response stream failed:")
+  );
+}
+
+/** Readable single-line error text, including Node fetch's cause when present. */
+export function describeMcpError(error: unknown): string {
+  if (!(error instanceof Error)) return String(error).slice(0, 2000);
+  const cause =
+    error.cause instanceof Error
+      ? error.cause.message
+      : typeof error.cause === "object" &&
+          error.cause !== null &&
+          "code" in error.cause
+        ? String((error.cause as { code?: unknown }).code)
+        : undefined;
+  return (
+    cause && !error.message.includes(cause)
+      ? `${error.message}: ${cause}`
+      : error.message
+  ).slice(0, 2000);
+}
+
 /** One MCP server tool as an agent tool; shared by connectors and the browser. */
 export function defineMcpTool(options: {
   tool: Tool;
@@ -81,6 +127,8 @@ export function defineMcpTool(options: {
   assertActive: (signal?: AbortSignal) => Promise<void>;
   /** Returns the live client or throws the readable reason the tool is unavailable. */
   prepare: (signal?: AbortSignal) => Promise<McpClient>;
+  /** Which errors mean the session is lost; defaults to expired or closed. */
+  isLost?: (error: unknown) => boolean;
   /** The session died during a call; returns the error the agent sees. */
   onLost: (client: McpClient, error: unknown) => unknown;
 }) {
@@ -109,10 +157,11 @@ export function defineMcpTool(options: {
           isError: result.isError === true,
         };
       } catch (error) {
-        throw error instanceof McpSessionExpiredError ||
-          error instanceof McpConnectionClosedError
-          ? options.onLost(client, error)
-          : error;
+        const lost = options.isLost
+          ? options.isLost(error)
+          : error instanceof McpSessionExpiredError ||
+            error instanceof McpConnectionClosedError;
+        throw lost ? options.onLost(client, error) : error;
       }
     },
   });
@@ -181,6 +230,17 @@ export class WorkspaceConnectors {
       name: connection.name,
       status: connection.status,
       tools: connection.status === "connected" ? connection.tools.length : 0,
+      ...(connection.error ? { error: connection.error } : {}),
+    }));
+  }
+
+  /** Snapshot of the connectors currently known to this workspace. */
+  catalogEntries(): ConnectorCatalogView[] {
+    return [...this.connections.values()].map((connection) => ({
+      name: connection.name,
+      url: connection.url,
+      revision: connection.revision,
+      status: connection.status,
       ...(connection.error ? { error: connection.error } : {}),
     }));
   }
@@ -539,6 +599,27 @@ export class WorkspaceConnectors {
       CONNECTORS_INTRODUCTION,
       ...lines,
       `When a connector needs a Claude Code restart, ask the user for one: \`adm ${workspace}\`, then \`/exit\`, then \`adm ${workspace}\` again, which continues this conversation. When the tools of a connector that is signed in are missing, ask the user to type \`/mcp reconnect NAME\` in this Claude Code. Do not use mcp__NAME__authenticate tools: connectors are signed in with \`adm mcp login NAME\` only.`,
+    ].join("\n");
+  }
+
+  /**
+   * agy's version of Pi's and Claude's connector note (ADM-393), checked on
+   * the same cadence. Written into agy's instructions file before each turn.
+   */
+  async agyNote(): Promise<string | undefined> {
+    await this.refresh();
+    if (!this.catalogRead) return undefined;
+    const connections = [...this.connections.values()];
+    const lines = connections.map((connection) =>
+      connection.status === "connected"
+        ? `- ${connection.name}: signed in; its tools are on MCP server ${connection.name}`
+        : unavailableLine(connection),
+    );
+    if (!lines.length) return undefined;
+    return [
+      CONNECTORS_INTRODUCTION,
+      ...lines,
+      "Do not use authenticate tools on connectors: connectors are signed in with `adm mcp login NAME` only.",
     ].join("\n");
   }
 }

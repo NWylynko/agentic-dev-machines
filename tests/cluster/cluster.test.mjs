@@ -1,20 +1,57 @@
 // End-to-end tests on the light throwaway cluster brought up by
 // tests/cluster/up.sh (CLUSTER_STORAGE=light): real Kubernetes, lifecycle,
 // images and Pods, driven only through `adm` and kubectl the way a person
-// would. GitHub and Anthropic are the fakes in outside-services.mjs, and a
-// standard CSI driver stands in for Longhorn; what depends on Longhorn itself
-// is in storage.test.mjs. Run: node --test tests/cluster/cluster.test.mjs
+// would. GitHub and Anthropic are the fakes in outside-services.mjs. There is no
+// Longhorn, only k3s's local-path (ADM-295); what depends on Longhorn is in
+// storage.test.mjs. Run: node --test tests/cluster/cluster.test.mjs
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { readFileSync, realpathSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
-import { adm, admBin, destroyPassed, eventually, inWorkspace, kubectl, makeStale, namespaceOf, restartPod, run, small } from "./helpers.mjs";
+import { adm, admBin, destroyPassed, eventually, inWorkspace, kubectl, lifecycleBack, makeStale, namespaceOf, restartPod, run, small } from "./helpers.mjs";
 import { statusRow } from "./status-row.mjs";
 
 const author = (name) =>
   inWorkspace(name, "printf '%s <%s>' \"$(git config --get user.name)\" \"$(git config --get user.email)\"");
 const CI_AUTHOR = "ADM CI <424242+adm-ci@users.noreply.github.com>";
+
+test("without Longhorn doctor says what is left out, and adm storage names what it needs", async () => {
+  const doctor = await adm("doctor");
+  for (const line of [
+    "left out: Longhorn: ADM runs without it",
+    "left out: Storage that isn't tied to one node: adm-replicated is a copy of local-path",
+    "left out: A volume that several nodes can mount",
+    "not available: disk reports need Longhorn",
+  ])
+    assert.ok(doctor.includes(line), `${line} in:\n${doctor}`);
+  assert.doesNotMatch(doctor, /Missing|--allow-node-local-storage/);
+  await assert.rejects(adm("storage"), /adm storage needs Longhorn/);
+  const claim = JSON.parse(await kubectl("-n", "adm-system", "get", "pvc", "adm-repository-bases", "-o", "json"));
+  assert.deepEqual(claim.spec.accessModes, ["ReadWriteOnce"]);
+});
+
+test("without Longhorn a workspace's work survives a stop and start and a second adm setup, and its scratch disk doesn't", async () => {
+  const name = "ci-local-path";
+  await adm("create", name, ...small);
+  await inWorkspace(name, "echo kept > ~/proof && echo gone > /var/lib/adm-scratch/proof");
+  assert.match(await adm("status", name), /not available without Longhorn/);
+  await adm("stop", name);
+  await adm("start", name);
+  const files = "cat ~/proof; cat /var/lib/adm-scratch/proof 2>/dev/null || echo new disk";
+  assert.equal(await inWorkspace(name, files), "kept\nnew disk\n");
+  await eventually("Docker answering after the start", async () =>
+    assert.match(await inWorkspace(name, "docker run --rm busybox:1.37 echo from-docker"), /from-docker/),
+  );
+  // Again without options: the storage chosen first stays.
+  const setup = run(admBin, ["setup"], { maxBuffer: 16 << 20, timeout: 600_000 });
+  setup.child.stdin.end("\n\n\n\n\n");
+  assert.match((await setup).stderr, /adm-replicated is a copy of local-path/);
+  await lifecycleBack();
+  assert.equal(await inWorkspace(name, files), "kept\nnew disk\n");
+  await destroyPassed(name);
+});
 
 test("a new coding workspace commits as the cluster's GitHub account, and again after its Pod restarts", async () => {
   await adm("create", "ci-git-author", ...small);
@@ -133,6 +170,203 @@ test("a workspace reaches the internet and what the owner opened, but no node, n
   await isKeptFrom("ci-egress-api", api);
   assert.deepEqual(await pods(), before, "no Pod was replaced");
   await destroyPassed("ci-egress", "ci-egress-api");
+});
+
+// ADM-404: a bot with --browser gets its own isolated browser Pod that opens
+// public pages for the bot over http://browser:8931/mcp, while being kept from
+// ADM's lifecycle, the Kubernetes API, the bot's own runner, node addresses,
+// egress-allowed-cidrs and any public name leading to a private address.
+// Another bot's Pod cannot connect to it.
+test("a bot with --browser opens a public page in its own isolated browser Pod, which is kept from internal and private addresses and other bots", async () => {
+  const botArgs = ["--role", "bot", "--no-attach", "--storage-size", "2Gi", "--cpu", "500m", "--memory", "1Gi"];
+  await adm("create", "ci-browser-bot", "--browser", ...botArgs);
+  await adm("create", "ci-other-bot", ...botArgs);
+  assert.match(await adm("inspect", "ci-browser-bot"), /^ {2}Browser: yes$/m);
+  assert.match(await adm("inspect", "ci-other-bot"), /^ {2}Browser: none$/m);
+
+  const namespace = await namespaceOf("ci-browser-bot");
+  await kubectl("-n", namespace, "rollout", "status", "deploy/browser", "--timeout=300s");
+
+  // From the bot's Pod, a public page opens in the browser through the bridge.
+  const bridgeCall = `
+    const { spawn } = require("node:child_process");
+    const { createInterface } = require("node:readline");
+    const child = spawn("node", ["/opt/adm/browser-bridge.mjs"], { stdio: ["pipe", "pipe", "inherit"] });
+    const lines = createInterface({ input: child.stdout });
+    lines.once("line", (line) => {
+      process.stdout.write(line + "\\n", () => {
+        child.kill();
+        process.exit(0);
+      });
+    });
+    child.on("exit", (code) => { if (code) process.exit(code); });
+    child.stdin.write(JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: { name: "browser_navigate", arguments: { url: "https://example.com/" } },
+    }) + "\\n");
+  `;
+  await eventually("the bot opens a public page through its browser Pod", async () => {
+    const output = await adm("exec", "ci-browser-bot", "--", "node", "-e", bridgeCall);
+    const reply = JSON.parse(output.trim().split("\n").at(-1));
+    assert.equal(reply.result?.isError ?? false, false, output);
+    const text = (reply.result?.content ?? []).map((part) => part.text ?? "").join("\n");
+    assert.match(text, /Example Domain/, output);
+  }, 180_000);
+
+  // Collect addresses the browser Pod must never reach.
+  const nodeIp = (await kubectl("get", "nodes", "-o", 'jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}')).trim();
+  const apiIp = (await kubectl("get", "service", "kubernetes", "-n", "default", "-o", "jsonpath={.spec.clusterIP}")).trim();
+  const pods = JSON.parse(await kubectl("-n", namespace, "get", "pods", "-o", "json")).items
+    .filter((pod) => pod.status.phase === "Running" && !pod.metadata.deletionTimestamp);
+  const botPodIp = pods.find((pod) => pod.metadata.labels?.["adm.dev/workspace-id"])?.status?.podIP;
+  const browserPodIp = pods.find((pod) => pod.metadata.labels?.["adm.dev/browser-of"])?.status?.podIP;
+  assert.ok(botPodIp && browserPodIp, JSON.stringify(pods.map((p) => [p.metadata.name, p.status.podIP])));
+
+  const inBrowser = (script) => kubectl("-n", namespace, "exec", "deploy/browser", "-c", "browser", "--", "sh", "-c", script);
+  const browserAnswers = async (url, options = "") =>
+    (await inBrowser(`curl -sk -o /dev/null -m 8 -w '%{http_code}' ${options} '${url}' || true`)).trim() !== "000";
+  const keptFromBrowser = (url, options) =>
+    eventually(`browser Pod is kept from ${url} ${options ?? ""}`, async () => assert.ok(!(await browserAnswers(url, options))), 60_000);
+
+  // Sanity: the browser Pod still reaches public HTTPS, while the bot Pod
+  // reaches the lifecycle and egress-allowed-cidrs (10.99.0.1).
+  await eventually("browser Pod reaches public HTTPS", async () => assert.ok(await browserAnswers("https://example.com/")), 60_000);
+  await eventually("bot Pod reaches the lifecycle", async () =>
+    assert.ok((await inWorkspace("ci-browser-bot", "curl -sk -o /dev/null -m 8 -w '%{http_code}' 'http://adm-lifecycle.adm-system.svc.cluster.local:7433/health' || true")).trim() !== "000"),
+    60_000,
+  );
+  await eventually("bot Pod reaches egress-allowed-cidrs (10.99.0.1)", async () =>
+    assert.ok((await inWorkspace("ci-browser-bot", "curl -sk -o /dev/null -m 8 -w '%{http_code}' 'http://10.99.0.1:8080/requests' || true")).trim() !== "000"),
+    60_000,
+  );
+
+  // Refused from the browser Pod: lifecycle (7433), Kubernetes API, bot's
+  // port 7432, node addresses, and egress-allowed-cidrs (10.99.0.1).
+  for (const url of [
+    "http://adm-lifecycle.adm-system.svc.cluster.local:7433/health",
+    "https://kubernetes.default.svc/version",
+    `http://${botPodIp}:7432/health`,
+    "http://workspace:7432/health",
+    `https://${nodeIp}:6443/version`,
+    `https://${nodeIp}:10250/`,
+    "http://10.99.0.1:8080/requests",
+  ]) {
+    await keptFromBrowser(url);
+  }
+
+  // A public name that leads to a private address, on port 443, which is
+  // allowed for public ones. --resolve needs no outside service.
+  await keptFromBrowser("https://example.com/version", `--resolve example.com:443:${apiIp}`);
+
+  // Another bot's Pod cannot connect to this bot's browser Service or Pod.
+  for (const url of [
+    `http://browser.${namespace}.svc.cluster.local:8931/mcp`,
+    `http://${browserPodIp}:8931/mcp`,
+  ]) {
+    await eventually(`ci-other-bot is kept from ${url}`, async () => {
+      const code = (await inWorkspace("ci-other-bot", `curl -sk -o /dev/null -m 8 -w '%{http_code}' '${url}' || true`)).trim();
+      assert.equal(code, "000", `expected ci-other-bot to be refused ${url}, got HTTP ${code}`);
+    }, 60_000);
+  }
+
+  // Stopping the bot removes its browser Pod.
+  await adm("stop", "ci-browser-bot");
+  const stoppedPods = JSON.parse(await kubectl("-n", namespace, "get", "pods", "-l", "app.kubernetes.io/managed-by=adm", "-o", "json")).items;
+  assert.deepEqual(stoppedPods, [], "a stopped bot leaves no browser Pod running");
+
+  await destroyPassed("ci-browser-bot", "ci-other-bot");
+});
+
+// ADM-393 (piece 5e): an agy coding workspace reaches adm-agy-gateway's main
+// port (7436), a Pi workspace does not, and neither can reach the gateway's
+// control port (7438) or probe port (7437). Tests the real NetworkPolicies and
+// gateway listener without calling Google (no upstream-override flag exists on
+// the gateway).
+test("an agy workspace reaches adm-agy-gateway on its main port, a Pi workspace does not, and neither reaches its control port", async () => {
+  await kubectl("-n", "adm-system", "rollout", "status", "deploy/adm-agy-gateway", "--timeout=180s");
+  const gatewayPods = JSON.parse(
+    await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-agy-gateway", "-o", "json"),
+  ).items.filter((pod) => pod.status.phase === "Running" && !pod.metadata.deletionTimestamp);
+  assert.equal(gatewayPods.length, 2, JSON.stringify(gatewayPods.map((p) => [p.metadata.name, p.status.phase])));
+  const gatewayPodIp = gatewayPods[0].status.podIP;
+  assert.ok(gatewayPodIp, "gateway Pod has an IP");
+
+  // Seed a synthetic agy login in provider-auth (just as up.sh seeds claude)
+  // so `adm create --harness agy` passes login admission, and clean up via
+  // `adm logout agy` in finally.
+  await kubectl(
+    "-n", "adm-system", "exec", "deploy/adm-lifecycle", "-c", "provider-auth", "--",
+    "node", "--input-type=module", "-e",
+    `import { readFileSync, writeFileSync } from "node:fs";
+     const path = "/var/lib/adm/provider-auth/auth.json";
+     const auth = JSON.parse(readFileSync(path, "utf8"));
+     auth.agy = { type: "oauth", access: "adm-ci-agy-access", refresh: "adm-ci-agy-refresh", expires: Date.now() + 30 * 86400000 };
+     writeFileSync(path, JSON.stringify(auth), { mode: 0o600 });`,
+  );
+  await kubectl("-n", "adm-system", "exec", "deploy/adm-lifecycle", "-c", "provider-auth", "--", "node", "-e", 'process.kill(1, "SIGTERM")');
+
+  try {
+    await eventually("provider-auth reports agy authenticated and doctor sees ready gateway replicas", async () => {
+      const doctor = await adm("doctor");
+      assert.match(doctor, /agy: authenticated/, doctor);
+      assert.match(doctor, /Agy gateway:\n {2}2 of 2 replicas ready/, doctor);
+    }, 120_000);
+
+    await adm("create", "ci-agy", "--harness", "agy", ...small);
+    await adm("create", "ci-pi", "--harness", "pi", ...small);
+
+    // Only the agy workspace gets the gateway env vars and projected token.
+    const agyEnv = (await inWorkspace("ci-agy", 'printf "%s\\n%s\\n" "$ADM_AGY_GATEWAY_URL" "$ADM_AGY_GATEWAY_TOKEN_FILE" && test -s "$ADM_AGY_GATEWAY_TOKEN_FILE" && echo token-ok')).trim();
+    assert.equal(
+      agyEnv,
+      "http://adm-agy-gateway.adm-system.svc.cluster.local:7436\n/var/run/adm-agy-gateway/token\ntoken-ok",
+    );
+    const piEnv = (await inWorkspace("ci-pi", 'printf "%s|%s" "${ADM_AGY_GATEWAY_URL:-}" "${ADM_AGY_GATEWAY_TOKEN_FILE:-}"')).trim();
+    assert.equal(piEnv, "|");
+
+    const httpCode = async (name, url, method = "GET") =>
+      (await inWorkspace(name, `curl -s -X ${method} -o /dev/null -m 8 -w '%{http_code}' '${url}' || true`)).trim();
+
+    // Non-allowlisted path returns 403 AGY_CALL_REFUSED from the gateway itself
+    // without making any call to Google.
+    const serviceUrl = "http://adm-agy-gateway.adm-system.svc.cluster.local:7436/google/www.googleapis.com/not-allowed";
+    const podMainUrl = `http://${gatewayPodIp}:7436/google/www.googleapis.com/not-allowed`;
+    const controlUrl = `http://${gatewayPodIp}:7438/v1/recheck`;
+    const probeUrl = `http://${gatewayPodIp}:7437/ready`;
+
+    await eventually("ci-agy reaches gateway Service on port 7436", async () =>
+      assert.equal(await httpCode("ci-agy", serviceUrl), "403"), 60_000);
+    await eventually("ci-agy reaches gateway Pod on port 7436", async () =>
+      assert.equal(await httpCode("ci-agy", podMainUrl), "403"), 60_000);
+
+    // Pi workspace cannot reach the gateway's main port (Service or Pod IP).
+    for (const url of [serviceUrl, podMainUrl]) {
+      await eventually(`ci-pi is kept from ${url}`, async () =>
+        assert.equal(await httpCode("ci-pi", url), "000"), 60_000);
+    }
+
+    // Neither agy nor Pi can reach the gateway's control port (7438) or probe port (7437).
+    for (const name of ["ci-agy", "ci-pi"]) {
+      for (const [url, method] of [[controlUrl, "POST"], [probeUrl, "GET"]]) {
+        await eventually(`${name} is kept from ${url}`, async () =>
+          assert.equal(await httpCode(name, url, method), "000"), 60_000);
+      }
+    }
+
+    // The lifecycle Pod can reach the gateway's control port (7438).
+    const recheck = await kubectl(
+      "-n", "adm-system", "exec", "deploy/adm-lifecycle", "-c", "provider-auth", "--",
+      "node", "-e",
+      `fetch(${JSON.stringify(controlUrl)}, { method: "POST" }).then((r) => console.log(r.status))`,
+    );
+    assert.equal(recheck.trim(), "200", recheck);
+
+    await destroyPassed("ci-agy", "ci-pi");
+  } finally {
+    await adm("logout", "agy").catch(() => {});
+  }
 });
 
 test("adm resize changes a workspace's memory in place, keeps it on a new Pod, and refuses a decrease below use", async () => {
@@ -386,8 +620,8 @@ test("a bot sees the question its Claude Code agent is waiting on", async () => 
 });
 
 // TASK-176: coding workspaces on one node share one cache folder for Go's
-// build and module caches, Cargo's registry and git checkouts, and npm's
-// cache. adm-dev has Go and Rust; the CI cluster has one node, so both
+// build and module caches, Cargo's registry and git checkouts, npm's cache
+// and pnpm's store. adm-dev has Go and Rust; the CI cluster has one node, so both
 // workspaces are on it.
 const devImage = () =>
   readFileSync(join(dirname(dirname(realpathSync(admBin))), "CODE_IMAGE"), "utf8").trim().replace("/adm-code", "/adm-dev");
@@ -400,7 +634,7 @@ const GO_PROBE = {
 };
 const CARGO_TOML = '[package]\nname = "probe"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\nitoa = "=1.0.11"\n';
 
-test("a second coding workspace on the node builds Go, fetches crates and installs npm packages from the shared cache", async () => {
+test("a second coding workspace on the node builds Go, fetches crates and installs npm and pnpm packages from the shared cache", async () => {
   const image = devImage();
   for (const name of ["ci-node-cache-a", "ci-node-cache-b"]) {
     await adm("create", name, ...small, "--role", "coding", "--image", image);
@@ -439,6 +673,21 @@ test("a second coding workspace on the node builds Go, fetches crates and instal
     await writeInWorkspace("ci-node-cache-b", `~/probe/npm/${file}`, await inWorkspace("ci-node-cache-a", `cat ~/probe/npm/${file}`));
   }
   await inWorkspace("ci-node-cache-b", "cd ~/probe/npm && npm ci --offline --no-audit --no-fund >/dev/null && test -f node_modules/is-number/package.json");
+
+  // pnpm (ADM-106): the second workspace copies the packages out of the store the first one filled,
+  // and that counts as use for the cleanup, on the disks a real workspace has.
+  const pnpm = "COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm@12.30.1 --reporter=append-only";
+  const packages = "/var/lib/adm-node-cache/pnpm/v11/files";
+  for (const name of ["ci-node-cache-a", "ci-node-cache-b"]) {
+    await writeInWorkspace(name, "~/probe/pnpm/package.json", '{"name":"probe","version":"1.0.0","dependencies":{"is-number":"7.0.0"}}');
+    const output = await inWorkspace(name, `cd ~/probe/pnpm && ${pnpm} install 2>&1`);
+    if (name === "ci-node-cache-b") assert.match(output, /reused 1, downloaded 0/, output);
+    assert.equal((await inWorkspace(name, "stat -c %h ~/probe/pnpm/node_modules/is-number/index.js")).trim(), "1");
+    if (name === "ci-node-cache-a") await inWorkspace(name, `find ${packages} -type f -exec touch -d '3 days ago' {} +`);
+  }
+  assert.equal((await inWorkspace("ci-node-cache-b", `find ${packages} -type f -atime +1 | wc -l`)).trim(), "0");
+  await inWorkspace("ci-node-cache-a", "echo '// edited' >> ~/probe/pnpm/node_modules/is-number/index.js");
+  assert.doesNotMatch(await inWorkspace("ci-node-cache-b", `cat ~/probe/pnpm/node_modules/is-number/index.js && find ${packages} -type f -exec cat {} +`), /\/\/ edited/);
 
   // Nothing above landed on the replicated work volume, so adm status warns about nothing.
   assert.doesNotMatch(await adm("status", "ci-node-cache-b"), /Warning: .* replicated work volume/);
@@ -482,7 +731,7 @@ test("the node cache evicts its least recently used entries past a small cap", a
     assert.equal((await inWorkspace("ci-node-cache-a", `test -e ${dir}/older && echo kept || echo evicted`)).trim(), "kept");
     assert.match(await adm("system-log", "--service", "node-cache", "--since", "10m"), /evicted 1 entry/);
   } finally {
-    await kubectl("-n", "adm-system", "set", "env", "daemonset/adm-node-cache", "ADM_NODE_CACHE_CAP=30Gi", "ADM_NODE_CACHE_INTERVAL_SECONDS-");
+    await kubectl("-n", "adm-system", "set", "env", "daemonset/adm-node-cache", "ADM_NODE_CACHE_CAP=20Gi", "ADM_NODE_CACHE_INTERVAL_SECONDS-");
   }
   await destroyPassed("ci-node-cache-a");
 });
@@ -506,6 +755,75 @@ test("adm-failover moves to its new release when no other node is free", async (
     },
     180_000,
   );
+});
+
+// ADM-168: the lifecycle dies without a word in the middle of a create, so its
+// Lease stays held, and its Pod is deleted at once, so a new one starts beside
+// what is left of the old. Every write of the Lease is watched meanwhile.
+test("when the lifecycle is killed during a create, its replacement takes over within the Lease time and finishes that create once", async (t) => {
+  const lease = ["-n", "adm-system", "get", "lease", "adm-lifecycle-owner"];
+  const fields = '{.metadata.annotations.adm\\.dev/fencing-token} {.spec.renewTime} {.spec.holderIdentity}{"\\n"}';
+  const watch = spawn("kubectl", [...lease, "--watch", "-o", `jsonpath=${fields}`], { stdio: ["ignore", "pipe", "inherit"] });
+  t.after(() => watch.kill());
+  let output = "";
+  watch.stdout.on("data", (chunk) => (output += chunk));
+  const writes = () =>
+    output.split("\n").slice(0, -1).map((line) => {
+      const [token, renewed, holder = ""] = line.split(" ");
+      return { token: Number(token), renewed: Date.parse(renewed), holder };
+    });
+  const [first] = await eventually("the Lease's owner", async () => {
+    assert.ok(writes().length > 0);
+    return writes();
+  });
+
+  // Its command may fail with the lifecycle: the operation is stored.
+  const create = adm("create", "ci-crash", "--harness", "none", ...small).catch(() => {});
+  const namespaces = async () =>
+    JSON.parse(await kubectl("get", "namespaces", "-l", "adm.dev/workspace-id", "-o", "json")).items.map(({ metadata }) => metadata);
+  const record = async () => JSON.parse(await adm("list", "--json")).filter((w) => w.name === "ci-crash");
+  const [{ id }] = await eventually("the create admitted", async () => {
+    const found = await record();
+    assert.equal(found.length, 1);
+    return found;
+  });
+  const ours = async () => (await namespaces()).filter(({ labels }) => labels["adm.dev/workspace-id"] === id);
+  const [namespace] = await eventually("its namespace", async () => {
+    assert.equal((await ours()).length, 1);
+    return ours();
+  });
+
+  const pod = (await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-lifecycle", "-o", "name")).trim();
+  await run("sudo", ["pkill", "-KILL", "-f", "^adm .*lifecycle-serve"]);
+  const killed = Date.now();
+  await kubectl("-n", "adm-system", "delete", pod, "--force", "--grace-period=0");
+  await eventually("a new owner", async () => assert.ok(writes().at(-1).token > first.token));
+  await create;
+  await eventually("the create finished", async () => {
+    const found = await record();
+    assert.deepEqual(found.map((w) => [w.id, w.phase]), [[id, "ready"]]);
+  }, 300_000);
+
+  // One owner at a time: a token has one holder, and never comes back after a
+  // higher one. The next owner waited until the dead one's Lease had run out.
+  const seen = writes();
+  const history = JSON.stringify(seen);
+  const holders = new Map();
+  for (const [index, { token, holder }] of seen.entries()) {
+    assert.ok(index === 0 || token >= seen[index - 1].token, history);
+    if (!holder) continue;
+    assert.equal(holders.get(token) ?? holder, holder, history);
+    holders.set(token, holder);
+  }
+  const next = seen.findIndex(({ token }) => token > first.token);
+  assert.ok(seen[next].renewed - seen[next - 1].renewed >= 14_000, history);
+  // The Lease's 15 s, and a few for a slow runner. Waiting for the kubelet to
+  // start an exited container again would take longer.
+  assert.ok(seen[next].renewed - killed < 25_000, history);
+  t.diagnostic(`the next owner took the Lease ${seen[next].renewed - killed} ms after the kill`);
+  // What the first owner made is what the second one finished.
+  assert.deepEqual((await ours()).map(({ uid }) => uid), [namespace.uid]);
+  await destroyPassed("ci-crash");
 });
 
 // ADM-255: ArtifactFS's fsmonitor hook answers for the main checkout only, and
@@ -533,4 +851,80 @@ test("git sees every edit in a linked worktree of a /repos repository, and the m
   assert.match(main, /fsmonitor_refresh_callback 'README\.md'/);
   await destroyPassed("ci-worktree");
   await adm("repos", "remove", repository);
+});
+
+// ADM-308. `adm update` to a release whose controller runs `image`; its stderr.
+const updateTo = async (image) => {
+  const installed = dirname(dirname(realpathSync(admBin)));
+  const release = mkdtempSync(join(tmpdir(), "adm-308-"));
+  for (const file of readdirSync(installed)) if (file !== "CONTROL_IMAGE") symlinkSync(join(installed, file), join(release, file));
+  writeFileSync(join(release, "CONTROL_IMAGE"), image);
+  return (await run(admBin, ["--project-dir", release, "__update-services"], { maxBuffer: 16 << 20, timeout: 900_000 })).stderr;
+};
+const lifecyclePods = async () =>
+  JSON.parse(await kubectl("-n", "adm-system", "get", "pods", "-l", "app.kubernetes.io/name=adm-lifecycle", "-o", "json")).items;
+const noPullersLeft = async () => {
+  assert.doesNotMatch(await kubectl("-n", "adm-system", "get", "daemonset", "-o", "name"), /adm-control-image/);
+  await eventually("the Pods that pulled are gone", async () =>
+    assert.doesNotMatch(await kubectl("-n", "adm-system", "get", "pods", "-o", "name"), /adm-control-image/));
+};
+
+// ADM-308: what tests/controller_rollout.rs can't show: a real DaemonSet, the
+// kubelet's own reason, and an image named by digest that then rolls out.
+test("adm update has the node pull the new controller image before it stops the running one", async () => {
+  const [before] = await lifecyclePods();
+  const { image, imageID } = before.status.containerStatuses.find((container) => container.name === "lifecycle");
+  const repository = image.replace(/:[^/:]*$/, "");
+
+  await assert.rejects(updateTo(`${repository}:adm-308-no-such-build`), ({ stderr }) => {
+    assert.match(stderr, new RegExp(`node ${before.spec.nodeName}: image .*adm-308-no-such-build can't be pulled \\(3 attempts\\): .*not found`), stderr);
+    assert.match(stderr, /Nothing was stopped or changed/);
+    assert.doesNotMatch(stderr, /active workspace leases/);
+    return true;
+  });
+  await noPullersLeft();
+  assert.deepEqual((await lifecyclePods()).map((pod) => pod.metadata.uid), [before.metadata.uid]);
+
+  // The same build under its digest is another image to ADM.
+  const told = await updateTo(`${repository}@${imageID.slice(imageID.indexOf("sha256:"))}`);
+  assert.ok(told.includes(`has the new controller image: ${before.spec.nodeName}`), told);
+  await noPullersLeft();
+  await adm("__update-services");
+  await lifecycleBack();
+});
+
+// ADM-308: an image that every node can pull and that has no `adm` in it, so
+// its container never starts. The times are for real here: the agents' leases
+// last 300 s, and the previous controller has 60 s of that for its own start.
+test("adm update puts the previous controller back when the new one doesn't start, and an agent keeps running", async () => {
+  const name = "ci-put-back";
+  await adm("create", name, ...small);
+  const agent = async () => {
+    const pods = JSON.parse(await kubectl("-n", await namespaceOf(name), "get", "pods", "-l", "app.kubernetes.io/managed-by=adm", "-o", "json")).items;
+    const pod = pods.find((found) => found.metadata.name.startsWith("workspace-"));
+    return [pod.metadata.uid, pod.status.containerStatuses.map((container) => [container.name, container.restartCount])];
+  };
+  const running = await agent();
+  const controller = async () => JSON.parse(await kubectl("-n", "adm-system", "get", "deploy", "adm-lifecycle", "-o", "json")).spec;
+  const before = await controller();
+  const withoutAdm = readFileSync(join(dirname(dirname(realpathSync(admBin))), "WORKSPACE_IMAGE"), "utf8").trim();
+
+  const told = await updateTo(withoutAdm).then(
+    (stderr) => assert.fail(`the update passed:\n${stderr}`),
+    ({ stderr }) => stderr,
+  );
+  assert.match(told, /container lifecycle keeps crashing|not ready after/, told);
+  assert.match(told, /The previous release was put back, and its controller \(.*\) is ready/, told);
+  assert.match(told, /released controller maintenance window/, told);
+  const [, away, start] = told.match(/the previous controller is ready, (\d+) s after it was stopped; its own start took (\d+) s/).map(Number);
+  console.log(`ADM-308: ${away} s without a ready controller, of which the previous one's own start took ${start} s`);
+  assert.ok(start <= 60, `its own start took ${start} s`);
+  assert.ok(away <= 215, `${away} s without a controller`);
+
+  assert.deepEqual(await controller(), before);
+  await noPullersLeft();
+  await lifecycleBack();
+  assert.equal(await inWorkspace(name, "echo still here"), "still here\n");
+  assert.deepEqual(await agent(), running);
+  await destroyPassed(name);
 });

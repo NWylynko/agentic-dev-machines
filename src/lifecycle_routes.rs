@@ -10,7 +10,9 @@ use crate::{
         request_from_json, revoke_lease_of_moved_workspace, revoke_leases_of_gone_pods,
         update_locks, wait_for_runtime_maintenance,
     },
-    lifecycle_http::{Answer, Api, BadBody, Call, NoSuchPath, Refusal, operator, pod, public},
+    lifecycle_http::{
+        Answer, Api, BadBody, Call, NoSuchPath, Refusal, operator, pod, pod_without_control, public,
+    },
     workspace_power::{STARTING, STOPPING},
     workspaces::{RuntimeMaintenanceAck, Workspace, WorkspaceStore},
 };
@@ -64,18 +66,24 @@ pub(crate) fn routes() -> Router<Arc<Api>> {
         )
         .route(
             "/v1/workspaces/{id}/runtime/authorize",
-            pod(&post, authorize_action),
+            pod_without_control(&post, authorize_action),
         )
-        .route("/v1/workspaces/{id}/runtime/lease", pod(&post, claim_lease))
+        .route(
+            "/v1/workspaces/{id}/runtime/lease",
+            pod_without_control(&post, claim_lease),
+        )
         .route(
             "/v1/workspaces/{id}/runtime/lease/renew",
-            pod(&post, renew_lease),
+            pod_without_control(&post, renew_lease),
         )
         .route(
             "/v1/workspaces/{id}/runtime/lease/ack",
-            pod(&post, acknowledge_maintenance),
+            pod_without_control(&post, acknowledge_maintenance),
         )
-        .route("/v1/workspaces/{id}/runtime/check", pod(&post, check_lease))
+        .route(
+            "/v1/workspaces/{id}/runtime/check",
+            pod_without_control(&post, check_lease),
+        )
         .route(
             "/v1/workspaces/{id}/runtime/idle-stop",
             pod(&post, stop_idle_agent),
@@ -131,9 +139,12 @@ fn health(call: &Call) -> Answer<Health> {
 pub(crate) struct Admitted {
     #[serde(flatten)]
     receipt: OperationReceipt,
-    /// About the size asked for (TASK-310).
+    /// About the size asked for (TASK-310) and the repository's image (ADM-303).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     warnings: Vec<String>,
+    /// The image the create's repository named, and where (ADM-303).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<String>,
 }
 
 /// What admission fills in on a create, for either caller, before it is read
@@ -148,11 +159,13 @@ struct Prepared {
 fn prepare_operation(call: &Call, store: &WorkspaceStore) -> Result<Prepared> {
     let mut request: Value = call.body()?;
     crate::templates::apply(store, &mut request)?;
+    let mut warnings = crate::dev_images::apply(store, &mut request)?;
     let filled = fill_create(call.cli(), store, &mut request);
     let FilledCreate {
         default_harness,
-        warnings,
+        warnings: about_size,
     } = crate::templates::explain(request["spec"]["template"].as_str(), filled)?;
+    warnings.extend(about_size);
     Ok(Prepared {
         request,
         default_harness,
@@ -191,11 +204,32 @@ fn admit_and_wake(
     warnings: Vec<String>,
 ) -> Answer<Admitted> {
     let receipt = admit(store, request)?;
+    if matches!(request, OperationRequest::Delete { .. })
+        && store
+            .find(&receipt.workspace_id)
+            .is_ok_and(|workspace| crate::is_agy(&workspace))
+    {
+        crate::agy_gateway::recheck(call.cli(), "agy workspace destroyed");
+    }
     crate::workspace_power::end_superseded_drain(store, &receipt.workspace_id)?;
     if receipt.status != "completed" {
         call.wake(&receipt.operation_id);
     }
-    Ok((202, Admitted { receipt, warnings }))
+    let image = match request {
+        OperationRequest::Create { spec, .. } => spec
+            .image_from
+            .as_ref()
+            .map(|from| format!("{} (from {from})", spec.image)),
+        _ => None,
+    };
+    Ok((
+        202,
+        Admitted {
+            receipt,
+            warnings,
+            image,
+        },
+    ))
 }
 
 fn admit_operation(call: &Call) -> Answer<Admitted> {
@@ -206,9 +240,10 @@ fn admit_operation(call: &Call) -> Answer<Admitted> {
     let mut request = request_from_json(&prepared.request).map_err(BadBody::from)?;
     if let OperationRequest::Create { spec, .. } = &mut request {
         crate::claude_agents::require_no_agent_options(spec, prepared.default_harness)?;
-        crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
+        crate::claude_agents::require_harness_login(spec.harness.as_deref())?;
         crate::claude_agents::require_model_login(spec)?;
         crate::connectors::admit_create_connectors(spec)?;
+        crate::client_release::apply_browser_image(spec)?;
     }
     admit_and_wake(call, &mut store, &request, prepared.warnings)
 }
@@ -436,7 +471,7 @@ fn cancel_maintenance(call: &Call) -> Answer<MaintenanceCancelled> {
 
 /// The bot this request comes from; `refused_for` is what others may not do.
 fn calling_bot(call: &Call, store: &WorkspaceStore, refused_for: &str) -> Result<Workspace> {
-    let caller = authorize_runtime_caller(call.cli(), store, call.authorization())?;
+    let caller = authorize_runtime_caller(call, store)?;
     ensure!(
         caller.role == "bot",
         "runtime caller is not authorized for {refused_for}"
@@ -496,7 +531,7 @@ fn admit_bot_operation(call: &Call) -> Answer<Admitted> {
     if prepared.request["kind"] == "create" {
         crate::client_release::apply_release_images_to_bot_create(&mut prepared.request["spec"])?;
         // The creating bot manages the agent (TASK-140), whatever the spec says.
-        prepared.request["spec"]["manager"] = Value::String(bot.id);
+        prepared.request["spec"]["manager"] = Value::String(bot.id.clone());
     }
     let mut request = request_from_json(&prepared.request).map_err(BadBody::from)?;
     match &mut request {
@@ -511,10 +546,11 @@ fn admit_bot_operation(call: &Call) -> Answer<Admitted> {
                 !spec.skip_queue,
                 "a bot's agents always wait in the agent queue; only adm create has --skip-queue"
             );
+            spec.created_by_bot = Some(bot.id);
             crate::claude_agents::refuse_no_agent_from_bot(spec, prepared.default_harness)?;
-            // Nobody types to a bot's agent: its Claude starts on the task.
-            crate::claude_agents::require_claude_task(spec)?;
-            crate::claude_agents::require_claude_login(spec.harness.as_deref())?;
+            // Nobody types to a bot's agent: Claude and agy start on the task.
+            crate::claude_agents::require_initial_task(spec)?;
+            crate::claude_agents::require_harness_login(spec.harness.as_deref())?;
             crate::claude_agents::require_model_login(spec)?;
             crate::connectors::admit_create_connectors(spec)?;
         }
@@ -569,10 +605,17 @@ pub(crate) struct Authorized {
     agent: Option<Speaker>,
     #[serde(skip_serializing_if = "Option::is_none")]
     bot: Option<Speaker>,
+    /// The bot's owner speaks, through a service with the bot's key (ADM-379).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner: Option<bool>,
+    /// Before a prompt: the refused one on record, which the runner names when
+    /// its agent has taken this one (ADM-322).
+    #[serde(rename = "refusedPrompt", skip_serializing_if = "Option::is_none")]
+    refused_prompt: Option<i64>,
 }
 
 /// Who a message to a bot comes from: an agent (TASK-140) or a bot (ADM-185).
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub(crate) struct Speaker {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -586,12 +629,21 @@ impl Authorized {
             stopping: None,
             agent: None,
             bot: None,
+            owner: None,
+            refused_prompt: None,
         }
     }
 
     pub(crate) fn message_from_agent(agent: Speaker) -> Self {
         Self {
             agent: Some(agent),
+            ..Self::call()
+        }
+    }
+
+    pub(crate) fn message_from_owner() -> Self {
+        Self {
+            owner: Some(true),
             ..Self::call()
         }
     }
@@ -620,7 +672,7 @@ fn authorize_action(call: &Call) -> Answer<Authorized> {
         "runtime caller is not authorized for workspace {id}: agent messages arrive only through the lifecycle"
     );
     let mut store = call.cli().store()?;
-    let target = authorize_workspace_action(call.cli(), &store, id, &action, authorization)?;
+    let target = authorize_workspace_action(call, &store, &action)?;
     let mut stopping = target.phase == STOPPING;
     // New work for an agent the lifecycle is stopping because it was idle: it
     // isn't any more (ADM-198).
@@ -646,6 +698,10 @@ fn authorize_action(call: &Call) -> Answer<Authorized> {
         200,
         Authorized {
             stopping: Some(stopping),
+            refused_prompt: target
+                .refused_prompt
+                .filter(|_| action == "prompt")
+                .map(|refused| refused.id),
             ..Authorized::call()
         },
     ))
@@ -672,7 +728,7 @@ fn from_holder(call: &Call) -> Result<(LeaseRequest, WorkspaceStore)> {
         uuid::Uuid::parse_str(&request.holder).is_ok(),
         "holder must be a Pod UID"
     );
-    authorize_runtime(call.cli(), call.id(), &request.holder, call.authorization())?;
+    authorize_runtime(call, &request.holder)?;
     Ok((request, call.cli().store()?))
 }
 

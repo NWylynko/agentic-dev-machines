@@ -6,9 +6,17 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, readdir, readFile, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { startTuiFake } from "../../../image/claude-tui-fake-api.mjs";
@@ -72,7 +80,7 @@ export async function twoHoursPassFor(state) {
  * --model: ADM-192), its Claude Code started by adm-claude in a private tmux
  * server, and its bot MCP server, all against the fake Anthropic API.
  */
-export async function startClaudeBot(t, botId, runnerEnv = {}) {
+export async function startClaudeBot(t, botId, runnerEnv = {}, nodeArgs) {
   const directory = await mkdtemp(join(tmpdir(), "adm-bot-claude-wakeup-"));
   const api = startTuiFake();
   await new Promise((resolve) => api.server.listen(0, "127.0.0.1", resolve));
@@ -101,6 +109,7 @@ export async function startClaudeBot(t, botId, runnerEnv = {}) {
       harness: "claude",
       env: { ...podEnv, ...runnerEnv },
       model: null,
+      nodeArgs,
     });
   const bot = await startPod();
   const workspaceFile = join(directory, "bot-workspace.json");
@@ -203,6 +212,7 @@ export async function startClaudeBot(t, botId, runnerEnv = {}) {
     state,
     env,
     logs: () => bot.runner.errors,
+    runnerPid: () => bot.runner.child.pid,
     // The runner alone, as after a crash of its process; Claude goes on.
     restartRunner: async () => {
       await bot.runner.stop();
@@ -264,6 +274,108 @@ export async function startClaudeBot(t, botId, runnerEnv = {}) {
         "the delivered wakeup clears",
       );
       return line;
+    },
+  };
+}
+
+/** The bot, with the hands of someone at its Claude's terminal. */
+export async function botWithTerminal(t, id) {
+  const bot = await startClaudeBot(t, id);
+  const tmux = async (...args) =>
+    (await run("tmux", args, { env: bot.env })).stdout;
+  const screen = () => tmux("capture-pane", "-p", "-t", "=claude:");
+  const input = (message, extra = {}) =>
+    bot.request(`/v1/workspaces/${id}/input`, "POST", { message, ...extra });
+  const press = (...keys) => tmux("send-keys", "-t", "=claude:", ...keys);
+  const type = (text) => tmux("send-keys", "-t", "=claude:", "-l", text);
+  const shows = (pattern) =>
+    until(
+      async () => pattern.test(await screen()),
+      `Claude's screen shows ${pattern}`,
+    );
+  const drafted = async (text) => {
+    await type(text);
+    await shows(new RegExp(`\\n[❯!]\\s${text}`));
+  };
+  return {
+    ...bot,
+    tmux,
+    screen,
+    press,
+    type,
+    shows,
+    drafted,
+    resize: (x, y) =>
+      tmux("resize-window", "-t", "=claude:", "-x", `${x}`, "-y", `${y}`),
+    input,
+    say: async (message, extra) => {
+      const sent = await input(message, extra);
+      assert.ok(sent.status < 300, `${message}: ${JSON.stringify(sent.body)}`);
+      return sent.body;
+    },
+    /** 409, at once, with nothing typed. */
+    refused: async (message, what, extra) => {
+      const sent = await input(message, extra);
+      assert.equal(sent.status, 409, `${what}: ${JSON.stringify(sent.body)}`);
+      assert.equal(sent.body.error.code, "CLAUDE_CODE_UNSENT_TEXT", what);
+      assert.match(sent.body.error.message, /[Nn]othing was typed/, what);
+      assert.match(sent.body.error.message, /again later/, what);
+      assert.doesNotMatch(await screen(), new RegExp(message), what);
+    },
+    /** The model got exactly this as a prompt of its own. */
+    read: (text) =>
+      within(
+        bot.api.waitFor((entry) => entry.text === text),
+        `Claude reads "${text}" and nothing else; it read ${JSON.stringify(bot.api.requests.map((entry) => entry.text))}`,
+      ),
+    neverSent: (text) =>
+      assert.doesNotMatch(
+        bot.api.requests.map((entry) => entry.text).join("\n"),
+        new RegExp(text),
+        "the draft was sent",
+      ),
+  };
+}
+
+/** A bot whose Claude the test starts again, and holds before its first word. */
+export async function botWithSlowClaude(t, id) {
+  const bot = await botWithTerminal(t, id);
+  t.after(() => {
+    if (!t.passed) console.log("The runner's log:", bot.logs());
+  });
+  const directory = await mkdtemp(join(tmpdir(), "adm-slow-claude-"));
+  const held = join(directory, "held");
+  const claude = (
+    await run("sh", ["-c", "command -v claude"], { env: bot.env })
+  ).stdout.trim();
+  await writeFile(
+    join(directory, "claude"),
+    `#!/bin/sh\nwhile [ -e '${held}' ]; do sleep 0.1; done\nexec '${claude}' "$@"\n`,
+  );
+  await chmod(join(directory, "claude"), 0o755);
+  const env = { ...bot.env, PATH: `${directory}${delimiter}${bot.env.PATH}` };
+  t.after(() => rm(held, { force: true }));
+  return {
+    ...bot,
+    /** As in a new Pod: Claude and its tmux server are gone. */
+    holdNewClaude: async () => {
+      await bot.idle();
+      await writeFile(held, "");
+      await bot.tmux("kill-server");
+      const started = spawn(join(imageDir, "adm-claude"), ["start"], {
+        env,
+        stdio: ["ignore", "ignore", "inherit"],
+      });
+      assert.equal((await once(started, "close"))[0], 0);
+      assert.equal((await bot.status()).status, "starting");
+    },
+    letClaudeStart: () => rm(held),
+    /** How often the model was given exactly this text as a prompt. */
+    timesRead: async (text) => {
+      const { body } = await bot.request(
+        `/v1/workspaces/${id}/history?limit=1000`,
+      );
+      return body.events.filter((event) => event.text === text).length;
     },
   };
 }

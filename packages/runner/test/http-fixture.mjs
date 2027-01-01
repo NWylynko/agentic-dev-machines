@@ -8,6 +8,7 @@ import { mkdir, mkdtemp, watch, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
+import { after } from "node:test";
 import {
   followView as followAttachView,
   nextHistoryEvent,
@@ -15,6 +16,15 @@ import {
 import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
 const main = new URL("../src/main.ts", import.meta.url);
+
+// A test that times out while a runner starts never gets to stop it, and a
+// runner left alive keeps its test file from ending (ADM-290).
+const running = new Set();
+let testsEnded = false;
+after(() => {
+  testsEnded = true;
+  for (const child of running) child.kill("SIGKILL");
+});
 
 async function startRunner(
   directory,
@@ -29,11 +39,14 @@ async function startRunner(
     lifecycleUrl,
     podUid,
     afterLeaseCommand,
+    nodeArgs = [],
   } = {},
 ) {
+  if (testsEnded) throw new Error("The test that starts this runner is over");
   const child = spawn(
     process.execPath,
     [
+      ...nodeArgs,
       main.pathname,
       "--port",
       String(port),
@@ -65,6 +78,8 @@ async function startRunner(
   child.stderr.on("data", (chunk) => {
     errors += chunk;
   });
+  running.add(child);
+  child.once("exit", () => running.delete(child));
   const exited = once(child, "exit");
   const lines = createInterface({ input: child.stdout });
   const ready = new Promise((resolve, reject) => {
@@ -122,9 +137,11 @@ async function startPodRunner(
     port = 7432,
     manager,
     harness,
+    noControl,
     env = {},
     // null: no Pi model, as a Claude workspace created with no model has.
     model = { provider: "faux", id: "faux-1" },
+    nodeArgs,
   },
 ) {
   const workspace = {
@@ -134,6 +151,7 @@ async function startPodRunner(
     phase: "ready",
     namespace: `fixture-${id}`,
     ...(manager ? { manager } : {}),
+    ...(noControl ? { noControl } : {}),
     runtimePort: port,
     runtime_status: {
       podIP: host,
@@ -154,6 +172,7 @@ async function startPodRunner(
       localRoot: join(root, id, role === "coding" ? "repos" : "home"),
       ...(manager ? { manager } : {}),
       ...(harness ? { harness } : {}),
+      ...(noControl ? { noControl } : {}),
       model,
     }),
     { mode: 0o600 },
@@ -170,6 +189,7 @@ async function startPodRunner(
       podUid,
       // The Pod entrypoint passes no --model: a null model stays null.
       defaultModel: model !== null,
+      nodeArgs,
     },
   );
   return { runner, token, workspace };
@@ -186,6 +206,8 @@ async function startBotLifecycle(
   await writeFile(tokenFile, "fixture-runtime-token\n", { mode: 0o600 });
   const authorizations = [];
   const agentMessages = [];
+  // `loseAnswer`: the next message's answer never reaches its sender.
+  const messageFaults = { loseAnswer: false };
   const operations = new Map();
   // Added to what a lease renewal answers, how many were answered, and how far
   // this lifecycle's clock is ahead, for a runner whose clock is too.
@@ -217,15 +239,18 @@ async function startBotLifecycle(
           `/v1/workspaces/${encodeURIComponent(delivery.managerId)}/runtime/authorize` &&
         JSON.parse(body || "{}").action === "message";
       agentMessageDeliveries.delete(bearer);
-      response
-        .writeHead(allowed ? 200 : 403, headers)
-        .end(
-          JSON.stringify(
-            allowed
-              ? { allowed: true, agent: delivery.agent, bot: delivery.bot }
-              : { error: { message: "not authorized" } },
-          ),
-        );
+      response.writeHead(allowed ? 200 : 403, headers).end(
+        JSON.stringify(
+          allowed
+            ? {
+                allowed: true,
+                agent: delivery.agent,
+                bot: delivery.bot,
+                owner: delivery.owner,
+              }
+            : { error: { message: "not authorized" } },
+        ),
+      );
       return;
     }
     const sourceId = tokens.get(bearer);
@@ -406,12 +431,36 @@ async function startBotLifecycle(
                 : value.text,
               requestId: value.requestId,
             }),
+            // AGENT_MESSAGE_FORWARD_TIMEOUT in src/manager_messages.rs.
+            signal: AbortSignal.timeout(25_000),
           },
         );
-        response
-          .writeHead(forwarded.status, headers)
-          .end(await forwarded.text());
+        const answer = await forwarded.text();
+        if (messageFaults.loseAnswer) {
+          messageFaults.loseAnswer = false;
+          response.destroy();
+          return;
+        }
+        // Its own words never reach the sender (ADM-378, src/no_control.rs).
+        if (manager.noControl && forwarded.ok) {
+          response
+            .writeHead(202, headers)
+            .end(JSON.stringify({ status: "delivered", canAnswer: false }));
+          return;
+        }
+        response.writeHead(forwarded.status, headers).end(answer);
       } catch (error) {
+        if (error.name === "TimeoutError") {
+          response.writeHead(504, headers).end(
+            JSON.stringify({
+              error: {
+                code: "MESSAGE_UNCONFIRMED",
+                message: `manager bot ${manager.name} (${managerId}) did not confirm the message; it may still have arrived`,
+              },
+            }),
+          );
+          return;
+        }
         response.writeHead(410, headers).end(
           JSON.stringify({
             error: {
@@ -596,9 +645,33 @@ async function startBotLifecycle(
         return tokenPath;
       });
     },
+    /**
+     * The owner's message as the lifecycle hands it over (ADM-379,
+     * src/bot_keys.rs); its answer's status and body.
+     */
+    async ownerMessage(botId, requestId, text) {
+      const { runtime_status, runtimePort } = workspaces.find(
+        ({ id }) => id === botId,
+      );
+      const bearer = `agent-message-delivery-${randomUUID()}`;
+      agentMessageDeliveries.set(bearer, { managerId: botId, owner: true });
+      const answer = await fetch(
+        `http://${runtime_status.podIP}:${runtimePort}/v1/workspaces/${botId}/agent-messages`,
+        {
+          method: "POST",
+          headers: { authorization: `Bearer ${bearer}` },
+          body: JSON.stringify({
+            requestId,
+            text: `[owner ${requestId}] From the user, through their website:\n\n${text}`,
+          }),
+        },
+      );
+      return { status: answer.status, body: await answer.json() };
+    },
     authorizations,
     renewal,
     agentMessages,
+    messageFaults,
     operations,
     providerCatalogRequests,
     directoryRequest,

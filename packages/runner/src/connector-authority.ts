@@ -2,7 +2,6 @@
 // shared provider credentials. The authority registers each remote server,
 // runs its OAuth sign-in, stores and refreshes its tokens, and hands workspace
 // Pods only short-lived access tokens. Refresh tokens never leave this file.
-import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, open, readFile, rename } from "node:fs/promises";
 import { dirname } from "node:path";
@@ -15,6 +14,13 @@ import {
   type McpOAuthStateStore,
 } from "@earendil-works/pi-mcp/oauth";
 import { revokeConnectorLogin } from "./connector-revocation.ts";
+import {
+  answer,
+  answerErrors,
+  type AppContext,
+  createApp,
+} from "./http-app.ts";
+import { jsonBodyReader } from "./http-body.ts";
 
 /** Whether a new workspace gets the connector without asking (ADM-218). */
 type ConnectorAccess = "default" | "opt-in";
@@ -35,6 +41,8 @@ type ConnectorRecord = {
    * server, for servers without dynamic client registration (GitHub).
    */
   client?: ConnectorClient;
+  /** The only scopes a sign-in asks for; without it, all the server lists. */
+  scope?: string;
 };
 type ConnectorClient = { client_id: string; client_secret?: string };
 type ConnectorState = { connectors: Record<string, ConnectorRecord> };
@@ -42,6 +50,7 @@ type PendingSignIn = {
   state: string;
   url: string;
   redirectUrl: string;
+  scope?: string;
   provider: McpOAuthProvider;
   store: MemoryOAuthStateStore;
 };
@@ -110,6 +119,22 @@ function validConnectorAccess(value: unknown): ConnectorAccess {
   return value;
 }
 
+/** Space-separated scopes, each once, as RFC 6749 section 3.3 writes them. */
+function validConnectorScope(value: unknown): string {
+  const scopes =
+    typeof value === "string" ? value.split(" ").filter(Boolean) : [];
+  if (
+    !scopes.length ||
+    !scopes.every((scope) => /^[\x21\x23-\x5b\x5d-\x7e]+$/.test(scope))
+  )
+    throw new ConnectorError(
+      400,
+      "INVALID_CONNECTOR",
+      "scope must be one or more OAuth scopes separated by spaces",
+    );
+  return [...new Set(scopes)].join(" ");
+}
+
 function validConnectorClient(value: any): ConnectorClient | undefined {
   if (value.clientId === undefined) return undefined;
   if (typeof value.clientId !== "string" || !value.clientId.trim())
@@ -154,6 +179,7 @@ function publicConnector(name: string, record: ConnectorRecord) {
     signedIn: Boolean(record.oauth?.tokens),
     addedAt: record.addedAt,
     ...(record.client ? { clientId: record.client.client_id } : {}),
+    ...(record.scope ? { scope: record.scope } : {}),
     ...(record.signedInAt ? { signedInAt: record.signedInAt } : {}),
     ...(record.error ? { error: record.error } : {}),
   };
@@ -296,8 +322,7 @@ export async function createConnectorAuthority({
     // Sign-in runs on its own copy of the connector state, so agents keep
     // their current grant until the new one completes.
     const client = connector.oauth?.clientInformation as
-      | { redirect_uris?: string[] }
-      | undefined;
+      { redirect_uris?: string[] } | undefined;
     const store = new MemoryOAuthStateStore();
     store.save({
       serverUrl: new URL(connector.url).href,
@@ -324,6 +349,7 @@ export async function createConnectorAuthority({
       result = await authorizeMcp(provider, {
         serverUrl: connector.url,
         skipRefresh: true,
+        scope: connector.scope,
       });
     } catch (error) {
       const discovery = store.load()?.discovery;
@@ -347,6 +373,7 @@ export async function createConnectorAuthority({
       state: await provider.state(),
       url: connector.url,
       redirectUrl: String(redirect),
+      scope: connector.scope,
       provider,
       store,
     };
@@ -372,6 +399,7 @@ export async function createConnectorAuthority({
     await authorizeMcp(signIn.provider, {
       serverUrl: signIn.url,
       authorizationCode: value.code,
+      scope: signIn.scope,
       ...(typeof value.iss === "string" ? { iss: value.iss } : {}),
     });
     const oauth = signIn.store.load()!;
@@ -382,7 +410,7 @@ export async function createConnectorAuthority({
     );
     await persist((draft) => {
       const target = draft.connectors[name];
-      if (!target || target.url !== signIn.url)
+      if (!target || target.url !== signIn.url || target.scope !== signIn.scope)
         throw new ConnectorError(
           409,
           "CONNECTOR_CHANGED",
@@ -518,183 +546,148 @@ export async function createConnectorAuthority({
     };
   }
 
-  async function handle(
-    request: IncomingMessage,
-    response: ServerResponse,
-    url: URL,
-  ): Promise<boolean> {
-    const path = url.pathname;
-    if (
-      path !== "/v1/connectors" &&
-      !path.startsWith("/v1/connectors/") &&
-      !path.startsWith("/v1/runtime/connectors/")
-    )
-      return false;
-    try {
-      if (
-        request.method === "POST" &&
-        path === "/v1/runtime/connectors/catalog"
-      )
-        return send(
-          response,
-          200,
-          Object.entries(state.connectors).map(([name, value]) =>
-            publicConnector(name, value),
-          ),
+  const routes = createApp();
+  routes.onError(answerErrors(ConnectorError, "CONNECTOR_ERROR"));
+  const listed = (c: AppContext) =>
+    answer(
+      c,
+      200,
+      Object.entries(state.connectors).map(([name, value]) =>
+        publicConnector(name, value),
+      ),
+    );
+  routes.post("/v1/runtime/connectors/catalog", listed);
+  routes.get("/v1/connectors", listed);
+  routes.post("/v1/runtime/connectors/token", async (c) => {
+    const value = await body(c.env.incoming);
+    if (typeof value.name !== "string")
+      throw new ConnectorError(400, "INVALID_REQUEST", "name is required");
+    return answer(c, 200, {
+      accessToken: await accessToken(value.name, value.rejectedToken),
+    });
+  });
+  routes.post("/v1/connectors", async (c) => {
+    const value = await body(c.env.incoming);
+    if (typeof value.name !== "string" || !CONNECTOR_NAME.test(value.name))
+      throw new ConnectorError(
+        400,
+        "INVALID_CONNECTOR",
+        "Connector names use 1-32 lowercase letters, digits or hyphens and start with a letter",
+      );
+    const { name } = value;
+    const connectorUrl = validConnectorUrl(value.url);
+    const client = validConnectorClient(value);
+    const access =
+      value.access === undefined
+        ? undefined
+        : validConnectorAccess(value.access);
+    const scope =
+      value.scope === undefined ? undefined : validConnectorScope(value.scope);
+    const existing = state.connectors[name];
+    if (existing) {
+      if (existing.url !== connectorUrl)
+        throw new ConnectorError(
+          409,
+          "CONNECTOR_EXISTS",
+          `MCP connector ${name} already uses ${existing.url}; remove it first`,
         );
-      if (
-        request.method === "POST" &&
-        path === "/v1/runtime/connectors/token"
-      ) {
-        const value = await body(request);
-        if (typeof value.name !== "string")
-          throw new ConnectorError(400, "INVALID_REQUEST", "name is required");
-        return send(response, 200, {
-          accessToken: await accessToken(value.name, value.rejectedToken),
-        });
-      }
-      if (request.method === "GET" && path === "/v1/connectors")
-        return send(
-          response,
-          200,
-          Object.entries(state.connectors).map(([name, value]) =>
-            publicConnector(name, value),
-          ),
-        );
-      if (request.method === "POST" && path === "/v1/connectors") {
-        const value = await body(request);
-        if (typeof value.name !== "string" || !CONNECTOR_NAME.test(value.name))
-          throw new ConnectorError(
-            400,
-            "INVALID_CONNECTOR",
-            "Connector names use 1-32 lowercase letters, digits or hyphens and start with a letter",
-          );
-        const connectorUrl = validConnectorUrl(value.url);
-        const client = validConnectorClient(value);
-        const access =
-          value.access === undefined
-            ? undefined
-            : validConnectorAccess(value.access);
-        const existing = state.connectors[value.name];
-        if (existing) {
-          if (existing.url !== connectorUrl)
-            throw new ConnectorError(
-              409,
-              "CONNECTOR_EXISTS",
-              `MCP connector ${value.name} already uses ${existing.url}; remove it first`,
-            );
-          // Adding again with a client replaces it; a grant belongs to the
-          // client that obtained it, so a different client signs in afresh.
-          if (
-            client &&
-            JSON.stringify(client) !== JSON.stringify(existing.client)
-          )
-            await persist((draft) => {
-              const target = draft.connectors[value.name]!;
-              target.client = client;
-              delete target.oauth;
-              delete target.error;
-            });
-          // Adding again without an access keeps the one it has.
-          if (access && access !== existing.access)
-            await persist((draft) => {
-              draft.connectors[value.name]!.access = access;
-            });
-          return send(
-            response,
-            200,
-            publicConnector(value.name, state.connectors[value.name]!),
-          );
-        }
-        const prefix = connectorToolPrefix(value.name);
-        const clash = Object.keys(state.connectors).find(
-          (name) => connectorToolPrefix(name) === prefix,
-        );
-        if (clash)
-          throw new ConnectorError(
-            409,
-            "CONNECTOR_EXISTS",
-            `MCP connector ${value.name} would share tool names with ${clash}`,
-          );
+      // Adding again with a client replaces it; a grant belongs to the
+      // client that obtained it, so a different client signs in afresh.
+      if (client && JSON.stringify(client) !== JSON.stringify(existing.client))
         await persist((draft) => {
-          draft.connectors[value.name] = {
-            url: connectorUrl,
-            access: access ?? "default",
-            addedAt: Date.now(),
-            revision: 0,
-            ...(client ? { client } : {}),
-          };
+          const target = draft.connectors[name]!;
+          target.client = client;
+          delete target.oauth;
+          delete target.error;
         });
-        return send(
-          response,
-          201,
-          publicConnector(value.name, state.connectors[value.name]!),
-        );
-      }
-      const match =
-        /^\/v1\/connectors\/([a-z][a-z0-9-]*)(?:\/(access|logout|sign-in|sign-in\/complete))?$/.exec(
-          path,
-        );
-      if (!match)
-        throw new ConnectorError(404, "NOT_FOUND", "connector route not found");
-      const name = match[1]!;
-      const action = match[2];
-      if (request.method === "DELETE" && !action) {
-        record(name);
+      // Other scopes need a new sign-in too: agents must not keep a wider
+      // login, nor get one from a sign-in that began before.
+      if (scope && scope !== existing.scope) {
         pending.delete(name);
         await persist((draft) => {
-          delete draft.connectors[name];
+          const target = draft.connectors[name]!;
+          target.scope = scope;
+          delete target.oauth;
+          delete target.error;
         });
-        return send(response, 200, { name, removed: true });
       }
-      if (request.method === "POST" && action === "access") {
-        record(name);
-        const access = validConnectorAccess((await body(request)).access);
+      // Adding again without an access keeps the one it has.
+      if (access && access !== existing.access)
         await persist((draft) => {
-          const target = draft.connectors[name];
-          if (target) target.access = access;
+          draft.connectors[name]!.access = access;
         });
-        return send(response, 200, publicConnector(name, record(name)));
-      }
-      if (request.method === "POST" && action === "logout") {
-        record(name);
-        return send(response, 200, await logOut(name));
-      }
-      if (request.method === "POST" && action === "sign-in")
-        return send(
-          response,
-          200,
-          await startSignIn(name, (await body(request)).redirectUrl),
-        );
-      if (request.method === "DELETE" && action === "sign-in") {
-        pending.delete(name);
-        return send(response, 200, {});
-      }
-      if (request.method === "POST" && action === "sign-in/complete")
-        return send(
-          response,
-          200,
-          await completeSignIn(name, await body(request)),
-        );
-      throw new ConnectorError(404, "NOT_FOUND", "connector route not found");
-    } catch (error) {
-      if (error instanceof ConnectorError)
-        send(response, error.status, {
-          error: { code: error.code, message: error.message },
-        });
-      else
-        send(response, 400, {
-          error: {
-            code: "CONNECTOR_ERROR",
-            message: error instanceof Error ? error.message : String(error),
-          },
-        });
-      return true;
+      return answer(c, 200, publicConnector(name, state.connectors[name]!));
     }
-  }
+    const prefix = connectorToolPrefix(name);
+    const clash = Object.keys(state.connectors).find(
+      (other) => connectorToolPrefix(other) === prefix,
+    );
+    if (clash)
+      throw new ConnectorError(
+        409,
+        "CONNECTOR_EXISTS",
+        `MCP connector ${name} would share tool names with ${clash}`,
+      );
+    await persist((draft) => {
+      draft.connectors[name] = {
+        url: connectorUrl,
+        access: access ?? "default",
+        addedAt: Date.now(),
+        revision: 0,
+        ...(client ? { client } : {}),
+        ...(scope ? { scope } : {}),
+      };
+    });
+    return answer(c, 201, publicConnector(name, state.connectors[name]!));
+  });
+  const connector = "/v1/connectors/:name{[a-z][a-z0-9-]*}";
+  routes.delete(connector, async (c) => {
+    const name = c.req.param("name");
+    record(name);
+    pending.delete(name);
+    await persist((draft) => {
+      delete draft.connectors[name];
+    });
+    return answer(c, 200, { name, removed: true });
+  });
+  routes.post(`${connector}/access`, async (c) => {
+    const name = c.req.param("name");
+    record(name);
+    const access = validConnectorAccess((await body(c.env.incoming)).access);
+    await persist((draft) => {
+      const target = draft.connectors[name];
+      if (target) target.access = access;
+    });
+    return answer(c, 200, publicConnector(name, record(name)));
+  });
+  routes.post(`${connector}/logout`, async (c) => {
+    const name = c.req.param("name");
+    record(name);
+    return answer(c, 200, await logOut(name));
+  });
+  routes.post(`${connector}/sign-in`, async (c) => {
+    const { redirectUrl } = await body(c.env.incoming);
+    return answer(c, 200, await startSignIn(c.req.param("name"), redirectUrl));
+  });
+  routes.delete(`${connector}/sign-in`, (c) => {
+    pending.delete(c.req.param("name"));
+    return answer(c, 200, {});
+  });
+  routes.post(`${connector}/sign-in/complete`, async (c) => {
+    const value = await body(c.env.incoming);
+    return answer(c, 200, await completeSignIn(c.req.param("name"), value));
+  });
+  for (const path of [
+    "/v1/connectors",
+    "/v1/connectors/:rest{.*}",
+    "/v1/runtime/connectors/:rest{.*}",
+  ])
+    routes.all(path, () => {
+      throw new ConnectorError(404, "NOT_FOUND", "connector route not found");
+    });
 
   return {
-    handle,
+    routes,
     async close() {
       closed = true;
       pending.clear();
@@ -703,32 +696,12 @@ export async function createConnectorAuthority({
   };
 }
 
-function send(response: ServerResponse, status: number, value: unknown) {
-  response.writeHead(status, { "content-type": "application/json" });
-  response.end(JSON.stringify(value));
-  return true;
-}
-
-async function body(request: IncomingMessage): Promise<any> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > 64 * 1024)
-      throw new ConnectorError(
-        400,
-        "INVALID_REQUEST",
-        "request body too large",
-      );
-    chunks.push(Buffer.from(chunk));
-  }
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-  } catch {
-    throw new ConnectorError(
-      400,
-      "INVALID_REQUEST",
-      "request body must be JSON",
-    );
-  }
-}
+const body = jsonBodyReader(
+  {
+    tooLarge: () =>
+      new ConnectorError(413, "INVALID_REQUEST", "request body too large"),
+    notJson: () =>
+      new ConnectorError(400, "INVALID_REQUEST", "request body must be JSON"),
+  },
+  64 * 1024,
+);

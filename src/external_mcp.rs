@@ -202,6 +202,10 @@ pub fn configured_url(cli: &Cli) -> Result<Option<String>> {
 
 fn set_url(cli: &Cli, url: &str) -> Result<()> {
     validate_public_url(url)?;
+    crate::helm_install::refuse_if_helm_owns(
+        cli,
+        &format!("Set the chart's value externalMcp.url to {url} instead"),
+    )?;
     // Refuses a client on another release than the cluster (426), whose
     // release files would otherwise reach the server's adm.
     cli.request_lifecycle("GET", "/v1/external-mcp/grants", None)?;

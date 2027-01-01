@@ -1,0 +1,14 @@
+# The images and the release are fixed when the chart is built: to change them,
+# install another version of the chart.
+
+externalMcp:
+  # The public URL of the external MCP for Claude, https://HOST/mcp exactly as
+  # you enter it in Claude. Empty: the external MCP isn't served.
+  url: ""
+
+# Neither can change once the chart is installed: Kubernetes refuses it.
+storage:
+  # The StorageClass of ADM's own state and of the shared repository copies.
+  className: adm-replicated
+  # ReadWriteMany with Longhorn, ReadWriteOnce without.
+  repositoryBasesAccessMode: ReadWriteMany

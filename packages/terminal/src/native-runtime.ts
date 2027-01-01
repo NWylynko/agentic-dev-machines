@@ -398,6 +398,9 @@ class DurableModelRuntimeProjection {
       : undefined;
   }
   async refresh(options: { signal?: AbortSignal } = {}) {
+    if (this.runtime.connection.harness === "agy") {
+      return { aborted: false, errors: new Map<string, Error>() };
+    }
     const catalog = await this.runtime.connection.loadModelCatalog(
       options.signal,
       true,
@@ -472,6 +475,10 @@ export class DurableInteractiveRuntime {
       },
     },
     admModelGate: { openSelector: false },
+    unsupportedAction: (action: string): string | undefined =>
+      this.connection.harness === "agy"
+        ? this.agyUnsupportedMessage(action)
+        : undefined,
     authActions: {
       login: async () => {
         if (this.connection.role !== "coding")
@@ -624,7 +631,8 @@ export class DurableInteractiveRuntime {
   constructor(readonly connection: WorkspaceConnection) {
     Object.defineProperty(this.remotePorts, "supportsBash", {
       enumerable: true,
-      get: () => this.connection.role === "coding",
+      get: () =>
+        this.connection.role === "coding" && this.connection.harness !== "agy",
     });
     this.settingsManager = SettingsManager.create(
       process.cwd(),
@@ -642,10 +650,70 @@ export class DurableInteractiveRuntime {
     );
   }
 
+  private get isAgy() {
+    return this.connection.harness === "agy";
+  }
+
+  private agyUnsupportedMessage(action: string): string {
+    switch (action) {
+      case "new":
+        return "agy does not support /new; create another workspace for a fresh conversation.";
+      case "resume":
+        return "agy has one conversation per workspace and does not support /resume.";
+      case "model":
+        return "agy's model is fixed at create (adm create --harness agy --model ID).";
+      case "thinking":
+        return "agy does not support changing the thinking level.";
+      case "compact":
+        return "agy does not support /compact.";
+      case "images":
+        return "agy takes text input only and does not support images.";
+      case "bash":
+        return `agy does not support !command; use adm shell ${this.connection.workspaceName || this.connection.workspaceId}.`;
+      case "tree":
+      case "fork":
+        return "agy does not support branching or forking conversations.";
+      case "import":
+        return "agy does not support importing Pi transcripts.";
+      case "reload":
+        return "agy does not use Pi workspace resources or /reload.";
+      case "trust":
+        return "agy does not use Pi project trust settings.";
+      case "settings":
+        return "agy does not use Pi workspace settings.";
+      case "login":
+      case "logout":
+        return "Use adm login agy or adm logout agy from your shell.";
+      default:
+        return "agy does not support this Pi command.";
+    }
+  }
+
   // The frame is already up: say we are loading models, then show the
   // picker or the provider error. A hung catalog must not leave this blank.
   private async presentModelCatalog() {
     const ui = this.extensionUi;
+    if (this.isAgy) {
+      const modelId = this.connection.agyModelId || "agy";
+      const agyModel = {
+        id: modelId,
+        name: modelId,
+        api: "agy-acp",
+        provider: "agy",
+        baseUrl: "",
+        reasoning: false,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 0,
+        maxTokens: 0,
+      } as unknown as SessionModel;
+      this.connection.catalog = {
+        models: [agyModel],
+        providers: [{ id: "agy", authenticated: true, authType: "oauth" }],
+        selected: { provider: "agy", id: modelId },
+      };
+      return;
+    }
     if (this.connection.catalog) return;
     ui?.setWidget("adm.models", ["Loading models…"]);
     ui?.setStatus("adm.models", "Loading models…");
@@ -678,6 +746,27 @@ export class DurableInteractiveRuntime {
       throw new Error(
         `Connect to the workspace before starting Pi InteractiveMode: ${this.connection.status}`,
       );
+    if (this.isAgy) {
+      this.resources = {
+        cwd: this.connection.cwd,
+        trust: { trusted: false, trustRequired: false, source: null },
+        themes: [],
+        prompts: [],
+        skills: [],
+        agentsFiles: [],
+        extensions: [],
+        diagnostics: [],
+        appendSystemPrompt: [],
+      };
+      this.toolDefinitions = [];
+      this.settings = {
+        ...this.settings,
+        thinkingLevel: "off",
+        autoCompact: false,
+      };
+      this.configureExtensions({ extensions: [], diagnostics: [] });
+      return;
+    }
     const settingsRequest =
       this.connection.request<Partial<WorkspaceSettings>>("/settings");
     const extensionsRequest =
@@ -745,13 +834,11 @@ export class DurableInteractiveRuntime {
     const steering: string[] = [];
     const followUp: string[] = [];
     const inbox = this.connection.view?.docs["pi.inbox"] as
-      | InboxState
-      | undefined;
+      InboxState | undefined;
     for (const item of inbox?.items ?? []) {
       if (item.mode === "write") continue;
       const content = item.content as
-        | string
-        | { type: string; text?: string }[];
+        string | { type: string; text?: string }[];
       const text =
         typeof content === "string"
           ? content
@@ -766,14 +853,10 @@ export class DurableInteractiveRuntime {
   private configureExtensions(catalog: RemoteExtensions) {
     this.extensions = catalog;
     const commands: ResolvedCommand[] = [];
-    for (const name of [
-      "goal",
-      "loop",
-      "abort",
-      "retry",
-      "reconnect",
-      "status",
-    ]) {
+    const builtInAdmCommands = this.isAgy
+      ? ["abort", "reconnect", "status"]
+      : ["goal", "loop", "abort", "retry", "reconnect", "status"];
+    for (const name of builtInAdmCommands) {
       commands.push({
         name,
         invocationName: name,
@@ -875,8 +958,11 @@ export class DurableInteractiveRuntime {
     }>("");
     const status =
       workspace.status === "error"
-        ? `Provider error · ${workspace.error ?? "The provider request failed"}`
+        ? this.isAgy
+          ? `Error · ${workspace.error ?? "agy failed"}`
+          : `Provider error · ${workspace.error ?? "The provider request failed"}`
         : workspace.status;
+    if (this.isAgy) return status;
     return `${status} · ${workspace.goals?.length ?? 0} goals · ${workspace.loops?.length ?? 0} loops`;
   }
   private async runExtensionOperation(
@@ -1188,10 +1274,18 @@ export class DurableInteractiveRuntime {
       navigateTree: (entryId: string) => runtime.forkEntry(entryId),
       bindExtensions: async (options?: { uiContext?: ExtensionUIContext }) => {
         runtime.extensionUi = options?.uiContext;
-        runtime.extensionUi?.setStatus(
-          ADM_CHAT_COMMANDS_STATUS,
-          ADM_CHAT_COMMANDS_HINT,
-        );
+        if (runtime.isAgy) {
+          const modelId = runtime.connection.agyModelId;
+          runtime.extensionUi?.setStatus(
+            ADM_CHAT_COMMANDS_STATUS,
+            modelId ? `agy · ${modelId}` : "agy",
+          );
+        } else {
+          runtime.extensionUi?.setStatus(
+            ADM_CHAT_COMMANDS_STATUS,
+            ADM_CHAT_COMMANDS_HINT,
+          );
+        }
         await runtime.presentModelCatalog();
       },
       reload: async (options?: { beforeSessionStart?: () => void }) => {
@@ -1281,8 +1375,7 @@ export class DurableInteractiveRuntime {
       cost: 0,
     };
     const state = this.connection.view?.docs["pi.usage"] as
-      | UsageState
-      | undefined;
+      UsageState | undefined;
     for (const usage of [
       ...Object.values(state?.models ?? {}),
       ...Object.values(state?.tools ?? {}),
@@ -1370,6 +1463,10 @@ export class DurableInteractiveRuntime {
       }
     }
     const images = options?.images;
+    if (this.isAgy && images?.length) {
+      this.extensionUi?.notify(this.agyUnsupportedMessage("images"), "warning");
+      return;
+    }
     await this.connection.request("/input", {
       message,
       ...(images?.length ? { images } : {}),
@@ -1379,6 +1476,7 @@ export class DurableInteractiveRuntime {
     });
   }
   private async clearQueue() {
+    if (this.isAgy) return { steering: [], followUp: [] };
     const withdrawn = await this.connection.request<WorkspaceQueue>(
       "/queue/clear",
       {},
@@ -1396,6 +1494,7 @@ export class DurableInteractiveRuntime {
     onChunk?: (chunk: string) => void,
     options?: { excludeFromContext?: boolean; id?: string },
   ) {
+    if (this.isAgy) throw new Error(this.agyUnsupportedMessage("bash"));
     if (this.connection.role !== "coding")
       throw new Error("Bash is unavailable to bot workspaces");
     try {
@@ -1417,6 +1516,10 @@ export class DurableInteractiveRuntime {
     await this.connection.abortBash(operationId);
   }
   private async setModel(model: SessionModel) {
+    if (this.isAgy) {
+      this.extensionUi?.notify(this.agyUnsupportedMessage("model"), "warning");
+      return;
+    }
     const result = await this.connection.request(
       "/model",
       { provider: model.provider, modelId: model.id },
@@ -1429,6 +1532,10 @@ export class DurableInteractiveRuntime {
     };
   }
   private async cycleModel(direction: "forward" | "backward") {
+    if (this.isAgy) {
+      this.extensionUi?.notify(this.agyUnsupportedMessage("model"), "warning");
+      return undefined;
+    }
     const models = this.modelRuntime.getAvailableSnapshot();
     if (models.length < 2) return undefined;
     const selected = this.connection.catalog?.selected;
@@ -1453,9 +1560,23 @@ export class DurableInteractiveRuntime {
     };
   }
   private async setThinkingLevel(level: ThinkingLevel) {
+    if (this.isAgy) {
+      this.extensionUi?.notify(
+        this.agyUnsupportedMessage("thinking"),
+        "warning",
+      );
+      return;
+    }
     await this.updateSettings({ thinkingLevel: level });
   }
   private async updateSettings(patch: Partial<WorkspaceSettings>) {
+    if (this.isAgy) {
+      this.extensionUi?.notify(
+        this.agyUnsupportedMessage("settings"),
+        "warning",
+      );
+      return;
+    }
     const saved = await this.connection.request<Partial<WorkspaceSettings>>(
       "/settings",
       patch,
@@ -1465,6 +1586,7 @@ export class DurableInteractiveRuntime {
     this.settings = { ...this.settings, ...parseWorkspaceSettings(saved) };
   }
   async listSessions(): Promise<SessionInfo[]> {
+    if (this.isAgy) return [];
     const navigation = await this.connection.request<{
       branches?: {
         sessionInfo?: Omit<SessionInfo, "created" | "modified"> & {
@@ -1495,6 +1617,13 @@ export class DurableInteractiveRuntime {
     });
   }
   private async cycleThinkingLevel() {
+    if (this.isAgy) {
+      this.extensionUi?.notify(
+        this.agyUnsupportedMessage("thinking"),
+        "warning",
+      );
+      return undefined;
+    }
     const levels = this.availableThinkingLevels();
     const next =
       levels[
@@ -1504,6 +1633,13 @@ export class DurableInteractiveRuntime {
     return next;
   }
   private async compact(instructions?: string) {
+    if (this.isAgy) {
+      this.extensionUi?.notify(
+        this.agyUnsupportedMessage("compact"),
+        "warning",
+      );
+      return undefined;
+    }
     this.compacting = true;
     try {
       await this.connection.request("/compact", { instructions });
@@ -1513,9 +1649,17 @@ export class DurableInteractiveRuntime {
     return undefined;
   }
   private async reset(handoff?: string) {
+    if (this.isAgy) {
+      this.extensionUi?.notify(this.agyUnsupportedMessage("new"), "warning");
+      return;
+    }
     await this.connection.request("/reset", { handoff });
   }
   private async forkEntry(entryId: string) {
+    if (this.isAgy) {
+      this.extensionUi?.notify(this.agyUnsupportedMessage("tree"), "warning");
+      return { cancelled: true, editorText: undefined };
+    }
     const result = await this.connection.request("/tree", {
       entryId: Number(entryId),
     });
@@ -1601,12 +1745,20 @@ export class DurableInteractiveRuntime {
     return change;
   }
   async newSession(): Promise<{ cancelled: boolean }> {
+    if (this.isAgy) {
+      this.extensionUi?.notify(this.agyUnsupportedMessage("new"), "warning");
+      return { cancelled: true };
+    }
     await this.changeSession(() => this.connection.request("/new", {}));
     return { cancelled: false };
   }
   async fork(
     entryId: string,
   ): Promise<{ cancelled: boolean; selectedText?: string }> {
+    if (this.isAgy) {
+      this.extensionUi?.notify(this.agyUnsupportedMessage("fork"), "warning");
+      return { cancelled: true };
+    }
     const result = await this.changeSession(() =>
       this.connection.request<{ selectedText?: string }>("/tree", {
         entryId: Number(entryId),
@@ -1618,6 +1770,10 @@ export class DurableInteractiveRuntime {
     };
   }
   async switchSession(sessionPath: string): Promise<{ cancelled: boolean }> {
+    if (this.isAgy) {
+      this.extensionUi?.notify(this.agyUnsupportedMessage("resume"), "warning");
+      return { cancelled: true };
+    }
     const suffix = sessionPath.slice(sessionPath.lastIndexOf(":") + 1);
     const conversationId = Number(suffix);
     if (!Number.isSafeInteger(conversationId) || conversationId < 1)
@@ -1630,6 +1786,10 @@ export class DurableInteractiveRuntime {
     return { cancelled: false };
   }
   async importFromJsonl(inputPath: string): Promise<{ cancelled: boolean }> {
+    if (this.isAgy) {
+      this.extensionUi?.notify(this.agyUnsupportedMessage("import"), "warning");
+      return { cancelled: true };
+    }
     const file = await stat(inputPath);
     if (!file.isFile() || file.size > 8 * 1024 * 1024)
       throw new Error(

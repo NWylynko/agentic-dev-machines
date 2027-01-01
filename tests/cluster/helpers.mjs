@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import "./one-start.mjs";
 
 export const run = promisify(execFile);
 export const admBin = process.env.ADM_BIN ?? join(homedir(), ".local/bin/adm");

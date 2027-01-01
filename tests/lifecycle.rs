@@ -1,12 +1,32 @@
 #[path = "lifecycle/agent_states.rs"]
 mod agent_states;
+#[path = "lifecycle/agy_gateway.rs"]
+mod agy_gateway;
+#[path = "lifecycle/agy_login.rs"]
+mod agy_login;
+#[path = "lifecycle/bot_browser.rs"]
+mod bot_browser;
+#[path = "lifecycle/bot_keys.rs"]
+mod bot_keys;
+#[path = "lifecycle/bot_maker.rs"]
+mod bot_maker;
 #[path = "lifecycle/contract.rs"]
 mod contract;
+#[path = "lifecycle/dev_images.rs"]
+mod dev_images;
+#[path = "lifecycle/no_control.rs"]
+mod no_control;
+#[path = "lifecycle/refused_prompt.rs"]
+mod refused_prompt;
 #[path = "lifecycle/server.rs"]
 mod server;
 mod support;
 #[path = "lifecycle/templates.rs"]
 mod templates;
+#[path = "lifecycle/token_use.rs"]
+mod token_use;
+#[path = "lifecycle/turned_away.rs"]
+mod turned_away;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -136,57 +156,6 @@ fn give_up_on_requests(port: u16) {
     half.write_all(b"GET /v1/workspaces/half").unwrap();
 }
 
-/// A cluster with no GitHub login. Every test lifecycle asks it for image pull
-/// credentials unless the test names its own authority in `service-env.json`.
-fn logged_out_authority_url() -> &'static str {
-    static URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    URL.get_or_init(|| {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        serve_github_login(listener, None);
-        url
-    })
-}
-
-/// The shared authority's GitHub login route: `login`, or logged out.
-fn serve_github_login(listener: TcpListener, login: Option<Value>) {
-    use std::io::{Read, Write};
-    thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let mut request = Vec::new();
-            let mut chunk = [0; 4096];
-            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(count) => request.extend_from_slice(&chunk[..count]),
-                }
-            }
-            let (status, body) = if request.starts_with(b"GET /v1/connectors ") {
-                // No MCP connectors: every create reads the default ones (ADM-218).
-                ("200 OK", "[]".to_owned())
-            } else if !request.starts_with(b"GET /v1/runtime/repos/token ") {
-                (
-                    "404 Not Found",
-                    r#"{"error":{"code":"NOT_FOUND"}}"#.to_owned(),
-                )
-            } else if let Some(login) = &login {
-                ("200 OK", login.to_string())
-            } else {
-                (
-                    "409 Conflict",
-                    r#"{"error":{"code":"GITHUB_NOT_LOGGED_IN","message":"not logged in"}}"#
-                        .to_owned(),
-                )
-            };
-            let _ = write!(
-                stream,
-                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-}
-
 fn start_service(root: &Path, port: u16) -> ServiceProcess {
     use std::os::unix::process::CommandExt;
     let status_port =
@@ -209,12 +178,14 @@ fn start_service(root: &Path, port: u16) -> ServiceProcess {
         adm_command()
             .process_group(0)
             .envs(installed.then_some(("ADM_GITHUB_API_URL", "http://127.0.0.1:9")))
-            .env("ADM_PROVIDER_AUTH_URL", logged_out_authority_url())
+            .env("ADM_PROVIDER_AUTH_URL", support::logged_out_authority_url())
             .envs(env)
             .args(["--state-dir"])
             .arg(root.join("state"))
             .args(["--kubectl"])
             .arg(root.join("kubectl"))
+            .arg("--kubeconfig")
+            .arg(support::lease_stub::serve(root))
             // The service fixture must never fall through to a shared host runner.
             .args(["--runner-url", runner_url.trim()])
             .args(["--runtime-status-port", status_port.trim()])
@@ -264,6 +235,8 @@ fn stop_http_stub(port: u16, server: thread::JoinHandle<()>) {
 
 /// While `root/runtime-status-hold` exists, the stub never answers: it reads until the
 /// lifecycle gives up on the request, like a runtime whose status read is too slow.
+/// `root/runtime-status-hold-ID` does that to one workspace's runner, while the others answer.
+/// `root/runtime-status-slow-ID` has the seconds one workspace's runner needs for its answer.
 /// `root/runtime-status-ID.json` is workspace
 /// ID's own report, and while `root/runtime-status-down-ID` exists that
 /// workspace's runner answers like one that can't be reached.
@@ -300,6 +273,28 @@ fn start_runtime_status_server(root: &Path) -> (u16, thread::JoinHandle<()>) {
                 .strip_prefix("GET /v1/workspaces/")
                 .and_then(|rest| rest.split_once('/'))
                 .map_or("", |(id, _)| id);
+            if root
+                .join(format!("runtime-status-hold-{workspace_id}"))
+                .exists()
+            {
+                thread::spawn(
+                    move || {
+                        while stream.read(&mut [0; 1024]).is_ok_and(|count| count > 0) {}
+                    },
+                );
+                continue;
+            }
+            if let Ok(seconds) =
+                fs::read_to_string(root.join(format!("runtime-status-slow-{workspace_id}")))
+            {
+                let needs = Duration::from_secs_f64(seconds.parse().unwrap());
+                thread::spawn(move || {
+                    thread::sleep(needs);
+                    let body = r#"{"activity":{"status":"running"},"selectedModel":null}"#;
+                    answer_fake_server_request(&mut stream, "200 OK", body);
+                });
+                continue;
+            }
             if root
                 .join(format!("runtime-status-down-{workspace_id}"))
                 .exists()
@@ -356,10 +351,9 @@ fn fake_servers_survive_connections_that_close_without_a_request() {
     }
 }
 
+/// Where a test's lifecycle will be, also after a restart.
 fn lifecycle_url() -> (String, u16) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    drop(listener);
+    let port = support::held_port();
     (format!("http://127.0.0.1:{port}"), port)
 }
 
@@ -444,9 +438,11 @@ fn set_setting(url: &str, key: &str, value: &str) {
     assert_eq!(set.status(), 200, "{}", set.text().unwrap());
 }
 
+/// The limit only ends a wait that would never end, so it is far above what a
+/// create takes on a busy machine (ADM-291).
 #[track_caller]
 fn wait_for<T>(mut read: impl FnMut() -> Option<T>) -> T {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(value) = read() {
             return value;
@@ -472,12 +468,11 @@ fn applied_workspace_deployment(root: &Path) -> Value {
 }
 
 const FAKE_KUBECTL: &str = r##"#!/usr/bin/env python3
-import base64, contextlib, datetime, fcntl, json, os, pathlib, re, sys, time, urllib.request, uuid
+import contextlib, fcntl, json, os, pathlib, re, sys, time
 root=pathlib.Path(__file__).parent
 args=sys.argv[1:]
 args=[arg for arg in args if not arg.startswith('--request-timeout=')]
 state_path=root/'cluster.json'
-lease_path=root/'lease.json'
 # Every fixture file shared between concurrent kubectl processes (and the Rust test) is replaced by atomic rename,
 # and each read-modify-write holds this exclusive lock for its whole duration so updates are never lost.
 @contextlib.contextmanager
@@ -517,12 +512,6 @@ def pod_resources(namespace):
 # Every invocation is recorded so tests can bound how many kubectl processes the lifecycle starts (TASK-96).
 with locked():
     with (root/'kubectl-invocations').open('a') as invocations: invocations.write(json.dumps(sys.argv[1:])+'\n')
-def validate_lease_microtime(doc):
-    for field in ['acquireTime','renewTime']:
-        value=doc['spec'].get(field,'')
-        if not re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z',value):
-            print('Error from server (BadRequest): Lease '+field+' requires Kubernetes MicroTime with six fractional digits',file=sys.stderr); sys.exit(1)
-        datetime.datetime.strptime(value,'%Y-%m-%dT%H:%M:%S.%fZ')
 # ADM-250: while `kueue-slots` exists, a small Kueue works in this cluster. It lends the slots in
 # ADM's Cohort (`cohort.json`) to the waiting Workloads by priority, then age, and takes none back.
 def merge(target, patch):
@@ -636,21 +625,10 @@ elif args[:2] == ['get','node']:
 elif args[:2] == ['get','volumeattachments']:
     print(json.dumps({'items':[]}))
 elif args[:2] == ['get','pv'] and args[2]=='-o':
-    print(json.dumps({'items':[]}))
+    if (root/'volumes-unreadable').exists(): print('error: injected volume list failure',file=sys.stderr); sys.exit(1)
+    print((root/'volumes.json').read_text() if (root/'volumes.json').exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','namespaces']:
     with locked(): print(json.dumps({'items':list(load_state().values())}))
-elif args[:2] == ['get','lease']:
-    while (root/'hold-lease-get').exists(): time.sleep(.01)
-    count_path=root/'lease-gets'
-    with count_path.open('a+') as counter:
-        fcntl.flock(counter, fcntl.LOCK_EX)
-        counter.seek(0)
-        count=int(counter.read() or '0')
-        counter.seek(0); counter.truncate(); counter.write(str(count+1)); counter.flush()
-    with locked():
-        if not lease_path.exists():
-            print('Error from server (NotFound): leases not found',file=sys.stderr); sys.exit(1)
-        print(lease_path.read_text())
 # `adm update` reads and replaces the lifecycle control plane itself (adm-system). The applied image lands in
 # `controller-image`, and a rollout replaces the lifecycle Pod, which breaks the client's existing port-forward:
 # the test's lifecycle proxy drops the next connection.
@@ -669,7 +647,7 @@ elif args[:3] == ['get','deployment','adm-lifecycle']:
 elif args[:3] == ['get','pvc','adm-lifecycle-state']:
     print(json.dumps({'metadata':{'name':'adm-lifecycle-state','namespace':'adm-system'},'spec':{'storageClassName':'lifecycle-storage'}}))
 elif args[:2] == ['create','--dry-run=client']:
-    for item in [{'kind':'Namespace','metadata':{'name':'adm-system'}},{'kind':'PersistentVolumeClaim','metadata':{'name':'adm-lifecycle-state','namespace':'adm-system'},'spec':{}},{'kind':'PersistentVolumeClaim','metadata':{'name':'adm-repository-bases','namespace':'adm-system'},'spec':{}},{'kind':'Deployment','metadata':{'name':'adm-lifecycle','namespace':'adm-system'},'spec':{'template':{'spec':{'initContainers':[{'name':'init','image':'unset'}],'containers':[{'name':'lifecycle','image':'unset'}]}}}},{'kind':'Deployment','metadata':{'name':'adm-failover','namespace':'adm-system'},'spec':{'template':{'spec':{'containers':[{'name':'failover','image':'unset'}]}}}},{'kind':'DaemonSet','metadata':{'name':'adm-node-cache','namespace':'adm-system'},'spec':{'template':{'spec':{'containers':[{'name':'node-cache','image':'unset'}]}}}}]:
+    for item in [{'kind':'Namespace','metadata':{'name':'adm-system'}},{'kind':'PersistentVolumeClaim','metadata':{'name':'adm-lifecycle-state','namespace':'adm-system'},'spec':{}},{'kind':'PersistentVolumeClaim','metadata':{'name':'adm-repository-bases','namespace':'adm-system'},'spec':{}},{'kind':'Deployment','metadata':{'name':'adm-lifecycle','namespace':'adm-system'},'spec':{'template':{'spec':{'initContainers':[{'name':'init','image':'unset'}],'containers':[{'name':'lifecycle','image':'unset'}]}}}},{'kind':'Deployment','metadata':{'name':'adm-failover','namespace':'adm-system'},'spec':{'template':{'spec':{'containers':[{'name':'failover','image':'unset'}]}}}},{'kind':'DaemonSet','metadata':{'name':'adm-node-cache','namespace':'adm-system'},'spec':{'template':{'spec':{'containers':[{'name':'node-cache','image':'unset'}]}}}},{'kind':'Deployment','metadata':{'name':'adm-agy-gateway','namespace':'adm-system'},'spec':{'template':{'spec':{'containers':[{'name':'agy-gateway','image':'unset'}]}}}}]:
         print(json.dumps(item))
 elif args[:5] == ['-n','adm-system','get','configmap','adm-external-mcp']:
     pass  # no external MCP URL (TASK-238): update leaves it unserved
@@ -693,6 +671,7 @@ elif args[:3] == ['create','--raw','/apis/authentication.k8s.io/v1/tokenreviews'
         print(json.dumps({'status':{'authenticated':True,'audiences':['adm-lifecycle'],'user':user}}))
     elif request['spec']['token'].count('.')==2:
         # A JWT-shaped token: its payload names the Pod it is bound to, like a real projected ServiceAccount token.
+        import base64
         payload=request['spec']['token'].split('.')[1]
         claims=json.loads(base64.urlsafe_b64decode(payload+'='*(-len(payload)%4)))
         pod=claims['adm-test-pod']
@@ -712,6 +691,32 @@ elif args[:3] == ['create','--raw','/apis/authentication.k8s.io/v1/tokenreviews'
     elif request['spec']['token']=='other-workspace-token':
         user={'username':'system:serviceaccount:adm-foreign:adm-runtime','extra':{'authentication.kubernetes.io/pod-uid':['f8a58e8d-91e7-4a5e-9da8-2591dfbb9fde']}}
         print(json.dumps({'status':{'authenticated':True,'audiences':['adm-lifecycle'],'user':user}}))
+    elif request['spec']['token']=='agy-gateway-token':
+        wanted=request['spec'].get('audiences',[])
+        if 'adm-lifecycle' in wanted:
+            user={'username':'system:serviceaccount:adm-system:adm-agy-gateway','extra':{'authentication.kubernetes.io/pod-uid':['9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d']}}
+            print(json.dumps({'status':{'authenticated':True,'audiences':['adm-lifecycle'],'user':user}}))
+        else:
+            print(json.dumps({'status':{'authenticated':False}}))
+    elif request['spec']['token'].startswith('agy-gateway-token:'):
+        _,namespace,sa,aud,uid=request['spec']['token'].split(':')
+        wanted=request['spec'].get('audiences',[])
+        if aud in wanted:
+            user={'username':'system:serviceaccount:'+namespace+':'+sa}
+            if uid: user['extra']={'authentication.kubernetes.io/pod-uid':[uid]}
+            print(json.dumps({'status':{'authenticated':True,'audiences':[aud],'user':user}}))
+        else:
+            print(json.dumps({'status':{'authenticated':False}}))
+    elif request['spec']['token'].startswith('agy-pod-token:'):
+        parts=request['spec']['token'].split(':')
+        namespace,sa,uid=(parts[1],'adm-runtime',parts[2]) if len(parts)==3 else (parts[1],parts[2],parts[3])
+        wanted=request['spec'].get('audiences',[])
+        if 'adm-agy-gateway' in wanted:
+            user={'username':'system:serviceaccount:'+namespace+':'+sa}
+            if uid: user['extra']={'authentication.kubernetes.io/pod-uid':[uid]}
+            print(json.dumps({'status':{'authenticated':True,'audiences':['adm-agy-gateway'],'user':user}}))
+        else:
+            print(json.dumps({'status':{'authenticated':False}}))
     else:
         print(json.dumps({'status':{'authenticated':False,'audiences':['adm-lifecycle']}}))
 elif args[:2] == ['create','--raw'] and args[2].endswith('/serviceaccounts/adm-runtime/token'):
@@ -749,6 +754,11 @@ elif args[:3] == ['delete','workloads.kueue.x-k8s.io','agent']:
         print('error: timed out waiting for the condition on workloads/agent',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['get','storageclass'] and '--ignore-not-found' in args:
     pass  # ADM's own classes (TASK-87) do not exist yet; setup creates them
+elif args[:3] == ['get','storageclass','adm-scratch']:
+    # ADM-323: how many seconds the read of ADM's scratch class takes.
+    if (root/'slow-scratch-class').exists(): time.sleep(float((root/'slow-scratch-class').read_text()))
+    provisioner=(root/'scratch-provisioner').read_text() if (root/'scratch-provisioner').exists() else 'driver.longhorn.io'
+    print(json.dumps({'provisioner':provisioner,'metadata':{'name':args[2]}}))
 elif args[:2] == ['get','storageclass']:
     entered=root/'storage-entered'; entered.write_text('yes')
     while not (root/'storage-release').exists(): time.sleep(.01)
@@ -771,6 +781,16 @@ elif args[:2] == ['get','volumes.longhorn.io']:
     volumes=root/'longhorn-volumes.json'
     print(volumes.read_text() if volumes.exists() else json.dumps({'items':[]}))
 elif args[:2] == ['get','pods']:
+    if '-n' in args and (root/'pods-unreadable').exists():
+        print('Unable to connect to the server: net/http: TLS handshake timeout',file=sys.stderr); sys.exit(1)
+    # ADM-315: how many seconds a list of every workspace's Pods takes.
+    if '--all-namespaces' in args and (root/'slow-pod-list').exists(): time.sleep(float((root/'slow-pod-list').read_text()))
+    # ADM-317: a list of every workspace's Pods that fails, with this on stderr.
+    if '--all-namespaces' in args and (root/'failing-pod-list').exists(): sys.exit((root/'failing-pod-list').read_text())
+    # ADM-324: the same for the list of one workspace's Pods.
+    one=args[args.index('-n')+1] if '-n' in args else ''
+    if (root/('slow-pod-list-'+one)).exists(): time.sleep(float((root/('slow-pod-list-'+one)).read_text()))
+    if (root/('failing-pod-list-'+one)).exists(): sys.exit((root/('failing-pod-list-'+one)).read_text())
     count_path=root/'pod-list-requests'
     with locked():
         count=int(count_path.read_text()) if count_path.exists() else 0
@@ -783,6 +803,10 @@ elif args[:2] == ['get','pods']:
         if selector.startswith('adm.dev/workspace-id='): selected_workspace=selector.split('=',1)[1]
     runtime_ip=(root/'runtime-ip').read_text() if (root/'runtime-ip').exists() else None
     selected_namespace=args[args.index('-n')+1] if '-n' in args else None
+    if selected_namespace=='adm-system' and '-l' in args and args[args.index('-l')+1]=='app.kubernetes.io/name=adm-agy-gateway':
+        pods=json.loads((root/'gateway-pods.json').read_text()) if (root/'gateway-pods.json').exists() else []
+        print(json.dumps({'kind':'PodList','items':pods}))
+        sys.exit(0)
     for namespace, resource in state.items():
         if selected_namespace and namespace != selected_namespace: continue
         workspace_id=resource['metadata']['labels'].get('adm.dev/workspace-id')
@@ -806,6 +830,12 @@ elif args[:2] == ['get','pods']:
             (root/'resize-held').touch()
         ending={'deletionTimestamp':'2026-01-01T00:00:00Z'} if (root/('pod-ending-'+namespace)).exists() else {}
         items.append({'kind':'Pod','metadata':{**ending,'name':'workspace-pod','namespace':namespace,'uid':pod_uid,'labels':{'app.kubernetes.io/managed-by':'adm','adm.dev/workspace-id':workspace_id,'adm.dev/role':resource['metadata']['labels'].get('adm.dev/role','coding')}},'spec':{'nodeName':node_name,'containers':[{'name':container_name,'image':image,'resources':resources['spec']}]},'status':{'phase':'Running','podIP':runtime_ip,'conditions':conditions,'containerStatuses':[{'name':container_name,'ready':not (root/('pod-not-ready-'+namespace)).exists(),'imageID':image_id,'state':{'running':{}},'resources':resources['status']}]}})
+        # ADM-295: a second Pod of the same workspace, by how it differs from the first.
+        second=root/('second-pod-'+namespace)
+        if second.exists():
+            items.append(json.loads(json.dumps(items[-1])))
+            items[-1]['metadata'].pop('deletionTimestamp',None)
+            merge(items[-1],json.loads(second.read_text()))
     # Other workloads' Pods, on the nodes of nodes.json (TASK-310's committed limits).
     if not selected_namespace and not selected_workspace and (root/'cluster-pods.json').exists():
         items.extend(json.loads((root/'cluster-pods.json').read_text()))
@@ -855,7 +885,7 @@ elif args[:3] == ['get','deployment','workspace']:
 elif args[:3] == ['get','pvc','adm-repository-bases']:
     if (root/'bases-unbound').exists():
         print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{},'status':{'phase':'Pending'}})); sys.exit(0)
-    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
+    print(json.dumps({'metadata':{'name':'adm-repository-bases'},'spec':{'accessModes':['ReadWriteMany'],'volumeName':'pvc-bases'},'status':{'phase':'Bound'}}))
 elif args[:3] == ['get','pv','pvc-bases']:
     print(json.dumps({'metadata':{'name':'pvc-bases'},'spec':{'csi':{'driver':'driver.longhorn.io','volumeHandle':'pvc-bases','fsType':'ext4','volumeAttributes':{'share':'true'}}}}))
 elif args[:2] == ['delete','pv']:
@@ -929,28 +959,22 @@ elif args[:2] == ['create','-f']:
         doc['metadata']['resourceVersion']='1'
         with locked(): put(root/'cohort.json', json.dumps(doc))
         sys.exit(0)
-    validate_lease_microtime(doc)
-    doc['metadata']['resourceVersion']='1'
-    with locked():
-        put(lease_path, json.dumps(doc))
-        put(root/'lease-initial.json', json.dumps(doc))
-    print(json.dumps(doc))
-elif args[:2] == ['replace','-f']:
-    doc=json.load(sys.stdin)
-    validate_lease_microtime(doc)
-    with locked():
-        current=json.loads(lease_path.read_text())
-        if doc['metadata'].get('resourceVersion') != current['metadata']['resourceVersion']:
-            print('Error from server (Conflict): resourceVersion conflict',file=sys.stderr); sys.exit(1)
-        doc['metadata']['resourceVersion']=str(int(current['metadata']['resourceVersion'])+1)
-        put(lease_path, json.dumps(doc))
-    if doc['spec']['holderIdentity']==current['spec']['holderIdentity']:
-        (root/'lease-renewed').write_text('yes')
-    print(json.dumps(doc))
+    print('unexpected kubectl create: '+json.dumps(doc),file=sys.stderr); sys.exit(1)
 # ADM-221: while `slow-pod.json` (the workspace's Pod and its events) exists, no
 # workspace gets ready: each wait ends at its --timeout, without the time passing.
 elif (args[0] == 'wait' or args[:2] == ['rollout','status']) and 'deployment/workspace' in args and (root/'slow-pod.json').exists():
     print('error: timed out waiting for the condition',file=sys.stderr); sys.exit(1)
+# The nodes that pull the next controller image before an update stops the running one (ADM-308): each has it at once.
+elif args[:2] == ['delete','daemonset']: (root/'control-image-puller.json').unlink(missing_ok=True)
+elif args[:4] == ['create','-o','json','-f']:
+    puller=json.load(sys.stdin); puller['metadata']['uid']='control-image-puller'
+    put(root/'control-image-puller.json', json.dumps(puller)); print(json.dumps(puller))
+elif args[:2] == ['get','nodes,daemonsets,pods,events']:
+    puller=json.loads((root/'control-image-puller.json').read_text())
+    names=[term['matchFields'][0]['values'][0] for term in puller['spec']['template']['spec']['affinity']['nodeAffinity']['requiredDuringSchedulingIgnoredDuringExecution']['nodeSelectorTerms']]
+    nodes=[{'kind':'Node','metadata':{'name':name},'status':{'conditions':[{'type':'Ready','status':'True'}]}} for name in names]
+    pods=[{'kind':'Pod','metadata':{'name':'puller-'+name,'ownerReferences':[{'uid':'control-image-puller'}]},'spec':{'nodeName':name},'status':{'containerStatuses':[{'name':'image','state':{'running':{}}}]}} for name in names]
+    print(json.dumps({'kind':'List','items':nodes+[puller]+pods}))
 elif args[:2] == ['get','pods,events']:
     with locked(): workspace_id=load_state()[args[args.index('-n')+1]]['metadata']['labels']['adm.dev/workspace-id']
     shown=next((name for name in ('slow-pod.json','ready-pod.json') if (root/name).exists()),None)
@@ -967,6 +991,7 @@ elif args[:3] == ['rollout','status','deployment/workspace']:
     workspace_id=deployment['metadata']['labels']['adm.dev/workspace-id']
     # A coding workspace's container is dev, a bot's is bot (src/workspaces.rs).
     put(root/'pod-image', next(container['image'] for container in deployment['spec']['template']['spec']['containers'] if container['name'] in ('dev','bot')))
+    import urllib.request, uuid
     pod_uid=str(uuid.uuid4())
     put(root/'expected-pod-uid', pod_uid)
     if (root/'expected-bot-namespace').exists() and namespace == (root/'expected-bot-namespace').read_text():
@@ -1000,25 +1025,23 @@ elif args[0] == 'wait':
     if (root/'fail-wait').exists() and 'deployment/workspace' in args:
         print('injected workspace rollout readiness failure',file=sys.stderr); sys.exit(1)
 elif args[:2] == ['delete','namespace']:
+    if (root/'fail-namespace-delete').exists():
+        print('injected namespace deletion failure',file=sys.stderr); sys.exit(1)
+    # ADM-295: so many deletes give up before the namespace is gone.
+    timeouts=root/'namespace-delete-timeouts'
+    if timeouts.exists() and int(timeouts.read_text()):
+        put(timeouts, str(int(timeouts.read_text())-1))
+        print('error: timed out waiting for the condition on namespaces/'+args[2],file=sys.stderr); sys.exit(1)
     if (root/'hold-delete').exists():
         (root/'deleting-entered').write_text('yes')
         put(root/'delete-process', str(os.getpid()))
         while not (root/'delete-release').exists(): time.sleep(.01)
     with locked():
         state=load_state(); state.pop(args[2],None); put(state_path, json.dumps(state))
-# The cluster's own addresses, which workspaces are kept from (ADM-161).
+# The cluster's own addresses, for `adm update`; the lifecycle asks the API for them (ADM-161).
 elif args[:2] == ['get','nodes,servicecidrs.networking.k8s.io,endpointslices.discovery.k8s.io,services']:
     network=root/'cluster-network.json'
-    print(network.read_text() if network.exists() else '{"kind":"List","items":[{"kind":"Node","metadata":{"name":"test-node"},"spec":{"podCIDRs":["10.42.0.0/24"]},"status":{"addresses":[{"type":"InternalIP","address":"192.168.7.10"},{"type":"Hostname","address":"test-node"}]}},{"kind":"ServiceCIDR","metadata":{"name":"kubernetes"},"spec":{"cidrs":["10.43.0.0/16"]}},{"kind":"EndpointSlice","metadata":{"name":"kubernetes","namespace":"default","labels":{"kubernetes.io/service-name":"kubernetes"}},"endpoints":[{"addresses":["192.168.7.10"]}],"ports":[{"name":"https","port":6443,"protocol":"TCP"}]},{"kind":"Service","metadata":{"name":"kubernetes","namespace":"default"},"spec":{"clusterIPs":["10.43.0.1"],"ports":[{"name":"https","port":443,"targetPort":6443}]}}]}')
-# The lifecycle follows the nodes and the API's endpoints: each watch says a line when its own kind changed in `cluster-network.json`.
-elif args[:2] in (['get','nodes'],['get','endpointslices.discovery.k8s.io']) and '--watch' in args:
-    seen=None
-    while os.getppid() != 1:
-        network=root/'cluster-network.json'
-        kind='Node' if args[1]=='nodes' else 'EndpointSlice'
-        now=[item for item in json.loads(network.read_text())['items'] if item['kind']==kind] if network.exists() else []
-        if now != seen: print('changed',flush=True)
-        seen=now; time.sleep(.05)
+    print((network if network.exists() else root/'cluster-addresses.json').read_text())
 elif args[:2] == ['get','networkpolicies']:
     with locked(): live=load_live(); state=load_state()
     print(json.dumps({'kind':'List','items':[item for item in live.values() if item['kind']=='NetworkPolicy' and item['metadata']['namespace'] in state]}))
@@ -1067,27 +1090,12 @@ fn run_fake_kubectl(root: &Path, args: &[&str], stdin: Option<&str>) -> std::pro
 
 #[test]
 fn fake_kubectl_concurrent_processes_never_tear_or_lose_shared_state() {
-    use std::os::unix::fs::PermissionsExt;
     const WRITERS: usize = 6;
     const READERS: usize = 4;
     const ROUNDS: usize = 60;
     let root = tempfile::tempdir().unwrap();
     let kubectl = root.path().join("kubectl");
-    fs::write(&kubectl, FAKE_KUBECTL).unwrap();
-    fs::set_permissions(&kubectl, fs::Permissions::from_mode(0o755)).unwrap();
-    let lease = |version: &str| {
-        json!({
-            "metadata": {"resourceVersion": version},
-            "spec": {
-                "holderIdentity": "stress",
-                "acquireTime": "2026-01-01T00:00:00.000000Z",
-                "renewTime": "2026-01-01T00:00:00.000000Z"
-            }
-        })
-        .to_string()
-    };
-    let created = run_fake_kubectl(root.path(), &["create", "-f", "-"], Some(&lease("0")));
-    assert!(created.status.success());
+    support::write_python_kubectl(&kubectl, FAKE_KUBECTL);
     let failures = std::sync::Mutex::new(Vec::<String>::new());
     let record = |what: &str, output: &std::process::Output| {
         if !output.status.success() {
@@ -1120,26 +1128,9 @@ fn fake_kubectl_concurrent_processes_never_tear_or_lose_shared_state() {
             scope.spawn(move || {
                 for _ in 0..ROUNDS {
                     record("get pods", &run_fake_kubectl(root, &["get", "pods"], None));
-                    let lease = run_fake_kubectl(root, &["get", "lease"], None);
-                    record("get lease", &lease);
-                    if lease.status.success() {
-                        serde_json::from_slice::<Value>(&lease.stdout)
-                            .expect("lease read must be a whole document");
-                    }
                 }
             });
         }
-        let (root, record) = (root.path(), &record);
-        scope.spawn(move || {
-            for round in 1..=ROUNDS {
-                let replaced = run_fake_kubectl(
-                    root,
-                    &["replace", "-f", "-"],
-                    Some(&lease(&round.to_string())),
-                );
-                record("replace lease", &replaced);
-            }
-        });
     });
     assert_eq!(*failures.lock().unwrap(), Vec::<String>::new());
     let cluster: Value =
@@ -1148,12 +1139,6 @@ fn fake_kubectl_concurrent_processes_never_tear_or_lose_shared_state() {
         cluster.as_object().unwrap().len(),
         WRITERS * ROUNDS,
         "concurrent applies must not overwrite each other's namespaces"
-    );
-    let lease: Value =
-        serde_json::from_slice(&fs::read(root.path().join("lease.json")).unwrap()).unwrap();
-    assert_eq!(
-        lease["metadata"]["resourceVersion"],
-        (ROUNDS + 1).to_string()
     );
     assert_eq!(
         fs::read_to_string(root.path().join("pod-list-requests")).unwrap(),
@@ -1164,16 +1149,10 @@ fn fake_kubectl_concurrent_processes_never_tear_or_lose_shared_state() {
 
 #[test]
 fn create_retries_recover_only_the_latest_failed_attempt_after_restart() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner_server) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("fail-wait"), "fail").unwrap();
     fs::write(root.path().join("storage-release"), "continue").unwrap();
@@ -1314,7 +1293,6 @@ fn a_stopped_lifecycle_stops_writing_then_releases_its_lease_and_the_next_one_go
     thread::sleep(Duration::from_millis(500));
     assert!(!applied(), "a kubectl outlived the lifecycle's Lease");
 
-    // Started once: with the Lease still held it would exit.
     fixture.service = start_service(&root, fixture.port);
     wait_for(|| request(&fixture.url, "GET", "/health", None).ok());
     let next = lease();
@@ -1331,9 +1309,12 @@ fn a_stopped_lifecycle_stops_writing_then_releases_its_lease_and_the_next_one_go
 
     fixture.service.crash();
     assert_ne!(lease()["spec"]["holderIdentity"], "");
-    let mut refused = start_service(&root, fixture.port);
-    assert!(!wait_for(|| refused.try_wait().unwrap()).success());
-    assert!(service_log(&root).contains("lifecycle Lease is held by another active owner"));
+    let _next = start_service(&root, fixture.port);
+    wait_for(|| {
+        service_log(&root)
+            .contains("lifecycle Lease is held by another active owner")
+            .then_some(())
+    });
 }
 
 /// ADM-243: the control plane's other `adm` processes end on SIGTERM too.
@@ -1370,16 +1351,10 @@ fn the_failover_sweep_and_the_node_cache_end_on_sigterm() {
 /// naming the full node, instead of a 180 s readiness timeout.
 #[test]
 fn create_names_a_full_node_at_once_and_quotes_longhorn_when_a_volume_cannot_be_placed() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner_server) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "continue").unwrap();
     let gib = 1u64 << 30;
@@ -1570,18 +1545,12 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
     give_up_on_requests(authority_address.port());
     let (runner_url, runner_port, runner_server) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     let (status_port, status_server) = start_runtime_status_server(root.path());
     fs::write(
         root.path().join("runtime-status-port"),
         status_port.to_string(),
-    )
-    .unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
     )
     .unwrap();
     let (url, port) = lifecycle_url();
@@ -1590,13 +1559,18 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
     let initial_health = wait_for(|| request(&url, "GET", "/health", None).ok());
     assert_eq!(initial_health.status(), 200);
     assert_eq!(initial_health.json::<Value>().unwrap()["ownerEpoch"], 1);
-    let (_, competing_port) = lifecycle_url();
+    let (competing_url, competing_port) = lifecycle_url();
     let mut competing_owner = start_service(root.path(), competing_port);
-    let competing_result = wait_for(|| competing_owner.try_wait().ok().flatten());
+    wait_for(|| {
+        service_log(root.path())
+            .contains("held by another active owner")
+            .then_some(())
+    });
     assert!(
-        !competing_result.success(),
+        request(&competing_url, "GET", "/health", None).is_err(),
         "a second service must not own the Lease"
     );
+    competing_owner.crash();
     assert_eq!(
         request(&url, "GET", "/v1/workspaces", None)
             .unwrap()
@@ -1622,17 +1596,15 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         200
     );
     let initial_lease: Value =
-        serde_json::from_slice(&fs::read(root.path().join("lease-initial.json")).unwrap()).unwrap();
-    wait_for(|| root.path().join("lease-renewed").exists().then_some(()));
-    let renewed_lease: Value =
         serde_json::from_slice(&fs::read(root.path().join("lease.json")).unwrap()).unwrap();
+    let renewed_lease: Value = wait_for(|| {
+        let lease: Value =
+            serde_json::from_slice(&fs::read(root.path().join("lease.json")).unwrap()).unwrap();
+        (lease["spec"]["renewTime"] != initial_lease["spec"]["renewTime"]).then_some(lease)
+    });
     assert_eq!(
         renewed_lease["spec"]["acquireTime"], initial_lease["spec"]["acquireTime"],
         "renewing the owner must preserve the acquisition time"
-    );
-    assert_ne!(
-        renewed_lease["spec"]["renewTime"], initial_lease["spec"]["renewTime"],
-        "the running lifecycle owner must renew its Kubernetes Lease"
     );
     let forged = json!({"operationId":"f199aa5e-a626-4d96-bcea-89092d725d83","kind":"create","spec":{
         "name":"forged","role":"coding","image":"test-image","storage_class":"test-storage",
@@ -1773,10 +1745,10 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
 
     let lease_path = root.path().join("lease.json");
     let mut stale_lease: Value = serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
-    stale_lease["metadata"]["annotations"]["adm.dev/renew-unix"] = "0".into();
+    stale_lease["spec"]["holderIdentity"] = "another-owner".into();
     fs::write(&lease_path, serde_json::to_vec(&stale_lease).unwrap()).unwrap();
     // The owner fences from memory (TASK-96): its renewal loop, which runs every
-    // 5 s, is what reads the Lease and sees it expired.
+    // 5 s, is what reads the Lease and sees another holder.
     wait_for(|| (request(&url, "GET", "/health", None).ok()?.status() == 503).then_some(()));
     let expired_request = json!({"operationId":"64f88d94-b96e-4fbb-a752-83dc912cecee","kind":"create","spec":workspace_spec("expired-owner-must-not-admit")});
     assert_eq!(
@@ -1790,7 +1762,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .unwrap()
         .status(),
         503,
-        "an expired same-holder lease cannot authorize another mutation"
+        "a lifecycle that lost its Lease cannot authorize another mutation"
     );
     assert_eq!(
         request_with_token(
@@ -1803,7 +1775,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
         .unwrap()
         .status(),
         404,
-        "expired owner must not insert operation receipts"
+        "a lifecycle that lost its Lease must not insert operation receipts"
     );
     stale_lease = serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
     let epoch = stale_lease["metadata"]["annotations"]["adm.dev/fencing-token"]
@@ -2216,9 +2188,8 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             .any(|item| item["id"] == replacement_id && item["phase"] == "ready")
     );
     assert!(directory.iter().any(|item| item["name"] == "cli-created"));
-    // Listing the Pods and reading their runtimes share one second, and on a busy
-    // machine the fake kubectl alone can use it up, so a listing may say
-    // "unavailable" (ADM-150). A later one has the report.
+    // On a busy machine a listing may still give up on a runtime (ADM-150). A later
+    // one has the report.
     let replacement_entry = &wait_for(|| {
         list_workspaces().into_iter().find(|item| {
             item["id"] == replacement_id
@@ -2795,7 +2766,7 @@ fn admitted_create_survives_service_crash_and_replay_keeps_immutable_identity() 
             assert!(!request.contains("synthetic-lifecycle-token"));
         }
         // The authority is back, logged out of GitHub, for the image update.
-        serve_github_login(TcpListener::bind(authority_address).unwrap(), None);
+        support::serve_github_login(TcpListener::bind(authority_address).unwrap(), None);
     }
     let maintenance_id = "c3d48a23-23e6-44ba-98e7-1cd0c1d94d2f";
     let maintenance: Value = request_with_token(
@@ -4245,261 +4216,27 @@ fn kubernetes_time(unix: u64) -> String {
     format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-/// A kubectl for `adm failover-serve` (TASK-91): serves nodes, Pods,
-/// VolumeAttachments, PersistentVolumes and ADM namespaces from `cluster.json`
-/// and really removes what it deletes, under one flock, so concurrent sweeps
-/// race on the same state. Each delete that removed something is appended to
-/// `deleted`.
-const FAILOVER_KUBECTL: &str = r##"#!/usr/bin/env python3
-import fcntl, json, os, pathlib, sys
-root=pathlib.Path(__file__).parent
-args=[arg for arg in sys.argv[1:] if not arg.startswith('--request-timeout=')]
-with (root/'fixture.lock').open('a') as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    state=json.loads((root/'cluster.json').read_text())
-    with (root/'kubectl-invocations').open('a') as log: log.write(json.dumps(args)+'\n')
-    def listing(items): print(json.dumps({'kind':'List','items':items}))
-    def delete(kind, name, namespace=None):
-        before=len(state[kind])
-        state[kind]=[item for item in state[kind] if not (item['metadata']['name']==name and item['metadata'].get('namespace')==namespace)]
-        if len(state[kind])==before:
-            if '--ignore-not-found' not in args:
-                print('Error from server (NotFound): '+kind+' "'+name+'" not found',file=sys.stderr); sys.exit(1)
-            return
-        with (root/'deleted').open('a') as deleted: deleted.write(kind+' '+(namespace+'/' if namespace else '')+name+'\n')
-        scratch=root/('cluster.json.'+str(os.getpid()))
-        scratch.write_text(json.dumps(state)); os.replace(scratch, root/'cluster.json')
-    if args[:2]==['get','cohorts.kueue.x-k8s.io']:
-        # No Kueue: everything on the node moves at once, as ever (ADM-250).
-        print('error: the server doesn\'t have a resource type "cohorts"',file=sys.stderr); sys.exit(1)
-    elif args==['get','nodes','-o','json']: listing(state['nodes'])
-    elif args==['get','pods','--all-namespaces','-o','json']: listing(state['pods'])
-    elif args==['get','volumeattachments','-o','json']: listing(state['volumeattachments'])
-    elif args==['get','pv','-o','json']: listing(state['pvs'])
-    elif args==['get','namespaces','-l','app.kubernetes.io/managed-by=adm','-o','json']:
-        listing([item for item in state['namespaces'] if item['metadata'].get('labels',{}).get('app.kubernetes.io/managed-by')=='adm'])
-    elif args[:2]==['delete','pod'] and args[3]=='-n' and args[5:]==['--grace-period=0','--force','--wait=false','--ignore-not-found']:
-        delete('pods', args[2], args[4])
-    elif args[:2]==['delete','volumeattachment'] and args[3:]==['--wait=false','--ignore-not-found']:
-        delete('volumeattachments', args[2])
-    else:
-        print('unexpected kubectl command: '+repr(args),file=sys.stderr); sys.exit(1)
-"##;
-
-/// TASK-91 scope 2: the stateless `adm-failover` sweep moves ADM workspace
-/// Pods and the lifecycle Pod off a node NotReady for over 180 s and releases
-/// only their VolumeAttachments there, so their RWO volumes attach elsewhere.
-/// Two replicas sweep without a lock, so two concurrent sweeps must converge.
-#[test]
-fn failover_moves_adm_pods_and_the_lifecycle_off_a_dead_node_and_releases_only_their_volumes() {
-    use std::os::unix::fs::PermissionsExt;
-    let root = tempfile::tempdir().unwrap();
-    fs::write(root.path().join("kubectl"), FAILOVER_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    let now = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let node = |name: &str, status: &str, since: u64| {
-        json!({"metadata":{"name":name},"status":{"conditions":[
-            {"type":"Ready","status":status,"lastTransitionTime":kubernetes_time(since)}]}})
-    };
-    let pod = |namespace: &str, name: &str, node: &str, labels: Value| json!({"metadata":{"name":name,"namespace":namespace,"labels":labels},"spec":{"nodeName":node}});
-    let workspace_labels =
-        |id: &str| json!({"app.kubernetes.io/managed-by":"adm","adm.dev/workspace-id":id});
-    let attachment = |name: &str, pv: &str, node: &str| json!({"metadata":{"name":name},"spec":{"nodeName":node,"source":{"persistentVolumeName":pv}}});
-    let pv = |name: &str, namespace: &str, claim: &str| json!({"metadata":{"name":name},"spec":{"claimRef":{"namespace":namespace,"name":claim}}});
-    let namespace = |name: &str, labels: Value| json!({"metadata":{"name":name,"labels":labels}});
-    let cluster = json!({
-        "nodes": [
-            // Down for four minutes: past the three-minute move threshold.
-            node("dead-node", "Unknown", now - 240),
-            // Down for one minute: not moved yet.
-            node("flapping-node", "Unknown", now - 60),
-            node("healthy-node", "True", now - 86_400),
-        ],
-        "pods": [
-            pod("adm-system", "adm-lifecycle-7d9f-abcde", "dead-node",
-                json!({"app.kubernetes.io/name":"adm-lifecycle"})),
-            pod("adm-system", "adm-failover-5c4b-fghij", "dead-node",
-                json!({"app.kubernetes.io/name":"adm-failover"})),
-            pod("adm-ws-dead", "workspace-1", "dead-node", workspace_labels("ws-dead")),
-            pod("adm-ws-dead", "docker-1", "dead-node",
-                json!({"app.kubernetes.io/managed-by":"adm","adm.dev/docker-engine-of":"ws-dead"})),
-            pod("adm-ws-healthy", "docker-3", "healthy-node",
-                json!({"app.kubernetes.io/managed-by":"adm","adm.dev/docker-engine-of":"ws-healthy"})),
-            pod("adm-ws-flapping", "workspace-2", "flapping-node", workspace_labels("ws-flapping")),
-            pod("adm-ws-healthy", "workspace-3", "healthy-node", workspace_labels("ws-healthy")),
-            pod("other-app", "database-0", "dead-node", json!({"app":"database"})),
-        ],
-        "namespaces": [
-            namespace("adm-ws-dead", workspace_labels("ws-dead")),
-            namespace("adm-ws-flapping", workspace_labels("ws-flapping")),
-            namespace("adm-ws-healthy", workspace_labels("ws-healthy")),
-            // Stopped (ADM-68): no Pods, so nothing to move, but the dead
-            // node may still hold its volume, which its next start needs.
-            namespace("adm-ws-stopped", workspace_labels("ws-stopped")),
-            namespace("other-app", json!({})),
-        ],
-        "pvs": [
-            pv("pvc-lifecycle", "adm-system", "adm-lifecycle-state"),
-            pv("pvc-ws-dead", "adm-ws-dead", "work"),
-            pv("pvc-ws-flapping", "adm-ws-flapping", "work"),
-            pv("pvc-ws-healthy", "adm-ws-healthy", "work"),
-            pv("pvc-ws-stopped", "adm-ws-stopped", "work"),
-            pv("pvc-database", "other-app", "data"),
-        ],
-        "volumeattachments": [
-            attachment("csi-lifecycle", "pvc-lifecycle", "dead-node"),
-            attachment("csi-ws-dead", "pvc-ws-dead", "dead-node"),
-            attachment("csi-ws-flapping", "pvc-ws-flapping", "flapping-node"),
-            attachment("csi-ws-healthy", "pvc-ws-healthy", "healthy-node"),
-            attachment("csi-ws-stopped", "pvc-ws-stopped", "dead-node"),
-            attachment("csi-database", "pvc-database", "dead-node"),
-        ],
-    });
-    fs::write(root.path().join("cluster.json"), cluster.to_string()).unwrap();
-    let sweep = || {
-        adm_command()
-            .args(["--kubectl"])
-            .arg(root.path().join("kubectl"))
-            .args([
-                "--lifecycle-namespace",
-                "adm-system",
-                "failover-serve",
-                "--once",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap()
-    };
-    let (first, second) = (sweep(), sweep());
-    let (first, second) = (
-        first.wait_with_output().unwrap(),
-        second.wait_with_output().unwrap(),
-    );
-    let logs = format!(
-        "{}{}",
-        String::from_utf8_lossy(&first.stderr),
-        String::from_utf8_lossy(&second.stderr)
-    );
-    assert!(first.status.success(), "{logs}");
-    assert!(second.status.success(), "{logs}");
-    let mut deleted: Vec<String> = fs::read_to_string(root.path().join("deleted"))
-        .unwrap()
-        .lines()
-        .map(str::to_owned)
-        .collect();
-    deleted.sort();
-    assert_eq!(
-        deleted,
-        [
-            "pods adm-system/adm-lifecycle-7d9f-abcde",
-            "pods adm-ws-dead/docker-1",
-            "pods adm-ws-dead/workspace-1",
-            "volumeattachments csi-lifecycle",
-            "volumeattachments csi-ws-dead",
-            "volumeattachments csi-ws-stopped",
-        ],
-        "{logs}"
-    );
-    let remaining: Value =
-        serde_json::from_str(&fs::read_to_string(root.path().join("cluster.json")).unwrap())
-            .unwrap();
-    let names = |kind: &str| -> Vec<String> {
-        remaining[kind]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| item["metadata"]["name"].as_str().unwrap().to_owned())
-            .collect()
-    };
-    assert_eq!(
-        names("volumeattachments"),
-        ["csi-ws-flapping", "csi-ws-healthy", "csi-database"]
-    );
-    // A second sweep after both finished changes nothing.
-    let again = sweep().wait_with_output().unwrap();
-    assert!(again.status.success());
-    assert_eq!(
-        fs::read_to_string(root.path().join("deleted"))
-            .unwrap()
-            .lines()
-            .count(),
-        6
-    );
-    // Every action names the workspace (or adm-lifecycle), node, PV and how
-    // long the node has been NotReady.
-    assert!(
-        logs.contains("adm failover: node dead-node NotReady for 24"),
-        "{logs}"
-    );
-    assert!(
-        logs.contains("force deleting Pod adm-ws-dead/workspace-1 of workspace ws-dead"),
-        "{logs}"
-    );
-    assert!(
-        logs.contains(
-            "force deleting Pod adm-ws-dead/docker-1 of docker engine of workspace ws-dead"
-        ),
-        "{logs}"
-    );
-    assert!(
-        logs.contains("force deleting Pod adm-system/adm-lifecycle-7d9f-abcde of adm-lifecycle"),
-        "{logs}"
-    );
-    assert!(
-        logs.contains(
-            "deleting VolumeAttachment csi-ws-dead of PV pvc-ws-dead (workspace ws-dead)"
-        ),
-        "{logs}"
-    );
-    assert!(
-        logs.contains(
-            "deleting VolumeAttachment csi-lifecycle of PV pvc-lifecycle (adm-lifecycle)"
-        ),
-        "{logs}"
-    );
-}
-
 /// The lifecycle keeps no failover loop of its own (TASK-91): recovery must not
 /// depend on the thing being recovered.
 #[test]
 fn the_lifecycle_runs_no_node_failover_sweep() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     let (url, port) = lifecycle_url();
     fs::write(root.path().join("lifecycle-url"), &url).unwrap();
     let _service = start_service(root.path(), port);
     wait_for(|| request(&url, "GET", "/health", None).ok());
     // The old sweep ran at start and every 10 s; wait one lease renewal (every 5 s) past start.
-    let renewals = |root: &Path| {
-        kubectl_invocations(root)
-            .iter()
-            .filter(|args| args.first().map(String::as_str) == Some("replace"))
-            .count()
-    };
-    wait_for(|| (renewals(root.path()) >= 1).then_some(()));
+    let lease = || fs::read(root.path().join("lease.json")).unwrap();
+    let taken = lease();
+    wait_for(|| (lease() != taken).then_some(()));
     assert!(
-        !kubectl_invocations(root.path()).iter().any(
-            |args| args.starts_with(&["get".to_owned(), "nodes".to_owned()])
-                // The network policy follows which nodes exist (ADM-161).
-                && args[2..] != ["--watch", "-o", "name"]
-        ),
+        !kubectl_invocations(root.path())
+            .iter()
+            .any(|args| args.starts_with(&["get".to_owned(), "nodes".to_owned()])),
         "{:#?}",
         kubectl_invocations(root.path())
     );
@@ -4514,29 +4251,13 @@ fn kubectl_invocations(root: &Path) -> Vec<Vec<String>> {
         .collect()
 }
 
-/// The lease renewal loop runs kubectl on its own
-/// schedule, whatever requests arrive.
-fn is_background_kubectl(args: &[String]) -> bool {
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    matches!(
-        args.as_slice(),
-        ["get", "lease", "adm-lifecycle-owner", "-n", _, "-o", "json"] | ["replace", "-f", "-"]
-    )
-}
-
 #[test]
 fn authenticated_runtime_requests_and_health_start_a_constant_number_of_kubectl_processes() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     // The shared authority: a logged-out GitHub login, and an empty connector catalog.
@@ -4637,11 +4358,7 @@ fn authenticated_runtime_requests_and_health_start_a_constant_number_of_kubectl_
     for _ in 0..100 {
         assert_eq!(request(&url, "GET", "/health", None).unwrap().status(), 200);
     }
-    let health_kubectl: Vec<_> = kubectl_invocations(root.path())[before_health..]
-        .iter()
-        .filter(|args| !is_background_kubectl(args))
-        .cloned()
-        .collect();
+    let health_kubectl = &kubectl_invocations(root.path())[before_health..];
     assert!(
         health_kubectl.is_empty(),
         "/health must not start kubectl: {health_kubectl:#?}"
@@ -4722,16 +4439,10 @@ fn authenticated_runtime_requests_and_health_start_a_constant_number_of_kubectl_
 
 #[test]
 fn lifecycle_fences_itself_within_the_lease_duration_when_renewal_hangs() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     let (url, port) = lifecycle_url();
     fs::write(root.path().join("lifecycle-url"), &url).unwrap();
@@ -4740,11 +4451,11 @@ fn lifecycle_fences_itself_within_the_lease_duration_when_renewal_hangs() {
         wait_for(|| request(&url, "GET", "/health", None).ok()).status(),
         200
     );
-    // The API server stops answering: the renewal loop's `get lease` never
-    // returns, so the owner can no longer prove it still holds the Lease. A
+    // The API server stops answering: the renewal loop's requests never
+    // return, so the owner can no longer prove it still holds the Lease. A
     // replacement may acquire it once the last renewal is 15 s old.
     let hung = Instant::now();
-    fs::write(root.path().join("hold-lease-get"), "").unwrap();
+    fs::write(root.path().join("hold-lease"), "").unwrap();
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(1))
         .build()
@@ -4776,7 +4487,7 @@ fn lifecycle_fences_itself_within_the_lease_duration_when_renewal_hangs() {
         503,
         "a fenced owner must not admit work"
     );
-    fs::remove_file(root.path().join("hold-lease-get")).unwrap();
+    fs::remove_file(root.path().join("hold-lease")).unwrap();
     stop_http_stub(runner_port, runner);
 }
 
@@ -4822,7 +4533,6 @@ fn start_maintenance_fixture_with_env(
     release: Option<&str>,
     env: &[(&str, &str)],
 ) -> MaintenanceFixture {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let env = release
         .map(|release| ("ADM_RELEASE", release))
@@ -4832,12 +4542,7 @@ fn start_maintenance_fixture_with_env(
     fs::write(root.path().join("service-env.json"), json!(env).to_string()).unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (status_port, status_server) = start_runtime_status_server(root.path());
@@ -4961,19 +4666,21 @@ fn health_and_doctor_report_a_broken_database_instead_of_ok() {
     assert_eq!(healthy.json::<Value>().unwrap()["status"], "ok");
 
     let state = fixture.root.path().join("state");
-    for sidecar in ["workspaces.sqlite-wal", "workspaces.sqlite-shm"] {
-        if state.join(sidecar).exists() {
-            fs::remove_file(state.join(sidecar)).unwrap();
+    // Again if need be: a connection the lifecycle has open at that moment
+    // writes good pages back when it closes.
+    let broken = wait_for(|| {
+        for sidecar in ["workspaces.sqlite-wal", "workspaces.sqlite-shm"] {
+            let _ = fs::remove_file(state.join(sidecar));
         }
-    }
-    fs::write(
-        state.join("workspaces.sqlite"),
-        "this is not a sqlite database, and it is long enough to be read as a header. ".repeat(64),
-    )
-    .unwrap();
-
-    let broken = request(&fixture.url, "GET", "/health", None).unwrap();
-    assert_eq!(broken.status(), 503);
+        fs::write(
+            state.join("workspaces.sqlite"),
+            "this is not a sqlite database, and it is long enough to be read as a header. "
+                .repeat(64),
+        )
+        .unwrap();
+        let health = request(&fixture.url, "GET", "/health", None).unwrap();
+        (health.status() == 503).then_some(health)
+    });
     let body = broken.json::<Value>().unwrap();
     assert_eq!(body["status"], "unavailable");
     assert!(
@@ -5038,11 +4745,11 @@ fn a_lifecycle_without_its_lease_or_store_fence_answers_runtime_renewals_503() {
     let (status, answer) = fixture.runtime(&renew_path, &lease_body);
     assert_eq!(status, 200, "fence restored: {answer}");
 
-    // The lifecycle's own Kubernetes Lease goes stale, as in an API outage.
+    // Another lifecycle takes the Kubernetes Lease.
     let lease_path = fixture.root.path().join("lease.json");
-    let mut stale: Value = serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
-    stale["metadata"]["annotations"]["adm.dev/renew-unix"] = "0".into();
-    fs::write(&lease_path, serde_json::to_vec(&stale).unwrap()).unwrap();
+    let mut taken: Value = serde_json::from_slice(&fs::read(&lease_path).unwrap()).unwrap();
+    taken["spec"]["holderIdentity"] = "another-owner".into();
+    fs::write(&lease_path, serde_json::to_vec(&taken).unwrap()).unwrap();
     wait_for(|| {
         (request(&fixture.url, "GET", "/health", None).ok()?.status() == 503).then_some(())
     });
@@ -5822,7 +5529,7 @@ impl FakeRegistry {
     fn fixture(&self) -> MaintenanceFixture {
         let authority = TcpListener::bind("127.0.0.1:0").unwrap();
         let authority_url = format!("http://{}", authority.local_addr().unwrap());
-        serve_github_login(
+        support::serve_github_login(
             authority,
             Some(json!({"account":"octo","token":SYNTHETIC_GITHUB_TOKEN})),
         );
@@ -5837,7 +5544,11 @@ impl FakeRegistry {
 
     /// Publishes a build with `labels` as `tags` of `path`; returns its digest.
     fn publish(&self, path: &str, tags: &[&str], labels: Value) -> String {
-        let config = json!({"config":{"Labels":labels}}).to_string();
+        self.publish_config(path, tags, &json!({"config":{"Labels":labels}}))
+    }
+
+    fn publish_config(&self, path: &str, tags: &[&str], config: &Value) -> String {
+        let config = config.to_string();
         let manifest = json!({"config":{"digest":sha256_digest(&config)}}).to_string();
         let index = json!({"manifests":[
             {"digest":"sha256:attestation","platform":{"os":"unknown","architecture":"unknown"}},
@@ -6189,6 +5900,201 @@ fn update_workspace_leaves_a_stock_workspace_on_the_installed_release_running() 
     // A check that fails never stops an update.
     fs::write(fixture.root.path().join("fail-diff"), "").unwrap();
     fixture.update_workspace(proxy, &names, &all, &all);
+}
+
+/// ADM-383: an update keeps a workspace's own timezone, whether chosen at
+/// create or filled from an earlier default, and `update-check` does not treat
+/// a differing `default-timezone` as behind. Only a workspace with no timezone
+/// gets the default at its update; resuming the same operation ID after a
+/// lifecycle restart gives the same result.
+#[test]
+fn update_workspace_keeps_a_workspace_timezone() {
+    let mut fixture = start_maintenance_fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+
+    // Created while default-timezone is unset: no zone at all.
+    let zoneless = fixture.ready_workspace(stock_workspace_spec("zoneless"));
+    let zoneless_resume = fixture.ready_workspace(stock_workspace_spec("zoneless-resume"));
+    assert!(zoneless["timezone"].is_null(), "{zoneless}");
+    assert!(zoneless_resume["timezone"].is_null(), "{zoneless_resume}");
+
+    set_setting(&fixture.url, "default-timezone", "Etc/UTC");
+    let mut bot_spec = stock_workspace_spec("bot");
+    bot_spec["role"] = json!("bot");
+    bot_spec["image"] = json!("ghcr.io/example/adm-bot:v9.9.8");
+    bot_spec["timezone"] = json!("America/Toronto");
+    let bot = fixture.ready_workspace(bot_spec);
+    assert_eq!(bot["timezone"], "America/Toronto", "{bot}");
+
+    let deployed_tz = |fixture: &MaintenanceFixture, workspace: &Value| {
+        fixture.applied_deployment(workspace)["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "TZ")
+            .and_then(|entry| entry["value"].as_str())
+            .map(str::to_owned)
+    };
+    let stored_tz = |fixture: &MaintenanceFixture, workspace: &Value| {
+        let (status, found) = fixture.admin(
+            "GET",
+            &format!("/v1/workspaces/{}", workspace["id"].as_str().unwrap()),
+            None,
+        );
+        assert_eq!(status, 200, "{found}");
+        found["timezone"].as_str().map(str::to_owned)
+    };
+
+    // First image update while default-timezone is Etc/UTC: the bot keeps
+    // America/Toronto and the zoneless workspace gets the default.
+    fixture.update_workspace(
+        proxy,
+        &["bot", "zoneless"],
+        &[&bot, &zoneless],
+        &[&bot, &zoneless],
+    );
+    assert_eq!(
+        stored_tz(&fixture, &bot).as_deref(),
+        Some("America/Toronto")
+    );
+    assert_eq!(
+        deployed_tz(&fixture, &bot).as_deref(),
+        Some("America/Toronto")
+    );
+    assert_eq!(stored_tz(&fixture, &zoneless).as_deref(), Some("Etc/UTC"));
+    assert_eq!(deployed_tz(&fixture, &zoneless).as_deref(), Some("Etc/UTC"));
+
+    // Neither is behind on the same release, even after default-timezone changes.
+    fixture.update_workspace(proxy, &["bot", "zoneless"], &[&bot, &zoneless], &[]);
+    set_setting(&fixture.url, "default-timezone", "Europe/London");
+    fixture.update_workspace(proxy, &["bot", "zoneless"], &[&bot, &zoneless], &[]);
+
+    // A later image update after default-timezone changed still keeps each zone.
+    let output = run_released_adm(
+        &fixture,
+        "v9.9.10",
+        proxy,
+        &["update-workspace", "bot", "zoneless"],
+    );
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    assert_eq!(
+        stored_tz(&fixture, &bot).as_deref(),
+        Some("America/Toronto")
+    );
+    assert_eq!(
+        deployed_tz(&fixture, &bot).as_deref(),
+        Some("America/Toronto")
+    );
+    assert_eq!(stored_tz(&fixture, &zoneless).as_deref(), Some("Etc/UTC"));
+    assert_eq!(deployed_tz(&fixture, &zoneless).as_deref(), Some("Etc/UTC"));
+
+    // Resuming a failed update with the same operation ID after a lifecycle
+    // restart (and another default-timezone change) keeps the same result for
+    // both a workspace with a zone and one that got the default at admission.
+    let fail_update = |fixture: &MaintenanceFixture, version: &str, name: &str| {
+        fs::write(fixture.root.path().join("fail-wait"), "yes").unwrap();
+        let failed = run_released_adm(fixture, version, proxy, &["update-workspace", name]);
+        fs::remove_file(fixture.root.path().join("fail-wait")).unwrap();
+        let report = update_report(fixture, &failed);
+        assert!(!failed.status.success(), "{report}");
+        String::from_utf8_lossy(&failed.stderr)
+            .split("--operation-id ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{report}"))
+            .split('`')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let bot_op = fail_update(&fixture, "v9.9.11", "bot");
+    let zoneless_op = fail_update(&fixture, "v9.9.11", "zoneless-resume");
+    set_setting(&fixture.url, "default-timezone", "Asia/Tokyo");
+    fixture.restart();
+
+    for (workspace, op, expected_tz) in [
+        (&bot, bot_op, "America/Toronto"),
+        (&zoneless_resume, zoneless_op, "Europe/London"),
+    ] {
+        let resumed = run_released_adm(
+            &fixture,
+            "v9.9.11",
+            proxy,
+            &[
+                "update-workspace",
+                workspace["id"].as_str().unwrap(),
+                "--operation-id",
+                &op,
+            ],
+        );
+        let report = update_report(&fixture, &resumed);
+        assert!(resumed.status.success(), "{report}");
+        assert_eq!(stored_tz(&fixture, workspace).as_deref(), Some(expected_tz));
+        assert_eq!(
+            deployed_tz(&fixture, workspace).as_deref(),
+            Some(expected_tz)
+        );
+    }
+}
+
+/// ADM-303: a workspace learns its image build from `DEV_IMAGE`. One that an
+/// older release started has none: a new lifecycle and `adm update` leave it
+/// running, and only `adm update-workspace` replaces it.
+#[test]
+fn a_running_workspace_without_dev_image_gets_it_only_from_update_workspace() {
+    let registry = FakeRegistry::start();
+    let mut fixture = registry.fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let path = "nwylynko/homelab-workspace";
+    let digest = registry.publish(path, &["latest"], json!({}));
+    let image = format!("{HOMELAB}@{digest}");
+    let workspace = fixture.ready_workspace(on_installed_release(custom_workspace_spec(
+        "pinned", &image,
+    )));
+    let dev_image = |deployment: &Value| {
+        deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "DEV_IMAGE")
+            .map(|entry| entry["value"].clone())
+    };
+    assert_eq!(
+        dev_image(&fixture.applied_deployment(&workspace)),
+        Some(json!(image))
+    );
+
+    let live_path = fixture.root.path().join("live.json");
+    let mut live: Value = serde_json::from_str(&fs::read_to_string(&live_path).unwrap()).unwrap();
+    let namespace = workspace["namespace"].as_str().unwrap();
+    live[format!("apps.v1.Deployment.{namespace}.workspace")]["spec"]["template"]["spec"]
+        ["containers"][0]["env"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|entry| entry["name"] != "DEV_IMAGE");
+    fs::write(&live_path, live.to_string()).unwrap();
+    let older = fixture.applied_deployment(&workspace);
+    assert_eq!(dev_image(&older), None);
+
+    let output = run_released_adm(&fixture, "v9.9.9", proxy, &["__update-services"]);
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    fixture.restart();
+    let (_, after) = fixture.admin(
+        "GET",
+        &format!("/v1/workspaces/{}", workspace["id"].as_str().unwrap()),
+        None,
+    );
+    assert_eq!(after["phase"], "ready", "{after}");
+    assert_eq!(fixture.applied_deployment(&workspace), older, "{report}");
+
+    let names = ["pinned"];
+    fixture.update_workspace(proxy, &names, &[&workspace], &[&workspace]);
+    assert_eq!(
+        dev_image(&fixture.applied_deployment(&workspace)),
+        Some(json!(image))
+    );
+    fixture.update_workspace(proxy, &names, &[&workspace], &[]);
 }
 
 /// ADM-215: a custom workspace whose latest build can't be looked up (no
@@ -6625,6 +6531,85 @@ fn adm_update_refuses_while_a_workspace_runs_two_harnesses_or_cannot_be_checked(
     );
 }
 
+/// ADM-337: when Kubernetes didn't list the workspace Pods, `adm update` still
+/// refuses, but advises running `adm update` again instead of destroying the
+/// agents. An agent that really doesn't answer keeps the existing advice.
+#[test]
+fn adm_update_advises_retrying_when_pods_were_not_listed() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.8"));
+    let agent = fixture.ready_workspace(workspace_spec("unread"));
+    let id = agent["id"].as_str().unwrap();
+
+    // An agent whose Pod was read, but whose runtime did not answer, keeps
+    // today's text.
+    fs::write(fixture.file(&format!("runtime-status-down-{id}")), "").unwrap();
+    let output = run_released_adm(
+        &fixture,
+        "v9.9.8",
+        fixture.port,
+        &["update", "--base-url", "http://127.0.0.1:9"],
+    );
+    let report = update_report(&fixture, &output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{report}");
+    assert!(
+        stderr.contains(&format!(
+            "unread ({id}): unknown, its runtime could not be checked ("
+        )),
+        "{report}"
+    );
+    assert!(
+        stderr.contains("wait until it answers, or destroy it"),
+        "{report}"
+    );
+    assert!(stderr.contains("Nothing was changed."), "{report}");
+    fs::remove_file(fixture.file(&format!("runtime-status-down-{id}"))).unwrap();
+
+    // When the Pod list fails, nobody asked the agents: refuse, name the cause,
+    // advise running `adm update` again, and never mention destroying.
+    let raw = "Unable to connect to the server: dial tcp 10.0.0.9:6443: i/o timeout";
+    fs::write(fixture.file("failing-pod-list"), raw).unwrap();
+    let output = run_released_adm(
+        &fixture,
+        "v9.9.8",
+        fixture.port,
+        &["update", "--base-url", "http://127.0.0.1:9"],
+    );
+    let report = update_report(&fixture, &output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{report}");
+    assert!(
+        stderr.contains(&format!(
+            "unread ({id}): unknown, its runtime could not be checked (Kubernetes did not list the workspace Pods"
+        )),
+        "{report}"
+    );
+    assert!(stderr.contains("run `adm update` again"), "{report}");
+    assert!(!stderr.to_ascii_lowercase().contains("destroy"), "{report}");
+    assert!(stderr.contains("Nothing was changed."), "{report}");
+
+    // `__update-services` (an older client's `adm update`) refuses too, and
+    // doesn't tell the user to destroy workspaces either.
+    fs::write(
+        fixture.file("controller-image"),
+        "ghcr.io/example/adm-control:v9.9.8",
+    )
+    .unwrap();
+    let output = run_adm_update_services(&fixture, fixture.port);
+    let report = update_report(&fixture, &output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{report}");
+    assert!(
+        stderr.contains(&format!(
+            "unread ({id}): unknown, its runtime could not be checked (Kubernetes did not list the workspace Pods"
+        )),
+        "{report}"
+    );
+    assert!(stderr.contains("run `adm update` again"), "{report}");
+    assert!(!stderr.to_ascii_lowercase().contains("destroy"), "{report}");
+    assert!(stderr.contains("The cluster was not changed."), "{report}");
+}
+
 /// TASK-92: a controller rollout replaces the lifecycle Pod, which always
 /// breaks existing port-forwards (live: the separate `adm lifecycle-forward`
 /// behind an explicit URL). `adm update` waits for the authenticated API, then
@@ -6750,6 +6735,7 @@ fn adm_update_waits_for_the_replaced_lifecycle_and_completes_its_maintenance_win
     }
     for (variable, role) in [
         ("ADM_CODE_IMAGE", "adm-code"),
+        ("ADM_BOT_IMAGE", "adm-bot"),
         ("ADM_WORKSPACE_IMAGE", "adm-workspace"),
         ("ADM_REPOSITORIES_IMAGE", "adm-repositories"),
     ] {
@@ -6918,6 +6904,57 @@ fn adm_update_moves_the_retired_default_env_into_settings_once() {
         assert!(setting(&fixture, key).is_null(), "{stderr}");
         assert!(!stderr.contains(what), "{stderr}");
     }
+}
+
+/// ADM-153: before zones were checked against a list, a made-up one could be
+/// stored. That installation still starts, lists its settings and runs
+/// `adm update`; what would get the zone is refused, naming the setting.
+#[test]
+fn an_installation_with_a_made_up_default_timezone_still_works_and_says_so() {
+    let mut fixture = start_maintenance_fixture();
+    let workspace = fixture.ready_workspace(workspace_spec("before"));
+    set_setting(&fixture.url, "default-timezone", "America/Toronto");
+    let changed = rusqlite::Connection::open(fixture.root.path().join("state/workspaces.sqlite"))
+        .unwrap()
+        .execute(
+            "UPDATE installation_settings SET document=replace(document,'America/Toronto','Mars/Base')",
+            [],
+        )
+        .unwrap();
+    assert_eq!(changed, 1);
+    fixture.restart();
+    let (status, settings) = fixture.admin("GET", "/v1/settings", None);
+    assert_eq!(status, 200, "{settings}");
+    assert!(settings.to_string().contains("Mars/Base"), "{settings}");
+
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+    let output = run_adm_update_services(&fixture, proxy);
+    assert!(
+        output.status.success(),
+        "{}",
+        update_report(&fixture, &output)
+    );
+
+    let operation = |mut body: Value| {
+        body["operationId"] = json!(uuid::Uuid::new_v4().to_string());
+        fixture.admin("POST", "/v1/operations", Some(&body))
+    };
+    for body in [
+        json!({"kind":"create","spec":workspace_spec("after")}),
+        json!({"kind":"update","workspaceId":workspace["id"],"image":"ghcr.io/example/adm-dev:next"}),
+    ] {
+        let (status, refused) = operation(body);
+        let message = refused["error"]["message"].as_str().unwrap_or_default();
+        assert_eq!(status, 400, "{refused}");
+        assert!(
+            message.contains("Mars/Base")
+                && message.contains("adm settings set default-timezone ZONE"),
+            "{refused}"
+        );
+    }
+    let mut spec = workspace_spec("with-its-own");
+    spec["timezone"] = json!("US/Eastern");
+    assert_eq!(fixture.ready_workspace(spec)["timezone"], "US/Eastern");
 }
 
 /// The client picks a new workspace's images, so a client on another release
@@ -7248,17 +7285,11 @@ fn git_in(directory: &Path, args: &[&str]) -> String {
 #[test]
 fn registered_repositories_get_one_shared_base_that_workspaces_mount_read_only() {
     use base64::Engine;
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner_server) = start_runner_stub();
     let (authority_url, authority_port, authority_server) = start_public_github_authority();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "continue").unwrap();
 
@@ -7525,16 +7556,10 @@ fn registered_repositories_get_one_shared_base_that_workspaces_mount_read_only()
 /// and the old holder's renewal is rejected, instead of waiting out 300 s.
 #[test]
 fn a_moved_workspace_claims_its_lease_at_once_and_the_old_holder_is_revoked() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -7605,6 +7630,20 @@ fn a_moved_workspace_claims_its_lease_at_once_and_the_old_holder_is_revoked() {
     )
     .unwrap();
     assert_eq!(refused.status(), 403, "{}", refused.text().unwrap());
+    // Kubernetes can't say whose Pod is whose. The runners wait that out: until
+    // ADM-168 they got a 400, as for a request that is wrong.
+    fs::write(root.path().join("pods-unreadable"), "").unwrap();
+    for (path, body, token) in [
+        (&*lease_path, json!({"holder":new_pod}), &new_token),
+        ("/v1/runtime/connectors/catalog", json!({}), &old_token),
+    ] {
+        let unknown = request_with_token(&url, "POST", path, Some(&body), Some(token)).unwrap();
+        let status = unknown.status();
+        let answer: Value = unknown.json().unwrap();
+        assert_eq!(status, 503, "{path}: {answer}");
+        assert_eq!(answer["error"]["code"], "KUBERNETES_API_UNAVAILABLE");
+    }
+    fs::remove_file(root.path().join("pods-unreadable")).unwrap();
     // The old Pod is force deleted; its replacement is the only Pod left.
     fs::write(root.path().join("expected-pod-uid"), new_pod).unwrap();
     let claimed = request_with_token(
@@ -7654,7 +7693,6 @@ fn a_moved_workspace_claims_its_lease_at_once_and_the_old_holder_is_revoked() {
 /// installation's timezone and default model unless it names its own (TASK-241).
 #[test]
 fn bot_created_coding_agents_run_the_cluster_release_images() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     fs::write(
         root.path().join("service-env.json"),
@@ -7674,12 +7712,7 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -7793,6 +7826,21 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
         json!({"provider":"faux","id":"faux-default"})
     );
 
+    // A bot can't make an agent whose clock would be wrong (ADM-153).
+    let mut lost_spec = workspace_spec("lost-agent");
+    lost_spec["timezone"] = json!("Mars/Base");
+    let refused = request_with_token(
+        &url,
+        "POST",
+        "/v1/runtime/operations",
+        Some(&json!({"operationId":uuid::Uuid::new_v4().to_string(),"kind":"create","spec":lost_spec})),
+        Some("bot-token"),
+    )
+    .unwrap();
+    assert_eq!(refused.status(), 400);
+    let refused = refused.text().unwrap();
+    assert!(refused.contains("IANA zone name"), "{refused}");
+
     let mut pinned_spec = workspace_spec("pinned-agent");
     pinned_spec["image"] = json!("ghcr.io/example/adm-code:sha-pinned");
     pinned_spec["timezone"] = json!("Europe/Berlin");
@@ -7824,7 +7872,6 @@ fn bot_created_coding_agents_run_the_cluster_release_images() {
 #[test]
 fn repository_login_survives_a_user_slower_than_thirty_seconds() {
     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, _runner_port, _runner_server) = start_runner_stub();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -7864,12 +7911,7 @@ fn repository_login_survives_a_user_slower_than_thirty_seconds() {
     });
     give_up_on_requests(authority_port);
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(
         root.path().join("service-env.json"),
@@ -7954,7 +7996,6 @@ fn start_github_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
 #[test]
 fn workspaces_pull_private_ghcr_images_with_the_cluster_github_login() {
     use base64::Engine;
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_github_login_authority(root.path());
     fs::write(
@@ -7964,12 +8005,7 @@ fn workspaces_pull_private_ghcr_images_with_the_cluster_github_login() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -8200,16 +8236,10 @@ fn start_agent_message_bot_stub(root: &Path, lifecycle: String) -> (u16, thread:
 
 #[test]
 fn a_coding_agent_messages_only_the_bot_that_manages_it() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -8347,6 +8377,43 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
     assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
     let agent = completed_workspace(agent_operation);
     assert_eq!(agent["manager"], json!(boss_id), "{agent}");
+    // ADM-264: the bot that made it, from its Pod's identity.
+    assert_eq!(agent["created_by_bot"], json!(boss_id), "{agent}");
+    assert!(loner.get("created_by_bot").is_none(), "{loner}");
+    let mut managed_spec = workspace_spec("managed");
+    managed_spec["manager"] = json!(boss_id);
+    let managed = create("6f1c0a52-58f4-4a39-9d55-0b7f4a1f3b10", managed_spec);
+    assert_eq!(managed["manager"], json!(boss_id), "{managed}");
+    assert!(
+        managed.get("created_by_bot").is_none(),
+        "--manager says who it reports to, not who made it: {managed}"
+    );
+    for (path, token, claimed) in [
+        ("/v1/runtime/operations", "bot-token", &other_bot_id),
+        ("/v1/runtime/operations", "bot-token", &boss_id),
+        ("/v1/operations", "synthetic-lifecycle-token", &boss_id),
+    ] {
+        let mut spec = workspace_spec("claimed");
+        spec["created_by_bot"] = json!(claimed);
+        let refused = request_with_token(
+            &url,
+            "POST",
+            path,
+            Some(
+                &json!({"operationId":"6f1c0a52-58f4-4a39-9d55-0b7f4a1f3b11","kind":"create","spec":spec}),
+            ),
+            Some(token),
+        )
+        .unwrap();
+        assert_eq!(refused.status(), 400, "{path}");
+        let refused = refused.text().unwrap();
+        assert!(
+            refused.contains("unknown field `created_by_bot`"),
+            "{path}: {refused}"
+        );
+    }
+    let listed = operator("GET", "/v1/workspaces", None).text().unwrap();
+    assert!(!listed.contains("claimed"), "{listed}");
     let agent_token = coding_token(&agent);
 
     let delivered = request_with_token(
@@ -8623,6 +8690,11 @@ fn a_coding_agent_messages_only_the_bot_that_manages_it() {
         ]),
         json!([other_bot_id, "other-bot", boss_id, "first-bot"])
     );
+    assert_eq!(
+        shown["created_by_bot"],
+        json!(boss_id),
+        "adopting an agent doesn't change who made it: {shown}"
+    );
     // The agent's Pod still names the manager it started with; the lifecycle
     // delivers to the one that adopted it.
     for (path, request_id) in [
@@ -8683,15 +8755,23 @@ fn start_claude_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
                     .unwrap_or_else(|_| "unauthenticated".into());
                 let xai = fs::read_to_string(root.join("xai-login"))
                     .unwrap_or_else(|_| "unauthenticated".into());
-                (
-                    "200 OK",
-                    json!([
-                        {"provider":"anthropic","name":"Anthropic","authTypes":["oauth"],"authenticated":"oauth","status":"authenticated"},
-                        {"provider":"claude","name":"Claude Code","authTypes":["oauth"],"authenticated":null,"status":login.trim()},
-                        {"provider":"openai","name":"OpenAI","authTypes":["oauth"],"authenticated":null,"status":openai.trim(),"cause":"invalid_grant"},
-                        {"provider":"xai","name":"xAI","authTypes":["api_key"],"authenticated":null,"status":xai.trim()}
-                    ]),
-                )
+                let mut providers = vec![
+                    json!({"provider":"anthropic","name":"Anthropic","authTypes":["oauth"],"authenticated":"oauth","status":"authenticated"}),
+                    json!({"provider":"claude","name":"Claude Code","authTypes":["oauth"],"authenticated":null,"status":login.trim()}),
+                    json!({"provider":"openai","name":"OpenAI","authTypes":["oauth"],"authenticated":null,"status":openai.trim(),"cause":"invalid_grant"}),
+                    json!({"provider":"xai","name":"xAI","authTypes":["api_key"],"authenticated":null,"status":xai.trim()}),
+                ];
+                if let Ok(agy) = fs::read_to_string(root.join("agy-login")) {
+                    providers.push(json!({
+                        "provider":"agy",
+                        "name":"Antigravity",
+                        "authTypes":["oauth"],
+                        "authenticated": if agy.trim() == "authenticated" { json!("oauth") } else { Value::Null },
+                        "status": agy.trim(),
+                        "cause": "token_revoked"
+                    }));
+                }
+                ("200 OK", Value::Array(providers))
             } else if first_line.starts_with("GET /v1/connectors ") {
                 let connectors = fs::read_to_string(root.join("connector-records.json"));
                 (
@@ -8718,7 +8798,6 @@ fn start_claude_login_authority(root: &Path) -> (String, u16, thread::JoinHandle
 // The faux test provider needs no login.
 #[test]
 fn a_create_is_refused_while_its_model_provider_is_not_logged_in() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "unauthenticated").unwrap();
@@ -8729,12 +8808,7 @@ fn a_create_is_refused_while_its_model_provider_is_not_logged_in() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -8896,7 +8970,6 @@ fn a_create_is_refused_while_its_model_provider_is_not_logged_in() {
 // (TASK-142, packages/runner/test/claude-agent.test.mjs).
 #[test]
 fn adm_create_harness_claude_starts_a_claude_code_agent_with_its_task() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "unauthenticated").unwrap();
@@ -8907,12 +8980,7 @@ fn adm_create_harness_claude_starts_a_claude_code_agent_with_its_task() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -9015,7 +9083,6 @@ fn adm_create_harness_claude_starts_a_claude_code_agent_with_its_task() {
 // in it with the task (prefixed with how to report back) on stdin, once.
 #[test]
 fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "unauthenticated").unwrap();
@@ -9026,12 +9093,7 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -9269,6 +9331,527 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
     stop_http_stub(authority_port, authority);
 }
 
+// ADM-393: harness agy coding workspaces require an authenticated agy login,
+// refuse bots and --effort, default to default-model-agy (gemini-4-neon-high),
+// send the first task once to the runner's /input with a requestId from the
+// workspace ID (also on a retried create, and for a bot's createAgent using
+// messageManager), work with list/status/history/prompt/abort, and refuse
+// adm NAME and adm attach NAME with the no-screen message.
+#[test]
+fn agy_coding_agents_require_login_send_initial_task_once_and_refuse_bots_and_attach() {
+    use std::sync::{Arc, Mutex};
+    let root = tempfile::tempdir().unwrap();
+    let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
+    fs::write(root.path().join("claude-login"), "unauthenticated").unwrap();
+    fs::write(
+        root.path().join("service-env.json"),
+        json!([["ADM_PROVIDER_AUTH_URL", authority_url]]).to_string(),
+    )
+    .unwrap();
+
+    // Fake workspace runner serving /runtime-status, /input, /history and /abort.
+    let runner_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let runner_port = runner_listener.local_addr().unwrap().port();
+    let runner_url = format!("http://127.0.0.1:{runner_port}");
+    fs::write(root.path().join("runner-url"), &runner_url).unwrap();
+    fs::write(
+        root.path().join("runtime-status-port"),
+        runner_port.to_string(),
+    )
+    .unwrap();
+    fs::write(root.path().join("runtime-ip"), "127.0.0.1").unwrap();
+    let inputs: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let aborts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let fail_next_input = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inputs_server = Arc::clone(&inputs);
+    let aborts_server = Arc::clone(&aborts);
+    let fail_next_server = Arc::clone(&fail_next_input);
+    let runner = thread::spawn(move || {
+        for mut stream in runner_listener.incoming().flatten() {
+            let Some(FakeServerRequest {
+                first_line, body, ..
+            }) = read_fake_server_request(&mut stream)
+            else {
+                continue;
+            };
+            if first_line.starts_with("GET /shutdown ") {
+                break;
+            }
+            let path = first_line.split_whitespace().nth(1).unwrap_or("");
+            let (status, answer) = if first_line.starts_with("GET /health ") {
+                ("200 OK", json!({"status":"ok"}))
+            } else if path.ends_with("/runtime-status") {
+                (
+                    "200 OK",
+                    json!({"activity":{"status":"idle"},"selectedModel":null}),
+                )
+            } else if first_line.starts_with("POST ") && path.ends_with("/input") {
+                let parsed: Value = serde_json::from_slice(&body).unwrap_or_default();
+                inputs_server
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), parsed.clone()));
+                if fail_next_server.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    (
+                        "500 Internal Server Error",
+                        json!({"error":{"code":"TEMP_FAIL","message":"simulated failure after input"}}),
+                    )
+                } else if parsed.get("waitMs").is_some() {
+                    (
+                        "200 OK",
+                        json!({"status":"accepted","queued":false,"turn":{"status":"completed","reply":"done from agy"}}),
+                    )
+                } else {
+                    ("202 Accepted", json!({"status":"accepted","queued":false}))
+                }
+            } else if first_line.starts_with("GET ") && path.contains("/history") {
+                (
+                    "200 OK",
+                    json!({"harness":"agy","events":[{"kind":"assistant","text":"hello"}],"nextAfter":1,"hasMore":false}),
+                )
+            } else if first_line.starts_with("POST ") && path.ends_with("/abort") {
+                aborts_server.lock().unwrap().push(path.to_owned());
+                ("200 OK", json!({"status":"aborted"}))
+            } else if first_line.starts_with("PUT /v1/workspaces/")
+                || first_line.starts_with("DELETE /v1/workspaces/")
+            {
+                ("200 OK", json!({"ok":true}))
+            } else {
+                ("404 Not Found", json!({"error":{"code":"NOT_FOUND"}}))
+            };
+            answer_fake_server_request(&mut stream, status, answer.to_string());
+        }
+    });
+
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
+    fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
+    fs::write(root.path().join("storage-release"), "go").unwrap();
+    let (url, port) = lifecycle_url();
+    fs::write(root.path().join("lifecycle-url"), &url).unwrap();
+    let _service = start_service(root.path(), port);
+    wait_for(|| request(&url, "GET", "/health", None).ok());
+
+    let adm = |arguments: &[&str]| {
+        adm_command()
+            .env("XDG_CONFIG_HOME", root.path().join("client-config"))
+            .args(["--state-dir"])
+            .arg(root.path().join("client-state"))
+            .args(["--kubectl"])
+            .arg(root.path().join("kubectl"))
+            .args(["--runner-url", &runner_url])
+            .args(["--lifecycle-url", &url, "--lifecycle-token-file"])
+            .arg(root.path().join("token"))
+            .args(arguments)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let operator = |method: &str, path: &str, body: Option<&Value>| {
+        request_with_token(&url, method, path, body, Some("synthetic-lifecycle-token")).unwrap()
+    };
+    let completed = |operation_id: &str| -> Value {
+        let receipt: Value = wait_for(|| {
+            operator("GET", &format!("/v1/operations/{operation_id}"), None)
+                .json::<Value>()
+                .ok()
+                .filter(|receipt| receipt["status"] == "completed")
+        });
+        operator(
+            "GET",
+            &format!(
+                "/v1/workspaces/{}",
+                receipt["workspaceId"].as_str().unwrap()
+            ),
+            None,
+        )
+        .json()
+        .unwrap()
+    };
+
+    // Default model for agy is gemini-4-neon-high.
+    let default_model = adm(&["settings", "get", "default-model-agy"]);
+    assert!(
+        default_model.status.success(),
+        "{}",
+        String::from_utf8_lossy(&default_model.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&default_model.stdout).trim(),
+        "gemini-4-neon-high"
+    );
+
+    // 1. Unknown agy provider counts as not signed in; refused before anything is made.
+    let unknown_provider = adm(&["create", "agy-no-login", "--harness", "agy", "--json"]);
+    assert!(!unknown_provider.status.success());
+    let stderr = String::from_utf8_lossy(&unknown_provider.stderr);
+    assert!(
+        stderr.contains("agy is not signed in to this installation: run adm login agy"),
+        "{stderr}"
+    );
+    // Unauthenticated agy provider: same refusal.
+    fs::write(root.path().join("agy-login"), "unauthenticated").unwrap();
+    let unauth = adm(&["create", "agy-no-login", "--harness", "agy", "--json"]);
+    assert!(!unauth.status.success());
+    let stderr = String::from_utf8_lossy(&unauth.stderr);
+    assert!(
+        stderr.contains("agy is not signed in to this installation: run adm login agy"),
+        "{stderr}"
+    );
+    // Expired agy login: its own message.
+    fs::write(root.path().join("agy-login"), "login_expired").unwrap();
+    let expired = adm(&["create", "agy-no-login", "--harness", "agy", "--json"]);
+    assert!(!expired.status.success());
+    let stderr = String::from_utf8_lossy(&expired.stderr);
+    assert!(
+        stderr.contains("expired") && stderr.contains("run adm login agy"),
+        "{stderr}"
+    );
+    let listed: Value = operator("GET", "/v1/workspaces", None).json().unwrap();
+    assert!(
+        !listed.to_string().contains("agy-no-login"),
+        "refused creates leave no workspace: {listed}"
+    );
+
+    // Authenticate agy now.
+    fs::write(root.path().join("agy-login"), "authenticated").unwrap();
+
+    // 2. A bot on agy is refused, and --effort and bad models are refused.
+    let bot_agy = adm(&["create", "agy-bot", "--role", "bot", "--harness", "agy"]);
+    assert!(!bot_agy.status.success());
+    let stderr = String::from_utf8_lossy(&bot_agy.stderr);
+    assert!(stderr.contains("agy") && stderr.contains("bot"), "{stderr}");
+    let bad_effort = adm(&["create", "agy-eff", "--harness", "agy", "--effort", "high"]);
+    assert!(!bad_effort.status.success());
+    let stderr = String::from_utf8_lossy(&bad_effort.stderr);
+    assert!(
+        stderr.contains("agy") && stderr.contains("--effort"),
+        "{stderr}"
+    );
+    let bad_model = adm(&[
+        "create",
+        "agy-bad-model",
+        "--harness",
+        "agy",
+        "--model",
+        "xai/grok-4.7",
+    ]);
+    assert!(!bad_model.status.success());
+    let stderr = String::from_utf8_lossy(&bad_model.stderr);
+    assert!(
+        stderr.contains("harness agy")
+            && stderr.contains("gemini-*")
+            && stderr.contains("claude-*"),
+        "{stderr}"
+    );
+
+    // Setting default-model-agy to a bare claude-* id works (and unsetting resets to gemini-4-neon-high).
+    let set_claude_agy = adm(&[
+        "settings",
+        "set",
+        "default-model-agy",
+        "claude-sonnet-5-5-high",
+    ]);
+    assert!(
+        set_claude_agy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&set_claude_agy.stderr)
+    );
+    let unset_agy = adm(&["settings", "unset", "default-model-agy"]);
+    assert!(
+        unset_agy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unset_agy.stderr)
+    );
+    let reset_model = adm(&["settings", "get", "default-model-agy"]);
+    assert_eq!(
+        String::from_utf8_lossy(&reset_model.stdout).trim(),
+        "gemini-4-neon-high"
+    );
+
+    // 3. Create idle agy agent without --prompt (even without a TTY): uses default-model-agy
+    // and sends no /input.
+    let idle_out = adm(&["create", "agy-idle", "--harness", "agy", "--json"]);
+    assert!(
+        idle_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&idle_out.stderr)
+    );
+    let idle_ws: Value = serde_json::from_slice(&idle_out.stdout).unwrap();
+    assert_eq!(idle_ws["harness"], "agy", "{idle_ws}");
+    assert_eq!(
+        idle_ws["model"],
+        json!({"provider":"agy","id":"gemini-4-neon-high"}),
+        "{idle_ws}"
+    );
+    assert!(
+        inputs.lock().unwrap().is_empty(),
+        "idle agy agent gets no /input: {:?}",
+        inputs.lock().unwrap()
+    );
+
+    // 4. Create agy agent with --prompt and --model; fail first /input once, then retry
+    // the same operationId -> same requestId made from workspace ID, no exec, task not in
+    // workspace.json, and retrying after completion sends nothing more.
+    fail_next_input.store(true, std::sync::atomic::Ordering::SeqCst);
+    let retry_op = "0b5c2a41-58f4-4a39-9d55-0b7f4a393001";
+    let first_try = adm(&[
+        "create",
+        "agy-task",
+        "--harness",
+        "agy",
+        "--model",
+        "gemini-2.5-pro",
+        "--prompt",
+        "Implement piece 3.",
+        "--operation-id",
+        retry_op,
+        "--json",
+    ]);
+    assert!(
+        !first_try.status.success(),
+        "first try should fail on simulated 500"
+    );
+    let second_try = adm(&[
+        "create",
+        "agy-task",
+        "--harness",
+        "agy",
+        "--model",
+        "gemini-2.5-pro",
+        "--prompt",
+        "Implement piece 3.",
+        "--operation-id",
+        retry_op,
+        "--json",
+    ]);
+    assert!(
+        second_try.status.success(),
+        "{}",
+        String::from_utf8_lossy(&second_try.stderr)
+    );
+    let task_ws: Value = serde_json::from_slice(&second_try.stdout).unwrap();
+    let task_id = task_ws["id"].as_str().unwrap().to_owned();
+    assert_eq!(task_ws["harness"], "agy");
+    assert_eq!(
+        task_ws["model"],
+        json!({"provider":"agy","id":"gemini-2.5-pro"})
+    );
+    // Retrying an already-completed create sends no third /input.
+    let third_try = adm(&[
+        "create",
+        "agy-task",
+        "--harness",
+        "agy",
+        "--model",
+        "gemini-2.5-pro",
+        "--prompt",
+        "Implement piece 3.",
+        "--operation-id",
+        retry_op,
+        "--json",
+    ]);
+    assert!(
+        third_try.status.success(),
+        "{}",
+        String::from_utf8_lossy(&third_try.stderr)
+    );
+    {
+        let recorded = inputs.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            2,
+            "failed attempt + retry only: {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, format!("/v1/workspaces/{task_id}/input"));
+        assert_eq!(recorded[1].0, format!("/v1/workspaces/{task_id}/input"));
+        let req_id_0 = recorded[0].1["requestId"].as_str().unwrap();
+        let req_id_1 = recorded[1].1["requestId"].as_str().unwrap();
+        assert_eq!(
+            req_id_0, req_id_1,
+            "retried create reuses the same requestId"
+        );
+        assert!(
+            req_id_0.contains(&task_id),
+            "requestId is derived from workspace ID: {req_id_0}"
+        );
+        assert_eq!(recorded[1].1["message"], "Implement piece 3.");
+    }
+    // Task is never written to workspace.json, and no kubectl exec ran for agy.
+    let applied: Value =
+        serde_json::from_str(&fs::read_to_string(root.path().join("applied")).unwrap()).unwrap();
+    let workspace_json: Value = applied["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["kind"] == "ConfigMap" && item["metadata"]["name"] == "workspace-runtime")
+        .map(|item| serde_json::from_str(item["data"]["workspace.json"].as_str().unwrap()).unwrap())
+        .unwrap();
+    assert_eq!(workspace_json["harness"], json!("agy"), "{workspace_json}");
+    assert!(
+        !workspace_json.to_string().contains("Implement piece 3."),
+        "task must not be in workspace.json: {workspace_json}"
+    );
+    let exec_log = fs::read_to_string(root.path().join("exec-log")).unwrap_or_default();
+    assert!(
+        !exec_log.contains("agy-task"),
+        "no kubectl exec for agy task delivery: {exec_log}"
+    );
+
+    // 5. Bot's createAgent with agy: needs a prompt, and sends intro using messageManager.
+    let mut bot_spec = workspace_spec("boss-bot");
+    bot_spec["role"] = "bot".into();
+    let admitted = operator(
+        "POST",
+        "/v1/operations",
+        Some(
+            &json!({"operationId":"0b5c2a41-58f4-4a39-9d55-0b7f4a393002","kind":"create","spec":bot_spec}),
+        ),
+    );
+    assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+    let bot = completed("0b5c2a41-58f4-4a39-9d55-0b7f4a393002");
+    let bot_id = bot["id"].as_str().unwrap().to_owned();
+    let bot_uid = "7a2b3c4d-1e2f-4a5b-8c6d-9e0f1a2b3930";
+    fs::write(
+        root.path().join("expected-bot-namespace"),
+        bot["namespace"].as_str().unwrap(),
+    )
+    .unwrap();
+    fs::write(root.path().join("expected-bot-token-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-bot-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-pod-uid"), bot_uid).unwrap();
+    fs::write(root.path().join("expected-namespace"), "adm-none").unwrap();
+    assert_eq!(
+        request_with_token(
+            &url,
+            "POST",
+            &format!("/v1/workspaces/{bot_id}/runtime/lease"),
+            Some(&json!({"holder":bot_uid})),
+            Some("bot-token"),
+        )
+        .unwrap()
+        .status(),
+        200
+    );
+    let bot_create = |operation_id: &str, spec: &Value| {
+        request_with_token(
+            &url,
+            "POST",
+            "/v1/runtime/operations",
+            Some(&json!({"operationId":operation_id,"kind":"create","spec":spec})),
+            Some("bot-token"),
+        )
+        .unwrap()
+    };
+    let mut bot_agy_spec = workspace_spec("agy-from-bot");
+    bot_agy_spec["harness"] = json!("agy");
+    let no_prompt = bot_create("0b5c2a41-58f4-4a39-9d55-0b7f4a393003", &bot_agy_spec);
+    assert_eq!(no_prompt.status(), 400);
+    let no_prompt_body = no_prompt.text().unwrap();
+    assert!(
+        no_prompt_body.contains("prompt") && no_prompt_body.contains("agy"),
+        "{no_prompt_body}"
+    );
+    bot_agy_spec["prompt"] = json!("Fix issue #393.");
+    let admitted = bot_create("0b5c2a41-58f4-4a39-9d55-0b7f4a393004", &bot_agy_spec);
+    assert_eq!(admitted.status(), 202, "{}", admitted.text().unwrap());
+    let bot_agent = completed("0b5c2a41-58f4-4a39-9d55-0b7f4a393004");
+    let bot_agent_id = bot_agent["id"].as_str().unwrap().to_owned();
+    assert_eq!(bot_agent["harness"], "agy");
+    assert_eq!(bot_agent["manager"], bot_id);
+    {
+        let recorded = inputs.lock().unwrap();
+        let (path, payload) = recorded
+            .iter()
+            .find(|(path, _)| path == &format!("/v1/workspaces/{bot_agent_id}/input"))
+            .expect("bot-created agy agent got /input");
+        assert_eq!(path, &format!("/v1/workspaces/{bot_agent_id}/input"));
+        let msg = payload["message"].as_str().unwrap();
+        assert!(msg.ends_with("Fix issue #393."), "{msg}");
+        assert!(msg.contains("messageManager"), "{msg}");
+        assert!(!msg.contains("mcp__manager__messageManager"), "{msg}");
+        assert!(
+            payload["requestId"]
+                .as_str()
+                .unwrap()
+                .contains(&bot_agent_id),
+            "{payload}"
+        );
+    }
+
+    // 6. adm list, status, history, prompt (--wait), abort work and say agy;
+    // adm NAME and adm attach NAME refuse with the exact no-screen message;
+    // adm loops is refused.
+    let list_json: Value = serde_json::from_slice(&adm(&["list", "--json"]).stdout).unwrap();
+    let entry = list_json
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "agy-task")
+        .unwrap();
+    assert_eq!(entry["harness"], "agy", "{entry}");
+
+    let status_out = adm(&["status", "agy-task"]);
+    assert!(
+        status_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_text = String::from_utf8_lossy(&status_out.stdout);
+    assert!(status_text.contains("Harness: agy"), "{status_text}");
+
+    let history_out = adm(&["history", "agy-task"]);
+    assert!(
+        history_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&history_out.stderr)
+    );
+    let history_json: Value = serde_json::from_slice(&history_out.stdout).unwrap();
+    assert_eq!(history_json["harness"], "agy", "{history_json}");
+
+    let prompt_out = adm(&["prompt", "agy-task", "Follow up", "--wait"]);
+    assert!(
+        prompt_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prompt_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&prompt_out.stdout).contains("done from agy"),
+        "{}",
+        String::from_utf8_lossy(&prompt_out.stdout)
+    );
+
+    let abort_out = adm(&["abort", "agy-task"]);
+    assert!(
+        abort_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&abort_out.stderr)
+    );
+    assert!(
+        aborts
+            .lock()
+            .unwrap()
+            .contains(&format!("/v1/workspaces/{task_id}/abort"))
+    );
+
+    for flag in ["--new", "--diagnostics"] {
+        let refused = adm(&["attach", "agy-task", flag]);
+        assert!(!refused.status.success(), "{flag} must be refused");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            stderr.contains(&format!("{flag} is for a Pi agent")) && stderr.contains("agy"),
+            "{flag}: {stderr}"
+        );
+    }
+
+    let loops_refused = adm(&["loops", "list", "agy-task"]);
+    assert!(!loops_refused.status.success());
+    let stderr = String::from_utf8_lossy(&loops_refused.stderr);
+    assert!(stderr.contains("agy"), "{stderr}");
+
+    stop_http_stub(runner_port, runner);
+    stop_http_stub(authority_port, authority);
+}
+
 // TASK-255: `adm settings` holds the installation's default harness on the
 // lifecycle, so every create that names none follows it: the CLI (and the
 // external MCP's in-Pod adm, which is the same CLI), and a bot's createAgent.
@@ -9277,7 +9860,6 @@ fn a_bot_starts_a_claude_code_agent_only_with_the_claude_login() {
 // to it; a bot's always does.
 #[test]
 fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "authenticated").unwrap();
@@ -9288,12 +9870,7 @@ fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -9431,12 +10008,22 @@ fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
 
     // ADM-153: the default timezone is a setting too, checked when it is set
     // and used by the next create.
-    let refused = adm(&["settings", "set", "default-timezone", "Bad Zone"]);
-    assert!(
-        !refused.status.success()
-            && String::from_utf8_lossy(&refused.stderr).contains("IANA zone name"),
-        "{refused:?}"
+    for made_up in ["Bad Zone", "Mars/Base", "Toronto"] {
+        let refused = adm(&["settings", "set", "default-timezone", made_up]);
+        assert!(
+            !refused.status.success()
+                && String::from_utf8_lossy(&refused.stderr).contains("IANA zone name"),
+            "{refused:?}"
+        );
+    }
+    // The lifecycle checks it too, for clients that don't.
+    let settings: Value = operator("GET", "/v1/settings", None).json().unwrap();
+    let refused = operator(
+        "PUT",
+        "/v1/settings/default-timezone",
+        Some(&json!({"value":"Mars/Base","baseRevision":settings["revision"]})),
     );
+    assert_eq!(refused.status(), 400);
     let set = adm(&["settings", "set", "default-timezone", "America/Toronto"]);
     assert!(set.status.success(), "{set:?}");
 
@@ -9601,7 +10188,6 @@ fn adm_settings_default_harness_applies_to_every_create_that_names_none() {
 // way, {provider: claude, id}, whatever form it was given in.
 #[test]
 fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "authenticated").unwrap();
@@ -9612,12 +10198,7 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     // The client config from adm setup still names a Pi model; it must never
@@ -9963,16 +10544,10 @@ fn each_harness_gets_its_own_default_model_and_refuses_one_it_cannot_run() {
 // lease, gets 401 on every one of them and changes nothing.
 #[test]
 fn workspace_pods_cannot_reach_the_external_mcp_routes() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, _runner_port, _runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -10301,7 +10876,6 @@ await pi.close();
 // built-in browser. Without --mcp a workspace gets the default ones (ADM-218).
 #[test]
 fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("connectors.json"), r#"["a","b"]"#).unwrap();
     let (authority_url, authority_port, authority) = start_connector_authority(root.path());
@@ -10312,12 +10886,7 @@ fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -10599,7 +11168,6 @@ fn adm_create_mcp_gives_a_workspace_only_the_named_connectors() {
 /// list and keeps every connector. The same for bots' createAgent.
 #[test]
 fn new_workspaces_get_the_default_connectors_and_existing_ones_lose_nothing() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let connectors = |names: Value| {
         // Whole-file replacement: the authority reads it on every request.
@@ -10616,12 +11184,7 @@ fn new_workspaces_get_the_default_connectors_and_existing_ones_lose_nothing() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -11455,16 +12018,10 @@ fn a_slow_image_pull_is_waited_for_and_one_that_cannot_work_fails_with_its_reaso
 /// the namespace.
 #[test]
 fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     fs::write(root.path().join("kueue-installed"), "yes").unwrap();
@@ -11643,7 +12200,6 @@ fn adm_destroy_frees_a_queued_agents_slot_before_deleting_its_namespace() {
 /// neither still queues the agent, and `adm status` says what came back.
 #[test]
 fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("connectors.json"), r#"["tracker"]"#).unwrap();
     let markdown = "# ADM-1: Agent queue ignores ticket priority\n\nHigh bug.";
@@ -11668,12 +12224,7 @@ fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     fs::write(root.path().join("kueue-installed"), "yes").unwrap();
@@ -11764,7 +12315,6 @@ fn a_tickets_priority_is_read_from_structured_or_json_text_answers() {
 /// and never from Kueue's visibility API, which this cluster does not serve.
 #[test]
 fn queued_agents_show_their_estimated_place_in_line_from_workloads() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     fs::write(root.path().join("connectors.json"), r#"["tracker"]"#).unwrap();
     let answer = |priority: &str| json!({"content":[{"type":"text","text":priority}],"structuredContent":{"priority":priority}});
@@ -11806,12 +12356,7 @@ fn queued_agents_show_their_estimated_place_in_line_from_workloads() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     fs::write(root.path().join("kueue-installed"), "yes").unwrap();
@@ -12002,7 +12547,6 @@ fn only_ticketed_and_managed_agents_wait_in_the_queue_and_a_bot_cannot_skip_it()
 
 #[test]
 fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "authenticated").unwrap();
@@ -12013,12 +12557,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -12229,7 +12768,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     assert_eq!(refused.status(), 400);
     let message = refused.text().unwrap();
     assert!(
-        message.contains("createAgent makes agents") && message.contains("pi or claude"),
+        message.contains("createAgent makes agents") && message.contains("pi, claude or agy"),
         "{message}"
     );
     let refused = bot_create(
@@ -12239,7 +12778,7 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
     assert_eq!(refused.status(), 400);
     let message = refused.text().unwrap();
     assert!(
-        message.contains("default-harness is none") && message.contains("pi or claude"),
+        message.contains("default-harness is none") && message.contains("pi, claude or agy"),
         "{message}"
     );
     let mut pi_spec = workspace_spec("bot-made-pi");
@@ -12257,7 +12796,6 @@ fn adm_create_harness_none_makes_a_workspace_with_no_agent() {
 // Only the pinned Claude Code's levels are taken; Pi and none take no effort.
 #[test]
 fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "authenticated").unwrap();
@@ -12268,12 +12806,7 @@ fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -12525,16 +13058,10 @@ fn claude_effort_comes_from_create_or_the_setting_and_only_claude_takes_one() {
 // warns when it overcommits limits.
 #[test]
 fn resize_changes_limits_in_place_and_sizes_no_node_can_hold_are_refused() {
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     // Two ready nodes and a NotReady one, which can't take anything.
@@ -13004,7 +13531,7 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                 let wanted = match (method, action.as_str()) {
                     ("POST", "input" | "clear") => "prompt",
                     ("POST", "agent-messages") => "message",
-                    ("POST", "drain" | "agent-ready") => "lifecycle",
+                    ("POST", "drain" | "agent-ready" | "owner-turn") => "lifecycle",
                     ("POST", "abort") => "abort",
                     _ => "read",
                 };
@@ -13062,7 +13589,17 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                         let _ = writeln!(stream, "{}", json!({"drained":true}));
                         log("drains", format!("{id} drained"));
                     }
+                    // What the runner tells of the bot's turn (ADM-379).
+                    "owner-turn" => {
+                        log("owner-turns", format!("{id} {}", body["requestId"]));
+                        let (status, told) = fs::read_to_string(root.join("owner-turn")).map_or(
+                            (200, r#"{"status":"idle","turn":null,"known":false}"#.into()),
+                            |told| (if told.contains("NOT_FOUND") { 404 } else { 200 }, told),
+                        );
+                        answer(&mut stream, status, told);
+                    }
                     "input" | "agent-messages" => {
+                        log("deliveries", format!("{id} {}", body["requestId"]));
                         if let Ok(reason) = fs::read_to_string(root.join("refuse-input")) {
                             return answer(
                                 &mut stream,
@@ -13078,6 +13615,10 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                         {
                             let message = body.get("message").unwrap_or(&body["text"]);
                             log("turns", json!({"id":id,"message":message,"conversation":body["conversation"],"authorized":authorized}).to_string());
+                        }
+                        // It has the message, and its answer is lost.
+                        if fs::remove_file(root.join("lose-input-answer")).is_ok() {
+                            return;
                         }
                         while root.join("hold-input").exists() {
                             thread::sleep(Duration::from_millis(20));
@@ -13482,6 +14023,37 @@ fn an_agent_idle_past_the_limit_is_stopped_and_a_prompt_brings_it_back() {
     let started = fixture.record(id);
     assert_eq!(started["phase"], "ready", "{started}");
     assert!(started.get("idle_stop").is_none(), "{started}");
+}
+
+/// ADM-299: a Claude that is still coming up is `starting`, in the tables and
+/// in `--json`, with no idle time and nothing said to be wrong with it.
+#[test]
+fn an_agent_whose_claude_comes_up_shows_as_starting() {
+    let fixture = start_power_fixture();
+    for role in ["coding", "bot"] {
+        let name = format!("new-{role}");
+        let mut spec = workspace_spec(&name);
+        spec["role"] = role.into();
+        let workspace = fixture.ready_workspace(spec);
+        let id = workspace["id"].as_str().unwrap();
+        fs::write(fixture.file(&format!("activity-{id}")), "starting").unwrap();
+        fs::write(fixture.file(&format!("idle-{id}")), r#"{"forSeconds":3}"#).unwrap();
+        fs::write(fixture.file(&format!("worked-{id}")), "3").unwrap();
+        // A runner on a busy machine can miss the 1 s it has to answer.
+        let shows = |command: &[&str], text: &str| {
+            wait_for(|| Some(fixture.cli_ok(command).0).filter(|out| out.contains(text)))
+        };
+        for command in [&["list"][..], &["status", &name]] {
+            let shown = shows(command, " starting ");
+            for wrong in ["idle", "Idle", "Agent unavailable"] {
+                assert!(!shown.contains(wrong), "{wrong}: {shown}");
+            }
+        }
+        let listed: Value = serde_json::from_str(&shows(&["list", "--json"], "starting")).unwrap();
+        let listed = listed.as_array().unwrap();
+        let entry = listed.iter().find(|entry| entry["id"] == id).unwrap();
+        assert_eq!(entry["activity"], json!({"status":"starting"}));
+    }
 }
 
 /// ADM-263: `adm list` shows how long a bot has been idle, in one unit, and a
@@ -15045,6 +15617,120 @@ fn a_bots_message_wakes_a_stopped_bot() {
     );
 }
 
+/// ADM-324: without the runner's address a forced stop goes on without ending the
+/// agent's work, so it waits longer for Kubernetes than any other request does.
+#[test]
+fn a_forced_stop_still_reaches_its_agent_when_kubernetes_is_slow() {
+    let fixture = start_power_fixture();
+    let agent = fixture.ready_workspace(workspace_spec("slow-to-find"));
+    let (id, namespace) = (
+        agent["id"].as_str().unwrap(),
+        agent["namespace"].as_str().unwrap(),
+    );
+    // Over the 10 s that a request from a workspace may take.
+    let slow = fixture.file(&format!("slow-pod-list-{namespace}"));
+    fs::write(&slow, "11").unwrap();
+    let stop = fixture.admitted("stop", id, json!({"force":true}));
+    let asked = Instant::now();
+    while fixture.lines("drains").is_empty() && asked.elapsed() < Duration::from_secs(25) {
+        thread::sleep(Duration::from_millis(50));
+    }
+    fs::remove_file(&slow).unwrap();
+    fixture.operation_reaches(&stop, "completed");
+    assert_eq!(
+        fixture.lines("drains").first(),
+        Some(&format!("{id} force")),
+        "the stop asked the agent to end its work"
+    );
+}
+
+/// ADM-324: a report or message whose receiver's Pods Kubernetes didn't list says
+/// so. The receiver may be running, and the sender must not take it for gone.
+#[test]
+fn a_message_whose_pod_list_failed_says_so_and_not_that_the_receiver_is_gone() {
+    let fixture = start_power_fixture();
+    fs::write(fixture.file("expected-namespace"), "adm-none").unwrap();
+    let (boss, other) = (fixture.bot("boss"), fixture.bot("other"));
+    let agent = fixture.ready_workspace(workspace_spec("reporter"));
+    let boss_id = boss["id"].as_str().unwrap();
+    fixture
+        .database()
+        .execute(
+            "UPDATE workspaces SET spec=json_set(spec,'$.manager',?2) WHERE id=?1",
+            [agent["id"].as_str().unwrap(), boss_id],
+        )
+        .unwrap();
+    let senders = [
+        (fixture.leased_pod_token(&agent), "manager bot"),
+        (fixture.leased_pod_token(&other), "bot"),
+    ];
+    // Each sender's request IDs are its own; the runner admits one once.
+    let send = |token: &str, id: &str| {
+        fixture.message_bot(token, boss_id, &format!("{id}."), &format!("{id}-{token}"))
+    };
+    let counted = || -> i64 {
+        fixture
+            .database()
+            .query_row("SELECT COUNT(*) FROM bot_messages", [], |row| row.get(0))
+            .unwrap()
+    };
+    for (token, _) in &senders {
+        assert_eq!(send(token, "first").0, 202);
+    }
+    let not_listed = |called: &str| {
+        json!({"error":{"code":"WORKSPACE_UNAVAILABLE","message":format!(
+            "Kubernetes did not list the workspace Pods, so this message was not delivered to {called} boss ({boss_id}), which may be running. If an earlier try got no answer, that one may still have arrived."
+        )}})
+    };
+
+    let namespace = boss["namespace"].as_str().unwrap();
+    let failing = fixture.file(&format!("failing-pod-list-{namespace}"));
+    let raw = "Unable to connect to the server: dial tcp 10.0.0.9:6443: i/o timeout";
+    fs::write(&failing, raw).unwrap();
+    for (token, called) in &senders {
+        assert_eq!(send(token, "second"), (410, not_listed(called)));
+    }
+    assert!(
+        fixture
+            .lines("service.log")
+            .iter()
+            .any(|line| line.contains("boss") && line.contains(raw)),
+        "the lifecycle's log has Kubernetes' own error"
+    );
+    fs::remove_file(&failing).unwrap();
+
+    // Far longer than the list may take: it only comes back if ADM gives up on it.
+    let slow = fixture.file(&format!("slow-pod-list-{namespace}"));
+    fs::write(&slow, "600").unwrap();
+    assert_eq!(
+        send(&senders[0].0, "second"),
+        (410, not_listed(senders[0].1))
+    );
+    fs::remove_file(&slow).unwrap();
+    assert_eq!(fixture.lines("turns").len(), 2, "no failed one arrived");
+    assert_eq!(counted(), 1, "nor does one count for the pair's limit");
+
+    // The same request goes through once the list works again.
+    for (token, _) in &senders {
+        assert_eq!(send(token, "second").0, 202);
+    }
+    assert_eq!(fixture.lines("turns").len(), 4);
+
+    // A Pod that is listed and isn't there is told as before.
+    fs::remove_file(fixture.file("runtime-ip")).unwrap();
+    for (token, called) in &senders {
+        assert_eq!(
+            send(token, "third"),
+            (
+                410,
+                json!({"error":{"code":"WORKSPACE_UNAVAILABLE","message":format!(
+                    "{called} boss ({boss_id}) is not running: its workspace Pod is missing or has no IP"
+                )}})
+            )
+        );
+    }
+}
+
 /// `adm update` passes a stopped workspace by; `adm update-workspace` records
 /// its new images without a Pod, and the next start runs them.
 #[test]
@@ -15124,7 +15810,6 @@ impl MaintenanceFixture {
 #[test]
 fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     use std::io::{Read, Write};
-    use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let (authority_url, authority_port, authority) = start_claude_login_authority(root.path());
     fs::write(root.path().join("claude-login"), "authenticated").unwrap();
@@ -15143,12 +15828,7 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     .unwrap();
     let (runner_url, runner_port, runner) = start_runner_stub();
     fs::write(root.path().join("runner-url"), &runner_url).unwrap();
-    fs::write(root.path().join("kubectl"), FAKE_KUBECTL).unwrap();
-    fs::set_permissions(
-        root.path().join("kubectl"),
-        fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
+    support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
     fs::write(root.path().join("token"), "synthetic-lifecycle-token\n").unwrap();
     fs::write(root.path().join("storage-release"), "go").unwrap();
     let (url, port) = lifecycle_url();
@@ -15286,6 +15966,233 @@ fn a_claude_login_push_reaches_every_claude_workspace_at_once() {
     stop_http_stub(runner_port, runner);
 }
 
+/// ADM-315: the runtimes' time starts once the Pods are listed. One that hangs
+/// is given up on after it and costs the others nothing.
+#[test]
+fn a_slow_pod_list_leaves_the_runtimes_their_own_time() {
+    let fixture = start_maintenance_fixture();
+    let (answers, hangs) = (
+        fixture.ready_workspace(workspace_spec("answers")),
+        fixture.ready_workspace(workspace_spec("hangs")),
+    );
+    let activities = || {
+        let (status, list) = fixture.admin("GET", "/v1/workspaces", None);
+        assert_eq!(status, 200, "{list}");
+        [&answers, &hangs].map(|workspace| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == workspace["id"])
+                .unwrap()["runtime_status"]["activity"]
+                .clone()
+        })
+    };
+    fs::write(fixture.root.path().join("slow-pod-list"), "1.5").unwrap();
+    for activity in activities() {
+        assert_eq!(activity["status"], "running", "{activity}");
+    }
+    let hold = format!("runtime-status-hold-{}", hangs["id"].as_str().unwrap());
+    fs::write(fixture.root.path().join(hold), "").unwrap();
+    let [answered, hung] = activities();
+    assert_eq!(answered["status"], "running", "{answered}");
+    assert_eq!(hung["status"], "unavailable", "{hung}");
+    assert!(
+        hung["error"].as_str().unwrap().contains("timed out"),
+        "it was asked: {hung}"
+    );
+}
+
+/// ADM-323: on a node without spare CPU a runtime gets 3 s to answer, and a list
+/// that took over a second leaves one line that says where the time went.
+#[test]
+fn a_runtime_has_three_seconds_and_a_slow_list_logs_where_the_time_went() {
+    let fixture = start_maintenance_fixture();
+    let [quick, slow, hangs] =
+        ["quick", "slow", "hangs"].map(|name| fixture.ready_workspace(workspace_spec(name)));
+    let file = |name: &str, workspace: &Value| {
+        let id = workspace["id"].as_str().unwrap();
+        fixture.root.path().join(format!("{name}-{id}"))
+    };
+    let slow_lists = || -> Vec<String> {
+        service_log(fixture.root.path())
+            .lines()
+            .filter(|line| line.contains("slow list"))
+            .map(str::to_owned)
+            .collect()
+    };
+    // The three activities, the lines this list logged, and how long it took.
+    let list = || {
+        let before = slow_lists().len();
+        let asked = Instant::now();
+        let (status, list) = fixture.admin("GET", "/v1/workspaces", None);
+        let took = asked.elapsed();
+        assert_eq!(status, 200, "{list}");
+        let activities = [&quick, &slow, &hangs].map(|workspace| {
+            list.as_array()
+                .unwrap()
+                .iter()
+                .find(|entry| entry["id"] == workspace["id"])
+                .unwrap()["runtime_status"]["activity"]
+                .clone()
+        });
+        (activities, slow_lists().split_off(before), took)
+    };
+    let seconds = |line: &str, part: &str| -> f64 {
+        line.split_once(&format!("{part} "))
+            .and_then(|(_, rest)| rest.split_once(" s"))
+            .and_then(|(seconds, _)| seconds.parse().ok())
+            .unwrap_or_else(|| panic!("no time for {part}: {line}"))
+    };
+
+    // On a busy machine the fake kubectl alone can take a second, so this waits for
+    // a list that was fast.
+    let logged = wait_for(|| {
+        let (_, logged, took) = list();
+        (took < Duration::from_secs(1)).then_some(logged)
+    });
+    assert_eq!(logged, Vec::<String>::new(), "a fast list logs nothing");
+
+    fs::write(file("runtime-status-slow", &slow), "2").unwrap();
+    let (activities, logged, _) = list();
+    for activity in activities {
+        assert_eq!(activity["status"], "running", "{activity}");
+    }
+    let [line] = logged.as_slice() else {
+        panic!("one line for a slow list: {logged:?}")
+    };
+    assert!(seconds(line, "runtimes") >= 2.0, "{line}");
+    assert!(line.contains("for 3 workspaces"), "{line}");
+    assert!(line.ends_with("all 3 runtimes answered"), "{line}");
+
+    fs::write(file("runtime-status-hold", &hangs), "").unwrap();
+    let ([quick_one, slow_one, hung], logged, took) = list();
+    assert_eq!(quick_one["status"], "running", "{quick_one}");
+    assert_eq!(slow_one["status"], "running", "{slow_one}");
+    assert_eq!(hung["status"], "unavailable", "{hung}");
+    assert!(took >= Duration::from_secs(3), "given up after {took:?}");
+    let [line] = logged.as_slice() else {
+        panic!("one line for a slow list: {logged:?}")
+    };
+    // Exactly 3 s when the machine keeps up; the rest is room for a busy one.
+    assert!((3.0..6.0).contains(&seconds(line, "runtimes")), "{line}");
+    assert!(
+        line.ends_with("1 of 3 runtimes gave no answer: hangs"),
+        "{line}"
+    );
+
+    fs::remove_file(file("runtime-status-hold", &hangs)).unwrap();
+    fs::remove_file(file("runtime-status-slow", &slow)).unwrap();
+    fs::write(fixture.root.path().join("slow-pod-list"), "1.5").unwrap();
+    let (_, logged, _) = list();
+    let [line] = logged.as_slice() else {
+        panic!("one line for a slow list: {logged:?}")
+    };
+    assert!(seconds(line, "Pods") >= 1.5, "{line}");
+}
+
+/// ADM-315: a Pod list that doesn't come back is given up on, and `adm list`
+/// blames the list, not the agents, which nobody asked. ADM-323: neither does a
+/// hanging read of the scratch class hold a list up.
+#[test]
+fn a_pod_list_that_hangs_ends_and_is_named_as_the_cause() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
+    fixture.ready_workspace(workspace_spec("unread"));
+    // Far longer than the list may take: it only comes back if kubectl is ended.
+    fs::write(fixture.root.path().join("slow-pod-list"), "600").unwrap();
+    let listed = run_released_adm(&fixture, "v9.9.9", fixture.port, &["list"]);
+    let shown = String::from_utf8_lossy(&listed.stdout);
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(
+        shown.contains("Kubernetes did not list the workspace Pods"),
+        "{shown}"
+    );
+    assert!(shown.contains("didn't answer within 5s"), "{shown}");
+    assert!(!shown.contains("Agent unavailable"), "{shown}");
+
+    // The read that asks whether ADM runs without Longhorn is given up on too, and
+    // no answer still means with Longhorn (ADM-295). 20 s is over the 13 s a list may take.
+    fs::remove_file(fixture.root.path().join("slow-pod-list")).unwrap();
+    fs::write(fixture.root.path().join("slow-scratch-class"), "20").unwrap();
+    let asked = Instant::now();
+    let listed = run_released_adm(&fixture, "v9.9.9", fixture.port, &["list", "--json"]);
+    let took = asked.elapsed();
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(took < Duration::from_secs(13), "the list took {took:?}");
+    let list: Value = serde_json::from_slice(&listed.stdout).unwrap();
+    let status = &list[0]["runtime_status"];
+    assert_eq!(status["activity"]["status"], "running", "{status}");
+    assert_eq!(status["diskBytes"], 0, "{status}");
+    assert_eq!(status["diskUnavailable"], Value::Null, "{status}");
+    let log = service_log(fixture.root.path());
+    let line = log
+        .lines()
+        .rfind(|line| line.contains("slow list"))
+        .unwrap();
+    assert!(line.contains(", storage class 5."), "{line}");
+}
+
+/// ADM-317: what needs the Pod names a failed Pod list as the reason, and calls a
+/// repeat safe only where it is. Another bot learns that much and no more.
+#[test]
+fn a_failed_pod_list_is_the_reason_that_commands_and_bots_give() {
+    let fixture = start_maintenance_fixture_on_release(Some("v9.9.9"));
+    let agent = fixture.ready_workspace(workspace_spec("unread"));
+    let boss = fixture.bot("boss");
+    let other = fixture.bot("other");
+    let token = fixture.leased_pod_token(&boss);
+    let bots = || {
+        let (status, bots) = fixture.with_token(&token, "GET", "/v1/runtime/bots", &Value::Null);
+        assert_eq!(status, 200, "{bots}");
+        bots[0].clone()
+    };
+    let entry =
+        |status: &str| json!({"id":other["id"],"name":"other","harness":"pi","status":status});
+
+    // A bot's own error stays its own: it can quote what is on its screen.
+    let own =
+        json!({"activity":{"status":"error","error":"other's own screen"},"selectedModel":null});
+    let report = format!("runtime-status-{}.json", other["id"].as_str().unwrap());
+    fs::write(fixture.file(&report), own.to_string()).unwrap();
+    wait_for(|| (bots() == entry("error")).then_some(()));
+
+    let raw = "Unable to connect to the server: dial tcp 10.0.0.9:6443: i/o timeout";
+    fs::write(fixture.file("failing-pod-list"), raw).unwrap();
+    let mut unread = entry("unavailable");
+    unread["error"] = json!(
+        "Kubernetes did not list the workspace Pods, so this bot was not asked for its status and may be working. Listing the bots again is safe."
+    );
+    assert_eq!(bots(), unread, "ADM's own words, without Kubernetes'");
+
+    // What the bot tools go by (bot-management.ts): an error and no Pod phase.
+    let (_, agents) = fixture.with_token(&token, "GET", "/v1/runtime/workspaces", &Value::Null);
+    let status = &agents[0]["runtime_status"];
+    assert_eq!(agents[0]["id"], agent["id"], "{agents}");
+    assert!(status["error"].as_str().unwrap().contains(raw), "{status}");
+    assert!(status["podPhase"].is_null(), "{status}");
+
+    for (arguments, advice) in [
+        (&["unread"][..], "Trying again is safe."),
+        (&["history", "unread"], "Trying again is safe."),
+        (
+            &["prompt", "unread", "Fix it."],
+            "This request was not sent to it. If an earlier one may have arrived, check adm history unread before you run the command again.",
+        ),
+    ] {
+        let output = run_released_adm(&fixture, "v9.9.9", fixture.port, arguments);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{arguments:?}");
+        assert!(
+            stderr.contains("could not reach unread: Kubernetes did not list the workspace Pods"),
+            "{arguments:?}: {stderr}"
+        );
+        assert!(
+            stderr.trim_end().ends_with(advice),
+            "{arguments:?}: {stderr}"
+        );
+        assert!(!stderr.contains("no ready Pod"), "{arguments:?}: {stderr}");
+    }
+}
+
 // --- ADM-250: agent slots follow the live nodes ----------------------------------
 
 /// The Cohort as `adm setup` and `adm update` create it.
@@ -15323,7 +16230,7 @@ impl MaintenanceFixture {
                 .iter()
                 .find(|(changed, _, _)| *changed == name)
                 .map_or(("True", 86_400), |(_, status, seconds)| (*status, *seconds));
-            json!({"metadata":{"name":name},"status":{"conditions":[
+            json!({"metadata":{"name":name,"labels":{"kubernetes.io/hostname":name}},"status":{"conditions":[
                 {"type":"Ready","status":status,"lastTransitionTime":kubernetes_time(now - seconds)}]}})
         });
         let scratch = self.file("nodes.json.next");
@@ -15337,10 +16244,14 @@ impl MaintenanceFixture {
 
     /// One sweep of an `adm-failover` replica.
     fn sweep(&self) -> Command {
+        self.sweep_with(&[])
+    }
+
+    fn sweep_with(&self, environment: &[(&'static str, &'static str)]) -> Command {
         let mut command = adm_command();
         command
-            .arg("--kubectl")
-            .arg(self.file("kubectl"))
+            .arg("--kubeconfig")
+            .arg(support::kubectl_api::serve(self.root.path(), environment))
             .args([
                 "--lifecycle-namespace",
                 "adm-system",
@@ -15618,8 +16529,7 @@ fn failover_replicas_agree_on_the_slots_and_a_stale_one_writes_nothing() {
     // One replica sees node-c back and is cut off; node-c is gone again since.
     fixture.nodes(&[("node-c", "True", 20)]);
     let stale = fixture
-        .sweep()
-        .env("HOLD_AFTER_NODES_READ", "1")
+        .sweep_with(&[("HOLD_AFTER_NODES_READ", "1")])
         .spawn()
         .unwrap();
     wait_for(|| fixture.file("nodes-read").exists().then_some(()));
@@ -15677,6 +16587,255 @@ fn kueue_trouble_holds_back_only_a_dead_nodes_coding_agents() {
     fixture.sweep_ok();
     fixture.phase_reaches(id_of(&agent), "ready"); // 6 slots, 1 agent
     assert_eq!(fixture.workloads(&agent)[0]["spec"]["priority"], 2_000_000);
+}
+
+/// ADM-295: files on a dead node's own disk can't go anywhere, so their agent
+/// keeps its Pod and its slot, and takes no slot from the live nodes. One on the
+/// same node whose files can move goes back in line, as ever.
+#[test]
+fn an_agent_whose_files_are_on_the_dead_node_keeps_its_slot_and_waits_for_it() {
+    let fixture = start_slots_fixture();
+    let agents = ["tied", "movable"].map(|name| {
+        let agent = fixture.ready_workspace(ticket_spec(name));
+        fixture.runs_on(&agent, "node-c");
+        agent
+    });
+    let [tied, movable] = &agents;
+    let volume = |workspace: &Value, source: Value| {
+        let mut spec = source;
+        spec["claimRef"] = json!({"namespace":workspace["namespace"],"name":"work"});
+        json!({"metadata":{"name":format!("pv-{}", id_of(workspace))},"spec":spec})
+    };
+    let affinity = json!({"required":{"nodeSelectorTerms":[{"matchExpressions":[
+        {"key":"kubernetes.io/hostname","operator":"In","values":["node-c"]}]}]}});
+    let volumes = json!({"items":[
+        volume(tied, json!({"nodeAffinity":affinity})),
+        volume(movable, json!({"csi":{"driver":"driver.longhorn.io","volumeHandle":"pv"}})),
+    ]});
+    fs::write(fixture.file("volumes.json"), volumes.to_string()).unwrap();
+    let activity = |workspace: &Value| {
+        let (list, _) = fixture.cli_ok(&["list", "--json"]);
+        let list: Value = serde_json::from_str(&list).unwrap();
+        let list = list.as_array().unwrap();
+        let found = list.iter().find(|w| w["id"] == workspace["id"]).unwrap();
+        found["runtime_status"]["activity"].clone()
+    };
+
+    fixture.nodes(&[("node-c", "Unknown", 240)]);
+    let log = fixture.sweep_ok();
+    assert!(log.contains("waits for its node"), "{log}");
+    fixture.phase_reaches(id_of(movable), "queued");
+    assert_eq!(fixture.slots(), "7", "6 for the live nodes, 1 it keeps");
+    let deleted = fixture.lines("deleted-pods").join("\n");
+    assert!(deleted.contains(movable["namespace"].as_str().unwrap()));
+    assert!(!deleted.contains(tied["namespace"].as_str().unwrap()));
+    let kept = || {
+        assert_eq!(fixture.record(id_of(tied))["phase"], "ready");
+        assert_eq!(fixture.replicas(tied).0, Some(1));
+        assert_eq!(fixture.holds(tied), 1);
+    };
+    kept();
+    // Nothing changed: nothing is written.
+    let cohort = fs::read(fixture.file("cohort.json")).unwrap();
+    fixture.sweep_ok();
+    assert_eq!(fs::read(fixture.file("cohort.json")).unwrap(), cohort);
+
+    // The list names the node, but asks for it only without Longhorn.
+    let address = fixture.file("runtime-ip");
+    let answers = fs::read(&address).unwrap();
+    fs::write(fixture.file("scratch-provisioner"), "rancher.io/local-path").unwrap();
+    assert_ne!(activity(tied)["status"], "unavailable");
+    fs::write(&address, "127.0.0.2").unwrap(); // where nobody listens
+    let waits = "waiting for node node-c, which holds its files";
+    assert_eq!(activity(tied)["error"], waits);
+    let (status, _) = fixture.cli_ok(&["status", tied["name"].as_str().unwrap()]);
+    assert!(status.contains(waits), "{status}");
+    fs::remove_file(fixture.file("scratch-provisioner")).unwrap();
+    let as_it_was = activity(tied);
+    assert_ne!(as_it_was["error"], waits);
+    fs::write(fixture.file("scratch-provisioner"), "rancher.io/local-path").unwrap();
+    // A failed read leaves the list as it was.
+    for trouble in ["nodes-unreadable", "volumes-unreadable"] {
+        fs::write(fixture.file(trouble), "").unwrap();
+        assert_eq!(activity(tied), as_it_was, "{trouble}");
+        fs::remove_file(fixture.file(trouble)).unwrap();
+        assert_eq!(activity(tied)["error"], waits);
+    }
+    // So does a node that is up.
+    fixture.nodes(&[]);
+    assert_eq!(activity(tied), as_it_was);
+    fs::remove_file(fixture.file("scratch-provisioner")).unwrap();
+    fs::write(&address, answers).unwrap();
+
+    fixture.nodes(&[]);
+    fixture.sweep_ok();
+    assert_eq!(fixture.slots(), "9");
+    kept();
+}
+
+impl MaintenanceFixture {
+    /// The files of these workspaces are on node-c's own disk, and each runs there.
+    fn files_on_node_c(&self, workspaces: &[&Value]) {
+        let affinity = json!({"required":{"nodeSelectorTerms":[{"matchExpressions":[
+            {"key":"kubernetes.io/hostname","operator":"In","values":["node-c"]}]}]}});
+        let volumes: Vec<Value> = workspaces
+            .iter()
+            .map(|workspace| {
+                json!({"metadata":{"name":format!("pv-{}", id_of(workspace))},"spec":{
+                    "nodeAffinity":affinity,
+                    "claimRef":{"namespace":workspace["namespace"],"name":"work"}}})
+            })
+            .collect();
+        fs::write(
+            self.file("volumes.json"),
+            json!({"items":volumes}).to_string(),
+        )
+        .unwrap();
+        for workspace in workspaces {
+            self.runs_on(workspace, "node-c");
+        }
+    }
+}
+
+/// ADM-295: five minutes after a node dies Kubernetes evicts its Pods and makes
+/// new ones, which no other node can take. The workspace still only waits for
+/// its node, and its commands say so. Several Pods for any other reason stay
+/// what they are: nobody can tell which one is the workspace's.
+#[test]
+fn an_evicted_workspace_still_waits_for_the_node_that_holds_its_files() {
+    let fixture = start_power_fixture();
+    let evicted = fixture.ready_workspace(workspace_spec("evicted"));
+    let doubled = fixture.ready_workspace(workspace_spec("doubled"));
+    fixture.files_on_node_c(&[&evicted, &doubled]);
+    let name = |what: &str, workspace: &Value| {
+        fixture.file(&format!(
+            "{what}-{}",
+            workspace["namespace"].as_str().unwrap()
+        ))
+    };
+    fs::write(name("pod-ending", &evicted), "").unwrap();
+    fs::write(name("pod-not-ready", &evicted), "").unwrap();
+    let unscheduled = json!({"metadata":{"name":"workspace-pod-2","uid":"second"},
+        "spec":{"nodeName":null},"status":{"phase":"Pending","podIP":null,"containerStatuses":null}});
+    let write = |workspace: &Value, second: &Value| {
+        fs::write(name("second-pod", workspace), second.to_string()).unwrap();
+    };
+    write(&evicted, &unscheduled);
+    // Its first Pod isn't being deleted.
+    write(&doubled, &unscheduled);
+    let status = |workspace: &Value| {
+        let (list, _) = fixture.cli_ok(&["list", "--json"]);
+        let list: Value = serde_json::from_str(&list).unwrap();
+        let list = list.as_array().unwrap();
+        let found = list.iter().find(|w| w["id"] == workspace["id"]).unwrap();
+        found["runtime_status"].clone()
+    };
+    let several = "multiple Pods match the canonical workspace ID";
+    let waits = "waiting for node node-c, which holds its files";
+    fs::write(fixture.file("scratch-provisioner"), "rancher.io/local-path").unwrap();
+    fixture.nodes(&[("node-c", "Unknown", 400)]);
+
+    let shown = status(&evicted);
+    assert_eq!(shown["activity"]["error"], waits, "{shown}");
+    assert_eq!(shown["error"], Value::Null, "{shown}");
+    assert_eq!(shown["nodeName"], "node-c", "{shown}");
+    assert_eq!(shown["ready"], false, "{shown}");
+    for command in ["list", "status"] {
+        let arguments: &[&str] = if command == "list" {
+            &["list"]
+        } else {
+            &["status", "evicted"]
+        };
+        let (output, _) = fixture.cli_ok(arguments);
+        assert!(output.contains(waits), "{command}: {output}");
+        let line = output.lines().find(|line| line.contains(several));
+        assert!(
+            !line.is_some_and(|line| line.contains("evicted")),
+            "{output}"
+        );
+    }
+    for arguments in [
+        &["history", "evicted"][..],
+        &["prompt", "evicted", "Go on."],
+    ] {
+        let output = fixture.cli(arguments).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{arguments:?}");
+        assert!(
+            error.contains(&format!("could not reach evicted: {waits}")),
+            "{arguments:?}: {error}"
+        );
+    }
+
+    assert_eq!(status(&doubled)["error"], several);
+    // One more that runs, on a live node, beside the one being deleted.
+    write(
+        &evicted,
+        &json!({"metadata":{"name":"workspace-pod-2","uid":"second"},"spec":{"nodeName":"node-a"}}),
+    );
+    assert_eq!(status(&evicted)["error"], several);
+    write(&evicted, &unscheduled);
+    assert_eq!(status(&evicted)["activity"]["error"], waits);
+    // The node is up, so nothing waits for it.
+    fixture.nodes(&[]);
+    assert_eq!(status(&evicted)["error"], several);
+    // With Longhorn the files can go to another node.
+    fixture.nodes(&[("node-c", "Unknown", 400)]);
+    fs::remove_file(fixture.file("scratch-provisioner")).unwrap();
+    assert_eq!(status(&evicted)["error"], several);
+}
+
+/// ADM-295: adm-failover gives up a dead node after as long as a destroy waits
+/// for the namespace. So one admitted as the node dies waits once more, but only
+/// where the files are on a node that is down.
+#[test]
+fn a_destroy_waits_until_the_dead_node_with_its_files_is_given_up() {
+    let fixture = start_power_fixture();
+    let workspaces = ["on-dead-node", "on-live-node", "with-longhorn"]
+        .map(|name| fixture.ready_workspace(workspace_spec(name)));
+    fixture.files_on_node_c(&workspaces.each_ref());
+    let destroy = |workspace: &Value, outcome: &str| {
+        fs::write(fixture.file("namespace-delete-timeouts"), "1").unwrap();
+        let operation = fixture.admitted("delete", id_of(workspace), json!({}));
+        fixture.operation_reaches(&operation, outcome)
+    };
+    let provisioner = fixture.file("scratch-provisioner");
+    fs::write(&provisioner, "rancher.io/local-path").unwrap();
+    let [dead, live, longhorn] = &workspaces;
+    let timed_out = "timed out waiting for the condition on namespaces";
+
+    fixture.nodes(&[]);
+    let failed = destroy(live, "failed");
+    assert!(failed["lastError"].as_str().unwrap().contains(timed_out));
+
+    fixture.nodes(&[("node-c", "Unknown", 100)]);
+    destroy(dead, "completed");
+    assert_eq!(fixture.record(id_of(dead))["phase"], "deleted");
+
+    fs::remove_file(&provisioner).unwrap();
+    let failed = destroy(longhorn, "failed");
+    assert!(failed["lastError"].as_str().unwrap().contains(timed_out));
+}
+
+/// ADM-295: when the volumes can't be read, a dead node's agent goes back in
+/// line as it does with Longhorn.
+#[test]
+fn unreadable_volumes_count_as_able_to_move() {
+    let fixture = start_slots_fixture();
+    let agent = fixture.ready_workspace(ticket_spec("unknown-disk"));
+    fixture.runs_on(&agent, "node-c");
+    fs::write(fixture.file("volumes-unreadable"), "").unwrap();
+    fixture.nodes(&[("node-c", "Unknown", 240)]);
+    let log = fixture.sweep_ok();
+    assert!(log.contains("injected volume list failure"), "{log}");
+    assert_eq!(fixture.slots(), "6");
+    wait_for(|| {
+        fixture
+            .workloads(&agent)
+            .iter()
+            .any(|workload| workload["spec"]["priority"] == 2_000_000)
+            .then_some(())
+    });
 }
 
 /// ADM-250: a stop that waited for the agent's work has nothing left to wait

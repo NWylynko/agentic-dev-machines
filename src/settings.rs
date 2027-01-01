@@ -42,7 +42,7 @@ const SETTINGS: &[Setting] = &[
     Setting {
         key: DEFAULT_HARNESS,
         description: "the agent of every adm create, bot createAgent and external MCP create that names no --harness; none makes a shell with no agent (bots' createAgent refuses it)",
-        choices: &["pi", "claude", "none"],
+        choices: &["pi", "claude", "agy", "none"],
         default: Some("pi"),
     },
     Setting {
@@ -58,6 +58,12 @@ const SETTINGS: &[Setting] = &[
         default: None,
     },
     Setting {
+        key: crate::models::DEFAULT_MODEL_AGY,
+        description: "the model of every agy agent created without --model: a bare gemini-* or claude-* model id (lowercase letters, digits, dots and dashes)",
+        choices: &[],
+        default: Some(crate::models::DEFAULT_AGY_MODEL),
+    },
+    Setting {
         key: crate::models::DEFAULT_CLAUDE_EFFORT,
         description: "Claude Code's effort level for every Claude agent created without --effort (a person changes it in the session with /effort)",
         choices: crate::models::CLAUDE_EFFORT_LEVELS,
@@ -65,7 +71,7 @@ const SETTINGS: &[Setting] = &[
     },
     Setting {
         key: crate::installation_defaults::DEFAULT_TIMEZONE,
-        description: "the clock of every workspace created without --timezone, as an IANA zone name such as America/Toronto; unset, UTC. Existing workspaces keep theirs until adm update-workspace",
+        description: "the clock of every workspace created without --timezone, as an IANA zone name such as America/Toronto; unset, UTC. Existing workspaces keep theirs; only one with no zone at all gets this at its next adm update-workspace",
         choices: &[],
         default: None,
     },
@@ -236,35 +242,40 @@ struct DescribedSetting {
     description: &'static str,
 }
 
+pub(crate) fn read_installation_settings(
+    connection: &rusqlite::Connection,
+) -> Result<StoredSettings> {
+    let row = connection
+        .query_row(
+            "SELECT revision,document,updated_at FROM installation_settings WHERE singleton=1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    Ok(match row {
+        None => StoredSettings {
+            revision: 0,
+            values: Map::new(),
+            updated_at: None,
+        },
+        Some((revision, document, updated_at)) => StoredSettings {
+            revision: revision as u64,
+            values: serde_json::from_str(&document)
+                .context("the lifecycle's installation settings are corrupt")?,
+            updated_at: Some(updated_at as u64),
+        },
+    })
+}
+
 impl WorkspaceStore {
     pub fn installation_settings(&self) -> Result<StoredSettings> {
-        let row = self
-            .connection
-            .query_row(
-                "SELECT revision,document,updated_at FROM installation_settings WHERE singleton=1",
-                [],
-                |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, i64>(2)?,
-                    ))
-                },
-            )
-            .optional()?;
-        Ok(match row {
-            None => StoredSettings {
-                revision: 0,
-                values: Map::new(),
-                updated_at: None,
-            },
-            Some((revision, document, updated_at)) => StoredSettings {
-                revision: revision as u64,
-                values: serde_json::from_str(&document)
-                    .context("the lifecycle's installation settings are corrupt")?,
-                updated_at: Some(updated_at as u64),
-            },
-        })
+        read_installation_settings(&self.connection)
     }
 
     /// Sets one value (`None` unsets it) when the document is still at
@@ -602,7 +613,7 @@ fn edit_interactively(cli: &Cli, document: &Value) -> Result<()> {
                 "IPv4 ranges, separated by commas"
             } else if key == crate::workspace_egress::KUBERNETES_API_WORKSPACES {
                 "workspace names, separated by commas"
-            } else if setting["default"].is_null() {
+            } else if key == crate::models::DEFAULT_MODEL_AGY || setting["default"].is_null() {
                 "a model"
             } else {
                 "a name"

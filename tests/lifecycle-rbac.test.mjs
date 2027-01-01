@@ -213,6 +213,12 @@ test("lifecycle Pod probes are kubelet HTTP checks and provider-auth cannot take
   // /health opens the database, which takes longer than the default 1 s on a replicated volume.
   assert.equal(lifecycleContainer.readinessProbe.timeoutSeconds, 5);
   assert.equal(lifecycleContainer.livenessProbe.timeoutSeconds, 5);
+  // A new lifecycle answers nothing until the Lease of a crashed one ran out
+  // (ADM-168): 15 s, or twice that if it finds the Lease gone halfway.
+  const { httpGet, timeoutSeconds, periodSeconds, failureThreshold } = lifecycleContainer.startupProbe;
+  assert.deepEqual(httpGet, lifecycleContainer.readinessProbe.httpGet);
+  assert.equal(timeoutSeconds, 5);
+  assert.ok(periodSeconds * failureThreshold >= 45);
   assert.ok(
     authority.ports.some(
       (port) => port.name === "auth-liveness" && port.containerPort === 7435,
@@ -378,10 +384,10 @@ test("adm-node-cache runs the node cache's LRU sweep on every node, with no API 
   assert.deepEqual(container.volumeMounts, [
     { name: "node-cache", mountPath: "/var/lib/adm-node-cache" },
   ]);
-  // The cap is one value, 30Gi by default.
+  // The cap is one value, 20Gi by default (ADM-106).
   assert.deepEqual(
     container.env.find((entry) => entry.name === "ADM_NODE_CACHE_CAP"),
-    { name: "ADM_NODE_CACHE_CAP", value: "30Gi" },
+    { name: "ADM_NODE_CACHE_CAP", value: "20Gi" },
   );
   // Cache files are the workspace user's: the sweep runs as that user, with
   // no capabilities, and never as root.
@@ -398,4 +404,210 @@ test("adm-node-cache runs the node cache's LRU sweep on every node, with no API 
     container.image,
     lifecycle.spec.template.spec.containers[0].image,
   );
+});
+
+// ADM-393 (piece 5e): the agy Google gateway runs in adm-system with no RBAC,
+// one Pod-bound adm-lifecycle token, read-only root filesystem, 25-minute
+// graceful drain, main port only in its Service, and tight ingress/egress.
+test("adm-agy-gateway has no RBAC, strict Pod hardening, main-port-only Service, and exact NetworkPolicy (ADM-393)", async () => {
+  const documents = YAML.parseAllDocuments(
+    await readFile(
+      new URL("../deploy/lifecycle/control-plane.yaml", import.meta.url),
+      "utf8",
+    ),
+  ).map((document) => document.toJSON());
+
+  // 1. ServiceAccount with automountServiceAccountToken: false and NO Role/ClusterRole/Binding.
+  const sa = documents.find(
+    (d) => d.kind === "ServiceAccount" && d.metadata.name === "adm-agy-gateway",
+  );
+  assert.ok(sa, "control plane needs ServiceAccount adm-agy-gateway");
+  assert.equal(sa.metadata.namespace, "adm-system");
+  assert.equal(sa.automountServiceAccountToken, false);
+  for (const doc of documents) {
+    if (["Role", "RoleBinding", "ClusterRole", "ClusterRoleBinding"].includes(doc.kind)) {
+      assert.notEqual(
+        doc.metadata.name,
+        "adm-agy-gateway",
+        `adm-agy-gateway must have no ${doc.kind}`,
+      );
+      assert.ok(
+        !(doc.subjects ?? []).some((s) => s.name === "adm-agy-gateway"),
+        `adm-agy-gateway must not be bound by ${doc.kind} ${doc.metadata.name}`,
+      );
+    }
+  }
+
+  // 2. Deployment adm-agy-gateway.
+  const deployment = documents.find(
+    (d) => d.kind === "Deployment" && d.metadata.name === "adm-agy-gateway",
+  );
+  assert.ok(deployment, "control plane needs Deployment adm-agy-gateway");
+  assert.equal(deployment.metadata.namespace, "adm-system");
+  assert.equal(deployment.spec.replicas, 2);
+  assert.deepEqual(deployment.spec.strategy, {
+    type: "RollingUpdate",
+    rollingUpdate: { maxSurge: 0, maxUnavailable: 1 },
+  });
+  const pod = deployment.spec.template.spec;
+  assert.equal(pod.serviceAccountName, "adm-agy-gateway");
+  assert.equal(pod.automountServiceAccountToken, false);
+  assert.equal(pod.enableServiceLinks, false);
+  assert.equal(pod.terminationGracePeriodSeconds, 1560);
+  const [antiAffinity] =
+    pod.affinity.podAntiAffinity.preferredDuringSchedulingIgnoredDuringExecution;
+  assert.equal(antiAffinity.podAffinityTerm.topologyKey, "kubernetes.io/hostname");
+  assert.deepEqual(antiAffinity.podAffinityTerm.labelSelector.matchLabels, {
+    "app.kubernetes.io/name": "adm-agy-gateway",
+  });
+  assert.equal(pod.volumes.length, 1, "no volumes but the projected token");
+  assert.deepEqual(pod.volumes[0].projected, {
+    sources: [
+      {
+        serviceAccountToken: {
+          audience: "adm-lifecycle",
+          expirationSeconds: 3600,
+          path: "token",
+        },
+      },
+    ],
+  });
+  assert.equal(pod.volumes[0].secret, undefined);
+  assert.equal(pod.containers.length, 1);
+  const [container] = pod.containers;
+  const lifecycle = documents.find(
+    (d) => d.kind === "Deployment" && d.metadata.name === "adm-lifecycle",
+  );
+  const externalMcp = documents.find(
+    (d) => d.kind === "Deployment" && d.metadata.name === "adm-external-mcp",
+  );
+  assert.equal(container.image, lifecycle.spec.template.spec.containers[0].image);
+  assert.deepEqual(container.command, ["node", "/opt/adm/agy-gateway.mjs"]);
+  assert.deepEqual(container.securityContext, {
+    ...externalMcp.spec.template.spec.containers[0].securityContext,
+    readOnlyRootFilesystem: true,
+  });
+  assert.deepEqual(container.resources, {
+    requests: { cpu: "10m", memory: "64Mi" },
+    limits: { memory: "768Mi" },
+  });
+  assert.equal(container.readinessProbe.httpGet.path, "/ready");
+  assert.equal(container.livenessProbe.httpGet.path, "/health");
+  const probePort = container.ports.find((p) => p.containerPort === 7437);
+  assert.ok(probePort, "gateway container exposes probe port 7437");
+  assert.ok(
+    container.readinessProbe.httpGet.port === probePort.name ||
+      container.readinessProbe.httpGet.port === 7437,
+  );
+  assert.ok(
+    container.livenessProbe.httpGet.port === probePort.name ||
+      container.livenessProbe.httpGet.port === 7437,
+  );
+  assert.equal(container.volumeMounts.length, 1);
+  assert.equal(container.volumeMounts[0].name, pod.volumes[0].name);
+  assert.equal(container.volumeMounts[0].readOnly, true);
+  const tokenPath = `${container.volumeMounts[0].mountPath}/token`;
+  const tokenArgIdx = container.args.indexOf("--identity-token-file");
+  assert.ok(tokenArgIdx >= 0 && container.args[tokenArgIdx + 1] === tokenPath);
+  const lifecycleArgIdx = container.args.indexOf("--lifecycle-url");
+  assert.ok(
+    lifecycleArgIdx >= 0 &&
+      container.args[lifecycleArgIdx + 1] ===
+        "http://adm-lifecycle.adm-system.svc.cluster.local:7433",
+  );
+
+  // 3. Service exposes main port (7436) ONLY — never control (7438) or probe (7437).
+  const service = documents.find(
+    (d) => d.kind === "Service" && d.metadata.name === "adm-agy-gateway",
+  );
+  assert.ok(service, "control plane needs Service adm-agy-gateway");
+  assert.equal(service.metadata.namespace, "adm-system");
+  assert.deepEqual(service.spec.selector, {
+    "app.kubernetes.io/name": "adm-agy-gateway",
+  });
+  assert.deepEqual(service.spec.ports, [
+    { name: "http", port: 7436, targetPort: "http" },
+  ]);
+
+  // 4. NetworkPolicy adm-agy-gateway.
+  const policy = documents.find(
+    (d) => d.kind === "NetworkPolicy" && d.metadata.name === "adm-agy-gateway",
+  );
+  assert.ok(policy, "control plane needs NetworkPolicy adm-agy-gateway");
+  assert.equal(policy.metadata.namespace, "adm-system");
+  assert.deepEqual(policy.spec.podSelector, {
+    matchLabels: { "app.kubernetes.io/name": "adm-agy-gateway" },
+  });
+  assert.deepEqual(policy.spec.policyTypes, ["Ingress", "Egress"]);
+  // Ingress: main port 7436 only from agy Pods in ADM workspace namespaces;
+  // control port 7438 only from adm-lifecycle; probe port 7437 needs no Pod
+  // rule (local-node kubelet probes work like workspace-isolation/browser-isolation).
+  assert.deepEqual(policy.spec.ingress, [
+    {
+      from: [
+        {
+          namespaceSelector: {
+            matchLabels: { "app.kubernetes.io/managed-by": "adm" },
+          },
+          podSelector: {
+            matchLabels: { "adm.dev/harness": "agy" },
+          },
+        },
+      ],
+      ports: [{ protocol: "TCP", port: 7436 }],
+    },
+    {
+      from: [
+        {
+          podSelector: {
+            matchLabels: { "app.kubernetes.io/name": "adm-lifecycle" },
+          },
+        },
+      ],
+      ports: [{ protocol: "TCP", port: 7438 }],
+    },
+  ]);
+  // Egress: DNS, lifecycle 7433, TCP 443 to public internet (no RFC 1918/CGNAT/link-local).
+  assert.deepEqual(policy.spec.egress, [
+    {
+      to: [
+        {
+          namespaceSelector: {
+            matchLabels: { "kubernetes.io/metadata.name": "kube-system" },
+          },
+        },
+      ],
+      ports: [
+        { protocol: "UDP", port: 53 },
+        { protocol: "TCP", port: 53 },
+      ],
+    },
+    {
+      to: [
+        {
+          podSelector: {
+            matchLabels: { "app.kubernetes.io/name": "adm-lifecycle" },
+          },
+        },
+      ],
+      ports: [{ protocol: "TCP", port: 7433 }],
+    },
+    {
+      to: [
+        {
+          ipBlock: {
+            cidr: "0.0.0.0/0",
+            except: [
+              "10.0.0.0/8",
+              "100.64.0.0/10",
+              "169.254.0.0/16",
+              "172.16.0.0/12",
+              "192.168.0.0/16",
+            ],
+          },
+        },
+      ],
+      ports: [{ protocol: "TCP", port: 443 }],
+    },
+  ]);
 });

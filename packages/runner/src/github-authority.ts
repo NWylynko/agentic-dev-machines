@@ -5,15 +5,21 @@
 // runtime through the lifecycle controller, which refuses bots. The token is
 // never logged, never in argv, and never leaves this volume except in the
 // response to `GET /v1/runtime/repos/token`.
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { ServerResponse } from "node:http";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { chmod, lstat, mkdtemp, open, readFile, rename, rm, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { RESPONSE_ALREADY_SENT } from "@hono/node-server/utils/response";
+import { answer, answerErrors, createApp } from "./http-app.ts";
+import { jsonBodyReader } from "./http-body.ts";
 
 const LOGIN_TIMEOUT_MS = 15 * 60_000;
 /** `adm status` waits for this answer, so an unreachable GitHub must not hold it. */
 const STATUS_TIMEOUT_MS = 5_000;
+/** `adm create` waits for this and then for the image's registry. */
+const DEV_IMAGE_TIMEOUT_MS = 8_000;
+const DEV_IMAGE_MAX_BYTES = 1024;
 const NOT_LOGGED_IN =
   "GitHub is not connected to this installation: run adm repos login github";
 
@@ -336,6 +342,42 @@ export async function createGithubAuthority({
     return { repo: details.full_name, ref: branch };
   }
 
+  // The one line in OWNER/REPO's .dev-image on its default branch (ADM-303),
+  // for the lifecycle, which checks it. A failure is an answer that never
+  // quotes the file: whoever can push there writes it.
+  async function readDevImage(repo: unknown) {
+    if (typeof repo !== "string" || !/^[\w.-]+\/[\w.-]+$/.test(repo))
+      throw new GithubError(400, "INVALID_REQUEST", "repo must be OWNER/REPO");
+    const api = process.env.ADM_GITHUB_API_URL ?? "https://api.github.com";
+    try {
+      const found = await fetch(`${api}/repos/${repo}/contents/.dev-image`, {
+        headers: {
+          accept: "application/vnd.github.raw+json",
+          "user-agent": "adm-lifecycle",
+          ...(stored ? { authorization: `Bearer ${stored.token}` } : {}),
+        },
+        signal: AbortSignal.timeout(DEV_IMAGE_TIMEOUT_MS),
+      });
+      if (!found.ok) {
+        await found.body?.cancel();
+        return found.status === 404 ? { missing: true } : { error: `GitHub answered ${found.status}` };
+      }
+      const chunks: Uint8Array[] = [];
+      let bytes = 0;
+      for await (const chunk of found.body ?? []) {
+        bytes += chunk.length;
+        if (bytes > DEV_IMAGE_MAX_BYTES)
+          return { error: `the file is larger than ${DEV_IMAGE_MAX_BYTES} bytes` };
+        chunks.push(chunk);
+      }
+      return { text: Buffer.concat(chunks).toString("utf8") };
+    } catch (error) {
+      const cause = error instanceof Error ? error.message : String(error);
+      log("warn", "github_dev_image_unreadable", { repo, cause });
+      return { error: `could not ask GitHub: ${cause}` };
+    }
+  }
+
   // Creates OWNER/REPO as an empty private repository with the cluster login,
   // on the logged-in account or on an organization (TASK-117).
   async function createRepository(repo: unknown) {
@@ -378,91 +420,90 @@ export async function createGithubAuthority({
     return { repo: details.full_name, account: stored.account };
   }
 
-  async function handle(
-    request: IncomingMessage,
-    response: ServerResponse,
-    url: URL,
-  ): Promise<boolean> {
-    const path = url.pathname;
-    if (!path.startsWith("/v1/repos/") && !path.startsWith("/v1/runtime/repos/"))
-      return false;
-    try {
-      if (request.method === "GET" && path === "/v1/runtime/repos/token") {
-        if (!stored) {
-          log("warn", "github_token_unavailable", { reason: "not_logged_in" });
-          throw new GithubError(409, "GITHUB_NOT_LOGGED_IN", NOT_LOGGED_IN);
-        }
-        return send(response, 200, { token: stored.token, account: stored.account });
-      }
-      if (request.method === "POST" && path === "/v1/runtime/repos/rejected") {
-        // A workspace's git reported GitHub refusing the token, so
-        // `adm system-log` shows a revoked login. `adm repos status` asks
-        // GitHub itself: the workspace may have used a token of its own.
-        logRejected();
-        return send(response, 200, {});
-      }
-      if (request.method === "GET" && path === "/v1/repos/status")
-        return send(response, 200, { github: await loginStatus() });
-      if (request.method === "POST" && path === "/v1/repos/create") {
-        const value = await body(request);
-        return send(response, 200, await createRepository(value.repo));
-      }
-      if (request.method === "POST" && path === "/v1/repos/check") {
-        const value = await body(request);
-        return send(response, 200, await checkRepository(value.repo, value.ref));
-      }
-      if (request.method === "POST" && path === "/v1/repos/login") {
-        const value = await body(request);
-        if (value.provider !== "github")
-          throw new GithubError(400, "INVALID_REQUEST", "only the github repository provider is available");
-        const id = randomUUID();
-        const operation: LoginOperation = { controller: new AbortController(), events: [], waiters: [] };
-        operations.set(id, operation);
-        void runLogin(operation);
-        return send(response, 202, { operationId: id });
-      }
-      const match = /^\/v1\/repos\/login\/([0-9a-f-]+)(?:\/(events))?$/.exec(path);
-      if (match) {
-        const operation = operations.get(match[1]!);
-        if (!operation)
-          throw new GithubError(404, "LOGIN_NOT_FOUND", "login operation not found");
-        if (request.method === "DELETE" && !match[2]) {
-          operation.controller.abort();
-          for (const waiter of operation.waiters.splice(0)) waiter(undefined);
-          operations.delete(match[1]!);
-          return send(response, 200, {});
-        }
-        if (request.method === "GET" && match[2] === "events") {
-          const event = await nextEvent(operation, response);
-          if (event === undefined) return true;
-          const terminal = ["complete", "error"].includes((event as { type?: string }).type ?? "");
-          if (terminal) operations.delete(match[1]!);
-          return send(response, 200, { event, done: terminal });
-        }
-      }
-      if (request.method === "POST" && path === "/v1/repos/logout") {
-        const value = await body(request);
-        if (value.provider !== "github")
-          throw new GithubError(400, "INVALID_REQUEST", "only the github repository provider is available");
-        const account = stored?.account ?? null;
-        await persist(undefined);
-        log("info", "github_logout", { account });
-        return send(response, 200, {});
-      }
-      throw new GithubError(404, "NOT_FOUND", "repository login route not found");
-    } catch (error) {
-      if (error instanceof GithubError)
-        send(response, error.status, { error: { code: error.code, message: error.message } });
-      else
-        send(response, 400, {
-          error: { code: "GITHUB_ERROR", message: error instanceof Error ? error.message : String(error) },
-        });
-      return true;
+  const routes = createApp();
+  routes.onError(answerErrors(GithubError, "GITHUB_ERROR"));
+  routes.get("/v1/runtime/repos/token", (c) => {
+    if (!stored) {
+      log("warn", "github_token_unavailable", { reason: "not_logged_in" });
+      throw new GithubError(409, "GITHUB_NOT_LOGGED_IN", NOT_LOGGED_IN);
     }
-  }
+    return answer(c, 200, { token: stored.token, account: stored.account });
+  });
+  routes.post("/v1/runtime/repos/rejected", (c) => {
+    // A workspace's git reported GitHub refusing the token, so
+    // `adm system-log` shows a revoked login. `adm repos status` asks
+    // GitHub itself: the workspace may have used a token of its own.
+    logRejected();
+    return answer(c, 200, {});
+  });
+  routes.get("/v1/repos/status", async (c) => answer(c, 200, { github: await loginStatus() }));
+  routes.post("/v1/repos/create", async (c) => {
+    const value = await body(c.env.incoming);
+    return answer(c, 200, await createRepository(value.repo));
+  });
+  routes.post("/v1/repos/check", async (c) => {
+    const value = await body(c.env.incoming);
+    return answer(c, 200, await checkRepository(value.repo, value.ref));
+  });
+  routes.post("/v1/repos/dev-image", async (c) => {
+    const value = await body(c.env.incoming);
+    return answer(c, 200, await readDevImage(value.repo));
+  });
+  routes.post("/v1/repos/login", async (c) => {
+    const value = await body(c.env.incoming);
+    if (value.provider !== "github")
+      throw new GithubError(400, "INVALID_REQUEST", "only the github repository provider is available");
+    const id = randomUUID();
+    const operation: LoginOperation = { controller: new AbortController(), events: [], waiters: [] };
+    operations.set(id, operation);
+    void runLogin(operation);
+    return answer(c, 202, { operationId: id });
+  });
+  const login = "/v1/repos/login/:id{[0-9a-f-]+}";
+  const operationOf = (id: string) => {
+    const operation = operations.get(id);
+    if (!operation)
+      throw new GithubError(404, "LOGIN_NOT_FOUND", "login operation not found");
+    return operation;
+  };
+  routes.delete(login, (c) => {
+    const id = c.req.param("id");
+    const operation = operationOf(id);
+    operation.controller.abort();
+    for (const waiter of operation.waiters.splice(0)) waiter(undefined);
+    operations.delete(id);
+    return answer(c, 200, {});
+  });
+  routes.get(`${login}/events`, async (c) => {
+    const id = c.req.param("id");
+    const event = await nextEvent(operationOf(id), c.env.outgoing);
+    if (event === undefined) return RESPONSE_ALREADY_SENT;
+    const terminal = ["complete", "error"].includes((event as { type?: string }).type ?? "");
+    if (terminal) operations.delete(id);
+    return answer(c, 200, { event, done: terminal });
+  });
+  // Another method on a sign-in that is gone says so, too.
+  for (const path of [login, `${login}/events`])
+    routes.all(path, (c, next) => {
+      operationOf(c.req.param("id")!);
+      return next();
+    });
+  routes.post("/v1/repos/logout", async (c) => {
+    const value = await body(c.env.incoming);
+    if (value.provider !== "github")
+      throw new GithubError(400, "INVALID_REQUEST", "only the github repository provider is available");
+    const account = stored?.account ?? null;
+    await persist(undefined);
+    log("info", "github_logout", { account });
+    return answer(c, 200, {});
+  });
+  for (const path of ["/v1/repos/:rest{.*}", "/v1/runtime/repos/:rest{.*}"])
+    routes.all(path, () => {
+      throw new GithubError(404, "NOT_FOUND", "repository login route not found");
+    });
 
   return {
-    handle,
+    routes,
     async close() {
       closed = true;
       for (const operation of operations.values()) operation.controller.abort();
@@ -471,23 +512,10 @@ export async function createGithubAuthority({
   };
 }
 
-function send(response: ServerResponse, status: number, value: unknown) {
-  response.writeHead(status, { "content-type": "application/json" });
-  response.end(JSON.stringify(value));
-  return true;
-}
-
-async function body(request: IncomingMessage): Promise<any> {
-  const chunks: Buffer[] = [];
-  let size = 0;
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size > 4096) throw new GithubError(400, "INVALID_REQUEST", "request body too large");
-    chunks.push(Buffer.from(chunk));
-  }
-  try {
-    return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
-  } catch {
-    throw new GithubError(400, "INVALID_REQUEST", "request body must be JSON");
-  }
-}
+const body = jsonBodyReader(
+  {
+    tooLarge: () => new GithubError(413, "INVALID_REQUEST", "request body too large"),
+    notJson: () => new GithubError(400, "INVALID_REQUEST", "request body must be JSON"),
+  },
+  4096,
+);

@@ -374,6 +374,68 @@ test(
 );
 
 test(
+  "a repository's .dev-image is read from its default branch with the cluster login, up to a size, and no answer or log quotes more",
+  { timeout: 30000 },
+  async (t) => {
+    const directory = await mkdtemp(join(tmpdir(), "adm-dev-image-"));
+    const seen = [];
+    const github = createServer((request, response) => {
+      seen.push([request.url, request.headers.accept, request.headers.authorization]);
+      const [status, text] = {
+        "/repos/example/app/contents/.dev-image": [200, "ghcr.io/example/app-dev@sha256:0a\n"],
+        "/repos/example/huge/contents/.dev-image": [200, "PRIVATE ".repeat(1000)],
+        "/repos/example/broken/contents/.dev-image": [502, "PRIVATE"],
+      }[request.url] ?? [404, "PRIVATE"];
+      response.writeHead(status);
+      response.end(text);
+    });
+    github.listen(0, "127.0.0.1");
+    await once(github, "listening");
+    process.env.ADM_GITHUB_API_URL = `http://127.0.0.1:${github.address().port}`;
+    await writeFile(
+      join(directory, "github.json"),
+      JSON.stringify({ token: "gho_DEVIMAGEsecret01", account: "octo", loggedInAt: "2026-12-24T00:00:00Z" }),
+      { mode: 0o600 },
+    );
+    const logs = [];
+    const authority = await createProviderAuthAuthority({
+      authPath: join(directory, "auth.json"),
+      log: (line) => logs.push(line),
+    });
+    await new Promise((resolve) => authority.server.listen(0, "127.0.0.1", resolve));
+    t.after(async () => {
+      delete process.env.ADM_GITHUB_API_URL;
+      await authority.close();
+      await rm(directory, { recursive: true });
+    });
+    const read = async (repo) => {
+      const response = await fetch(`http://127.0.0.1:${authority.server.address().port}/v1/repos/dev-image`, {
+        method: "POST",
+        body: JSON.stringify({ repo }),
+      });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    assert.deepEqual(await read("example/app"), { text: "ghcr.io/example/app-dev@sha256:0a\n" });
+    // No ref: GitHub answers from the default branch.
+    assert.deepEqual(seen, [
+      ["/repos/example/app/contents/.dev-image", "application/vnd.github.raw+json", "Bearer gho_DEVIMAGEsecret01"],
+    ]);
+    const others = [
+      [await read("example/none"), { missing: true }],
+      [await read("example/huge"), { error: "the file is larger than 1024 bytes" }],
+      [await read("example/broken"), { error: "GitHub answered 502" }],
+    ];
+    for (const [answer, expected] of others) assert.deepEqual(answer, expected);
+    github.closeAllConnections();
+    await new Promise((resolve) => github.close(resolve));
+    const offline = await read("example/app");
+    assert.match(offline.error, /^could not ask GitHub: /);
+    assert.doesNotMatch(JSON.stringify([others, offline, logs]), /PRIVATE|gho_DEVIMAGEsecret01/);
+  },
+);
+
+test(
   "creating a new repository makes it private with the cluster login, on the user or the organization, and refuses names that exist",
   { timeout: 30000 },
   async (t) => {

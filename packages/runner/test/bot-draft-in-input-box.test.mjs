@@ -8,68 +8,9 @@ import { chmod, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
-import { noClaude, startClaudeBot, until, within } from "./claude-bot.mjs";
+import { botWithTerminal, noClaude, until } from "./claude-bot.mjs";
 
 const run = promisify(execFile);
-
-/** The bot, with the hands of someone at its Claude's terminal. */
-async function botWithTerminal(t, id) {
-  const bot = await startClaudeBot(t, id);
-  const tmux = async (...args) =>
-    (await run("tmux", args, { env: bot.env })).stdout;
-  const screen = () => tmux("capture-pane", "-p", "-t", "=claude:");
-  const input = (message, extra = {}) =>
-    bot.request(`/v1/workspaces/${id}/input`, "POST", { message, ...extra });
-  const press = (...keys) => tmux("send-keys", "-t", "=claude:", ...keys);
-  const type = (text) => tmux("send-keys", "-t", "=claude:", "-l", text);
-  const shows = (pattern) =>
-    until(
-      async () => pattern.test(await screen()),
-      `Claude's screen shows ${pattern}`,
-    );
-  const drafted = async (text) => {
-    await type(text);
-    await shows(new RegExp(`\\n[❯!]\\s${text}`));
-  };
-  return {
-    ...bot,
-    tmux,
-    screen,
-    press,
-    type,
-    shows,
-    drafted,
-    resize: (x, y) =>
-      tmux("resize-window", "-t", "=claude:", "-x", `${x}`, "-y", `${y}`),
-    input,
-    say: async (message, extra) => {
-      const sent = await input(message, extra);
-      assert.ok(sent.status < 300, `${message}: ${JSON.stringify(sent.body)}`);
-      return sent.body;
-    },
-    /** 409, at once, with nothing typed. */
-    refused: async (message, what, extra) => {
-      const sent = await input(message, extra);
-      assert.equal(sent.status, 409, `${what}: ${JSON.stringify(sent.body)}`);
-      assert.equal(sent.body.error.code, "CLAUDE_CODE_UNSENT_TEXT", what);
-      assert.match(sent.body.error.message, /[Nn]othing was typed/, what);
-      assert.match(sent.body.error.message, /again later/, what);
-      assert.doesNotMatch(await screen(), new RegExp(message), what);
-    },
-    /** The model got exactly this as a prompt of its own. */
-    read: (text) =>
-      within(
-        bot.api.waitFor((entry) => entry.text === text),
-        `Claude reads "${text}" and nothing else; it read ${JSON.stringify(bot.api.requests.map((entry) => entry.text))}`,
-      ),
-    neverSent: (text) =>
-      assert.doesNotMatch(
-        bot.api.requests.map((entry) => entry.text).join("\n"),
-        new RegExp(text),
-        "the draft was sent",
-      ),
-  };
-}
 
 test(
   "a prompt, a wakeup and a queued prompt arrive alone while a draft is in Claude's input box, and the draft stays",

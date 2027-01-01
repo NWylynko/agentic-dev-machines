@@ -12,7 +12,7 @@ impl MaintenanceFixture {
         self.as_pod(workspace, "activity", report);
     }
 
-    fn timeline(&self, arguments: &[&str]) -> Value {
+    pub(crate) fn timeline(&self, arguments: &[&str]) -> Value {
         let (stdout, _) = self.cli_ok(&[&["timeline", "--json"], arguments].concat());
         assert!(!stdout.contains(SECRET), "{stdout}");
         serde_json::from_str(&stdout).unwrap()

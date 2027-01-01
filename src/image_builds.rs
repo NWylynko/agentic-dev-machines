@@ -41,6 +41,9 @@ pub struct ImageBuild {
     /// Readable name from the image's labels: a `sha-` tag or a commit.
     pub build: Option<String>,
     pub adm_release: Option<String>,
+    /// When it was built, for the lifecycle to order two builds by.
+    #[serde(skip)]
+    pub created: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -85,6 +88,16 @@ pub fn build_digest(image: &str) -> Result<String> {
         Ok((digest, _)) => Ok(digest),
         Err(NotFound) => bail!("{image} is not in its registry"),
     }
+}
+
+/// What the build `image` names by digest is; none when its registry has no
+/// such build. Runs in the lifecycle.
+pub fn pinned_build(image: &str) -> Result<Option<ImageBuild>> {
+    let (repository, _, digest) = split_image(image);
+    let digest = digest.context("the image has no digest")?;
+    let registry = Registry::for_repository(repository)?;
+    let token = registry.pull_token()?;
+    Ok(registry.build(token.as_deref(), digest)?.ok())
 }
 
 pub(crate) fn routes() -> Router<Arc<Api>> {
@@ -326,6 +339,7 @@ impl Registry {
                         .map(|commit| format!("commit {}", commit.get(..12).unwrap_or(&commit)))
                 }),
             adm_release: label(ADM_RELEASE_LABEL),
+            created: config["created"].as_str().map(str::to_owned),
         }))
     }
 

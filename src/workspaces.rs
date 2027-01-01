@@ -7,10 +7,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::Path,
-    process::Stdio,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    process::{Child, Output, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
@@ -105,7 +107,8 @@ pub struct Workspace {
     pub repositories: bool,
     /// The shared repository bases volume this workspace mounts read-only
     /// (TASK-113). Set by the lifecycle when it creates a coding workspace
-    /// with the repositories sidecar; older workspaces have none.
+    /// with the repositories sidecar. Older workspaces have none, nor do those
+    /// created without Longhorn, which keep their own copy of a repository.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_bases: Option<RepositoryBasesVolume>,
     #[serde(default)]
@@ -133,6 +136,12 @@ pub struct Workspace {
     /// them in its messageManager path; the lifecycle delivers to `manager`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub previous_managers: Vec<String>,
+    /// The bot (immutable ID) whose createAgent made this workspace, from its
+    /// Pod's identity at admission (ADM-264). Never from a request, and nothing
+    /// changes it: unlike `manager`, neither `adopt_agent` nor `--manager`. None
+    /// for a person's workspace and for one from before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by_bot: Option<String>,
     /// `claude` when Claude Code works here instead of Pi; none is Pi
     /// (TASK-141, `src/claude_agents.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,6 +160,11 @@ pub struct Workspace {
     /// from before ADM-218, is every connector.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connectors: Option<Vec<String>>,
+    /// A connector that only this bot has, beside no installation one: it was
+    /// made with a bot maker's key (ADM-386, `src/bot_maker.rs`). Its token is
+    /// never here, since records are shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_connector: Option<crate::bot_maker::OwnConnector>,
     /// The template it was created from, by its name then (ADM-84).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -169,6 +183,16 @@ pub struct Workspace {
     /// `adm create --skip-queue` (ADM-197): never waits in the agent queue.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub skip_queue: bool,
+    /// `adm create --no-control` (ADM-378): a bot that can't use coding agents or
+    /// message other bots. Set at create and changed by nothing; the lifecycle
+    /// decides by it for each request of the bot's Pod (`src/no_control.rs`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_control: bool,
+    /// `adm create --role bot --browser` (ADM-404): the release's `adm-code`
+    /// image of this bot's separate browser Pod, filled in by the lifecycle
+    /// from `ADM_CODE_IMAGE` and never taken from a caller. None means no browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_image: Option<String>,
     /// What the agent asked Kueue for, when the cluster queues coding agents
     /// (`src/agent_queue.rs`); none when it started straight away.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -195,6 +219,10 @@ pub struct Workspace {
     pub waiting_prompts: u64,
     pub created_at: u64,
     pub last_error: Option<String>,
+    /// The last prompt a start brought, if the agent refused it and has taken
+    /// none since (ADM-322).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused_prompt: Option<crate::refused_prompt::RefusedPrompt>,
 }
 
 /// GitHub's and Anthropic's base URLs. Set only in the CI cluster, from the
@@ -214,9 +242,14 @@ pub fn repository_bases_volume_name(w: &Workspace) -> String {
     format!("{}-repository-bases", w.namespace)
 }
 
-/// Looks up the CSI volume of the lifecycle's shared bases claim. A coding
-/// workspace with the sidecar cannot start without it.
-fn resolve_repository_bases(cli: &Cli) -> Result<RepositoryBasesVolume> {
+/// Looks up the CSI volume of the lifecycle's shared bases claim. `None` when
+/// workspaces can't share it (ADM-295): without Longhorn, or when the claim
+/// was made before Longhorn was added. Each then clones its own copy.
+/// Otherwise a coding workspace with the sidecar cannot start without it.
+fn resolve_repository_bases(cli: &Cli) -> Result<Option<RepositoryBasesVolume>> {
+    if crate::longhorn_storage::runs_without_longhorn(cli) {
+        return Ok(None);
+    }
     let namespace =
         std::env::var("ADM_LIFECYCLE_NAMESPACE").unwrap_or_else(|_| "adm-system".to_owned());
     let claim: Value = serde_json::from_slice(&kubectl(
@@ -232,19 +265,28 @@ fn resolve_repository_bases(cli: &Cli) -> Result<RepositoryBasesVolume> {
         ],
         None,
     )?)?;
+    if claim["spec"]["accessModes"]
+        .as_array()
+        .is_some_and(|modes| !modes.contains(&json!("ReadWriteMany")))
+    {
+        return Ok(None);
+    }
     let volume = claim["spec"]["volumeName"].as_str().filter(|_| claim["status"]["phase"] == "Bound").with_context(|| format!("the shared repository bases volume (PersistentVolumeClaim adm-repository-bases in {namespace}) is not bound; it needs a ReadWriteMany StorageClass, see deploy/storage.md"))?;
     let volume: Value =
         serde_json::from_slice(&kubectl(cli, &["get", "pv", volume, "-o", "json"], None)?)?;
-    Ok(RepositoryBasesVolume {
-        driver: volume["spec"]["csi"]["driver"]
-            .as_str()
-            .context("the repository bases volume is not a CSI volume")?
-            .to_owned(),
+    let driver = volume["spec"]["csi"]["driver"]
+        .as_str()
+        .context("the repository bases volume is not a CSI volume")?;
+    if driver != crate::longhorn_storage::LONGHORN_PROVISIONER {
+        return Ok(None);
+    }
+    Ok(Some(RepositoryBasesVolume {
+        driver: driver.to_owned(),
         volume_handle: volume["spec"]["csi"]["volumeHandle"]
             .as_str()
             .context("the repository bases volume has no CSI volume handle")?
             .to_owned(),
-    })
+    }))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -299,6 +341,8 @@ pub struct CreateOptions {
     pub workspace_image: String,
     #[arg(skip = default_repositories_image())]
     pub repositories_image: String,
+    #[arg(skip = default_code_image())]
+    pub browser_image: String,
     /// StorageClass; otherwise use the configured default or adm-replicated.
     #[arg(long, default_value = "adm-replicated", hide_default_value = true)]
     pub storage_class: String,
@@ -328,7 +372,7 @@ pub struct CreateOptions {
     /// Starting Git ref for a new branch; defaults to the remote default branch.
     #[arg(long, requires_all = ["repo", "branch"])]
     pub base: Option<String>,
-    /// The agent's model, one its harness can run; otherwise the installation's default-model-pi or default-model-claude (adm settings).
+    /// The agent's model, one its harness can run; otherwise the installation's default-model-pi, default-model-claude or default-model-agy (adm settings).
     #[arg(long)]
     pub model: Option<String>,
     /// IANA timezone for the workspace clock; otherwise the installation's default-timezone (adm settings), else UTC.
@@ -355,13 +399,13 @@ pub struct CreateOptions {
         conflicts_with = "mcp"
     )]
     pub with_mcp: Option<Vec<String>>,
-    /// Which agent works here: pi, or claude for a Claude Code agent that takes adm prompt
-    /// instead of Pi (needs adm login claude; --prompt unless you attach), or none for a
-    /// coding workspace with no agent, just a shell. Default: the installation's
-    /// default-harness (adm settings).
-    #[arg(long, value_parser = ["pi", "claude", "none"], conflicts_with = "herdr")]
+    /// Which agent works here: pi, claude for Claude Code (needs adm login claude; --prompt
+    /// unless you attach), agy for Antigravity CLI over ACP (coding workspaces only; needs
+    /// adm login agy), or none for a coding workspace with no agent, just a shell. Default:
+    /// the installation's default-harness (adm settings).
+    #[arg(long, value_parser = ["pi", "claude", "agy", "none"], conflicts_with = "herdr")]
     pub harness: Option<String>,
-    /// A Claude Code agent's first task (harness claude, named or from default-harness).
+    /// The first task of a Claude Code or agy coding agent (named or from default-harness).
     #[arg(long, value_name = "TEXT")]
     pub prompt: Option<String>,
     /// The Tracker ticket this coding agent works on (e.g. ADM-184). When the cluster
@@ -370,6 +414,15 @@ pub struct CreateOptions {
     /// starts straight away.
     #[arg(long, value_name = "KEY")]
     pub ticket: Option<String>,
+    /// Bot only: it can't see, start, prompt, stop or destroy coding agents, or message other
+    /// bots, whatever it runs in its shell. Other bots can still message it. For a bot that
+    /// reads what strangers write. It can't be changed after create.
+    #[arg(long)]
+    pub no_control: bool,
+    /// Bot only: give it a headless Chromium browser in a separate, isolated Pod that can reach
+    /// only the public internet. Works with and without --no-control.
+    #[arg(long)]
+    pub browser: bool,
     /// Start straight away, outside the coding-agent queue, even with --ticket or --manager.
     /// The workspace takes no agent slot.
     #[arg(long)]
@@ -411,6 +464,19 @@ pub(crate) fn default_workspace_image() -> String {
 
 pub(crate) fn default_repositories_image() -> String {
     "ghcr.io/nwylynko/agentic-dev-machines/adm-repositories:latest".into()
+}
+
+fn default_code_image() -> String {
+    "ghcr.io/nwylynko/agentic-dev-machines/adm-code:latest".into()
+}
+
+/// Only a bot gets a separate browser Pod (`--browser`, ADM-404).
+pub(crate) fn require_bot_for_browser(role: &str, browser: bool) -> Result<()> {
+    ensure!(
+        role == "bot" || !browser,
+        "--browser is only for bots: pass --role bot (coding workspaces already have a built-in browser)"
+    );
+    Ok(())
 }
 
 pub fn validate_repository_ref(repository: &str) -> Result<(&str, &str)> {
@@ -518,6 +584,8 @@ impl CreateOptions {
 
     pub fn workspace(&self) -> Result<Workspace> {
         validate_name(&self.name)?;
+        crate::no_control::require_bot(&self.role, self.no_control)?;
+        require_bot_for_browser(&self.role, self.browser)?;
         validate_repository_selection(
             self.selected_repo().map(String::as_str),
             self.branch.as_deref(),
@@ -597,6 +665,7 @@ impl CreateOptions {
             herdr_space: self.herdr_space.clone(),
             manager: self.manager.clone(),
             previous_managers: Vec::new(),
+            created_by_bot: None,
             // Pi is the default and stored as none, like a bot's createAgent.
             // An explicit --harness pi is sent as pi, so the lifecycle does
             // not apply the installation's default-harness (TASK-255).
@@ -604,11 +673,14 @@ impl CreateOptions {
             prompt: self.prompt.clone(),
             effort: self.effort.clone(),
             connectors: self.mcp.clone(),
+            own_connector: None,
             template: self.template.clone(),
             hidden_tools: Vec::new(),
             ticket: self.ticket.clone(),
             ticket_url: None,
             skip_queue: self.skip_queue,
+            no_control: self.no_control,
+            browser_image: self.browser.then(|| self.browser_image.clone()),
             queue: None,
             lost_node: None,
             stopped_at: None,
@@ -618,6 +690,7 @@ impl CreateOptions {
             waiting_prompts: 0,
             created_at: now(),
             last_error: None,
+            refused_prompt: None,
         })
     }
 }
@@ -744,6 +817,31 @@ pub(crate) fn insert_operation(
     Ok(())
 }
 
+pub(crate) fn store_exists(path: &Path) -> bool {
+    path.join("workspaces.sqlite").exists()
+}
+
+/// The highest fencing token a lifecycle has opened this store with; 0 for a
+/// store that isn't there yet.
+pub(crate) fn stored_fencing_token(path: &Path) -> Result<u64> {
+    if !store_exists(path) {
+        return Ok(0);
+    }
+    let connection = Connection::open(path.join("workspaces.sqlite"))?;
+    connection.busy_timeout(BUSY_TIMEOUT)?;
+    if !connection.table_exists(None, "lifecycle_owner")? {
+        return Ok(0);
+    }
+    let token = connection
+        .query_row(
+            "SELECT fencing_token FROM lifecycle_owner WHERE singleton=1",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?;
+    Ok(token.unwrap_or(0) as u64)
+}
+
 pub(crate) fn ensure_store_fence(connection: &Connection, fencing_token: u64) -> Result<()> {
     let latest: i64 = connection.query_row(
         "SELECT fencing_token FROM lifecycle_owner WHERE singleton=1",
@@ -798,6 +896,37 @@ fn asks_for_same_connectors(
     ))
 }
 
+/// It holds the tokens of bots' own connectors (ADM-386). SQLite gives the files
+/// that it makes beside it the same mode.
+fn only_for_its_owner(database: &Path) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    // Never open one that exists: closing it again drops SQLite's locks on it in this whole process.
+    match fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(database)
+    {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        created => drop(created.context("create the lifecycle's database")?),
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let mut file = database.as_os_str().to_owned();
+        file.push(suffix);
+        match fs::metadata(&file) {
+            Ok(found) if found.permissions().mode() & 0o077 != 0 => {
+                match fs::set_permissions(&file, fs::Permissions::from_mode(0o600)) {
+                    // The last other connection has just removed it.
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    changed => changed.context("make the lifecycle's database private")?,
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// How long each write waits for another one before it fails as busy. A request
 /// can wait this long to open the store and again for its own write.
 pub const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -808,16 +937,22 @@ impl WorkspaceStore {
     }
     pub fn open_fenced(path: &Path, fencing_token: u64) -> Result<Self> {
         fs::create_dir_all(path)?;
-        let connection = Connection::open(path.join("workspaces.sqlite"))?;
+        let database = path.join("workspaces.sqlite");
+        only_for_its_owner(&database)?;
+        let connection = Connection::open(database)?;
         connection.busy_timeout(BUSY_TIMEOUT)?;
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY,name TEXT NOT NULL,phase TEXT NOT NULL,spec TEXT NOT NULL,fencing_token INTEGER NOT NULL DEFAULT 0);CREATE UNIQUE INDEX IF NOT EXISTS active_workspace_names ON workspaces(name) WHERE phase!='deleted'; CREATE TABLE IF NOT EXISTS lifecycle_operations(operation_id TEXT PRIMARY KEY,kind TEXT NOT NULL,request TEXT NOT NULL,workspace_id TEXT NOT NULL,status TEXT NOT NULL,accepted_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,stage TEXT,last_error TEXT,timings TEXT NOT NULL DEFAULT '{}',fencing_token INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS runtime_leases(workspace_id TEXT PRIMARY KEY,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,expires_at INTEGER NOT NULL,lifecycle_fencing_token INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS runtime_lease_revocations(workspace_id TEXT NOT NULL,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,operation_id TEXT NOT NULL,PRIMARY KEY(workspace_id,holder)); CREATE TABLE IF NOT EXISTS runtime_maintenance(singleton INTEGER PRIMARY KEY CHECK(singleton=1),maintenance_id TEXT NOT NULL,expires_at INTEGER NOT NULL,lifecycle_fencing_token INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS runtime_maintenance_leases(maintenance_id TEXT NOT NULL,workspace_id TEXT NOT NULL,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,expires_at INTEGER NOT NULL,acknowledged INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(maintenance_id,workspace_id)); CREATE TABLE IF NOT EXISTS lifecycle_owner(singleton INTEGER PRIMARY KEY CHECK(singleton=1),fencing_token INTEGER NOT NULL);")?;
+        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY,name TEXT NOT NULL,phase TEXT NOT NULL,spec TEXT NOT NULL,fencing_token INTEGER NOT NULL DEFAULT 0);CREATE UNIQUE INDEX IF NOT EXISTS active_workspace_names ON workspaces(name) WHERE phase!='deleted'; CREATE TABLE IF NOT EXISTS lifecycle_operations(operation_id TEXT PRIMARY KEY,kind TEXT NOT NULL,request TEXT NOT NULL,workspace_id TEXT NOT NULL,status TEXT NOT NULL,accepted_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,stage TEXT,last_error TEXT,timings TEXT NOT NULL DEFAULT '{}',fencing_token INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS runtime_leases(workspace_id TEXT PRIMARY KEY,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,expires_at INTEGER NOT NULL,lifecycle_fencing_token INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS runtime_lease_revocations(workspace_id TEXT NOT NULL,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,operation_id TEXT NOT NULL,PRIMARY KEY(workspace_id,holder)); CREATE TABLE IF NOT EXISTS runtime_maintenance(singleton INTEGER PRIMARY KEY CHECK(singleton=1),maintenance_id TEXT NOT NULL,expires_at INTEGER NOT NULL,lifecycle_fencing_token INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS runtime_maintenance_leases(maintenance_id TEXT NOT NULL,workspace_id TEXT NOT NULL,holder TEXT NOT NULL,fencing_token INTEGER NOT NULL,expires_at INTEGER NOT NULL,acknowledged INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(maintenance_id,workspace_id)); CREATE TABLE IF NOT EXISTS lifecycle_owner(singleton INTEGER PRIMARY KEY CHECK(singleton=1),fencing_token INTEGER NOT NULL);")?;
         connection.execute_batch(crate::repo_registry::REGISTRY_TABLES)?;
         connection.execute_batch(crate::external_mcp::EXTERNAL_MCP_TABLES)?;
         connection.execute_batch(crate::settings::SETTINGS_TABLES)?;
         connection.execute_batch(crate::templates::TEMPLATE_TABLES)?;
+        connection.execute_batch(crate::dev_images::DEV_IMAGE_TABLES)?;
         connection.execute_batch(crate::workspace_power::POWER_TABLES)?;
         connection.execute_batch(crate::bot_messages::BOT_MESSAGE_TABLES)?;
+        connection.execute_batch(crate::bot_keys::BOT_KEY_TABLES)?;
+        connection.execute_batch(crate::bot_maker::BOT_MAKER_TABLES)?;
         connection.execute_batch(crate::agent_states::AGENT_STATE_TABLES)?;
+        connection.execute_batch(crate::token_use::TOKEN_USE_TABLES)?;
         connection.execute(
             "INSERT INTO lifecycle_owner(singleton,fencing_token) VALUES(1,?1) ON CONFLICT(singleton) DO UPDATE SET fencing_token=MAX(lifecycle_owner.fencing_token,excluded.fencing_token)",
             [fencing_token as i64],
@@ -828,6 +963,23 @@ impl WorkspaceStore {
         };
         store.import_workspace_catalogs()?;
         Ok(store)
+    }
+    /// Checks that no newer lifecycle owner has taken over the database.
+    pub(crate) fn check_store_fence(&self) -> Result<()> {
+        ensure_store_fence(&self.connection, self.fencing_token)
+    }
+    /// Runs `change` in one transaction, with this lifecycle's fencing token.
+    pub(crate) fn change<T>(
+        &mut self,
+        change: impl FnOnce(&Connection, i64) -> Result<T>,
+    ) -> Result<T> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        ensure_store_fence(&transaction, self.fencing_token)?;
+        let changed = change(&transaction, self.fencing_token as i64)?;
+        transaction.commit()?;
+        Ok(changed)
     }
     pub fn admit_lifecycle_operation(
         &mut self,
@@ -1028,7 +1180,7 @@ impl WorkspaceStore {
                     "workspace {} is not ready for an image update",
                     workspace.name
                 );
-                workspace.apply_update(request);
+                workspace.apply_update(request, &transaction)?;
                 workspace.last_error = None;
                 let changed = transaction.execute(
                     "UPDATE workspaces SET spec=?2,fencing_token=?3 WHERE id=?1 AND phase IN ('ready','stopped') AND fencing_token<=?3",
@@ -2085,37 +2237,6 @@ impl WorkspaceStore {
             params![w.id, w.phase, serde_json::to_string(w)?, expected, self.fencing_token as i64],
         )? == 1)
     }
-    pub fn admit_if_provisioning(
-        &mut self,
-        w: &Workspace,
-        admit: impl FnOnce() -> Result<()>,
-    ) -> Result<()> {
-        let transaction = self
-            .connection
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        ensure_store_fence(&transaction, self.fencing_token)?;
-        let phase =
-            transaction.query_row("SELECT phase FROM workspaces WHERE id=?1", [&w.id], |row| {
-                row.get::<_, String>(0)
-            })?;
-        ensure!(
-            phase == "provisioning",
-            "workspace {} is no longer being provisioned (phase: {phase})",
-            w.name
-        );
-        admit()?;
-        let changed = transaction.execute(
-            "UPDATE workspaces SET phase=?2,spec=?3,fencing_token=?4 WHERE id=?1 AND phase='provisioning' AND fencing_token<=?4",
-            params![w.id, w.phase, serde_json::to_string(w)?, self.fencing_token as i64],
-        )?;
-        ensure!(
-            changed == 1,
-            "workspace {} changed during admission",
-            w.name
-        );
-        transaction.commit()?;
-        Ok(())
-    }
     pub fn list(&self, all: bool) -> Result<Vec<Workspace>> {
         let mut s = self.connection.prepare(if all {
             "SELECT spec FROM workspaces ORDER BY rowid"
@@ -2144,11 +2265,48 @@ impl WorkspaceStore {
 }
 
 pub fn kubectl(cli: &Cli, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
-    kubectl_with_timeout(cli, args, input, false)
+    kubectl_with_timeout(cli, args, input, false, None)
 }
 
 pub fn kubectl_bounded(cli: &Cli, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
-    kubectl_with_timeout(cli, args, input, true)
+    kubectl_with_timeout(cli, args, input, true, None)
+}
+
+/// How long `adm list` waits for one kubectl. `--request-timeout` limits a
+/// request to the API and not the process, which a busy node can hold up for
+/// longer (ADM-315).
+const LIST_READ_LIMIT: Duration = Duration::from_secs(5);
+
+/// `kubectl_bounded` for what a list of workspaces reads: ended after
+/// `LIST_READ_LIMIT`.
+pub fn kubectl_for_list(cli: &Cli, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+    kubectl_with_timeout(cli, args, input, true, Some(LIST_READ_LIMIT))
+}
+
+/// The output of a child with piped stdout and stderr, or None when it was
+/// still running after `limit` and has been killed.
+fn output_within(mut child: Child, limit: Duration) -> Result<Option<Output>> {
+    fn read(mut pipe: impl Read, _open: mpsc::Sender<()>) -> std::io::Result<Vec<u8>> {
+        let mut bytes = Vec::new();
+        pipe.read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+    let (stdout, stderr) = (child.stdout.take().unwrap(), child.stderr.take().unwrap());
+    // Nothing is ever sent: the channel closes when both pipes have ended.
+    let (open, ended) = mpsc::channel();
+    let also_open = open.clone();
+    let stdout = thread::spawn(move || read(stdout, open));
+    let stderr = thread::spawn(move || read(stderr, also_open));
+    if ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Timeout) {
+        child.kill()?;
+        child.wait()?;
+        return Ok(None);
+    }
+    Ok(Some(Output {
+        status: child.wait()?,
+        stdout: stdout.join().expect("read kubectl's stdout")?,
+        stderr: stderr.join().expect("read kubectl's stderr")?,
+    }))
 }
 
 fn kubectl_with_timeout(
@@ -2156,6 +2314,7 @@ fn kubectl_with_timeout(
     args: &[&str],
     input: Option<&[u8]>,
     bounded: bool,
+    limit: Option<Duration>,
 ) -> Result<Vec<u8>> {
     cli.check_lifecycle_fence()?;
     let mut command = cli.kubectl_command()?;
@@ -2179,7 +2338,6 @@ fn kubectl_with_timeout(
     if let Some(input) = input {
         child.stdin.take().unwrap().write_all(input)?;
     }
-    let output = child.wait_with_output()?;
     let display_args = args
         .iter()
         .map(|argument| {
@@ -2191,6 +2349,15 @@ fn kubectl_with_timeout(
         })
         .collect::<Vec<_>>()
         .join(" ");
+    let output = match limit {
+        None => child.wait_with_output()?,
+        Some(limit) => output_within(child, limit)?.with_context(|| {
+            format!(
+                "kubectl {display_args}: gave no answer within {} s",
+                limit.as_secs()
+            )
+        })?,
+    };
     ensure!(
         output.status.success(),
         "kubectl {}: {}",
@@ -2288,6 +2455,129 @@ fn docker_engine_items(w: &Workspace, lifecycle_namespace: &str) -> Vec<Value> {
     let ingress = json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":{"name":"docker-engine","namespace":w.namespace,"labels":labels},"spec":{"podSelector":{"matchLabels":labels},"policyTypes":["Ingress"],"ingress":[{"from":[{"podSelector":{"matchLabels":workspace_selector}}]}]}});
     let egress = json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":{"name":"docker-engine-egress","namespace":w.namespace,"labels":labels},"spec":{"podSelector":{"matchLabels":workspace_selector},"policyTypes":["Egress"],"egress":[{"to":[{"podSelector":{"matchLabels":labels}}]}]}});
     vec![ids, deployment, service, ingress, egress]
+}
+
+const BROWSER_PORT: u16 = 8931;
+const BROWSER_URL: &str = "http://browser:8931/mcp";
+
+/// The browser Pod's labels deliberately omit `adm.dev/workspace-id` and
+/// `adm.dev/role`: every workspace Pod lookup keys on those, and the browser
+/// must never be taken for the bot runtime (`docker_engine_labels`).
+fn browser_labels(w: &Workspace) -> Value {
+    json!({"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/browser-of":w.id})
+}
+
+/// What a bot's browser Pod may talk to (ADM-404): ingress only from the bot's
+/// own Pod on port 8931; egress only DNS in kube-system and TCP 80/443 to the
+/// public internet (private ranges and the cluster's own addresses closed,
+/// never `egress-allowed-cidrs` or the Kubernetes API). Re-applied by
+/// `workspace_egress::apply` whenever the cluster's addresses change.
+pub(crate) fn browser_isolation_policy(
+    w: &Workspace,
+    egress_policy: &crate::workspace_egress::EgressPolicy,
+) -> Value {
+    let browser = browser_labels(w);
+    let bot = labels(w);
+    let mut public_web = egress_policy.public_internet_rule();
+    public_web["ports"] = json!([{"protocol":"TCP","port":80},{"protocol":"TCP","port":443}]);
+    json!({
+        "apiVersion":"networking.k8s.io/v1",
+        "kind":"NetworkPolicy",
+        "metadata":{"name":"browser-isolation","namespace":w.namespace,"labels":browser},
+        "spec":{
+            "podSelector":{"matchLabels":browser},
+            "policyTypes":["Ingress","Egress"],
+            "ingress":[{
+                "from":[{"podSelector":{"matchLabels":bot}}],
+                "ports":[{"protocol":"TCP","port":BROWSER_PORT}],
+            }],
+            "egress":[
+                {
+                    "to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}}}],
+                    "ports":[{"protocol":"UDP","port":53},{"protocol":"TCP","port":53}],
+                },
+                public_web,
+            ],
+        },
+    })
+}
+
+/// A bot's separate browser Pod (`adm create --role bot --browser`, ADM-404):
+/// unprivileged, user-namespaced, no volumes, no ServiceAccount token, no ADM
+/// environment or Secrets, running `adm-browser-mcp --serve 8931 browser`.
+/// Names its own requests and limits so LimitRange `workspace-size` and
+/// `adm resize` leave it alone.
+fn browser_items(
+    w: &Workspace,
+    browser_image: &str,
+    egress_policy: &crate::workspace_egress::EgressPolicy,
+) -> Vec<Value> {
+    let browser = browser_labels(w);
+    let bot = labels(w);
+    let container = json!({
+        "name":"browser",
+        "image":browser_image,
+        "imagePullPolicy":"IfNotPresent",
+        "command":["/usr/bin/tini","--","/usr/local/bin/adm-browser-mcp","/tmp/browser","--serve","8931","browser"],
+        "ports":[{"name":"http","containerPort":BROWSER_PORT}],
+        "securityContext":{
+            "runAsUser":1000,
+            "runAsGroup":1000,
+            "runAsNonRoot":true,
+            "allowPrivilegeEscalation":false,
+            "capabilities":{"drop":["ALL"]},
+            "seccompProfile":{"type":"RuntimeDefault"},
+        },
+        "resources":{
+            "requests":{"cpu":"50m","memory":"128Mi"},
+            "limits":{"cpu":"1","memory":"1536Mi","ephemeral-storage":"2Gi"},
+        },
+        "readinessProbe":{"tcpSocket":{"port":BROWSER_PORT},"periodSeconds":2},
+    });
+    let deployment = json!({
+        "apiVersion":"apps/v1",
+        "kind":"Deployment",
+        "metadata":{"name":"browser","namespace":w.namespace,"labels":browser},
+        "spec":{
+            "replicas":replicas(w),
+            "strategy":{"type":"Recreate"},
+            "selector":{"matchLabels":browser},
+            "template":{
+                "metadata":{"labels":browser},
+                "spec":{
+                    "hostUsers":false,
+                    "automountServiceAccountToken":false,
+                    "enableServiceLinks":false,
+                    "terminationGracePeriodSeconds":30,
+                    "containers":[container],
+                },
+            },
+        },
+    });
+    let service = json!({
+        "apiVersion":"v1",
+        "kind":"Service",
+        "metadata":{"name":"browser","namespace":w.namespace,"labels":browser},
+        "spec":{
+            "selector":browser,
+            "ports":[{"name":"http","port":BROWSER_PORT,"targetPort":BROWSER_PORT}],
+        },
+    });
+    let isolation = browser_isolation_policy(w, egress_policy);
+    let access = json!({
+        "apiVersion":"networking.k8s.io/v1",
+        "kind":"NetworkPolicy",
+        "metadata":{"name":"browser-access","namespace":w.namespace,"labels":browser},
+        "spec":{
+            "podSelector":{"matchLabels":bot},
+            "policyTypes":["Egress"],
+            "egress":[{
+                "to":[{"podSelector":{"matchLabels":browser}}],
+                "ports":[{"protocol":"TCP","port":BROWSER_PORT}],
+            }],
+        },
+    });
+    vec![isolation, access, deployment, service]
 }
 
 pub(crate) fn labels(w: &Workspace) -> Value {
@@ -2437,12 +2727,23 @@ pub(crate) fn isolation_policy(
     if w.role == "coding" {
         // The Docker engine pulls Docker Hub images through the image cache.
         egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":lifecycle_namespace}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":IMAGE_CACHE_NAME}}}],"ports":[{"protocol":"TCP","port":IMAGE_CACHE_PORT}]}));
+        if crate::is_agy(w) {
+            egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":lifecycle_namespace}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":AGY_GATEWAY_NAME}}}],"ports":[{"protocol":"TCP","port":AGY_GATEWAY_PORT}]}));
+        }
         ingress.push(json!({"from":[{"namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"bot"}},"podSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"bot"}}}],"ports":[{"protocol":"TCP","port":7432}]}));
-    } else {
+    } else if !w.no_control {
         egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}},"podSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}}}],"ports":[{"protocol":"TCP","port":7432}]}));
     }
+    // NetworkPolicies only add up, so for a bot with a browser Pod, keep
+    // workspace-isolation off the browser Pod (ADM-404); every other workspace
+    // keeps `{}` unchanged.
+    let pod_selector = if w.browser_image.is_some() {
+        json!({"matchExpressions":[{"key":"adm.dev/browser-of","operator":"DoesNotExist"}]})
+    } else {
+        json!({})
+    };
     Ok(
-        json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":metadata(w,"workspace-isolation"),"spec":{"podSelector":{},"policyTypes":["Ingress","Egress"],"ingress":ingress,"egress":egress}}),
+        json!({"apiVersion":"networking.k8s.io/v1","kind":"NetworkPolicy","metadata":metadata(w,"workspace-isolation"),"spec":{"podSelector":pod_selector,"policyTypes":["Ingress","Egress"],"ingress":ingress,"egress":egress}}),
     )
 }
 
@@ -2479,7 +2780,9 @@ pub(crate) fn manifest(
     // runner's default and is never written. With none (TASK-268) the runner
     // opens no agent.
     if let Some(
-        harness @ (crate::claude_agents::CLAUDE_HARNESS | crate::claude_agents::NO_AGENT_HARNESS),
+        harness @ (crate::claude_agents::CLAUDE_HARNESS
+        | crate::claude_agents::AGY_HARNESS
+        | crate::claude_agents::NO_AGENT_HARNESS),
     ) = w.harness.as_deref()
     {
         workspace_config["harness"] = json!(harness);
@@ -2487,12 +2790,24 @@ pub(crate) fn manifest(
     if let Some(effort) = &w.effort {
         workspace_config["effort"] = json!(effort);
     }
+    // For what the bot is told and shown; the lifecycle reads the record.
+    if w.no_control {
+        workspace_config["noControl"] = json!(true);
+    }
+    if w.browser_image.is_some() {
+        workspace_config["browserUrl"] = json!(BROWSER_URL);
+    }
+    // Its first message says who it is (ADM-386).
+    if w.own_connector.is_some() {
+        workspace_config["onboarding"] = json!(false);
+    }
     if !w.hidden_tools.is_empty() {
         workspace_config["hiddenTools"] = json!(w.hidden_tools);
     }
     let runtime_config = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":metadata(w,"workspace-runtime"),"data":{"workspace.json":serde_json::to_string(&workspace_config)?}});
     let service = json!({"apiVersion":"v1","kind":"Service","metadata":metadata(w,"workspace"),"spec":{"selector":labels,"ports":[{"name":"http","port":7432,"targetPort":7432}]}});
-    let mounts = vec![
+    let is_agy_coding = w.role == "coding" && crate::is_agy(w);
+    let mut mounts = vec![
         json!({"name":"work","mountPath":"/workspace","mountPropagation":"HostToContainer"}),
         // On the scratch disk, not an emptyDir: `kubectl drain` refuses a node
         // whose Pods have one (ADM-126).
@@ -2501,12 +2816,18 @@ pub(crate) fn manifest(
         json!({"name":"runtime-token","mountPath":"/var/run/secrets/kubernetes.io/serviceaccount","readOnly":true}),
         json!({"name":"scratch","mountPath":SCRATCH_MOUNT}),
     ];
-    let volumes = vec![
+    let mut volumes = vec![
         json!({"name":"work","persistentVolumeClaim":{"claimName":"work"}}),
         scratch_volume(&labels),
         json!({"name":"runtime-config","configMap":{"name":"workspace-runtime","items":[{"key":"workspace.json","path":"workspace.json"}]}}),
         json!({"name":"runtime-token","projected":{"sources":[{"serviceAccountToken":{"audience":"adm-lifecycle","expirationSeconds":3600,"path":"token"}}]}}),
     ];
+    if is_agy_coding {
+        mounts.push(
+            json!({"name":"agy-gateway-token","mountPath":AGY_GATEWAY_TOKEN_MOUNT,"readOnly":true}),
+        );
+        volumes.push(json!({"name":"agy-gateway-token","projected":{"sources":[{"serviceAccountToken":{"audience":AGY_GATEWAY_NAME,"expirationSeconds":3600,"path":"token"}}]}}));
+    }
     // workingDir is never /repos: runc (root) cannot stat the sidecar's UID 1000 FUSE catalog there.
     let mut dev = json!({"name":workspace_container_name(&w.role),"image":w.image,"imagePullPolicy":"IfNotPresent","workingDir":"/workspace","ports":[{"name":"http","containerPort":7432}],"securityContext":workspace_security_context(),"resizePolicy":IN_PLACE_RESIZE.clone(),"volumeMounts":mounts,"readinessProbe":{"httpGet":{"path":"/ready","port":7432},"periodSeconds":1,"failureThreshold":6},"livenessProbe":{"httpGet":{"path":"/health","port":7432},"initialDelaySeconds":10,"periodSeconds":10,"failureThreshold":3}});
     let lifecycle_url =
@@ -2536,11 +2857,19 @@ pub(crate) fn manifest(
         env.push(json!({"name":"DOCKER_HOST","value":DOCKER_SOCKET}));
         // Testcontainers otherwise looks for published ports on localhost.
         env.push(json!({"name":"TESTCONTAINERS_HOST_OVERRIDE","value":"docker"}));
+        // The project's scripts/dejavu compares this with the repo's .dev-image.
+        env.push(json!({"name":"DEV_IMAGE","value":w.image}));
+        if is_agy_coding {
+            let agy_gateway_url = format!(
+                "http://{AGY_GATEWAY_NAME}.{lifecycle_namespace}.svc.cluster.local:{AGY_GATEWAY_PORT}"
+            );
+            env.push(json!({"name":"ADM_AGY_GATEWAY_URL","value":agy_gateway_url}));
+            env.push(json!({"name":"ADM_AGY_GATEWAY_TOKEN_FILE","value":AGY_GATEWAY_TOKEN_FILE}));
+        }
     }
     for reference in &w.credential_env {
         dev["env"].as_array_mut().unwrap().push(json!({"name":reference.name,"valueFrom":{"secretKeyRef":{"name":reference.secret_name,"key":reference.key}}}));
     }
-    let mut volumes = volumes;
     let mut sidecar_mounts = vec![
         json!({"name":"work","mountPath":"/workspace","mountPropagation":"Bidirectional"}),
         json!({"name":"runtime-token","mountPath":"/var/run/secrets/kubernetes.io/serviceaccount","readOnly":true}),
@@ -2610,7 +2939,11 @@ pub(crate) fn manifest(
             .unwrap()
             .push(crate::node_cache::bot_mount());
     }
-    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata(w,"workspace"),"spec":{"replicas":replicas(w),"progressDeadlineSeconds":crate::pod_wait::PROGRESS_DEADLINE_SECONDS,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"serviceAccountName":"adm-runtime","automountServiceAccountToken":false,"terminationGracePeriodSeconds":30,"initContainers":init_containers,"containers":containers,"volumes":volumes}}}});
+    let mut pod_labels = labels.clone();
+    if is_agy_coding {
+        pod_labels["adm.dev/harness"] = json!(crate::claude_agents::AGY_HARNESS);
+    }
+    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata(w,"workspace"),"spec":{"replicas":replicas(w),"progressDeadlineSeconds":crate::pod_wait::PROGRESS_DEADLINE_SECONDS,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":pod_labels},"spec":{"serviceAccountName":"adm-runtime","automountServiceAccountToken":false,"terminationGracePeriodSeconds":30,"initContainers":init_containers,"containers":containers,"volumes":volumes}}}});
     let mut deployment = deployment;
     deployment["spec"]["template"]["spec"]["affinity"] = json!({"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[workspace_spread_term(w)]}});
     if w.role == "coding" {
@@ -2625,6 +2958,9 @@ pub(crate) fn manifest(
     items.extend([service, deployment, network]);
     if w.role == "coding" {
         items.extend(docker_engine_items(w, &lifecycle_namespace));
+    }
+    if let Some(browser_image) = &w.browser_image {
+        items.extend(browser_items(w, browser_image, egress_policy));
     }
     if let Some(queue) = &w.queue {
         items.extend(crate::agent_queue::manifest_items(w, queue));
@@ -2645,6 +2981,10 @@ pub(crate) fn has_no_pods(w: &Workspace) -> bool {
 }
 
 const IGNORED_PATHS_MOUNT: &str = "/var/lib/adm-ignored";
+const AGY_GATEWAY_NAME: &str = "adm-agy-gateway";
+const AGY_GATEWAY_PORT: u16 = 7436;
+const AGY_GATEWAY_TOKEN_MOUNT: &str = "/var/run/adm-agy-gateway";
+const AGY_GATEWAY_TOKEN_FILE: &str = "/var/run/adm-agy-gateway/token";
 /// The workspace user's home, mounted from `home` on the volume.
 const WORKSPACE_HOME: &str = "/home/node";
 const WORKSPACE_HOME_SEED: &str = "if [ ! -d /workspace/home ]; then rm -rf /workspace/.adm/home-seed; cp -a /home/node /workspace/.adm/home-seed; mv /workspace/.adm/home-seed /workspace/home; fi";
@@ -2809,7 +3149,7 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
     );
     let allow_node_local_storage = requested.allow_node_local_storage;
     let started = Instant::now();
-    let mut store = cli.store()?;
+    let store = cli.store()?;
     let existing = store
         .list(false)?
         .into_iter()
@@ -2873,19 +3213,21 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
                 .context("portable storage class unavailable; create StorageClass adm-replicated as described in deploy/storage.md, or pass --storage-class")?,
             )?;
             ensure!(
-                allow_node_local_storage || storage["provisioner"] != "rancher.io/local-path",
+                allow_node_local_storage
+                    || storage["provisioner"] != "rancher.io/local-path"
+                    || crate::storage_classes::node_local_accepted(&storage),
                 "node-local storage cannot recover on another node; select replicated storage or explicitly acknowledge --allow-node-local-storage"
             );
             Ok(())
         })?;
         if w.repositories && w.repository_bases.is_none() {
-            w.repository_bases = Some(lifecycle_stage(
+            w.repository_bases = lifecycle_stage(
                 cli,
                 "create",
                 &w.name,
                 "finding the shared repository bases",
                 || resolve_repository_bases(cli),
-            )?);
+            )?;
             if resuming {
                 store.save(&w)?;
             }
@@ -2908,16 +3250,18 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
     // Every work volume needs a Longhorn copy on as many nodes as it has
     // replicas, and Longhorn refuses new volumes on a node above 85% used,
     // so say so now instead of after a 180 s readiness timeout (TASK-87).
-    lifecycle_stage(cli, "create", &w.name, "checking node disk", || {
-        let names: std::collections::HashMap<String, String> = store
-            .list(false)?
-            .into_iter()
-            .map(|workspace| (workspace.namespace, workspace.name))
-            .collect();
-        crate::longhorn_storage::ensure_room_for_workspace(cli, |namespace| {
-            names.get(namespace).cloned()
-        })
-    })?;
+    if !crate::longhorn_storage::runs_without_longhorn(cli) {
+        lifecycle_stage(cli, "create", &w.name, "checking node disk", || {
+            let names: std::collections::HashMap<String, String> = store
+                .list(false)?
+                .into_iter()
+                .map(|workspace| (workspace.namespace, workspace.name))
+                .collect();
+            crate::longhorn_storage::ensure_room_for_workspace(cli, |namespace| {
+                names.get(namespace).cloned()
+            })
+        })?;
+    }
     if !resuming {
         store.insert(&w)?;
     }
@@ -2983,9 +3327,17 @@ pub fn create_persisted(cli: &Cli, requested: Workspace) -> Result<Workspace> {
                 crate::claude_agents::start_claude_agent(cli, &w)
             })?;
         }
-        w.phase = "ready".into();
-        w.lost_node = None;
-        store.admit_if_provisioning(&w, || Ok(()))?;
+        // An agy agent takes its first task over the runner's /input route (ADM-393).
+        if w.harness.as_deref() == Some(crate::claude_agents::AGY_HARNESS) && w.prompt.is_some() {
+            lifecycle_stage(
+                cli,
+                "create",
+                &w.name,
+                "sending initial task to agy",
+                || crate::claude_agents::start_agy_agent(cli, &w),
+            )?;
+        }
+        w = crate::workspace_power::ready_after_first_prompts(cli, &w)?;
         Ok(false)
     })();
     if let Ok(true) = provision {
@@ -3031,17 +3383,23 @@ fn apply_new_workspace(cli: &Cli, w: &Workspace) -> Result<()> {
 
 impl Workspace {
     /// What admitting an update writes to the workspace's record.
-    pub(crate) fn apply_update(&mut self, update: &crate::lifecycle::OperationRequest) {
+    pub(crate) fn apply_update(
+        &mut self,
+        update: &crate::lifecycle::OperationRequest,
+        connection: &Connection,
+    ) -> Result<()> {
         let crate::lifecycle::OperationRequest::Update {
             image,
             workspace_image,
             repositories_image,
             timezone,
+            browser,
             ..
         } = update
         else {
-            return;
+            return Ok(());
         };
+        require_bot_for_browser(&self.role, *browser)?;
         self.image = image.clone();
         if let Some(workspace_image) = workspace_image {
             self.workspace_image = workspace_image.clone();
@@ -3051,7 +3409,19 @@ impl Workspace {
         }
         if let Some(timezone) = timezone {
             self.timezone = Some(timezone.clone());
+        } else if self.timezone.is_none() {
+            // ADM-383: keep a workspace's own timezone; only one with no zone
+            // at all gets the installation's default at its next update.
+            self.timezone = crate::installation_defaults::default_timezone(connection)?;
         }
+        if *browser {
+            self.browser_image = Some(crate::client_release::require_browser_image()?);
+        } else if self.browser_image.is_some()
+            && let Some(image) = crate::client_release::browser_image()
+        {
+            self.browser_image = Some(image);
+        }
+        Ok(())
     }
 }
 
@@ -3153,6 +3523,9 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
     let previous_holder = cli
         .store()?
         .revoke_runtime_lease_for_update(workspace_id, operation_id)?;
+    if crate::is_agy(&workspace) {
+        crate::agy_gateway::recheck(cli, "agy workspace update");
+    }
     let attempt = uuid::Uuid::new_v4().to_string();
     eprintln!(
         "adm: update workspace {} ({}) image {}",
@@ -3525,10 +3898,13 @@ fn same_creation_spec(existing: &Workspace, requested: &Workspace) -> bool {
         && existing.prompt == requested.prompt
         && existing.effort == requested.effort
         && existing.connectors == requested.connectors
+        && existing.own_connector == requested.own_connector
         && existing.template == requested.template
         && existing.hidden_tools == requested.hidden_tools
         && existing.ticket == requested.ticket
         && existing.skip_queue == requested.skip_queue
+        && existing.no_control == requested.no_control
+        && existing.browser_image == requested.browser_image
 }
 
 pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {
@@ -3576,27 +3952,41 @@ pub fn destroy(cli: &Cli, name: &str) -> Result<Workspace> {
             Ok(())
         })?;
     }
-    lifecycle_stage(
+    let remove_namespace = || {
+        kubectl(
+            cli,
+            &[
+                "delete",
+                "namespace",
+                &w.namespace,
+                "--ignore-not-found=true",
+                "--wait=true",
+                "--timeout=180s",
+            ],
+            None,
+        )
+    };
+    let removed = lifecycle_stage(
         cli,
         "destroy",
         &w.name,
         "waiting for namespace removal",
-        || {
-            kubectl(
-                cli,
-                &[
-                    "delete",
-                    "namespace",
-                    &w.namespace,
-                    "--ignore-not-found=true",
-                    "--wait=true",
-                    "--timeout=180s",
-                ],
-                None,
-            )?;
-            Ok(())
-        },
-    )?;
+        remove_namespace,
+    );
+    if let Err(error) = removed {
+        // adm-failover removes the Pods from a dead node, but only once it has
+        // been down for as long as this waited (ADM-295).
+        let Some(nodes) = crate::lifecycle::waits_for_nodes(cli, &w) else {
+            return Err(error);
+        };
+        let stage = format!(
+            "waiting for its Pods to be removed from {}, which is down",
+            nodes.join(", ")
+        );
+        lifecycle_stage(cli, "destroy", &w.name, &stage, || {
+            crate::lifecycle::without_worker(remove_namespace)
+        })?;
+    }
     if w.repository_bases.is_some() {
         // Not waited for (ADM-196): a node has one VolumeAttachment for every
         // workspace's bases PV, so Kubernetes can keep this one Terminating
@@ -3669,6 +4059,35 @@ mod lifecycle_fence_tests {
         assert_eq!(updated.cwd, workspace.cwd);
         assert_eq!(updated.model, workspace.model);
         assert_eq!(updated.phase, "ready");
+    }
+
+    /// Without the lock, another process can take itself for the last user of
+    /// the database and remove the -wal under the open store (ADM-386).
+    #[test]
+    fn opening_the_store_again_leaves_the_locks_of_the_open_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let locked = || {
+            let answer = std::process::Command::new("python3")
+                .args([
+                    "-c",
+                    "import fcntl,sys
+with open(sys.argv[1],'r+b') as file:
+    try: fcntl.lockf(file,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError: print('locked')
+    else: print('free')",
+                ])
+                .arg(directory.path().join("workspaces.sqlite"))
+                .output()
+                .unwrap();
+            assert!(answer.status.success(), "{answer:?}");
+            String::from_utf8(answer.stdout).unwrap().trim() == "locked"
+        };
+        let first = WorkspaceStore::open_fenced(directory.path(), 1).unwrap();
+        assert!(locked(), "an open store locks its file");
+        drop(WorkspaceStore::open_fenced(directory.path(), 1).unwrap());
+        assert!(locked(), "opening it again dropped the first one's lock");
+        drop(first);
+        assert!(!locked(), "a closed store leaves no lock");
     }
 
     #[test]
@@ -3744,6 +4163,24 @@ mod resource_request_tests {
         assert_eq!(capped_request("500m", "lots"), "500m");
     }
 
+    /// After an update is taken back, this release reads workspaces that a
+    /// newer one stored, with fields it doesn't know (ADM-264).
+    #[test]
+    fn a_workspace_stored_by_a_newer_release_still_loads() {
+        let mut stored = json!({
+            "id":"e39f7d2667d64ca8a75c9c926611991d", "name":"emails-131",
+            "role":"coding", "namespace":"adm-e39f7d2667d64ca8",
+            "phase":"ready", "image":"adm-code:test", "storage_class":"adm-replicated",
+            "storage_size":"8Gi", "cpu":"3", "memory":"6Gi", "agent_enabled":true,
+            "repositories":true, "cwd":"/repos", "model":null,
+            "credential_env":[], "herdr_space":null, "created_at":1, "last_error":null
+        });
+        serde_json::from_value::<Workspace>(stored.clone()).unwrap();
+        stored["created_by_bot"] = json!("0c8a1f7e5d3b49aa9a1be2f3c4d5e6f7");
+        stored["a_field_of_a_newer_release"] = json!({"any":"value"});
+        serde_json::from_value::<Workspace>(stored).unwrap();
+    }
+
     /// TASK-310: a namespace's LimitRange gives limits to every container
     /// that has none, so exactly the containers resize governs (the agent's
     /// and the Docker engine's) leave them out, and every other container,
@@ -3751,19 +4188,27 @@ mod resource_request_tests {
     /// LimitRange is applied before the Deployments whose Pods it sizes.
     #[test]
     fn the_limit_range_sizes_only_the_agent_and_docker_containers() {
-        for (role, governed) in [
-            ("coding", vec![("workspace", "dev"), ("docker", "docker")]),
-            ("bot", vec![("workspace", "bot")]),
+        for (role, browser_image, governed) in [
+            (
+                "coding",
+                None,
+                vec![("workspace", "dev"), ("docker", "docker")],
+            ),
+            ("bot", None, vec![("workspace", "bot")]),
+            ("bot", Some("adm-code:test"), vec![("workspace", "bot")]),
         ] {
-            let workspace: Workspace = serde_json::from_value(json!({
+            let mut spec = json!({
                 "id":"e39f7d2667d64ca8a75c9c926611991d", "name":"sized",
                 "role":role, "namespace":"adm-e39f7d2667d64ca8",
                 "phase":"ready", "image":"adm-code:test", "storage_class":"adm-replicated",
                 "storage_size":"8Gi", "cpu":"3", "memory":"6Gi", "agent_enabled":true,
                 "repositories":role == "coding", "cwd":"/repos", "model":null,
                 "credential_env":[], "herdr_space":null, "created_at":1, "last_error":null
-            }))
-            .unwrap();
+            });
+            if let Some(browser) = browser_image {
+                spec["browser_image"] = json!(browser);
+            }
+            let workspace: Workspace = serde_json::from_value(spec).unwrap();
             let egress = crate::workspace_egress::EgressPolicy::closed();
             let items = manifest(&workspace, &egress).unwrap()["items"]
                 .as_array()
@@ -3805,6 +4250,237 @@ mod resource_request_tests {
                 }
             }
             assert_eq!(sized_by_limit_range, governed, "{role}");
+        }
+    }
+
+    fn test_workspace(
+        role: &str,
+        harness: Option<&str>,
+        no_control: bool,
+        browser: bool,
+    ) -> Workspace {
+        let mut spec = json!({
+            "id": "e39f7d2667d64ca8a75c9c926611991d",
+            "name": "worker",
+            "role": role,
+            "namespace": "adm-e39f7d2667d64ca8",
+            "phase": "ready",
+            "image": "adm-code:test",
+            "storage_class": "adm-replicated",
+            "storage_size": "8Gi",
+            "cpu": if role == "coding" { "2" } else { "500m" },
+            "memory": if role == "coding" { "4Gi" } else { "1Gi" },
+            "agent_enabled": true,
+            "repositories": role == "coding",
+            "cwd": "/repos",
+            "model": null,
+            "credential_env": [],
+            "herdr_space": null,
+            "no_control": no_control,
+            "created_at": 1,
+            "last_error": null
+        });
+        if let Some(h) = harness {
+            spec["harness"] = json!(h);
+        }
+        if browser {
+            spec["browser_image"] = json!("adm-code:test");
+        }
+        serde_json::from_value(spec).unwrap()
+    }
+
+    /// ADM-393 (piece 5e): only an agy coding workspace's Pod gets the harness
+    /// label, the second projected token (audience adm-agy-gateway), gateway
+    /// env vars, and egress to adm-agy-gateway:7436. Every other workspace's
+    /// isolation policy and Deployment stay byte-for-byte unchanged.
+    #[test]
+    fn only_agy_workspaces_get_gateway_token_label_env_and_egress() {
+        let egress = crate::workspace_egress::EgressPolicy::closed();
+        let agy = test_workspace("coding", Some("agy"), false, false);
+        let agy_manifest = manifest(&agy, &egress).unwrap();
+        let items = agy_manifest["items"].as_array().unwrap();
+        let find = |kind: &str, name: &str| {
+            items
+                .iter()
+                .find(|item| item["kind"] == kind && item["metadata"]["name"] == name)
+                .unwrap()
+        };
+
+        // Deployment: Pod template gets adm.dev/harness: agy, selector stays unchanged.
+        let deployment = find("Deployment", "workspace");
+        assert_eq!(
+            deployment["spec"]["selector"]["matchLabels"].get("adm.dev/harness"),
+            None,
+            "immutable Deployment selector must not gain adm.dev/harness"
+        );
+        assert_eq!(
+            deployment["spec"]["template"]["metadata"]["labels"]["adm.dev/harness"],
+            "agy"
+        );
+        // Docker engine Pod must NOT get adm.dev/harness.
+        let docker = find("Deployment", "docker");
+        assert_eq!(
+            docker["spec"]["template"]["metadata"]["labels"].get("adm.dev/harness"),
+            None
+        );
+
+        let pod = &deployment["spec"]["template"]["spec"];
+        let volumes = pod["volumes"].as_array().unwrap();
+        let gw_vol = volumes
+            .iter()
+            .find(|v| v["name"] == "agy-gateway-token")
+            .expect("agy Pod needs a second projected token volume");
+        assert_eq!(
+            gw_vol["projected"],
+            json!({
+                "sources": [{
+                    "serviceAccountToken": {
+                        "audience": "adm-agy-gateway",
+                        "expirationSeconds": 3600,
+                        "path": "token"
+                    }
+                }]
+            })
+        );
+        // Mounted read-only at a path of its own on `dev` only (not sidecar or initContainers).
+        let dev = &pod["containers"][0];
+        assert_eq!(dev["name"], "dev");
+        let gw_mount = dev["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "agy-gateway-token")
+            .expect("dev container mounts agy-gateway-token");
+        assert_eq!(gw_mount["readOnly"], true);
+        let mount_path = gw_mount["mountPath"].as_str().unwrap();
+        assert_ne!(mount_path, "/var/run/secrets/kubernetes.io/serviceaccount");
+        for other in pod["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .skip(1)
+            .chain(pod["initContainers"].as_array().unwrap().iter())
+        {
+            assert!(
+                !other["volumeMounts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|m| m["name"] == "agy-gateway-token"),
+                "only dev container may mount agy-gateway-token: {other}"
+            );
+        }
+
+        let env = dev["env"].as_array().unwrap();
+        assert!(
+            env.contains(&json!({
+                "name": "ADM_AGY_GATEWAY_URL",
+                "value": "http://adm-agy-gateway.adm-system.svc.cluster.local:7436"
+            })),
+            "missing ADM_AGY_GATEWAY_URL: {env:?}"
+        );
+        assert!(
+            env.contains(&json!({
+                "name": "ADM_AGY_GATEWAY_TOKEN_FILE",
+                "value": format!("{mount_path}/token")
+            })),
+            "missing ADM_AGY_GATEWAY_TOKEN_FILE: {env:?}"
+        );
+
+        // Isolation policy allows adm-agy-gateway:7436 (main port only).
+        let agy_policy = isolation_policy(&agy, &egress).unwrap();
+        let gateway_rule = json!({
+            "to": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "adm-system"}},
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "adm-agy-gateway"}}
+            }],
+            "ports": [{"protocol": "TCP", "port": 7436}]
+        });
+        assert!(
+            agy_policy["spec"]["egress"]
+                .as_array()
+                .unwrap()
+                .contains(&gateway_rule),
+            "agy isolation policy missing gateway rule: {agy_policy}"
+        );
+        assert!(!agy_policy.to_string().contains("7438"));
+        assert!(!agy_policy.to_string().contains("7437"));
+
+        // Removing the single gateway rule from agy's policy yields byte-for-byte
+        // the exact same isolation policy as a Pi coding workspace.
+        let pi = test_workspace("coding", None, false, false);
+        let pi_policy = isolation_policy(&pi, &egress).unwrap();
+        let mut agy_without_gw = agy_policy.clone();
+        agy_without_gw["spec"]["egress"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|rule| rule != &gateway_rule);
+        assert_eq!(
+            serde_json::to_string(&agy_without_gw).unwrap(),
+            serde_json::to_string(&pi_policy).unwrap()
+        );
+
+        // Every non-agy workspace keeps its isolation policy and Deployment
+        // byte-for-byte unchanged (no adm.dev/harness, no second token, no env,
+        // no gateway egress).
+        let pi_manifest = manifest(&pi, &egress).unwrap();
+        let pi_deployment = pi_manifest["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "Deployment" && i["metadata"]["name"] == "workspace")
+            .unwrap()
+            .clone();
+        for (label, other) in [
+            ("pi default", test_workspace("coding", None, false, false)),
+            (
+                "pi explicit",
+                test_workspace("coding", Some("pi"), false, false),
+            ),
+            (
+                "claude",
+                test_workspace("coding", Some("claude"), false, false),
+            ),
+            ("none", test_workspace("coding", Some("none"), false, false)),
+            ("bot", test_workspace("bot", None, false, false)),
+            ("bot no-control", test_workspace("bot", None, true, false)),
+            ("bot browser", test_workspace("bot", None, false, true)),
+        ] {
+            let policy = isolation_policy(&other, &egress).unwrap();
+            let policy_text = serde_json::to_string(&policy).unwrap();
+            assert!(
+                !policy_text.contains("adm-agy-gateway") && !policy_text.contains("7436"),
+                "{label} isolation policy must not mention agy gateway: {policy_text}"
+            );
+            let m = manifest(&other, &egress).unwrap();
+            let dep = m["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["kind"] == "Deployment" && i["metadata"]["name"] == "workspace")
+                .unwrap();
+            let dep_text = serde_json::to_string(dep).unwrap();
+            assert!(
+                !dep_text.contains("adm.dev/harness")
+                    && !dep_text.contains("adm-agy-gateway")
+                    && !dep_text.contains("agy-gateway-token")
+                    && !dep_text.contains("ADM_AGY_GATEWAY"),
+                "{label} Deployment must not contain agy gateway fields: {dep_text}"
+            );
+            // Coding harnesses (pi, claude, none) produce the exact same
+            // Deployment and isolation policy byte-for-byte.
+            if other.role == "coding" {
+                assert_eq!(
+                    policy_text,
+                    serde_json::to_string(&pi_policy).unwrap(),
+                    "{label} isolation policy must be byte-for-byte identical to Pi"
+                );
+                assert_eq!(
+                    dep_text,
+                    serde_json::to_string(&pi_deployment).unwrap(),
+                    "{label} Deployment must be byte-for-byte identical to Pi"
+                );
+            }
         }
     }
 }

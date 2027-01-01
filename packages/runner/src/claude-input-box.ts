@@ -11,8 +11,8 @@
 // readInputBox is for a prompt (ADM-275), which also goes in during a turn. It
 // is the other way round: a normal box must never pass for no box, or every
 // report to that agent would be refused.
-// Tests: test/bot-clear-chat.test.mjs and test/bot-draft-in-input-box.test.mjs,
-// with the pinned Claude.
+// Tests: test/bot-clear-chat.test.mjs, test/bot-draft-in-input-box.test.mjs and
+// test/bot-draft-and-clear.test.mjs, with the pinned Claude.
 
 type Cell = { char: string; dim: boolean; colored: boolean };
 
@@ -80,6 +80,8 @@ export type InputBox =
   | "hidden"
   | {
       draft: boolean;
+      /** Nothing in it but Claude's own hint, and the cursor at its start. */
+      empty: boolean;
       /** Claude's shell mode (`!`): what is sent runs as a command. */
       shell: boolean;
       /** Claude has a draft put aside with ctrl+s; it has room for one. */
@@ -125,11 +127,29 @@ export function readInputBox(
   // the character under the cursor.
   const hint = written.length > 0 && written.every(({ dim }) => dim);
   const notices = [rows[top - 1], ...rows.slice(bottom + 1)];
+  const draft = !hint && (written.length > 0 || Boolean(underCursor));
   return {
-    draft: !hint && (written.length > 0 || Boolean(underCursor)),
+    draft,
+    empty:
+      !draft &&
+      !scrolled &&
+      first === "❯" &&
+      cursor.y === top + 1 &&
+      cursor.x === 2,
     shell: first === "!",
     stashed: notices.some((row) =>
       /draft stashed\s*$/.test((row ?? []).map(({ char }) => char).join("")),
     ),
   };
+}
+
+/**
+ * Whether the draft that was stashed is in the box again. After /clear Claude
+ * draws its whole screen anew: a box that isn't there yet, or is still empty,
+ * doesn't count, or the draft could come back into the prompt typed next.
+ */
+export function isDraftBack(box: InputBox, putAsideByAdm: boolean) {
+  return (
+    typeof box === "object" && !box.stashed && (box.draft || !putAsideByAdm)
+  );
 }

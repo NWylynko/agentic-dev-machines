@@ -14,6 +14,7 @@ import { join } from "node:path";
 import { createServer } from "node:http";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
+import { nextHistoryEvent } from "../packages/runner/test/attach-stream.ts";
 
 const [binary] = process.argv.slice(2);
 assert.ok(binary, "adm binary path is required");
@@ -249,6 +250,28 @@ try {
   assert.equal(duplicate.status, "admitted");
   assert.equal(first.submissionId, duplicate.submissionId);
 
+  // "admitted" says only that the bot has the prompt. Its turn is over once its
+  // last answer is there, which the default history must hide.
+  await Promise.race([
+    nextHistoryEvent(
+      url,
+      `/v1/workspaces/${workspaceId}`,
+      (event) =>
+        event.kind === "assistant" &&
+        event.data.text === "Private pod diagnostic.",
+      {
+        diagnostics: true,
+        headers: { authorization: `Bearer ${runtimeToken}` },
+      },
+    ),
+    // Only for a turn that never gets there.
+    new Promise((_, reject) =>
+      setTimeout(
+        () => reject(new Error(`the bot's turn never ended: ${runnerErrors}`)),
+        30_000,
+      ).unref(),
+    ),
+  ]);
   const historyResponse = await fetch(
     `${url}/v1/workspaces/${workspaceId}/history?diagnostics=false`,
     { headers: { authorization: `Bearer ${runtimeToken}` } },

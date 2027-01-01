@@ -22,7 +22,7 @@ const CODING_POD: &str = "5c4d3e2f-1a0b-4c9d-8e7f-6a5b4c3d2e1f";
 const BOT_POD: &str = "7a2b3c4d-1e2f-4a5b-8c6d-9e0f1a2b3c4d";
 const NOWHERE: &str = "00000000-0000-4000-8000-000000000001";
 
-const CALLERS: [&str; 7] = [
+const CALLERS: [&str; 8] = [
     "nobody",
     "wrong-token",
     "unknown-pod",
@@ -30,10 +30,12 @@ const CALLERS: [&str; 7] = [
     "operator",
     "coding",
     "bot",
+    // A bot created with --no-control (ADM-378).
+    "bot-without-control",
 ];
 
 /// Every route, with a body it reads (or none).
-const ROUTES: &[(&str, &str, &str)] = &[
+pub(super) const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/health", ""),
     ("POST", "/v1/operations", "{}"),
     ("GET", "/v1/operations/{nowhere}", ""),
@@ -43,6 +45,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/workspaces/{alpha}/rename", "{}"),
     ("PUT", "/v1/workspaces/{alpha}/herdr", "{}"),
     ("GET", "/v1/agent-states", ""),
+    ("GET", "/v1/token-use", ""),
     ("GET", "/v1/settings", ""),
     ("PUT", "/v1/settings/default-harness", "{}"),
     ("GET", "/v1/templates", ""),
@@ -51,6 +54,7 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/workspace-egress/apply", ""),
     ("POST", "/v1/update-check", "{}"),
     ("POST", "/v1/image-builds/latest", "{}"),
+    ("POST", "/v1/dev-image-update", "{}"),
     ("POST", "/v1/runtime/maintenance/extend", "{}"),
     ("POST", "/v1/runtime/maintenance/await", "{}"),
     ("POST", "/v1/runtime/maintenance/complete", "{}"),
@@ -58,6 +62,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/v1/repos/registry", ""),
     ("POST", "/v1/repos/registry", "{}"),
     ("DELETE", "/v1/repos/registry/example/app", ""),
+    ("PUT", "/v1/repos/dev-image/example/app", "{}"),
+    ("DELETE", "/v1/repos/dev-image/example/app", ""),
     ("POST", "/v1/external-mcp/clients", "{}"),
     ("GET", "/v1/external-mcp/clients/{nowhere}", ""),
     ("POST", "/v1/external-mcp/approvals", "{}"),
@@ -98,6 +104,23 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("GET", "/v1/infisical/status", ""),
     ("POST", "/v1/infisical/login", "{}"),
     ("POST", "/v1/infisical/logout", "{}"),
+    // Of a coding agent, which has none: a bot's would be another each time.
+    ("POST", "/v1/workspaces/{alpha}/bot-key", "{}"),
+    ("DELETE", "/v1/workspaces/{boss}/bot-key", ""),
+    // The key of one bot, which none of these callers has (bot_keys.rs).
+    ("POST", "/v1/bot-key/messages", "{}"),
+    ("GET", "/v1/bot-key/messages/one", ""),
+    ("GET", "/v1/bot-key/status", ""),
+    // A bot maker's key, which none of them has either (bot_maker.rs).
+    ("GET", "/v1/bot-maker-keys", ""),
+    ("POST", "/v1/bot-maker-keys", "{}"),
+    ("DELETE", "/v1/bot-maker-keys/nobody", ""),
+    ("GET", "/v1/bot-maker/choices", ""),
+    ("GET", "/v1/bot-maker/bots", ""),
+    ("POST", "/v1/bot-maker/bots", "{}"),
+    ("DELETE", "/v1/bot-maker/bots/{boss}", ""),
+    // Only the agy Google gateway's own Pod identity (agy_gateway.rs).
+    ("POST", "/v1/agy-gateway/admit", "{}"),
     // Pods.
     ("POST", "/v1/provider-auth/resolve", "{}"),
     ("POST", "/v1/provider-auth/catalog", "{}"),
@@ -131,6 +154,8 @@ const ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/workspaces/{alpha}/runtime/check", "{}"),
     ("POST", "/v1/workspaces/{alpha}/runtime/idle-stop", "{}"),
     ("POST", "/v1/workspaces/{alpha}/runtime/activity", "{}"),
+    ("POST", "/v1/workspaces/{alpha}/runtime/token-use", "{}"),
+    ("POST", "/v1/workspaces/{alpha}/runtime/prompt-taken", "{}"),
 ];
 
 /// Requests no route takes, or takes only by a loose match.
@@ -176,6 +201,7 @@ const NEAR_MISSES: &[(&str, &str, &str)] = &[
     ("POST", "/v1/workspaces/a/b/runtime/message", "{}"),
     ("GET", "/v1/workspaces/{alpha}/runtime/adopt", ""),
     ("GET", "/v1/agent-states?since=soon", ""),
+    ("GET", "/v1/token-use?since=soon", ""),
     ("POST", "/v1/settings", "{}"),
     ("GET", "/v1/settings/", ""),
     ("GET", "/v1/settings/default-harness", ""),
@@ -229,6 +255,8 @@ const NEAR_MISSES: &[(&str, &str, &str)] = &[
     ("PUT", "/v1/infisical/status", "{}"),
     ("GET", "/v1/claude-login/push", ""),
     ("POST", "/v1/claude-login/push/", "{}"),
+    ("GET", "/v1/agy-gateway/admit", ""),
+    ("POST", "/v1/agy-gateway/admit/", "{}"),
     ("GET", "/v1/runtime", ""),
     ("GET", "/v1/runtime/nothing", ""),
     ("GET", "/v1/runtime/claude/credentials", ""),
@@ -361,6 +389,11 @@ impl Contract {
                     .fill("target-token:{alpha-namespace}:{coding-pod}"),
             ),
             "bot" => bearer("bot-token"),
+            "bot-without-control" => bearer(
+                &self
+                    .names
+                    .fill("target-token:{reader-namespace}:{coding-pod}"),
+            ),
             "unknown-pod" => bearer("nobody-reviewed-this"),
             // Its Pod is known, but another one holds the workspace's lease.
             "replaced-pod" => bearer(&self.names.fill("target-token:{alpha-namespace}:{nowhere}")),
@@ -472,7 +505,7 @@ impl Contract {
 
 /// provider-auth as the lifecycle sees it: it answers with what it was asked,
 /// so the file shows what the lifecycle passed on.
-fn authority(first_line: &str, body: &[u8]) -> (&'static str, String) {
+pub(super) fn authority(first_line: &str, body: &[u8]) -> (&'static str, String) {
     let asked = first_line.trim_end_matches(" HTTP/1.1");
     let linear = json!({"name":"linear","access":"default","url":"https://linear.example/mcp"});
     let notion = json!({"name":"notion","access":"opt-in","url":"https://notion.example/mcp"});
@@ -519,7 +552,7 @@ fn runner(first_line: &str, _: &[u8]) -> (&'static str, String) {
 }
 
 /// Serves `answer` until the test process ends.
-fn serve(answer: fn(&str, &[u8]) -> (&'static str, String)) -> u16 {
+pub(super) fn serve(answer: fn(&str, &[u8]) -> (&'static str, String)) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     thread::spawn(move || {
@@ -568,6 +601,10 @@ fn start() -> Contract {
     alpha["manager"] = "boss".into();
     contract.workspace("alpha", alpha);
     contract.workspace("beta", workspace_spec("beta"));
+    let mut reader = workspace_spec("reader");
+    reader["role"] = "bot".into();
+    reader["no_control"] = true.into();
+    contract.workspace("reader", reader);
     let bot_namespace = contract.names.fill("{boss-namespace}");
     for (file, value) in [
         ("expected-bot-namespace", bot_namespace.as_str()),
@@ -601,6 +638,12 @@ fn the_api_answers_every_caller_as_recorded() {
         "POST",
         "/v1/workspaces/{boss}/runtime/lease",
         r#"{"holder":"{bot-pod}"}"#,
+    );
+    api.ask(
+        "bot-without-control",
+        "POST",
+        "/v1/workspaces/{reader}/runtime/lease",
+        holder,
     );
     for (endpoint, body) in [
         ("lease", with_fence("")),
@@ -892,6 +935,13 @@ fn the_api_answers_every_caller_as_recorded() {
         r#"{"repo":"example/app"}"#,
     ] {
         api.ask("operator", "POST", "/v1/repos/registry", body);
+    }
+    for body in [
+        "not JSON",
+        r#"{"imageRepository":"ghcr.io/example/app-dev:latest"}"#,
+        r#"{"imageRepository":"ghcr.io/example/app-dev"}"#,
+    ] {
+        api.ask("operator", "PUT", "/v1/repos/dev-image/example/app", body);
     }
 
     api.section("External MCP");

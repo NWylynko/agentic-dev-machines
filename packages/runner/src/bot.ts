@@ -15,8 +15,9 @@ import {
 } from "@earendil-works/pi-durable";
 import { randomUUID } from "node:crypto";
 import { agentNeedsStart, type BotAgentManagement } from "./bot-management.ts";
-import { botMessageTools } from "./bot-messages.ts";
+import { botMessageTools, RECEIVED_BOT_MESSAGES_NOTE } from "./bot-messages.ts";
 import { agentMessagesBotNote } from "./manager-messages.ts";
+import { OWNER_MESSAGES_PI_NOTE } from "./owner-messages.ts";
 import { admDocCheckpointWhen, type WorkspaceConfig } from "./types.ts";
 
 const MessageReceipts = defineDoc<{ receipts: Record<string, number> }>({
@@ -179,11 +180,20 @@ async function awakeAgent(
   }
 }
 
+/**
+ * What a bot without control keeps of the tools below (ADM-378): a tool added
+ * later isn't shown to it until it is named here.
+ */
+const TOOLS_WITHOUT_CONTROL = new Set(["saveProfile", "sendMessage"]);
+
 export function botExtension(
   config: WorkspaceConfig,
   assertActive: () => Promise<void>,
   agents: BotAgentManagement,
 ) {
+  const messagesNote = `${
+    config.noControl ? RECEIVED_BOT_MESSAGES_NOTE : agentMessagesBotNote
+  }\n${OWNER_MESSAGES_PI_NOTE}`;
   return defineExtension({
     name: "bot-supervision",
     sections: [
@@ -197,8 +207,8 @@ export function botExtension(
           );
           if (!profile) return undefined;
           if (profile.state !== "ready")
-            return `You are a bot being set up. Ask the user for your identity and purpose. Publish setup questions and confirmations only by calling sendMessage. Save a confirmed identity and purpose with saveProfile before acting on them.\n${agentMessagesBotNote}`;
-          return `You are ${profile.identity}. Your purpose is: ${profile.purpose}\nPublish user-facing messages only with sendMessage.\n${agentMessagesBotNote}`;
+            return `You are a bot being set up. Ask the user for your identity and purpose. Publish setup questions and confirmations only by calling sendMessage. Save a confirmed identity and purpose with saveProfile before acting on them.\n${messagesNote}`;
+          return `You are ${profile.identity}. Your purpose is: ${profile.purpose}\nPublish user-facing messages only with sendMessage.\n${messagesNote}`;
         },
       },
     ],
@@ -236,7 +246,7 @@ export function botExtension(
         description:
           "List live coding agents in this ADM installation, with immutable IDs, names, runtime phase, agent activity, the bot that manages each (manager, an ID; yours is " +
           config.id +
-          "), for a Claude Code agent waiting on its own question, pendingQuestions, for a stopped agent (status stopped, or stopped (idle) when ADM stopped it because it was idle; a prompt starts either again) stoppedSince, for an idle one idleSeconds, or notIdleBecause when something such as a background process keeps it from being stopped, and for an agent queued for a slot (status queued), estimatedPlaceInLine (1 is next) of waiting; it is an estimate, because a smaller agent can start ahead of a larger one.",
+          "), waitsFor when a Claude Code agent's turn is over and it only waits, for how many seconds, and for what (kind command: a command it left running in the background, although its status is running; kind answer: an answer to its own question, in pendingQuestions), for a stopped agent (status stopped, or stopped (idle) when ADM stopped it because it was idle; a prompt starts either again) stoppedSince, for an idle one idleSeconds, or notIdleBecause when something such as a background process keeps it from being stopped, and for an agent queued for a slot (status queued), estimatedPlaceInLine (1 is next) of waiting; it is an estimate, because a smaller agent can start ahead of a larger one.",
         parameters: obj({}),
         replay: "safe",
         execute: async (_args, _api, context) => {
@@ -277,6 +287,10 @@ export function botExtension(
                             notIdleBecause: agent.runtime_status.idle.blockedBy,
                           }
                         : { idleSeconds: agent.runtime_status.idle.forSeconds }
+                      : {}),
+                    // Its status stays running or waiting (ADM-307).
+                    ...(agent.runtime_status?.waitsFor
+                      ? { waitsFor: agent.runtime_status.waitsFor }
                       : {}),
                     ...(agent.runtime_status?.activity?.error
                       ? { error: agent.runtime_status.activity.error }
@@ -590,9 +604,9 @@ export function botExtension(
             }),
           ),
           harness: opt(
-            oneOf(["pi", "claude"], {
+            oneOf(["pi", "claude", "agy"], {
               description:
-                "Agent to run: pi or claude (Claude Code on the installation's adm login claude). Omitted, the installation's default-harness setting (adm settings) picks it; when that is none (a shell with no agent) createAgent is refused, so name pi or claude. A claude agent starts on prompt at once and reports back with messageManager; it has no goals, loops or model changes, and model.id picks its Claude model (opus, sonnet, haiku or a claude-* id).",
+                "Agent to run: pi, claude (Claude Code on the installation's adm login claude), or agy (Antigravity CLI over ACP on adm login agy). Omitted, the installation's default-harness setting (adm settings) picks it; when that is none (a shell with no agent) createAgent is refused, so name pi, claude or agy. A claude or agy agent starts on prompt at once and reports back with messageManager; it has no goals, loops or model changes, and model.id picks its model (for claude: opus, sonnet, haiku or a claude-* id; for agy: a gemini-* or claude-* id with provider agy).",
             }),
           ),
           prompt: opt(
@@ -600,21 +614,21 @@ export function botExtension(
               minLength: 1,
               maxLength: 100000,
               description:
-                "The initial task; required for a claude agent (named, or from default-harness), not taken for pi (use promptAgent).",
+                "The initial task; required for a claude or agy agent (named, or from default-harness), not taken for pi (use promptAgent).",
             }),
           ),
           effort: opt(
             str({
               minLength: 1,
               description:
-                "A claude agent's Claude Code effort level: low, medium, high, xhigh or max. Omit it for the installation's default-claude-effort (adm settings, medium unless set). Refused for a pi agent.",
+                "A claude agent's Claude Code effort level: low, medium, high, xhigh or max. Omit it for the installation's default-claude-effort (adm settings, medium unless set). Refused for pi and agy agents.",
             }),
           ),
           image: opt(
             str({
               minLength: 1,
               description:
-                "Coding image. Omit it to run the cluster release's coding image.",
+                "Coding image. Leave it out: the agent then starts from the image its repository names in .dev-image, the one its CI uses, if an operator allowed that, else from the cluster release's coding image. Name one only for a reason.",
             }),
           ),
           storageClass: opt(
@@ -649,7 +663,7 @@ export function botExtension(
               },
               {
                 description:
-                  "Omit it for the installation's default model of the agent's harness (adm settings default-model-pi or default-model-claude). A model the harness can't run is refused: Pi takes a logged-in provider's model, Claude takes opus, sonnet, haiku or a claude-* id (provider claude or anthropic).",
+                  "Omit it for the installation's default model of the agent's harness (adm settings default-model-pi, default-model-claude or default-model-agy). A model the harness can't run is refused: Pi takes a logged-in provider's model, Claude takes opus, sonnet, haiku or a claude-* id (provider claude or anthropic), and agy takes a gemini-* or claude-* id (provider agy).",
               },
             ),
           ),
@@ -839,6 +853,8 @@ export function botExtension(
           return { output: [{ type: "text", text: JSON.stringify(result) }] };
         },
       }),
-    ],
+    ].filter(
+      (tool) => !config.noControl || TOOLS_WITHOUT_CONTROL.has(tool.name),
+    ),
   });
 }

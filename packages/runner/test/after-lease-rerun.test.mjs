@@ -37,6 +37,8 @@ test(
   async (t) => {
     const holder = {};
     t.after(async () => {
+      // A runner that stops waits for its after-lease command.
+      if (holder.held) await rm(holder.held, { force: true });
       await holder.runner?.stop();
       if (holder.env)
         await run("tmux", ["kill-server"], { env: holder.env }).catch(() => {});
@@ -135,9 +137,11 @@ test(
     // as it begins: the lease was granted, then the lifecycle went away.
     const runs = join(directory, "after-lease-runs");
     const afterLease = join(directory, "after-lease");
+    const held = (holder.held = join(directory, "after-lease-held"));
+    await writeFile(held, "");
     await writeFile(
       afterLease,
-      `#!/bin/sh\necho run >> ${runs}\n[ "$(wc -l < ${runs})" -eq 1 ] && curl -s -o /dev/null ${lifecycleUrl}/fixture/outage\nexec adm-after-lease\n`,
+      `#!/bin/sh\necho run >> ${runs}\nwhile [ -e ${held} ]; do sleep 0.1; done\n[ "$(wc -l < ${runs})" -eq 1 ] && curl -s -o /dev/null ${lifecycleUrl}/fixture/outage\nexec adm-after-lease\n`,
     );
     await chmod(afterLease, 0o755);
     const runCount = async () =>
@@ -185,6 +189,10 @@ test(
         )
       ).body;
 
+    // Until the boot has run, Claude is starting, not gone (ADM-299).
+    assert.equal((await status()).status, "starting");
+    await rm(held);
+
     // The boot fails during the outage, and status says what happens next.
     const failed = await until(
       () => readFile(join(state, "boot-failed.json"), "utf8").catch(() => ""),
@@ -202,7 +210,7 @@ test(
     assert.match(shown, /adm-claude boot failed/);
     assert.match(
       shown,
-      /it runs again when the lifecycle reconnects, or start it with adm claude-boot/,
+      /or when the lifecycle reconnects; or start it with adm claude-boot/,
     );
     assert.equal(await claudeUp(), false);
     // The runner notices the outage (a renewal fails), and nothing reruns

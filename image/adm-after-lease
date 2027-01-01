@@ -10,13 +10,13 @@ if command -v adm-git-identity >/dev/null 2>&1; then
 fi
 # Bring back the Claude Code session of a Claude workspace (TASK-90). A
 # failure is the exit status: the runner runs this script again once the
-# lifecycle reconnects (ADM-195), and the agent's status shows why meanwhile
+# lifecycle or provider-auth is back (ADM-195), and the agent's status shows why meanwhile
 # ($state/boot-failed.json). adm-git-identity's result never counts.
 status=0
 if command -v adm-claude >/dev/null 2>&1; then
   adm-claude boot || {
     status=$?
-    echo "adm-claude: Claude Code did not start; it runs again when the lifecycle reconnects, or start it with adm NAME" >&2
+    echo "adm-claude: Claude Code did not start; it runs again when the lifecycle or provider-auth is back, or start it with adm NAME" >&2
   }
 fi
 wait

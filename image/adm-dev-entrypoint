@@ -13,6 +13,9 @@ if [ "${1:-}" = "--check" ]; then
   test "$GOCACHE" = /var/lib/adm-node-cache/go-build
   test "$GOMODCACHE" = /var/lib/adm-node-cache/go-mod
   test "$npm_config_cache" = /var/lib/adm-node-cache/npm
+  test "$pnpm_config_store_dir" = /var/lib/adm-node-cache/pnpm
+  test "$pnpm_config_package_import_method" = copy
+  test "$pnpm_config_enable_global_virtual_store" = false
   test -d /var/lib/adm-node-cache
   test -x /usr/local/bin/adm-after-lease
   test -x /usr/bin/zsh

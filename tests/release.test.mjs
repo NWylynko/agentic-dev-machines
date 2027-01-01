@@ -4,6 +4,7 @@ import { once } from "node:events";
 import {
   mkdir,
   mkdtemp,
+  readdir,
   readFile,
   realpath,
   rm,
@@ -61,11 +62,19 @@ test(
         helper,
         "--output",
         output,
+        "--chart",
+        join(directory, "chart"),
       ],
       { maxBuffer: 1024 * 1024 },
     );
     const archive = basename(built.trim().split("\n").at(-1));
     await execute("sha256sum", ["--check", "SHA256SUMS"], { cwd: output });
+    // The Helm chart is of this release, and in none of its files (ADM-311).
+    const chart = YAML.parse(await readFile(join(directory, "chart/Chart.yaml"), "utf8"));
+    assert.deepEqual([chart.version, chart.appVersion], ["9.8.7", "v9.8.7"]);
+    assert.doesNotMatch((await readdir(output)).join("\n"), /chart/i);
+    const { stdout: packed } = await execute("tar", ["-tzf", join(output, archive), "--exclude=./node_modules"], { maxBuffer: 16 * 1024 * 1024 });
+    assert.doesNotMatch(packed, /Chart\.yaml|deploy\/helm/);
     const unrelated = join(directory, "outside-checkout");
     await mkdir(unrelated);
     const hostTools = join(directory, "host-tools");
@@ -257,6 +266,7 @@ printf '%s\\n' "$*" >> ${JSON.stringify(kubectlLog)}
 case "$*" in
   *"get namespace adm-system"*) printf '{"metadata":{"name":"adm-system","labels":{"app.kubernetes.io/part-of":"adm"}}}\\n' ;;
   *"get pvc adm-lifecycle-state"*) printf '{"metadata":{"name":"adm-lifecycle-state","namespace":"adm-system"},"spec":{"storageClassName":"installed-lifecycle-class"}}\\n' ;;
+  *"get pvc adm-repository-bases"*) printf '{"metadata":{"name":"adm-repository-bases","namespace":"adm-system"},"spec":{"accessModes":["ReadWriteMany"],"storageClassName":"installed-lifecycle-class"}}\\n' ;;
   *"get deployment adm-lifecycle"*)
     image=${JSON.stringify(targetControlImage)}
     [ ! -f ${JSON.stringify(applied)} ] || image=$(cut -d= -f2 ${JSON.stringify(applied)})
@@ -267,6 +277,7 @@ case "$*" in
   *"get pods -A"*|*"get networkpolicies -A"*) printf '{"items":[]}\\n' ;;
   *"get cohorts.kueue.x-k8s.io"*) echo "error: the server doesn't have a resource type \\"cohorts\\"" >&2; exit 1 ;;
   *"get nodes.longhorn.io"*) printf '{"items":[{"metadata":{"name":"node-a"},"status":{"diskStatus":{}}}]}\\n' ;;
+  *"get storageclass adm-scratch"*) printf '{"provisioner":"driver.longhorn.io"}\\n' ;;
   *"get storageclass"*) printf '{"provisioner":"rook-ceph.rbd.csi.ceph.com"}\\n' ;;
   *"get configmap adm-external-mcp --ignore-not-found"*) ;;
   *"get configmap longhorn-default-setting"*) printf '{"data":{"default-setting.yaml":"default-replica-count: 3"}}\\n' ;;
@@ -275,6 +286,7 @@ case "$*" in
   *"get secret adm-lifecycle-token"*) exit 0 ;;
   *"apply -f -"*) manifest=$(cat); case "$manifest" in *'"StorageClass"'*) exit 0 ;; esac; printf '%s' "$manifest" > ${JSON.stringify(applied)}.manifest; printf 'image=${targetControlImage}\\n' > ${JSON.stringify(applied)} ;;
   *"rollout status deployment/adm-lifecycle"*) exit 0 ;;
+  *"delete daemonset adm-control-image"*) ;;
   *"create secret generic adm-lifecycle-token"*) cat >/dev/null ;;
   *) echo "unexpected kubectl call: $*" >&2; exit 2 ;;
 esac

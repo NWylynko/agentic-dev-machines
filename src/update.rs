@@ -1,5 +1,7 @@
 use crate::{
     Cli,
+    dev_images::{PinnedUpdate, pinned_update},
+    helm_install,
     image_builds::{ImageBuild, latest_build, split_image},
     lifecycle, setup, setup_connection, setup_control_plane,
     update_check::{UpdateCheck, check_update},
@@ -51,6 +53,10 @@ pub fn run(
     operation_id: Option<&str>,
 ) -> Result<()> {
     refuse_workspace_selection(workspaces, operation_id)?;
+    if let Some(helm) = helm_install::owned_by_helm(cli).context("Nothing was changed")? {
+        return helm_install::update_only_the_client(cli, &helm, version, base_url);
+    }
+    crate::controller_rollout::start_if_stopped(cli)?;
     // Before the installer, so a blocked update leaves the client matching
     // the cluster and `adm destroy` still works.
     let blocking = {
@@ -71,6 +77,44 @@ pub fn run(
         blocked_update_message(&blocking)
     );
     let old_client = env!("CARGO_PKG_VERSION");
+    let (managed_command, target_version) = install_client(version, base_url)?;
+    let mut command = Command::new(&managed_command);
+    command.env_remove("ADM_PROJECT_DIR");
+    if let Some(path) = &cli.state_dir {
+        command.args(["--state-dir", &path.to_string_lossy()]);
+    }
+    command.args(["--kubectl", &cli.kubectl]);
+    if let Some(kubeconfig) = &cli.kubeconfig {
+        command.args(["--kubeconfig", kubeconfig]);
+    }
+    command.args(["--lifecycle-namespace", &cli.lifecycle_namespace]);
+    if cli.lifecycle_url_explicit {
+        command.args(["--lifecycle-url", &cli.lifecycle_url]);
+    }
+    if let Some(token_file) = &cli.lifecycle_token_file {
+        command.args(["--lifecycle-token-file", &token_file.to_string_lossy()]);
+    }
+    command.arg("__update-services");
+    let status = command
+        .status()
+        .context("invoke the newly activated managed ADM release")?;
+    let mut retry = String::from("adm update");
+    retry.push_str(&format!(" --version {target_version}"));
+    if let Some(base_url) = base_url {
+        retry.push_str(&format!(" --base-url {base_url}"));
+    }
+    ensure!(
+        status.success(),
+        "ADM client updated from {old_client}, but the controller update failed; retry the same update with `{retry}`"
+    );
+    Ok(())
+}
+
+/// Installs the client `version`, or the latest; its command and its release.
+pub(crate) fn install_client(
+    version: Option<&str>,
+    base_url: Option<&str>,
+) -> Result<(PathBuf, String)> {
     let mut installer = Command::new("sh");
     installer.args(["-s", "--", "--no-setup"]);
     if let Some(version) = version {
@@ -105,36 +149,97 @@ pub fn run(
         managed_command.display()
     );
     let target_version = installed_version(&managed_command)?;
-    let mut command = Command::new(&managed_command);
-    command.env_remove("ADM_PROJECT_DIR");
-    if let Some(path) = &cli.state_dir {
-        command.args(["--state-dir", &path.to_string_lossy()]);
+    Ok((managed_command, target_version))
+}
+
+struct BlockingWorkspace {
+    line: String,
+    pods_unread: bool,
+}
+
+/// Whether `status` means nobody read the workspace's Pod (ADM-317, ADM-337),
+/// not that the agent itself failed to answer or waits on a down node.
+fn pods_not_read(status: &Value) -> bool {
+    !status["waitsForNodes"].is_array()
+        && status["podPhase"].is_null()
+        && status["error"].as_str().is_some()
+}
+
+fn blocking_workspace(workspace: &workspaces::Workspace) -> Option<BlockingWorkspace> {
+    // Claude and none (TASK-268) run one harness or none by spec.
+    // A queued agent (ADM-184) has no runtime yet; it starts on
+    // whatever images it was created with.
+    // Nor has a stopped one (ADM-68), whose next start runs one
+    // harness; one stopping or starting counts while it can be read.
+    let pod_missing = workspace
+        .runtime_status
+        .as_ref()
+        .is_some_and(|status| matches!(status["podPhase"].as_str(), Some("Missing" | "Pending")));
+    if workspace.phase == "deleting"
+        || workspace.phase == crate::agent_queue::QUEUED
+        || workspace.phase == crate::workspace_power::STOPPED
+        || (pod_missing
+            && matches!(
+                workspace.phase.as_str(),
+                crate::workspace_power::STOPPING | crate::workspace_power::STARTING
+            ))
+        || matches!(
+            workspace.harness.as_deref(),
+            Some(
+                crate::claude_agents::CLAUDE_HARNESS
+                    | crate::claude_agents::AGY_HARNESS
+                    | crate::claude_agents::NO_AGENT_HARNESS
+            )
+        )
+    {
+        return None;
     }
-    command.args(["--kubectl", &cli.kubectl]);
-    if let Some(kubeconfig) = &cli.kubeconfig {
-        command.args(["--kubeconfig", kubeconfig]);
+    let label = format!("{} ({})", workspace.name, workspace.id);
+    let status = workspace.runtime_status.as_ref();
+    let activity = status.map(|status| &status["activity"]);
+    if !matches!(
+        workspace.phase.as_str(),
+        "ready" | crate::workspace_power::STOPPING | crate::workspace_power::STARTING
+    ) {
+        Some(BlockingWorkspace {
+            line: format!(
+                "  {label}: unknown, it is {} so its harness can't be checked",
+                workspace.phase
+            ),
+            pods_unread: false,
+        })
+    } else if status.is_some_and(|status| status["claudeCode"] == true) {
+        Some(BlockingWorkspace {
+            line: format!(
+                "  {label}: claude+pi, Claude Code runs next to Pi; copy what you need from it, then adm destroy {} and recreate it with adm create {} --harness claude or pi",
+                workspace.name, workspace.name
+            ),
+            pods_unread: false,
+        })
+    } else if activity.is_none_or(|activity| activity["status"] == "unavailable") {
+        let pods_unread = status.is_some_and(pods_not_read);
+        let reason = activity
+            .and_then(|activity| activity["error"].as_str())
+            .or_else(|| {
+                pods_unread
+                    .then(|| status.and_then(|status| status["error"].as_str()))
+                    .flatten()
+            })
+            .unwrap_or("no runtime status");
+        let advice = if pods_unread {
+            "run `adm update` again"
+        } else {
+            "wait until it answers, or destroy it"
+        };
+        Some(BlockingWorkspace {
+            line: format!(
+                "  {label}: unknown, its runtime could not be checked ({reason}); {advice}"
+            ),
+            pods_unread,
+        })
+    } else {
+        None
     }
-    command.args(["--lifecycle-namespace", &cli.lifecycle_namespace]);
-    if cli.lifecycle_url_explicit {
-        command.args(["--lifecycle-url", &cli.lifecycle_url]);
-    }
-    if let Some(token_file) = &cli.lifecycle_token_file {
-        command.args(["--lifecycle-token-file", &token_file.to_string_lossy()]);
-    }
-    command.arg("__update-services");
-    let status = command
-        .status()
-        .context("invoke the newly activated managed ADM release")?;
-    let mut retry = String::from("adm update");
-    retry.push_str(&format!(" --version {target_version}"));
-    if let Some(base_url) = base_url {
-        retry.push_str(&format!(" --base-url {base_url}"));
-    }
-    ensure!(
-        status.success(),
-        "ADM client updated from {old_client}, but the controller update failed; retry the same update with `{retry}`"
-    );
-    Ok(())
 }
 
 /// One harness per workspace (TASK-255): the workspaces `adm update` must not
@@ -146,72 +251,24 @@ pub fn run(
 /// Code agent runs one harness by its spec, a workspace with no agent (harness
 /// none, TASK-268) runs none, and a workspace being deleted is on its way out,
 /// so none of these needs checking.
-fn workspaces_blocking_update(cli: &Cli) -> Result<Vec<String>> {
+fn workspaces_blocking_update(cli: &Cli) -> Result<Vec<BlockingWorkspace>> {
     let blocking = cli
         .workspaces(false)
         .context("list workspaces to check that each runs one harness before updating")?
         .into_iter()
-        .filter(|workspace| {
-            // Claude and none (TASK-268) run one harness or none by spec.
-            // A queued agent (ADM-184) has no runtime yet; it starts on
-            // whatever images it was created with.
-            // Nor has a stopped one (ADM-68), whose next start runs one
-            // harness; one stopping or starting counts while it can be read.
-            let pod_missing = workspace.runtime_status.as_ref().is_some_and(|status| {
-                matches!(status["podPhase"].as_str(), Some("Missing" | "Pending"))
-            });
-            workspace.phase != "deleting"
-                && workspace.phase != crate::agent_queue::QUEUED
-                && workspace.phase != crate::workspace_power::STOPPED
-                && !(pod_missing
-                    && matches!(
-                        workspace.phase.as_str(),
-                        crate::workspace_power::STOPPING | crate::workspace_power::STARTING
-                    ))
-                && !matches!(
-                    workspace.harness.as_deref(),
-                    Some(
-                        crate::claude_agents::CLAUDE_HARNESS
-                            | crate::claude_agents::NO_AGENT_HARNESS
-                    )
-                )
-        })
-        .filter_map(|workspace| {
-            let label = format!("{} ({})", workspace.name, workspace.id);
-            let status = workspace.runtime_status.as_ref();
-            let activity = status.map(|status| &status["activity"]);
-            if !matches!(
-                workspace.phase.as_str(),
-                "ready" | crate::workspace_power::STOPPING | crate::workspace_power::STARTING
-            ) {
-                Some(format!(
-                    "  {label}: unknown, it is {} so its harness can't be checked",
-                    workspace.phase
-                ))
-            } else if status.is_some_and(|status| status["claudeCode"] == true) {
-                Some(format!(
-                    "  {label}: claude+pi, Claude Code runs next to Pi; copy what you need from it, then adm destroy {} and recreate it with adm create {} --harness claude or pi",
-                    workspace.name, workspace.name
-                ))
-            } else if activity.is_none_or(|activity| activity["status"] == "unavailable") {
-                Some(format!(
-                    "  {label}: unknown, its runtime could not be checked ({}); wait until it answers, or destroy it",
-                    activity
-                        .and_then(|activity| activity["error"].as_str())
-                        .unwrap_or("no runtime status")
-                ))
-            } else {
-                None
-            }
-        })
+        .filter_map(|workspace| blocking_workspace(&workspace))
         .collect();
     Ok(blocking)
 }
 
-fn blocked_update_message(blocking: &[String]) -> String {
+fn blocked_update_message(blocking: &[BlockingWorkspace]) -> String {
+    let lines = blocking
+        .iter()
+        .map(|entry| entry.line.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
     format!(
-        "adm update is blocked: ADM runs one harness per workspace now, so it can't update while these workspaces remain:\n{}",
-        blocking.join("\n")
+        "adm update is blocked: ADM runs one harness per workspace now, so it can't update while these workspaces remain:\n{lines}"
     )
 }
 
@@ -250,6 +307,7 @@ pub fn update_workspaces(
     selected: &[String],
     operation_id: Option<&str>,
     image: Option<&str>,
+    browser: bool,
 ) -> Result<()> {
     validate_selection(selected, operation_id)?;
     if let Some(image) = image {
@@ -264,6 +322,16 @@ pub fn update_workspaces(
     }
     let images = release_workspace_images(cli)?;
     let selected = select_ready_workspaces(cli, selected)?;
+    if browser {
+        for workspace in &selected {
+            ensure!(
+                workspace.role == "bot",
+                "--browser is only for bots: {} ({}) is a coding workspace (coding workspaces already have a built-in browser)",
+                workspace.name,
+                workspace.id
+            );
+        }
+    }
     // Resuming an operation repeats its request, whose image is the recorded one.
     if image.is_some() || operation_id.is_some() {
         let workspace = &selected[0];
@@ -272,14 +340,22 @@ pub fn update_workspaces(
         } else {
             images.role(workspace)
         });
-        let update = RoleImageUpdate::new(workspace, image);
+        let update = RoleImageUpdate {
+            browser,
+            ..RoleImageUpdate::new(workspace, image)
+        };
         return upgrade_selected(cli, &[update], &images, operation_id);
     }
-    let (updates, left_alone) = pick_role_images(cli, &selected, &images)?;
+    let (mut updates, left_alone) = pick_role_images(cli, &selected, &images)?;
+    if browser {
+        for update in &mut updates {
+            update.browser = true;
+        }
+    }
     upgrade_selected(cli, &updates, &images, None)?;
     ensure!(
         left_alone.is_empty(),
-        "{} of {} selected workspaces were not updated, because the latest build of their custom image could not be looked up: {}",
+        "{} of {} selected workspaces were not updated, for the reasons above: {}",
         left_alone.len(),
         selected.len(),
         left_alone.join(", ")
@@ -295,6 +371,10 @@ struct RoleImageUpdate {
     /// readable name.
     from: String,
     to: String,
+    /// Named by the workspace's repository (ADM-303), so its digest matters.
+    from_repository: bool,
+    /// Give a bot a browser Pod of its own (`--browser`, ADM-405).
+    browser: bool,
 }
 
 impl RoleImageUpdate {
@@ -304,6 +384,8 @@ impl RoleImageUpdate {
             image: image.to_owned(),
             from: workspace.image.clone(),
             to: image.to_owned(),
+            from_repository: false,
+            browser: false,
         }
     }
 }
@@ -312,14 +394,32 @@ impl RoleImageUpdate {
 /// a stock one, the `latest` build of its own image's repository for a custom
 /// one (ADM-215), looked up once per repository and pinned to its digest. A
 /// custom workspace whose latest build can't be looked up is left alone, never
-/// moved to stock; those are the second list.
+/// moved to stock; those are the second list. A workspace that runs a build of
+/// the image its repository names (ADM-303) moves to the one named there, and
+/// is left alone when that is older.
 fn pick_role_images(
     cli: &Cli,
     selected: &[workspaces::Workspace],
     images: &WorkspaceImages,
 ) -> Result<(Vec<RoleImageUpdate>, Vec<String>)> {
     let mut recorded = BTreeMap::<&str, Vec<&str>>::new();
+    let mut pinned = BTreeMap::new();
     for workspace in selected {
+        if workspace.repository.is_some() {
+            let found = pinned_update(cli, workspace).unwrap_or_else(|error| PinnedUpdate {
+                left_alone: Some(format!(
+                    "whether its repository names an image could not be checked: {error:#}"
+                )),
+                ..Default::default()
+            });
+            for warning in &found.warnings {
+                eprintln!("adm: update: warning: {warning}");
+            }
+            if found.image.is_some() || found.left_alone.is_some() {
+                pinned.insert(workspace.id.as_str(), found);
+                continue;
+            }
+        }
         if custom_role_image(workspace, images) {
             recorded
                 .entry(split_image(&workspace.image).0)
@@ -334,7 +434,25 @@ fn pick_role_images(
     let installed_release = packaged_value(cli, "VERSION")?;
     let mut updates = Vec::with_capacity(selected.len());
     let mut left_alone = Vec::new();
+    let mut leave_alone = |workspace: &workspaces::Workspace, reason: &str| {
+        let label = format!("{} ({})", workspace.name, workspace.id);
+        eprintln!(
+            "adm: update: left workspace {label} alone on {}: {reason}. To move it to a build you name, run `adm update-workspace {} --image IMAGE`",
+            workspace.image, workspace.name
+        );
+        left_alone.push(label);
+    };
     for workspace in selected {
+        if let Some(found) = pinned.get(workspace.id.as_str()) {
+            match &found.image {
+                Some(image) => updates.push(RoleImageUpdate {
+                    from_repository: true,
+                    ..RoleImageUpdate::new(workspace, image)
+                }),
+                None => leave_alone(workspace, found.left_alone.as_deref().unwrap_or_default()),
+            }
+            continue;
+        }
         if !custom_role_image(workspace, images) {
             updates.push(RoleImageUpdate::new(workspace, images.role(workspace)));
             continue;
@@ -344,11 +462,7 @@ fn pick_role_images(
         let found = match &builds[repository] {
             Ok(found) => found,
             Err(error) => {
-                eprintln!(
-                    "adm: update: left workspace {label} alone on {}: {error:#}. To move it to a build you name, run `adm update-workspace {} --image IMAGE`",
-                    workspace.image, workspace.name
-                );
-                left_alone.push(label);
+                leave_alone(workspace, &format!("{error:#}"));
                 continue;
             }
         };
@@ -426,13 +540,18 @@ fn select_ready_workspaces(cli: &Cli, requested: &[String]) -> Result<Vec<worksp
     Ok(selected)
 }
 
-fn installed_version(managed_command: &std::path::Path) -> Result<String> {
-    let executable = std::fs::canonicalize(managed_command)
-        .context("resolve managed ADM executable after installation")?;
-    let release = executable
+/// The release directory of an installed command.
+pub(crate) fn installed_release_dir(managed_command: &std::path::Path) -> Result<PathBuf> {
+    std::fs::canonicalize(managed_command)
+        .context("resolve managed ADM executable after installation")?
         .parent()
         .and_then(std::path::Path::parent)
-        .context("managed ADM executable is not inside a release directory")?;
+        .map(PathBuf::from)
+        .context("managed ADM executable is not inside a release directory")
+}
+
+fn installed_version(managed_command: &std::path::Path) -> Result<String> {
+    let release = installed_release_dir(managed_command)?;
     let version = std::fs::read_to_string(release.join("VERSION"))
         .context("read the newly installed release version")?;
     let version = version.trim();
@@ -445,6 +564,11 @@ fn installed_version(managed_command: &std::path::Path) -> Result<String> {
 
 pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str>) -> Result<()> {
     validate_selection(selected, operation_id)?;
+    // An older client's `adm update` never asked, and has installed this
+    // release already.
+    if let Some(helm) = helm_install::owned_by_helm(cli).context("The cluster was not changed")? {
+        return helm_install::update_only_the_client(cli, &helm, None, None);
+    }
     let target_version = packaged_value(cli, "VERSION")?;
     let target_image = packaged_value(cli, "CONTROL_IMAGE")?;
     ensure!(
@@ -460,23 +584,38 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
         "adm: update: controller image {old_image} -> {target_image} (release {target_version})"
     );
     setup_connection::preflight(cli)?;
-    let mut connected = cli.clone_for_lifecycle();
-    let maintenance_connection = if cli.lifecycle_forward {
+    let connect = || -> Result<(Cli, Option<setup_connection::Connection>)> {
+        let mut connected = cli.clone_for_lifecycle();
+        if !cli.lifecycle_forward {
+            return Ok((connected, None));
+        }
         let connection = setup_connection::connect(cli)
             .context("connect to lifecycle service before controller maintenance")?;
         connected.lifecycle_url = connection.url.clone();
-        Some(connection)
-    } else {
-        None
+        Ok((connected, Some(connection)))
     };
+    let (connected, connection) = connect()?;
     // An older client's `adm update` reaches this release only here, after
     // installing it, so this check is what guards the cluster on the update
     // that brings it.
     let blocking = workspaces_blocking_update(&connected)?;
     if !blocking.is_empty() {
-        let way_back = put_back_the_clusters_client(&old, "destroy these workspaces first")?;
+        let all_pods_unread = blocking.iter().all(|entry| entry.pods_unread);
+        let way_back = put_back_the_clusters_client(
+            &old,
+            if all_pods_unread {
+                "use ADM until then"
+            } else {
+                "destroy these workspaces first"
+            },
+        )?;
+        let next = if all_pods_unread {
+            "Run `adm update` again."
+        } else {
+            "Destroy these workspaces, then run `adm update` again."
+        };
         anyhow::bail!(
-            "{}\nThe cluster was not changed. {way_back} Destroy these workspaces, then run `adm update` again.",
+            "{}\nThe cluster was not changed. {way_back} {next}",
             blocked_update_message(&blocking)
         );
     }
@@ -487,6 +626,17 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
             anyhow::bail!("{error:#}\nThe cluster was not changed. {way_back}");
         }
     };
+    // Before the window opens, so that a slow pull takes nothing from it.
+    let images = match crate::controller_rollout::pull_first(cli, &target_image) {
+        Ok(images) => images,
+        Err(error) => {
+            let way_back = put_back_the_clusters_client(&old, "use ADM until then")?;
+            anyhow::bail!("{error:#} {way_back}");
+        }
+    };
+    // The pull may have outlasted the first connection.
+    drop(connection);
+    let (connected, maintenance_connection) = connect()?;
     let maintenance_id = open_update_maintenance_id(cli)?;
     let extension = connected.request_lifecycle(
         "POST",
@@ -527,9 +677,14 @@ pub fn update_services(cli: &Cli, selected: &[String], operation_id: Option<&str
         Ok(updated) => updated,
         Err(error) => {
             cancel_update_maintenance(cli, &maintenance_id, maintenance_expires_at);
+            if error.is::<crate::controller_rollout::PutBack>() {
+                let way_back = put_back_the_clusters_client(&old, "use ADM until then")?;
+                anyhow::bail!("{error:#} {way_back}");
+            }
             return Err(error);
         }
     };
+    drop(images);
     crate::installation_defaults::move_defaults(&connected)?;
     crate::workspace_egress::finish_update(&connected, api_workspaces)?;
     crate::agent_slots::install(&connected)?;
@@ -591,8 +746,13 @@ fn update_controller_during_maintenance(
     storage_class: &str,
     target_version: &str,
 ) -> Result<(Cli, Option<setup_connection::Connection>)> {
-    setup_control_plane::install(cli, target_image, storage_class)
-        .context("apply the selected release controller and shared provider-auth service")?;
+    setup_control_plane::install(
+        cli,
+        target_image,
+        storage_class,
+        &crate::storage_classes::Storage::AsInstalled,
+    )
+    .context("apply the selected release controller and shared provider-auth service")?;
     let observed = controller_images(cli)?;
     ensure!(
         observed.iter().all(|image| image == target_image),
@@ -862,7 +1022,7 @@ fn cancel_update_maintenance(cli: &Cli, maintenance_id: &str, expires_at: u64) {
 /// release's repository follows the update; an image from any other repository
 /// is the user's own choice and is kept. Before TASK-110 every role ran one image
 /// whose repository is the parent of the per-role ones, so it follows too.
-fn advance_saved_release_images(cli: &Cli) -> Result<()> {
+pub(crate) fn advance_saved_release_images(cli: &Cli) -> Result<()> {
     let mut config = setup::read_config()?;
     for (saved, filename) in [
         (&mut config.image, "CODE_IMAGE"),
@@ -1032,8 +1192,10 @@ fn upgrade_selected(
             image: update.image.clone(),
             workspace_image: Some(images.workspace.clone()),
             repositories_image: Some(images.repositories.clone()),
-            // The lifecycle applies the installation's default-timezone.
+            // Absent keeps the workspace's own timezone; the lifecycle fills
+            // default-timezone only when the workspace has none (ADM-383).
             timezone: None,
+            browser: update.browser,
         };
         // A resumed operation always runs; it isn't a new update to weigh.
         if operation_id.is_none()
@@ -1077,11 +1239,12 @@ fn upgrade_selected(
                 );
             }
         }
+        let browser_flag = if update.browser { " --browser" } else { "" };
         let updated = cli
             .wait_for_lifecycle_workspace(accepted_id, workspace_id, "update", &workspace.name)
             .with_context(|| {
                 format!(
-                    "workspace update operation {accepted_id} failed; resume it against immutable workspace ID {} with `adm update-workspace {} --operation-id {accepted_id}`",
+                    "workspace update operation {accepted_id} failed; resume it against immutable workspace ID {} with `adm update-workspace {}{browser_flag} --operation-id {accepted_id}`",
                     workspace.id,
                     workspace.id,
                 )
@@ -1105,12 +1268,16 @@ fn announce_update(
     request: &mut lifecycle::OperationRequest,
 ) -> Result<bool> {
     let release_image = update.image == *images.role(workspace);
-    let found = check_update(cli, &serde_json::to_value(&*request)?, release_image).unwrap_or_else(
-        |error| UpdateCheck {
-            reason: format!("whether it is already current could not be checked: {error:#}"),
-            ..Default::default()
-        },
-    );
+    let found = check_update(
+        cli,
+        &serde_json::to_value(&*request)?,
+        release_image,
+        update.from_repository,
+    )
+    .unwrap_or_else(|error| UpdateCheck {
+        reason: format!("whether it is already current could not be checked: {error:#}"),
+        ..Default::default()
+    });
     let label = format!("Workspace {} ({})", workspace.name, workspace.id);
     let RoleImageUpdate { from, to, .. } = update;
     if found.current {
@@ -1147,7 +1314,94 @@ fn announce_update(
 
 #[cfg(test)]
 mod tests {
-    use super::may_still_acknowledge;
+    use super::{blocking_workspace, may_still_acknowledge};
+    use crate::workspaces::Workspace;
+    use serde_json::{Value, json};
+
+    fn pi_workspace(runtime_status: Option<Value>) -> Workspace {
+        let mut value = json!({
+            "id": "a1a1a1a1a1a14a1a8a1a1a1a1a1a1a1a",
+            "name": "demo",
+            "role": "coding",
+            "namespace": "adm-demo",
+            "phase": "ready",
+            "image": "adm-code:test",
+            "storage_class": "test",
+            "storage_size": "1Gi",
+            "cpu": "1",
+            "memory": "1Gi",
+            "agent_enabled": true,
+            "repositories": false,
+            "catalog": {},
+            "model": null,
+            "created_at": 1
+        });
+        if let Some(status) = runtime_status {
+            value["runtime_status"] = status;
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn blocking_workspace_advises_retry_only_when_pods_were_not_read() {
+        let unread = blocking_workspace(&pi_workspace(Some(json!({
+            "error": "Kubernetes did not list the workspace Pods, so no agent was asked for its status: timeout",
+            "activity": {
+                "status": "unavailable",
+                "error": "Kubernetes did not list the workspace Pods, so no agent was asked for its status: timeout"
+            },
+            "selectedModel": null
+        }))))
+        .unwrap();
+        assert!(unread.pods_unread);
+        assert!(
+            unread.line.ends_with("); run `adm update` again"),
+            "{}",
+            unread.line
+        );
+        assert!(
+            !unread.line.to_ascii_lowercase().contains("destroy"),
+            "{}",
+            unread.line
+        );
+
+        for (label, status) in [
+            (
+                "waitsForNodes",
+                Some(json!({
+                    "podPhase": "Running",
+                    "waitsForNodes": ["node-a"],
+                    "activity": {"status": "unavailable", "error": "its files are on node-a, which is down"}
+                })),
+            ),
+            (
+                "waitsForNodes without podPhase",
+                Some(json!({
+                    "error": "stale",
+                    "waitsForNodes": ["node-a"],
+                    "activity": {"status": "unavailable", "error": "its files are on node-a, which is down"}
+                })),
+            ),
+            ("no runtime status", None),
+            (
+                "unreachable runner",
+                Some(json!({
+                    "podPhase": "Running",
+                    "activity": {"status": "unavailable", "error": "connection refused"}
+                })),
+            ),
+        ] {
+            let blocked = blocking_workspace(&pi_workspace(status)).unwrap();
+            assert!(!blocked.pods_unread, "{label}: {}", blocked.line);
+            assert!(
+                blocked
+                    .line
+                    .ends_with("); wait until it answers, or destroy it"),
+                "{label}: {}",
+                blocked.line
+            );
+        }
+    }
 
     /// What `request_lifecycle` says of each answer to `maintenance/await`.
     #[test]

@@ -333,6 +333,16 @@ describe("loops", { concurrency: true }, () => {
       await waitsFor(/an answer to the bot's question|current work/);
       assert.equal((await bot.status()).status, "waiting", "still asking");
       await bot.request(`${path}/abort`, "POST", {});
+      // Two drafts: Claude can put only one aside.
+      await tmux("send-keys", "-t", "=claude:", "-l", "older thought");
+      await tmux("send-keys", "-t", "=claude:", "C-s");
+      await until(
+        async () =>
+          /draft stashed/.test(
+            (await tmux("capture-pane", "-p", "-t", "=claude:")).stdout,
+          ),
+        "the older draft is stashed",
+      );
       await tmux("send-keys", "-t", "=claude:", "-l", "half a thought");
       await waitsFor(/unsent text/);
       assert.equal((await bot.status()).sessionId, sessionId);

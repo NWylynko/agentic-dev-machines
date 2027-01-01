@@ -76,13 +76,19 @@ pub(crate) fn serve(listener: std::net::TcpListener, api: Api) -> Result<()> {
             .merge(crate::provider_auth_routes::routes())
             .merge(crate::settings::routes())
             .merge(crate::agent_states::routes())
+            .merge(crate::token_use::routes())
+            .merge(crate::refused_prompt::routes())
             .merge(crate::templates::routes())
+            .merge(crate::dev_images::routes())
             .merge(crate::repo_registry::routes())
             .merge(crate::update_check::routes())
             .merge(crate::workspace_egress::routes())
             .merge(crate::image_builds::routes())
             .merge(crate::external_mcp::routes())
             .merge(crate::claude_login::routes())
+            .merge(crate::bot_keys::routes())
+            .merge(crate::bot_maker::routes())
+            .merge(crate::agy_gateway::routes())
             .fallback(no_such_path)
             .method_not_allowed_fallback(no_such_path)
             .with_state(Arc::new(api));
@@ -175,6 +181,7 @@ pub(crate) struct Call {
     path: String,
     body: Bytes,
     authorization: String,
+    open_without_control: bool,
 }
 
 /// A status, and what becomes the JSON body.
@@ -214,6 +221,11 @@ impl Call {
         &self.authorization
     }
 
+    /// The route was declared `pod_without_control`.
+    pub(crate) fn open_without_control(&self) -> bool {
+        self.open_without_control
+    }
+
     /// The body as JSON. No content type is asked for.
     pub(crate) fn body<T: DeserializeOwned>(&self) -> Result<T> {
         // serde would also fill a struct's fields from an array, in order.
@@ -228,7 +240,7 @@ impl Call {
 /// caller, so it must never reach `runtime_http_error_status`, which finds the
 /// status of other errors by their words.
 #[derive(Debug)]
-pub(crate) struct BadBody(String);
+pub(crate) struct BadBody(pub(crate) String);
 
 impl From<anyhow::Error> for BadBody {
     fn from(error: anyhow::Error) -> Self {
@@ -299,8 +311,17 @@ enum Access {
     Operator,
     /// Any bearer: the handler has it reviewed as a workspace Pod's token.
     Pod,
+    /// The same, and a bot without control may use it too (`no_control.rs`).
+    PodWithoutControl,
     /// The operator, or a process in the lifecycle's own Pod.
     ThisPod,
+    /// The key of one bot (`bot_keys.rs`), which opens nothing else. The
+    /// handler looks up whose it is.
+    BotKey,
+    /// A bot maker's key (`bot_maker.rs`), in the same way.
+    MakerKey,
+    /// Only the agy Google gateway's own Pod identity (`agy_gateway.rs`).
+    AgyGateway,
 }
 
 /// Which paths a route takes.
@@ -326,11 +347,21 @@ pub(crate) fn operator<T: Serialize + 'static>(
     declare(Access::Operator, Paths::Exact, method, handler)
 }
 
+/// Refused to a bot without control (ADM-378).
 pub(crate) fn pod<T: Serialize + 'static>(
     method: &Method,
     handler: fn(&Call) -> Answer<T>,
 ) -> MethodRouter<Arc<Api>> {
     declare(Access::Pod, Paths::Exact, method, handler)
+}
+
+/// Also for a bot without control (ADM-378), which is taken to be misled: only
+/// for what concerns the caller itself.
+pub(crate) fn pod_without_control<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::PodWithoutControl, Paths::Exact, method, handler)
 }
 
 /// For a path that ends in what a person typed, or has a query.
@@ -354,6 +385,27 @@ pub(crate) fn this_pod<T: Serialize + 'static>(
     handler: fn(&Call) -> Answer<T>,
 ) -> MethodRouter<Arc<Api>> {
     declare(Access::ThisPod, Paths::Exact, method, handler)
+}
+
+pub(crate) fn bot_key<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::BotKey, Paths::Exact, method, handler)
+}
+
+pub(crate) fn maker_key<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::MakerKey, Paths::Exact, method, handler)
+}
+
+pub(crate) fn agy_gateway<T: Serialize + 'static>(
+    method: &Method,
+    handler: fn(&Call) -> Answer<T>,
+) -> MethodRouter<Arc<Api>> {
+    declare(Access::AgyGateway, Paths::Exact, method, handler)
 }
 
 fn declare<T: Serialize + 'static>(
@@ -384,10 +436,23 @@ fn declare<T: Serialize + 'static>(
             return no_such_path(State(api), headers).await;
         }
         let caller = Caller::of(&api, &headers);
+        // Before any other look at the caller: a service's key is no Pod's
+        // token to review, and a process that sends one is not this Pod's.
+        let opened_by = match access {
+            Access::BotKey => Some(ServiceKey::Bot),
+            Access::MakerKey => Some(ServiceKey::Maker),
+            _ => None,
+        };
+        if opened_by != caller.service_key() && !matches!(access, Access::Public) {
+            return unauthorized();
+        }
+        if matches!(access, Access::AgyGateway) && caller.operator {
+            return unauthorized();
+        }
         let allowed = match access {
-            Access::Public => true,
+            Access::Public | Access::BotKey | Access::MakerKey => true,
             Access::Operator => false,
-            Access::Pod => caller.has_bearer(),
+            Access::Pod | Access::PodWithoutControl | Access::AgyGateway => caller.has_bearer(),
             Access::ThisPod => peer.ip().to_canonical().is_loopback(),
         };
         if !matches!(access, Access::Public)
@@ -405,14 +470,26 @@ fn declare<T: Serialize + 'static>(
                 .to_owned(),
             body,
             authorization: caller.authorization,
+            open_without_control: matches!(access, Access::PodWithoutControl),
         };
+        let is_agy_gateway = matches!(access, Access::AgyGateway);
         on_a_thread(&format!("{asked} {uri}"), caller.operator, move || {
+            if is_agy_gateway {
+                crate::agy_gateway::authorize_gateway(&call)?;
+            }
             let (status, answer) = handler(&call)?;
             Ok((status, serde_json::to_vec(&answer)?))
         })
         .await
     };
     axum::routing::on(filter, route)
+}
+
+/// A key for a service outside ADM. Each kind opens only its own routes.
+#[derive(Clone, Copy, PartialEq)]
+enum ServiceKey {
+    Bot,
+    Maker,
 }
 
 struct Caller {
@@ -430,6 +507,16 @@ impl Caller {
             authorization,
             operator,
         }
+    }
+
+    fn service_key(&self) -> Option<ServiceKey> {
+        let bearer = self.authorization.strip_prefix("Bearer ")?;
+        [
+            (crate::bot_keys::BOT_KEY_PREFIX, ServiceKey::Bot),
+            (crate::bot_maker::MAKER_KEY_PREFIX, ServiceKey::Maker),
+        ]
+        .into_iter()
+        .find_map(|(prefix, key)| bearer.starts_with(prefix).then_some(key))
     }
 
     fn has_bearer(&self) -> bool {

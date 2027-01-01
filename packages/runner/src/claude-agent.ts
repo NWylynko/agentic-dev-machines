@@ -14,7 +14,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { EventEmitter, once } from "node:events";
 import { realpathSync, watch } from "node:fs";
 import { access, mkdir, open, readdir, readFile, stat } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { promisify } from "node:util";
 import {
   abortClaudeLoginFailure,
@@ -29,21 +29,42 @@ import {
   firstMessageError,
   messageWithFileError,
 } from "./chat-clear.ts";
-import { type ClaudeRestart, claudeTurnEnded } from "./claude-resume.ts";
+import {
+  type ClaudeRestart,
+  claudeTurnEnded,
+  openBackgroundCommands,
+} from "./claude-resume.ts";
+import {
+  ClaudeTranscript,
+  historyEvent,
+  transcriptEntries,
+  type TranscriptView,
+} from "./claude-transcript.ts";
 import {
   type InputBox,
+  isDraftBack,
   isEmptyInputBox,
   readInputBox,
 } from "./claude-input-box.ts";
 import { readStateFile, writeStateFile } from "./claude-state-file.ts";
 import type { WorkspaceConnectors } from "./connectors.ts";
+import type { KeptMessages } from "./kept-messages.ts";
+import {
+  isOwnerRequest,
+  OWNER_REQUEST_PREFIX,
+  type OwnerTurn,
+  type OwnerTurnAnswer,
+} from "./owner-messages.ts";
 import { clockNote } from "./clock.ts";
 import { shortReason } from "./drain.ts";
 import { diskFullNote } from "./disk-full.ts";
 import { dockerResetNote } from "./docker-reset.ts";
 import {
   ApiError,
+  type InputResult,
+  type PendingQuestion,
   type TurnOutcome,
+  type WhenBusy,
   type WorkspaceConfig,
   workspaceIdPattern,
 } from "./types.ts";
@@ -133,8 +154,9 @@ const chooseConversation = (name: string) =>
 export type ClaudeConversationChoice = "continue" | "clear";
 
 export type ClaudeAgentStatus = {
-  /** runtime-status activity: idle | running | waiting | unavailable | error */
-  status: "idle" | "running" | "waiting" | "unavailable" | "error";
+  /** runtime-status activity. starting: Claude is coming up and has time left
+   * (ADM-299). unavailable: it was never started here. */
+  status: "idle" | "running" | "waiting" | "starting" | "unavailable" | "error";
   error?: string;
   waitingFor?: string;
   /** waiting: the questions of Claude's unanswered AskUserQuestion (TASK-161). */
@@ -148,11 +170,16 @@ export type ClaudeAgentStatus = {
 };
 
 /** One question of an AskUserQuestion call, as Claude shows it. */
-export type ClaudePendingQuestion = {
-  header?: string;
-  question: string;
-  multiSelect?: boolean;
-  options: { label: string; description?: string }[];
+export type ClaudePendingQuestion = PendingQuestion;
+
+/** What an agent with no turn going waits for (ADM-307), for `adm list`. */
+export type ClaudeWaitsFor = {
+  /** command: one it left running in the background; answer: to its question. */
+  kind: "command" | "answer";
+  /** Since Claude's newest answer, as `idleSeconds`. */
+  seconds: number;
+  /** The newest of the commands, cut short, when the transcript names them. */
+  commands?: string[];
 };
 
 /** Claude's state, same default as image/adm-claude: the workspace volume. */
@@ -167,16 +194,21 @@ export function claudeStateDirectory(config: WorkspaceConfig) {
 }
 
 export class ClaudeCodeSession {
+  readonly harness = "claude" as const;
   readonly config: WorkspaceConfig;
   readonly state: string;
   readonly configDir: string;
   private reportedStuckPid?: number;
+  /** Since when the Pod's boot, which brings Claude back, runs (main.ts). */
+  bootingSince?: number;
   /** Why the newest login resumes no failed turn (ADM-217). */
   loginResumeError?: string;
   /** "change": loginResumeError was set, which no file Claude writes shows. */
   readonly loginResumeEvents = new EventEmitter().setMaxListeners(0);
   /** The turn this Claude's restart cut off (ADM-180), once a runner looks. */
   restart?: ClaudeRestart;
+  /** A bot's: messages that wait for its Claude to start (ADM-260). */
+  kept?: KeptMessages;
   /** What a conversation that /clear starts should know, besides its prompt. */
   newConversationNote?: (requestId?: string) => Promise<string | undefined>;
   /** What an emptied chat's first prompt should know (ADM-201). */
@@ -278,16 +310,17 @@ export class ClaudeCodeSession {
     // tmux 3.3 answers a missing session with an empty line and exit 0 while
     // another session (claude-credentials) exists; that read as pid 0 and
     // "not ready after 60 s" (TASK-309). A dead pane is kept only until
-    // adm-claude's pane-died hook has saved its exit and ended the session.
+    // `adm-claude exited` has saved its exit and ended the session.
     const [pid, created, dead] = output.trim().split(" ").map(Number);
     if (!pid || dead === 1) return undefined;
     return { pid, createdAt: created! * 1000 };
   }
 
   /**
-   * How Claude last exited (TASK-309): from its dead pane while adm-claude's
-   * pane-died hook is still saving it, else from `$state/exit.json`, which
-   * that hook (`adm-claude exited`) writes before it ends the session.
+   * How Claude last exited (TASK-309): from its dead pane until `adm-claude
+   * exited` (tmux's pane-died hook, or the next start if tmux never ran it)
+   * has saved it, else from `$state/exit.json`, which that writes before it
+   * ends the session.
    */
   async lastExit(): Promise<string | undefined> {
     const dead = await this.tmux(
@@ -312,14 +345,15 @@ export class ClaudeCodeSession {
     } catch {
       return undefined; // none yet, or being written: the next read sees it
     }
-    return `it exited with status ${exit.status} at ${exit.at}; its last screen:\n${exit.screen}`;
+    // No status: a signal ended it, or tmux missed the end (ADM-357).
+    return `it exited${exit.status === undefined ? "" : ` with status ${exit.status}`} at ${exit.at}; its last screen:\n${exit.screen}`;
   }
 
   /**
    * Why the Pod's boot (`adm-claude boot`, run after the runner's lease) did
    * not start Claude (ADM-195), from `$state/boot-failed.json`, which the next
-   * boot or start removes. The runner runs the boot again once the lifecycle
-   * reconnects (runAfterLeaseCommand in main.ts).
+   * boot or start removes. The runner runs the boot again once the lifecycle or
+   * provider-auth is back (runAfterLeaseCommand in main.ts).
    */
   async bootFailure(): Promise<string | undefined> {
     let failed: { status?: number; at?: string; reason?: string };
@@ -330,9 +364,41 @@ export class ClaudeCodeSession {
     } catch {
       return undefined; // none, or being written: the next read sees it
     }
-    return `Claude Code did not start: adm-claude boot failed with status ${failed.status} at ${failed.at} (${failed.reason || "no reason given"}); it runs again when the lifecycle reconnects, or start it with adm ${this.config.name}`.slice(
+    return `Claude Code did not start: adm-claude boot failed with status ${failed.status} at ${failed.at} (${failed.reason || "no reason given"}); it runs again when provider-auth is back or has a new login, or when the lifecycle reconnects; or start it with adm ${this.config.name}`.slice(
       0,
       2000,
+    );
+  }
+
+  /**
+   * Whether an `adm-claude start` is at work that has not made the tmux session
+   * yet (ADM-343): it holds `$state/starting.lock` until then, and one that
+   * fails or is killed holds it no longer. Like a boot, for at most the time
+   * that Claude has to come up.
+   */
+  private async startUnderWay() {
+    const lock = join(this.state, "starting.lock");
+    const since = await stat(lock).then(
+      ({ mtimeMs }) => mtimeMs,
+      (error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined; // never started here
+        throw error;
+      },
+    );
+    if (since === undefined || Date.now() - since >= CLAUDE_READY_DEADLINE_MS)
+      return false;
+    // Shared, so that two looks at once never take each other for a start.
+    return execFileAsync("flock", [
+      "--shared",
+      "--nonblock",
+      lock,
+      "true",
+    ]).then(
+      () => false,
+      (error: { code?: unknown }) => {
+        if (error.code === 1) return true;
+        throw error;
+      },
     );
   }
 
@@ -436,10 +502,24 @@ export class ClaudeCodeSession {
         () => true,
         () => false,
       );
-      if (!started) return { status: "unavailable" };
+      if (!started)
+        return {
+          status: "unavailable",
+          error: `Claude Code has not been started yet: adm create does that last, once the workspace is ready, and adm ${this.config.name} does it too`,
+        };
       const bootFailure = await this.bootFailure();
       if (bootFailure) return { status: "error", error: bootFailure };
+      if (
+        this.bootingSince !== undefined &&
+        Date.now() - this.bootingSince < CLAUDE_READY_DEADLINE_MS
+      )
+        return { status: "starting" };
       const exit = await this.lastExit();
+      if (!exit) {
+        if (await this.startUnderWay()) return { status: "starting" };
+        // That start may have ended well since the look at the pane above.
+        if (await this.pane()) return this.status();
+      }
       return {
         status: "error",
         error: (exit
@@ -453,7 +533,7 @@ export class ClaudeCodeSession {
       // No record or status yet: Claude is starting, or stuck on a screen nobody
       // answers. Decided when status is read, so no timer runs.
       if (Date.now() - pane.createdAt < CLAUDE_READY_DEADLINE_MS)
-        return { status: "unavailable" };
+        return { status: "starting" };
       const screen = await this.screen().catch((error) => String(error));
       const error = `Claude Code has not become ready ${Math.round(CLAUDE_READY_DEADLINE_MS / 1000)} s after it started in tmux session claude; its screen:\n${screen}`;
       if (this.reportedStuckPid !== pane.pid) {
@@ -478,7 +558,7 @@ export class ClaudeCodeSession {
     // Only Claude's transcript has the question: read it while waiting.
     const question =
       activity === "waiting"
-        ? claudePendingQuestions(await this.transcriptEntries())
+        ? claudePendingQuestions(await this.unansweredQuestion())
         : undefined;
     // Idle, but because its login was refused mid-turn (ADM-217).
     const loginFailure =
@@ -505,6 +585,32 @@ export class ClaudeCodeSession {
     };
   }
 
+  /** What a Claude in `status` waits for with its turn over (ADM-307). */
+  async waitsFor({
+    status,
+    backgroundShell,
+  }: ClaudeAgentStatus): Promise<ClaudeWaitsFor | undefined> {
+    if (status !== "waiting" && !backgroundShell) return undefined;
+    const pane = await this.pane();
+    const answeredAt = await this.lastWorkedAt();
+    if (!pane || answeredAt === undefined) return undefined;
+    const seconds = Math.max(0, Math.floor((Date.now() - answeredAt) / 1000));
+    if (status === "waiting") return { kind: "answer", seconds };
+    // Only this Claude's: an earlier one's commands ended with it.
+    const commands = openBackgroundCommands(
+      (await this.transcriptTail()).filter(
+        ({ timestamp }) => Date.parse(timestamp ?? "") >= pane.createdAt,
+      ),
+    ).filter((command) => command !== undefined);
+    return {
+      kind: "command",
+      seconds,
+      ...(commands.length
+        ? { commands: commands.slice(-5).map(shortReason) }
+        : {}),
+    };
+  }
+
   /** Claude is up and no turn or question is in progress. */
   async takesPrompts() {
     const { status, backgroundShell } = await this.status();
@@ -524,7 +630,7 @@ export class ClaudeCodeSession {
   async input(
     text: string,
     requestId: string | undefined,
-    whenBusy: "steer" | "followUp" | "reject",
+    whenBusy: WhenBusy,
     conversation?: ClaudeConversationChoice,
   ) {
     const message = textForClaudesTerminal(text);
@@ -568,7 +674,7 @@ export class ClaudeCodeSession {
         "CLAUDE_CODE_WAITING",
         `Claude Code is waiting for an answer to its own question (${status.waitingFor ?? "input needed"}): a prompt would be typed into that question. Abort it first, or answer it with adm ${this.config.name}`,
       );
-    if (status.status === "error" || status.status === "unavailable")
+    if (["error", "unavailable", "starting"].includes(status.status))
       throw new ApiError(
         409,
         "CLAUDE_CODE_NOT_READY",
@@ -641,26 +747,18 @@ export class ClaudeCodeSession {
       async () => {
         const file = transcript ?? (await this.transcriptFile());
         if (!file) return undefined;
-        // offset counts bytes, and the transcript is not ASCII.
-        const content = await readFile(file).catch((error) => {
-          // The cleared conversation's transcript is not written yet.
-          if (error.code === "ENOENT") return undefined;
-          throw error;
-        });
-        if (!content) return undefined;
-        const lines = content
-          .subarray(transcript ? offset : 0)
-          .toString("utf8")
-          .split("\n");
-        lines.pop(); // an unfinished line
-        return lines.some((line) =>
-          parseTranscript(line).some((entry) => takenText(entry) === expected),
-        )
-          ? true
-          : undefined;
+        const taken = await tookPrompt(
+          file,
+          transcript ? offset : 0,
+          (prompt) => prompt === expected,
+        );
+        return taken || undefined;
       },
       async () => {
-        const screen = await this.screen().catch((error) => String(error));
+        // The screen has the message, and the owner's is in no log (ADM-379).
+        const screen = isOwnerRequest(requestId)
+          ? "(not shown: it has the owner's message)"
+          : await this.screen().catch((error) => String(error));
         process.stderr.write(
           `${JSON.stringify({ level: "error", event: "claude_prompt_unconfirmed", workspace: this.config.id, requestId, screen })}\n`,
         );
@@ -681,8 +779,9 @@ export class ClaudeCodeSession {
       if (this.deliveredInputs.size > 256)
         this.deliveredInputs.delete(this.deliveredInputs.keys().next().value!);
     }
-    // Claude leaves a shell command stashed until someone presses ctrl+s.
-    if (putAside && !box.shell) await this.whenDraftIsBack(requestId);
+    // A shell command stays stashed until someone presses ctrl+s: in the box
+    // it would keep the next /clear out.
+    if (putAside && !box.shell) await this.whenDraftIsBack(true, requestId);
     return result;
   }
 
@@ -716,25 +815,44 @@ export class ClaudeCodeSession {
 
   /**
    * The next prompt finds the draft in the box again instead of coming back
-   * while it is typed. Claude has this prompt already, so nothing here may
-   * fail it: its sender would send it twice.
+   * while it is typed. Claude leaves a draft that is a slash command stashed,
+   * so one that ADM put aside itself it also brings back (ADM-289). What was
+   * typed before has happened already, so nothing here may fail it: its
+   * sender would send it twice.
    */
-  private async whenDraftIsBack(requestId: string | undefined) {
-    const deadline = Date.now() + CLAUDE_SCREEN_SETTLE_MS;
-    let problem = "it is still stashed: ctrl+s brings it back";
+  private async whenDraftIsBack(putAsideByAdm: boolean, requestId?: string) {
+    let problem = "if Claude shows `draft stashed`, ctrl+s brings it back";
     try {
-      for (;;) {
-        const box = await this.inputBox();
-        if (typeof box === "string" || !box.stashed) return;
-        if (Date.now() >= deadline) break;
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
+      if (await this.showsDraftBack(putAsideByAdm)) return;
+      if (putAsideByAdm && (await this.bringDraftBack())) return;
     } catch (error) {
       problem = String(error);
     }
     process.stderr.write(
       `${JSON.stringify({ level: "warn", event: "claude_draft_not_back", workspace: this.config.id, requestId, problem })}\n`,
     );
+  }
+
+  /** Waits a moment for Claude to put its stashed draft back in the box. */
+  private async showsDraftBack(putAsideByAdm: boolean) {
+    const deadline = Date.now() + CLAUDE_SCREEN_SETTLE_MS;
+    for (;;) {
+      if (isDraftBack(await this.inputBox(), putAsideByAdm)) return true;
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+
+  /**
+   * Presses ctrl+s for a draft that ADM put aside: once, and only on an empty
+   * box beside Claude's notice, because it also works the other way and would
+   * replace the stashed draft with what someone is typing.
+   */
+  private async bringDraftBack() {
+    const box = await this.inputBox();
+    if (typeof box === "string" || !box.empty || !box.stashed) return false;
+    await this.tmux("send-keys", "-t", "=claude:", "C-s");
+    return this.showsDraftBack(true);
   }
 
   /**
@@ -769,19 +887,28 @@ export class ClaudeCodeSession {
         )
       : undefined;
     if (!noted || noted.text !== textDigest(message)) return undefined;
-    const file = noted.file ?? (await this.transcriptFile());
-    const content =
-      file &&
-      (await readFile(file).catch((error) => {
-        if (error.code === "ENOENT") return undefined;
-        throw error;
-      }));
-    if (!content) return undefined;
-    const taken = parseTranscript(
-      content.subarray(noted.offset).toString("utf8"),
-      // A note for a new conversation may follow it.
-    ).some((entry) => takenText(entry)?.startsWith(message.trim()));
-    return taken ? noted.result : undefined;
+    // Claude had no transcript yet: it is in one that was written since, and
+    // the chat may have been cleared again.
+    for (const file of noted.file ? [noted.file] : await this.everyTranscript())
+      if (
+        // A note for a new conversation may follow it.
+        await tookPrompt(file, noted.offset, (prompt) =>
+          prompt.startsWith(message.trim()),
+        )
+      )
+        return noted.result;
+    return undefined;
+  }
+
+  private async everyTranscript() {
+    const directory = this.transcriptDirectory();
+    const names = await readdir(directory).catch((error) => {
+      if (error.code === "ENOENT") return [];
+      throw error;
+    });
+    return names
+      .filter((name) => name.endsWith(".jsonl"))
+      .map((name) => join(directory, name));
   }
 
   private async notedInputs() {
@@ -838,7 +965,7 @@ export class ClaudeCodeSession {
     }
     if (status.status === "running" && !status.backgroundShell)
       return ["the current turn"];
-    if (status.status === "unavailable" && (await this.pane()))
+    if (status.status === "starting" && (await this.pane()))
       return ["Claude Code to finish starting"];
     // A Claude that is not up resumes nothing.
     const loginFailure =
@@ -848,7 +975,10 @@ export class ClaudeCodeSession {
     if (loginFailure && claudeLoginResumes(this, loginFailure))
       return ["the current turn, about to resume on the renewed Claude login"];
     return status.status === "idle"
-      ? ((await this.restart?.unfinishedWork()) ?? [])
+      ? [
+          ...((await this.restart?.unfinishedWork()) ?? []),
+          ...(this.kept?.count ? ["a message it has not been given yet"] : []),
+        ]
       : [];
   }
 
@@ -946,12 +1076,16 @@ export class ClaudeCodeSession {
     );
   }
 
-  /** Waits for a Claude that is starting; one that isn't up is no wait. */
-  private async whenStarted() {
+  /** Claude is up and not ready yet. One that isn't up is not starting. */
+  async isStarting() {
     const pane = await this.pane();
     if (!pane || Date.now() - pane.createdAt >= CLAUDE_READY_DEADLINE_MS)
-      return;
-    if ((await this.record(pane))?.status === undefined) await this.whenReady();
+      return false;
+    return (await this.record(pane))?.status === undefined;
+  }
+
+  private async whenStarted() {
+    if (await this.isStarting()) await this.whenReady();
   }
 
   /** Escape to Claude, as a person would: ends the turn or Claude's question. */
@@ -1054,9 +1188,11 @@ export class ClaudeCodeSession {
   /**
    * /clear, as a person would type it: Claude starts a new conversation
    * (a new transcript and session ID) and the old one stays on disk. Only
-   * while idle: typed mid-turn it would queue behind the turn.
+   * while idle: typed mid-turn it would queue behind the turn. A draft in the
+   * input box is put aside first and is back when this returns (ADM-289), but
+   * not for the idle clear: someone may be coming back to finish it.
    */
-  private async clear(settleMs = CLAUDE_SCREEN_SETTLE_MS): Promise<string> {
+  private async clear(by?: ChatClear["by"]): Promise<string> {
     const status = await this.status();
     if (status.status === "waiting")
       throw new ApiError(
@@ -1074,12 +1210,15 @@ export class ClaudeCodeSession {
       );
     const pane = await this.pane();
     if (!pane) throw new Error("Claude Code's tmux session ended");
-    if (!(await this.showsEmptyInputBox(settleMs)))
+    const { empty, putAside } = await this.emptyInputBox(by === "idle");
+    if (!empty) {
+      const stashed = putAside && !(await this.bringDraftBack());
       throw new ApiError(
         409,
         "CLAUDE_CODE_UNSENT_TEXT",
-        `Claude Code's input box is not empty, or another screen is open over it. Clearing the conversation could send or lose unsent text: open it with adm ${this.config.name}, send or delete the text or close the screen, then try again`,
+        `Claude Code's input box has text that can't be put aside safely, or another screen is open over it. Clearing the conversation could send or lose unsent text: open it with adm ${this.config.name}, send or delete the text or close the screen, then try again${stashed ? ". ADM pressed ctrl+s there to put the text aside: if Claude shows `draft stashed`, ctrl+s in an empty box brings it back" : ""}`,
       );
+    }
     await this.tmux(
       "send-keys",
       "-t",
@@ -1118,6 +1257,7 @@ export class ClaudeCodeSession {
       CLAUDE_INPUT_DEADLINE_MS,
     );
     this.clearedTo = sessionId;
+    await this.whenDraftIsBack(putAside);
     process.stderr.write(
       `${JSON.stringify({ level: "info", event: "claude_conversation_cleared", workspace: this.config.id, previousSessionId: status.sessionId, sessionId })}\n`,
     );
@@ -1125,24 +1265,37 @@ export class ClaudeCodeSession {
   }
 
   /**
-   * Whether /clear can be typed without touching anyone's unsent text. Claude's
-   * record says idle a moment before its screen does: until then the box is
-   * still the turn's, or half drawn. Nothing announces the new screen, so it
-   * is looked at again for a moment; a draft is still there after it.
+   * Whether /clear can be typed without touching anyone's unsent text, which
+   * is put aside for it with Claude's own ctrl+s. That and /clear are never
+   * typed in one go: a ctrl+s that did nothing would send the text with it.
+   * Claude's record says idle a moment before its screen does: until then the
+   * box is still the turn's, or half drawn. Nothing announces the new screen,
+   * so it is looked at again for a moment. The idle clear looks once and
+   * presses nothing: someone may attach meanwhile, and it comes round again.
    */
-  private async showsEmptyInputBox(settleMs: number) {
-    const deadline = Date.now() + settleMs;
-    while (!(await this.hasEmptyInputBox())) {
-      if (Date.now() >= deadline) return false;
+  private async emptyInputBox(idleClear: boolean) {
+    let deadline = Date.now() + (idleClear ? 0 : CLAUDE_SCREEN_SETTLE_MS);
+    let putAside = false;
+    for (;;) {
+      const { capture, cursor, inMode, rows } = await this.screenWithCursor();
+      // In tmux's copy mode keys don't reach Claude.
+      if (!inMode && isEmptyInputBox(capture, cursor))
+        return { empty: true, putAside };
+      const box = inMode ? "none" : readInputBox(capture, cursor, rows);
+      if (
+        !idleClear &&
+        !putAside &&
+        typeof box === "object" &&
+        box.draft &&
+        !box.shell &&
+        !box.stashed
+      ) {
+        await this.tmux("send-keys", "-t", "=claude:", "C-s");
+        putAside = true;
+        deadline = Date.now() + CLAUDE_SCREEN_SETTLE_MS;
+      } else if (Date.now() >= deadline) return { empty: false, putAside };
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    return true;
-  }
-
-  private async hasEmptyInputBox() {
-    const { capture, cursor, inMode } = await this.screenWithCursor();
-    // In tmux's copy mode keys don't reach Claude.
-    return !inMode && isEmptyInputBox(capture, cursor);
   }
 
   private async inputBox(): Promise<InputBox> {
@@ -1189,12 +1342,12 @@ export class ClaudeCodeSession {
         `${this.config.name} still has ${work.join(" and ")}: clear its chat once that is over, or stop it first with adm abort ${this.config.name}`,
       );
     if (await this.isEmptyChat()) return undefined;
-    const lastMessage = claudeTranscriptHistory(
-      await this.transcriptEntries(),
-    ).findLast((event) => event.kind === "assistant")?.text;
-    // The idle clear looks once: someone may attach while it waits for the
-    // screen, and it comes round again by itself.
-    const chat = await this.clear(by === "idle" ? 0 : CLAUDE_SCREEN_SETTLE_MS);
+    const lastMessage = await this.transcript(async ({ index, event }) => {
+      const reply = index.events.findLast(({ kind }) => kind === "assistant");
+      const said = reply && (await event(reply));
+      return said?.kind === "assistant" ? said.text : undefined;
+    });
+    const chat = await this.clear(by);
     // A turn that a restart cut off belongs to the old chat.
     await this.restart?.drop();
     return { chat, lastMessage };
@@ -1206,18 +1359,17 @@ export class ClaudeCodeSession {
    * there, so is every message before it.
    */
   async newestMessage() {
-    const entries = await whenDirectoryShows(
+    const { newest, answeredBefore } = await whenDirectoryShows(
       this.transcriptDirectory(),
-      async () => {
-        const all = (await this.transcriptEntries()).filter(
-          (entry) => !entry.isSidechain,
-        );
-        const at = all.findLastIndex(callsClearChat);
-        const answered = JSON.stringify(all.slice(at + 1)).includes(
-          '"tool_result"',
-        );
-        return at >= 0 && !answered ? all.slice(0, at) : undefined;
-      },
+      () =>
+        this.transcript(async ({ index: { clearChat }, entry }) =>
+          clearChat
+            ? {
+                newest: clearChat.message && (await entry(clearChat.message)),
+                answeredBefore: clearChat.answeredBefore,
+              }
+            : undefined,
+        ),
       async () =>
         new ApiError(
           504,
@@ -1226,25 +1378,14 @@ export class ClaudeCodeSession {
         ),
       CLAUDE_INPUT_DEADLINE_MS,
     );
-    const history = claudeTranscriptHistory(entries);
-    const at = history.findLastIndex((event) => event.kind === "user");
-    const newest = history[at];
-    if (
-      newest?.kind !== "user" ||
-      cameFirst(
-        newest.text,
-        history.slice(0, at).some((event) => event.kind === "assistant"),
-      )
-    )
+    const shown = newest && historyEvent(newest);
+    if (shown?.kind !== "user" || cameFirst(shown.text, answeredBefore))
       throw firstMessageError();
-    const source = entries.findLast(
-      (entry) => entry.type === "user" && userText(entry) === newest.text,
-    );
     if (
-      JSON.stringify(source?.message?.content ?? "").includes('"type":"image"')
+      JSON.stringify(newest?.message?.content ?? "").includes('"type":"image"')
     )
       throw messageWithFileError();
-    return newest.text;
+    return shown.text;
   }
 
   /** Whether Claude has answered nothing yet, in `sessionId` if given. */
@@ -1255,7 +1396,10 @@ export class ClaudeCodeSession {
   }
 
   async promptCache(): Promise<ClaudePromptCache> {
-    const entries = await this.transcriptEntries();
+    const entries =
+      (await this.transcript(({ index, entries }) =>
+        entries(index.request, index.response),
+      )) ?? [];
     let response: TranscriptEntry | undefined;
     let request: TranscriptEntry | undefined;
     for (let index = entries.length - 1; index >= 0; index--) {
@@ -1309,12 +1453,35 @@ export class ClaudeCodeSession {
     };
   }
 
-  /** The current conversation's entries, or `sessionId`'s. */
-  private async transcriptEntries(sessionId?: string) {
+  /**
+   * What `use` finds in the current conversation, or in `sessionId`'s;
+   * undefined when there is none yet. Never read a transcript whole (ADM-309):
+   * what a call needs is in the index, at a known place, or in the tail.
+   */
+  private async transcript<T>(
+    use: (view: TranscriptView) => Promise<T>,
+    sessionId?: string,
+  ): Promise<T | undefined> {
     const file = sessionId
       ? this.transcriptOf(sessionId)
       : await this.transcriptFile();
-    return file ? parseTranscript(await readFile(file, "utf8")) : [];
+    if (!file) return undefined;
+    const transcript = this.transcripts.get(file) ?? new ClaudeTranscript(file);
+    // The newest two: a wait may still read the one that was just cleared.
+    this.transcripts.delete(file);
+    this.transcripts.set(file, transcript);
+    if (this.transcripts.size > 2)
+      this.transcripts.delete(this.transcripts.keys().next().value!);
+    return transcript.read(use);
+  }
+
+  /** The entry with Claude's newest question, if nobody answered it yet. */
+  private async unansweredQuestion() {
+    return (
+      (await this.transcript(({ index, entries }) =>
+        entries(index.question),
+      )) ?? []
+    );
   }
 
   /**
@@ -1373,7 +1540,9 @@ export class ClaudeCodeSession {
 
   /** How many history events the current conversation has. */
   async historyLength() {
-    return claudeTranscriptHistory(await this.transcriptEntries()).length;
+    return (
+      (await this.transcript(async ({ index }) => index.events.length)) ?? 0
+    );
   }
 
   /**
@@ -1381,7 +1550,8 @@ export class ClaudeCodeSession {
    * has not (TASK-244). Claude often flips its session record to idle some
    * 85 ms before it writes the turn's last tool results and reply, so idle is
    * the end only once the newest message ends a turn: until then the newest
-   * reply is what Claude said before a tool (ADM-258). `sessionId`: the turn's
+   * reply is what Claude said before a tool (ADM-258). A background command
+   * that runs on is no part of the turn (ADM-298). `sessionId`: the turn's
    * own conversation, whichever one Claude is on by now (ADM-225).
    */
   private async turnOutcome(
@@ -1398,38 +1568,40 @@ export class ClaudeCodeSession {
       };
     if (status.status === "error")
       return { status: "failed", seq: before, error: status.error ?? "" };
-    if (status.status !== "idle") return undefined;
-    const entries = await this.transcriptEntries(sessionId);
-    const events = claudeTranscriptHistory(entries);
-    const last = events.at(-1);
-    if (events.length <= before || !last || last.kind === "user")
-      return undefined;
+    if (status.status !== "idle" && !status.backgroundShell) return undefined;
+    const turn = await this.transcript(async ({ index, event, entries }) => {
+      const last = index.events.at(-1);
+      if (index.events.length <= before || !last || last.kind === "user")
+        return undefined;
+      return {
+        seq: index.events.length,
+        last: await event(last),
+        ended: await entries(index.last)
+          .then(claudeTurnEnded)
+          .catch((error: Error) => error.message),
+      };
+    }, sessionId);
+    if (!turn) return undefined;
+    const { seq, last, ended } = turn;
     const loginFailure = await claudeLoginFailure(this);
     if (loginFailure) {
       // About to be resumed: the turn goes on.
       if (claudeLoginResumes(this, loginFailure)) return undefined;
       return {
         status: "failed",
-        seq: events.length,
+        seq,
         error: claudeLoginFailureText(this, loginFailure),
       };
     }
-    if (last.kind === "interrupted")
+    if (last.kind !== "assistant")
+      return { status: "failed", seq, error: "The turn was interrupted" };
+    if (typeof ended === "string")
       return {
         status: "failed",
-        seq: events.length,
-        error: "The turn was interrupted",
+        seq,
+        error: `Cannot tell whether Claude finished: ${ended}`,
       };
-    try {
-      if (!claudeTurnEnded(entries)) return undefined;
-    } catch (error) {
-      return {
-        status: "failed",
-        seq: events.length,
-        error: `Cannot tell whether Claude finished: ${(error as Error).message}`,
-      };
-    }
-    return { status: "completed", seq: events.length, reply: last.text };
+    return ended ? { status: "completed", seq, reply: last.text } : undefined;
   }
 
   /**
@@ -1480,30 +1652,126 @@ export class ClaudeCodeSession {
    * small. `seq` is the position in that list.
    */
   async history(page: { after: number; limit: number } | { last: number }) {
-    const events = claudeTranscriptHistory(await this.transcriptEntries()).map(
-      (event, index) => ({
-        seq: index + 1,
-        ...event,
-      }),
-    );
-    if ("last" in page) {
-      const newest = events.slice(-page.last);
+    // A page with too much text comes back shorter: whether there is more is
+    // told from the events it has.
+    const { events, total } = (await this.transcript(
+      async ({ index, page: read }) => {
+        const total = index.events.length;
+        const from =
+          "last" in page
+            ? Math.max(0, total - page.last)
+            : Math.min(page.after, total);
+        const to =
+          "last" in page ? total : Math.min(page.after + page.limit, total);
+        const keep = "last" in page ? "newest" : "oldest";
+        return { events: await read(from, to, keep), total };
+      },
+    )) ?? { events: [], total: 0 };
+    if ("last" in page)
       return {
         harness: "claude",
-        events: newest,
-        nextAfter: newest.at(-1)?.seq ?? 0,
+        events,
+        nextAfter: events.at(-1)?.seq ?? 0,
         hasMore: false,
-        hasEarlier: newest.length < events.length,
+        hasEarlier: events.length < total,
       };
+    const nextAfter = events.at(-1)?.seq ?? page.after;
+    return { harness: "claude", events, nextAfter, hasMore: nextAfter < total };
+  }
+
+  /**
+   * What the owner's website sees (ADM-379): what Claude does now, and its
+   * last turn, or the one that read the message `requestId`.
+   */
+  async ownerTurn(requestId?: string): Promise<OwnerTurnAnswer> {
+    let turn = await this.readOwnerTurn(requestId);
+    let known = turn !== undefined;
+    if (!turn && requestId) {
+      const id = `${OWNER_REQUEST_PREFIX}${requestId}`;
+      const noted = (await this.notedInputs()).find(
+        (input) => input.requestId === id,
+      );
+      const current = await this.transcriptFile();
+      const files = noted?.file
+        ? [noted.file]
+        : noted
+          ? await this.everyTranscript()
+          : [];
+      for (const file of files.filter((file) => file !== current))
+        turn ??= await this.readOwnerTurn(requestId, basename(file, ".jsonl"));
+      // In Claude's queue, or about to be typed.
+      known =
+        turn !== undefined ||
+        this.kept?.has(id) === true ||
+        (noted !== undefined && (!noted.file || noted.file === current));
     }
-    const { after, limit } = page;
-    const slice = events.slice(after, after + limit);
-    return {
-      harness: "claude",
-      events: slice,
-      nextAfter: slice.at(-1)?.seq ?? after,
-      hasMore: after + limit < events.length,
-    };
+    // After the transcript: a turn that ended meanwhile is only told later.
+    const now = await this.status();
+    const status =
+      now.error || now.status === "unavailable"
+        ? "error"
+        : now.status === "running"
+          ? now.backgroundShell
+            ? "idle"
+            : "working"
+          : now.status === "idle" && this.kept?.count
+            ? "starting"
+            : now.status;
+    if (!turn) return { status, turn: null, known };
+    const { goesOn, quietSince, ...told } = turn;
+    if (goesOn && status !== "error") {
+      const failure =
+        told.state === "failed" && (await claudeLoginFailure(this));
+      const over =
+        told.state === "working"
+          ? // Claude may be idle a moment before it writes its last words.
+            status === "idle" &&
+            !this.restart?.undecided &&
+            Date.now() - quietSince > CLAUDE_LAST_WORDS_MS
+          : !failure || !claudeLoginResumes(this, failure);
+      told.state = over
+        ? told.state === "working"
+          ? "failed"
+          : told.state
+        : "working";
+    } else if (told.state === "working") told.state = "failed";
+    if (told.state === "working") told.text = null;
+    return { status, turn: told, known };
+  }
+
+  /** `goesOn`: it is the current chat's last one, so more may come. */
+  private async readOwnerTurn(requestId?: string, sessionId?: string) {
+    return this.transcript(async ({ index, event, entries }) => {
+      const place = index.turn((event) =>
+        requestId ? !!event.ownerRequestIds?.includes(requestId) : true,
+      );
+      if (!place) return undefined;
+      const { from, to, last } = place;
+      const events = index.events.slice(from, to);
+      const final = events.at(-1);
+      const answer = events.findLast(({ kind }) => kind === "assistant");
+      const state: OwnerTurn["state"] =
+        last && !index.turnEnded
+          ? "working"
+          : final?.kind === "interrupted" || answer?.apiError
+            ? "failed"
+            : "finished";
+      const answered = answer && state === "finished" && (await event(answer));
+      const [newest] = await entries(index.last);
+      return {
+        // Of the chat, by where its first line is written: both stay.
+        id: `${await this.sessionOf(sessionId)}:${from + 1}`,
+        requestIds: events.flatMap((event) => event.ownerRequestIds ?? []),
+        state,
+        text: answered && answered.kind === "assistant" ? answered.text : null,
+        goesOn: last && !sessionId,
+        quietSince: Date.parse(newest?.timestamp ?? "") || 0,
+      };
+    }, sessionId);
+  }
+
+  private async sessionOf(sessionId?: string) {
+    return sessionId ?? basename((await this.transcriptFile())!, ".jsonl");
   }
 
   /** Claude keeps a conversation per physical cwd (/repos is a symlink). */
@@ -1558,9 +1826,8 @@ export class ClaudeCodeSession {
   /** The conversation the last /clear from here started. */
   private clearedTo?: string;
   private deliveredInputs = new Map<string, InputResult>();
+  private transcripts = new Map<string, ClaudeTranscript>();
 }
-
-type InputResult = { status: string; queued: boolean; clearedSession?: string };
 
 /** A prompt about to be typed, and where the transcript will have it. */
 type NotedInput = {
@@ -1596,14 +1863,35 @@ function takenText(entry: TranscriptEntry) {
     : undefined;
 }
 
+/** Whether Claude took such a prompt since byte `offset` of its transcript. */
+async function tookPrompt(
+  file: string,
+  offset: number,
+  isPrompt: (text: string) => boolean,
+) {
+  try {
+    for await (const entry of transcriptEntries(file, offset)) {
+      const text = entry === "too long" ? undefined : takenText(entry);
+      if (text !== undefined && isPrompt(text)) return true;
+    }
+  } catch (error) {
+    // The cleared conversation's transcript is not written yet.
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  return false;
+}
+
 /** How long Claude may take to show a prompt or an Escape in its files. */
 const CLAUDE_INPUT_DEADLINE_MS = 15_000;
+/** Claude is idle for good when its transcript is this old: it writes the last
+ * words of a turn some 85 ms later (ADM-258). */
+const CLAUDE_LAST_WORDS_MS = 10_000;
 /** How long Claude's screen may lag behind its session record. */
 const CLAUDE_SCREEN_SETTLE_MS = 2_000;
 /** Claude's 250 ms answer grace on a new question, plus timer slack. */
 const CLAUDE_QUESTION_ANSWER_GRACE_MS = 300;
 
-const callsClearChat = (entry: TranscriptEntry) =>
+export const callsClearChat = (entry: TranscriptEntry) =>
   entry.type === "assistant" &&
   Array.isArray(entry.message?.content) &&
   entry.message.content.some(
@@ -1611,7 +1899,7 @@ const callsClearChat = (entry: TranscriptEntry) =>
       block.type === "tool_use" && block.name === "mcp__bot__clearChat",
   );
 
-export function parseTranscript(text: string) {
+function parseTranscript(text: string) {
   return text
     .split("\n")
     .filter((line) => line.trim())
@@ -1638,6 +1926,8 @@ export type TranscriptEntry = {
   content?: string;
   isMeta?: boolean;
   isSidechain?: boolean;
+  /** assistant: the API's ID of the request it answers. */
+  requestId?: string;
   uuid?: string;
   /** The summary a compaction left in place of the conversation so far. */
   isCompactSummary?: boolean;
@@ -1648,6 +1938,7 @@ export type TranscriptEntry = {
   error?: string;
   attachment?: { type?: string; prompt?: string };
   message?: {
+    id?: string;
     model?: string;
     stop_reason?: string | null;
     content?:
@@ -1792,52 +2083,6 @@ export function claudePendingQuestions(
       }),
     ),
   };
-}
-
-/**
- * Prompts and final replies from Claude's transcript jsonl
- * (research/claude-code/tui-driving.md, section 5). Skips subagents, meta
- * entries, tool calls and results, and the line types Claude adds over time.
- */
-export function claudeTranscriptHistory(entries: TranscriptEntry[]) {
-  const history: (
-    | { kind: "user"; text: string; midTurn?: true }
-    | { kind: "assistant"; text: string }
-    | { kind: "interrupted" }
-  )[] = [];
-  for (const entry of entries) {
-    if (entry.isSidechain) continue;
-    // Typed mid-turn and delivered with a tool result, in the same turn.
-    if (
-      entry.type === "attachment" &&
-      entry.attachment?.type === "queued_command" &&
-      typeof entry.attachment.prompt === "string"
-    )
-      history.push({
-        kind: "user",
-        text: entry.attachment.prompt,
-        midTurn: true,
-      });
-    if (entry.type === "user" && !entry.isMeta) {
-      const text = userText(entry);
-      if (text === undefined) continue;
-      if (text.startsWith("[Request interrupted by user"))
-        history.push({ kind: "interrupted" });
-      else history.push({ kind: "user", text });
-    }
-    if (entry.type === "assistant" && Array.isArray(entry.message?.content)) {
-      const text = entry.message.content
-        .filter((block) => block.type === "text")
-        .map((block) => block.text)
-        .join("");
-      if (!text) continue;
-      const previous = history.at(-1);
-      // Only the latest text of a turn is kept: its final reply.
-      if (previous?.kind === "assistant") previous.text = text;
-      else history.push({ kind: "assistant", text });
-    }
-  }
-  return history;
 }
 
 /**

@@ -159,6 +159,8 @@ impl WorkspaceStore {
         let removed =
             transaction.execute("DELETE FROM registered_repositories WHERE repo=?1", [repo])?;
         ensure!(removed == 1, "{repo} is not registered");
+        // Registered again, it starts without a permission.
+        transaction.execute("DELETE FROM repository_dev_images WHERE repo=?1", [repo])?;
         transaction.commit()?;
         Ok(())
     }
@@ -271,6 +273,9 @@ struct ListedRepository {
     added_at: u64,
     workspaces: Vec<RepositoryUser>,
     size_bytes: Option<u64>,
+    /// The image repository its `.dev-image` may name (ADM-303).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dev_image: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -293,6 +298,7 @@ fn list(call: &Call) -> Answer<RegistryListing> {
                     .map(|(name, id)| RepositoryUser { name, id })
                     .collect(),
                 size_bytes: repository_base_bytes(&registered.repo),
+                dev_image: store.allowed_dev_image(&registered.repo)?,
                 repo: registered.repo,
                 branch: registered.branch,
                 added_at: registered.added_at,

@@ -3,7 +3,8 @@
 // endpoints (readiness) without being restarted for it (liveness).
 import assert from "node:assert/strict";
 import test from "node:test";
-import { startCluster } from "./fixture.mjs";
+import { setTimeout as sleep } from "node:timers/promises";
+import { mcp, startCluster } from "./fixture.mjs";
 
 test("a replica on another release than the lifecycle is not ready but stays live, and a matching one is ready", async (t) => {
   const cluster = await startCluster(t, {
@@ -65,6 +66,24 @@ test("a replica is not ready while the lifecycle cannot be reached", async (t) =
   await cluster.stopLifecycle();
   const down = await fetch(`${origin}/ready`);
   assert.equal(down.status, 503);
-  assert.equal((await down.json()).status, "lifecycle_unreachable");
+  const { status, message } = await down.json();
+  assert.equal(status, "lifecycle_unreachable");
+  // How the connection failed, without the address (ADM-331).
+  const unreachable =
+    "the ADM lifecycle is unreachable: fetch failed (ECONNREFUSED)";
+  assert.equal(message, unreachable);
+  const refused = await mcp(replica.url, "a-token", "tools/list");
+  assert.equal(refused.status, 503);
+  assert.equal(refused.body.error_description, unreachable);
+  // Its log is another pipe than its answer, and may come later.
+  const logged = () =>
+    replica.log.lines.some(
+      (line) => line.event === "error" && line.message === unreachable,
+    );
+  const deadline = Date.now() + 5_000;
+  while (!logged()) {
+    assert.ok(Date.now() < deadline, replica.log.stderr);
+    await sleep(20);
+  }
   assert.equal((await fetch(`${origin}/health`)).status, 200);
 });

@@ -2,8 +2,10 @@
 # The workspace's built-in browser (Pi and Claude Code alike): the pinned
 # Playwright MCP server over stdio, driving the image's chromium. One launcher
 # so both agents get the same browser.
-#   adm-browser-mcp OUTPUT_DIR   screenshots, snapshots and its config; never
-#   the cwd, which may be the read-only /repos catalog
+#   adm-browser-mcp OUTPUT_DIR [--serve PORT HOST]
+#   OUTPUT_DIR holds screenshots, snapshots and its config; never the cwd,
+#   which may be the read-only /repos catalog. With --serve, runs over
+#   Streamable HTTP on 0.0.0.0:PORT (allowed Host: HOST:PORT) instead of stdio.
 #
 # Sites see a person's desktop Chrome, not a headless bot
 # (image/browser-human.test.mjs): Chrome's User-Agent for the installed
@@ -11,11 +13,22 @@
 # around the page, and no automation flag. Still visible: WebGL is
 # SwiftShader (no GPU in a Pod), and CDP-level checks.
 set -eu
-if [ -z "${1:-}" ]; then
-  echo "usage: adm-browser-mcp OUTPUT_DIR" >&2
+usage() {
+  echo "usage: adm-browser-mcp OUTPUT_DIR [--serve PORT HOST]" >&2
   exit 2
-fi
+}
+if [ -z "${1:-}" ]; then usage; fi
 output=$1
+shift
+serve_port=
+serve_host=
+if [ "${1:-}" = --serve ]; then
+  if [ $# -ne 3 ] || [ -z "${2:-}" ] || [ -z "${3:-}" ]; then usage; fi
+  serve_port=$2
+  serve_host=$3
+elif [ $# -ne 0 ]; then
+  usage
+fi
 chromium=${ADM_BROWSER_CHROMIUM:-/usr/bin/chromium}
 mkdir -p "$output"
 version=$("$chromium" --version | grep -oE '[0-9]+\.[0-9.]+' | head -n 1 | cut -d . -f 1)
@@ -38,11 +51,19 @@ cat > "$output/browser-config.json" <<'JSON'
   }
 }
 JSON
-exec node "${ADM_PLAYWRIGHT_MCP_CLI:-/opt/adm/node_modules/@playwright/mcp/cli.js}" \
+# The Pod drops the capabilities Chromium's sandbox needs (as image/browser.mjs).
+set -- \
   --headless --isolated \
-  `# The Pod drops the capabilities Chromium's sandbox needs (as image/browser.mjs).` \
   --no-sandbox \
   --executable-path "$chromium" \
   --output-dir "$output" \
   --config "$output/browser-config.json" \
   --user-agent "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$version.0.0.0 Safari/537.36"
+if [ -n "$serve_port" ]; then
+  set -- "$@" \
+    --host 0.0.0.0 \
+    --port "$serve_port" \
+    --allowed-hosts "$serve_host:$serve_port" \
+    --idle-timeout 600000
+fi
+exec node "${ADM_PLAYWRIGHT_MCP_CLI:-/opt/adm/node_modules/@playwright/mcp/cli.js}" "$@"

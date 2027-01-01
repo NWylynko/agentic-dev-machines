@@ -729,14 +729,17 @@ export async function carrySchedule(
 
 /**
  * Pacing guidance for the model, adapted from Claude Code's ScheduleWakeup
- * (dynamic /loop). Shared with the bot MCP server's scheduleWakeup.
+ * (dynamic /loop). Shared with the bot MCP server's scheduleWakeup. A bot
+ * without control (ADM-378) has no agents to wait for.
  */
-export const scheduleWakeupDescription = `Schedule when you next wake up and keep working on your own, picking the delay yourself. Use it when work is ongoing (watching agents, a queue, a deploy) instead of stopping and waiting to be asked.
+export const scheduleWakeupDescription = (
+  noControl = false,
+) => `Schedule when you next wake up and keep working on your own, picking the delay yourself. Use it when work is ongoing (watching ${noControl ? "a page" : "agents"}, a queue, a deploy) instead of stopping and waiting to be asked.
 
 At the end of a turn, decide whether another check is worth it. If so, call this with:
-- delaySeconds (${minimumWakeupDelaySeconds}-${maximumWakeupDelaySeconds}): match how fast what you are waiting on actually changes. A CI run that takes ~8 minutes deserves one ~480 s check, not eight 60 s ones. With nothing specific to watch, wait 1200-1800 s. Quiet: wait longer. Lots in flight: wait shorter. Agents you manage already wake you the moment they report (messageManager), so when you wait on them, the wakeup is only a fallback: lean 1200-1800 s.
+- delaySeconds (${minimumWakeupDelaySeconds}-${maximumWakeupDelaySeconds}): match how fast what you are waiting on actually changes. A CI run that takes ~8 minutes deserves one ~480 s check, not eight 60 s ones. With nothing specific to watch, wait 1200-1800 s. Quiet: wait longer. Lots in flight: wait shorter.${noControl ? "" : " Agents you manage already wake you the moment they report (messageManager), so when you wait on them, the wakeup is only a fallback: lean 1200-1800 s."}
 - reason: one short sentence on why that delay. It is shown to the user.
-- prompt: what to do when you wake, written so it stands on its own: it may open a new conversation with none of this one's history (when the prompt cache has expired by then), so name the tickets, PRs, agents and next step it needs.
+- prompt: what to do when you wake, written so it stands on its own: it may open a new conversation with none of this one's history (when the prompt cache has expired by then), so name the ${noControl ? "files, pages" : "tickets, PRs, agents"} and next step it needs.
 
 There is one pending wakeup: calling again replaces it. Re-arming is a per-turn choice, not a default: when the work is done, or further checks can't make progress, don't re-arm, or call with stop: true to cancel a pending one. The wakeup survives restarts.`;
 
@@ -1025,6 +1028,7 @@ export const saveLoopParameters = {
 
 export function createScheduleExtension(
   isBot: boolean,
+  noControl: boolean,
   admit: AdmitLoop,
   admitWakeup: AdmitWakeup,
   /** The message that a new chat starts with (ADM-211). */
@@ -1068,7 +1072,7 @@ export function createScheduleExtension(
         : []),
       defineTool({
         name: "scheduleWakeup",
-        description: scheduleWakeupDescription,
+        description: scheduleWakeupDescription(noControl),
         parameters: obj({
           delaySeconds: opt(
             int({

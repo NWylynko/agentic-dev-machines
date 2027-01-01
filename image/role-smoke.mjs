@@ -96,6 +96,15 @@ const smokeClaudeCodeRunsAsTheWorkspaceUser = async () => {
   if (!/^tmux \d/m.test(stdout)) throw new Error(`tmux -V printed ${JSON.stringify(stdout)}`);
 };
 
+// Google's Antigravity CLI (ADM-392) runs as UID 1000 in coding images, at the pinned version, with auto-updates off.
+const smokeAgyRunsAsTheWorkspaceUser = async () => {
+  const dockerfile = await readFile(new URL("./Dockerfile", import.meta.url), "utf8");
+  const pinned = /^ARG AGY_VERSION=(\S+)$/m.exec(dockerfile)?.[1];
+  if (!pinned) throw new Error("image/Dockerfile has no ARG AGY_VERSION");
+  const { stdout } = await execute("docker", ["run", "--rm", "--user", "1000:1000", "--entrypoint", "/bin/sh", image, "-ec", 'test "$AGY_CLI_DISABLE_AUTO_UPDATE" = true && agy --version']);
+  if (stdout.trim() !== pinned) throw new Error(`agy --version as UID 1000 printed ${JSON.stringify(stdout)}, expected ${JSON.stringify(pinned)}`);
+};
+
 // The session outlives its client and comes back on the next container start
 // (kill-server stands in for the Pod restart; /workspace is the kept volume).
 const smokeClaudeSessionSurvivesDetachAndRestart = async () => {
@@ -231,6 +240,18 @@ const smokeAgentShellEnvironment = async (pathPrefix = "") => {
   if (stdout.trim() !== expected) throw new Error(`agent shell environment:\n${stdout}expected:\n${expected}`);
 };
 
+// adm takes the names in src/timezones.txt (ADM-153). For one this image doesn't have, glibc
+// would silently use UTC, so each must be a zone file here.
+const smokeHasEveryTimezoneAdmTakes = async () => {
+  const zones = (await readFile(new URL("../src/timezones.txt", import.meta.url), "utf8")).trim().split("\n");
+  const script = `
+    const { readFileSync } = require("node:fs");
+    const isZone = (name) => { try { return readFileSync("/usr/share/zoneinfo/" + name).subarray(0, 4).toString() === "TZif"; } catch { return false; } };
+    console.log(JSON.stringify(process.argv.slice(1).filter((name) => !isZone(name))));`;
+  const { stdout } = await execute("docker", ["run", "--rm", "--entrypoint", "node", image, "-e", script, ...zones]);
+  if (zones.length < 500 || stdout.trim() !== "[]") throw new Error(`of the ${zones.length} timezones adm takes, this image lacks ${stdout}`);
+};
+
 // `adm shell` (TASK-106) runs this tool as UID 1000 for every interactive shell; without
 // it or dtach the client tells the user to run `adm update-workspace`.
 const smokeShellSessionTool = async () => {
@@ -358,18 +379,21 @@ const smokeCachesGoToScratch = async () => {
   await execute("docker", ["volume", "create", volume]);
   try {
     // TASK-176: so is the node's shared cache folder, which the kubelet creates as root (only its top folders).
-    const { stdout } = await execute("docker", ["run", "--rm", "--network", "none", "--user", "0", "--mount", `type=volume,src=${volume},dst=/var/lib/adm-scratch,volume-nocopy`, "--mount", `type=volume,src=${volume}-node,dst=/var/lib/adm-node-cache,volume-nocopy`, "--entrypoint", "/bin/sh", image, "-ec", "test $(stat -c %u /var/lib/adm-scratch) = 0 && test $(stat -c %u /var/lib/adm-node-cache) = 0 && /usr/local/bin/adm-init-workspace repositories >/dev/null && stat -c '%n %u:%g' /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-scratch/ignored /var/lib/adm-scratch/node-cache /var/lib/adm-node-cache /var/lib/adm-node-cache/go-build /var/lib/adm-node-cache/cargo/registry"]);
-    const expected = ["/var/lib/adm-scratch", "/var/lib/adm-scratch/cache", "/var/lib/adm-scratch/ignored", "/var/lib/adm-scratch/node-cache", "/var/lib/adm-node-cache", "/var/lib/adm-node-cache/go-build", "/var/lib/adm-node-cache/cargo/registry"].map((path) => `${path} 1000:1000\n`).join("");
+    const { stdout } = await execute("docker", ["run", "--rm", "--network", "none", "--user", "0", "--mount", `type=volume,src=${volume},dst=/var/lib/adm-scratch,volume-nocopy`, "--mount", `type=volume,src=${volume}-node,dst=/var/lib/adm-node-cache,volume-nocopy`, "--entrypoint", "/bin/sh", image, "-ec", "test $(stat -c %u /var/lib/adm-scratch) = 0 && test $(stat -c %u /var/lib/adm-node-cache) = 0 && /usr/local/bin/adm-init-workspace repositories >/dev/null && stat -c '%n %u:%g' /var/lib/adm-scratch /var/lib/adm-scratch/cache /var/lib/adm-scratch/ignored /var/lib/adm-scratch/node-cache /var/lib/adm-node-cache /var/lib/adm-node-cache/go-build /var/lib/adm-node-cache/cargo/registry /var/lib/adm-node-cache/pnpm"]);
+    const expected = ["/var/lib/adm-scratch", "/var/lib/adm-scratch/cache", "/var/lib/adm-scratch/ignored", "/var/lib/adm-scratch/node-cache", "/var/lib/adm-node-cache", "/var/lib/adm-node-cache/go-build", "/var/lib/adm-node-cache/cargo/registry", "/var/lib/adm-node-cache/pnpm"].map((path) => `${path} 1000:1000\n`).join("");
     if (stdout !== expected) throw new Error(`scratch after adm-init-workspace:\n${stdout}expected:\n${expected}`);
   } finally {
     await execute("docker", ["volume", "rm", "-f", volume, `${volume}-node`]).catch(() => {});
   }
   // pnpm must not guess: on a different filesystem from the project it puts .pnpm-store at that
   // filesystem's root (an agent's /workspace/.pnpm-store on homelab, 2026-12-04).
-  // pnpm 11 reads pnpm_config_store_dir; pnpm 8-10 read ~/.config/pnpm/rc. npm must stay quiet:
+  // pnpm 11 and later read pnpm_config_*; pnpm 8-10 read ~/.config/pnpm/rc. npm must stay quiet:
   // npm_config_store_dir or store-dir in an npmrc made npm warn on every command (homelab, 2026-12-04).
-  for (const version of ["9.15.0", "10.12.1", ""])
-    await user(`cd /tmp && COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm${version && "@" + version} store path | grep -q "^/var/lib/adm-scratch/cache/pnpm-store"`);
+  // ADM-106: the store is the node's, and packages are copied out of it, never linked.
+  for (const version of ["9.15.0", "10.12.1", "11.29.1", ""]) {
+    const pnpm = `COREPACK_ENABLE_DOWNLOAD_PROMPT=0 corepack pnpm${version && "@" + version}`;
+    await user(`cd /tmp && ${pnpm} store path | grep -q "^/var/lib/adm-node-cache/pnpm/" && test "$(${pnpm} config get package-import-method)" = copy`);
+  }
   const { stderr } = await execute("docker", ["run", "--rm", "--user", "1000:1000", "--entrypoint", "/bin/sh", image, "-ec", "npm config get cache"]);
   if (stderr.includes("warn")) throw new Error(`npm warns about the image's configuration:\n${stderr}`);
 };
@@ -386,6 +410,26 @@ const smokeCiTools = async () => {
     "cargo fmt --version >/dev/null && cargo clippy --version >/dev/null",
     'go=$(sed -n "s/^go //p" packages/repositories/go.mod) && go version | grep -qF "go$go " && test "$(cd packages/repositories && go env GOVERSION)" = "go$go"',
     "kubectl version --client | grep -q 'Client Version: v1\\.36\\.'",
+    // There is no ARM build (ADM-318).
+    'test "$(uname -m)" != x86_64 || test "$(dejavu version)" = "$(sed -n "s/^# Copied from .* (dejavu \\(.*\\))\\.$/\\1/p" scripts/dejavu)"',
+  ].join("\n")], { maxBuffer: 1024 * 1024 });
+};
+
+// ADM-168: the Rust tests start a Kubernetes API server of their own, as the workspace's user.
+const smokeKubernetesApiStarts = async () => {
+  const kubectl = "kubectl --server https://127.0.0.1:6443 --insecure-skip-tls-verify --token smoke";
+  await execute("docker", ["run", "--rm", "--init", "--network", "none", "--user", "1000:1000", "--entrypoint", "/bin/bash", image, "-ec", [
+    'cd "$(mktemp -d)"',
+    "openssl genrsa -out sa.key 2048 2>/dev/null",
+    "echo smoke,smoke,smoke,system:masters > tokens.csv",
+    "etcd --data-dir etcd --listen-peer-urls http://127.0.0.1:0 >etcd.log 2>&1 &",
+    // It takes the address to advertise from the default route, and there is none here.
+    "kube-apiserver --etcd-servers http://127.0.0.1:2379 --bind-address 127.0.0.1 --advertise-address 192.0.2.1 --cert-dir certs --token-auth-file tokens.csv --authorization-mode RBAC --service-account-issuer https://kubernetes.default.svc --service-account-key-file sa.key --service-account-signing-key-file sa.key --service-cluster-ip-range 10.0.0.0/24 >apiserver.log 2>&1 &",
+    "for _ in $(seq 60); do",
+    `  if ${kubectl} get --raw /readyz >/dev/null 2>&1; then ${kubectl} create namespace smoke; exit; fi`,
+    "  sleep 1",
+    "done",
+    "tail -n 20 etcd.log apiserver.log >&2; exit 1",
   ].join("\n")], { maxBuffer: 1024 * 1024 });
 };
 
@@ -393,13 +437,16 @@ if (role === "adm-dev") {
   await execute("docker", ["run", "--rm", image, "/usr/local/bin/adm-dev-entrypoint", "--check"]);
   await smokeCiTools();
   await smokeDevToolchainsBuildOnTheVolume();
-  await smokeAgentShellEnvironment("/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:");
+  await smokeKubernetesApiStarts();
+  await smokeAgentShellEnvironment("/workspace/.adm/cargo/bin:/workspace/.adm/go/bin:/usr/local/cargo/bin:/usr/local/go/bin:/opt/dejavu/bin:");
+  await smokeHasEveryTimezoneAdmTakes();
+  await smokeAgyRunsAsTheWorkspaceUser();
 } else if (role === "adm-repositories") {
   await smokeImageShipsMtab();
   await run(["test -x /usr/local/bin/adm-repositories", "test -x /usr/local/bin/artifact-fs", "getent passwd 1000 >/dev/null", ...["sudo", "node", "chromium", "gh"].map(absent)].join(" && "));
   await smokeRepositoriesCatalogMount();
 } else if (role === "adm-control") {
-  await run(["test -x /usr/local/bin/adm", "test -x /usr/local/bin/kubectl", "test -f /opt/adm/provider-auth.mjs", "/usr/bin/gh auth login --help | grep -q -- --no-expiring", "test -d /opt/adm/node_modules", absent("chromium"), absent("sudo")].join(" && "));
+  await run(["test -x /usr/local/bin/adm", "test -x /usr/local/bin/kubectl", "test -f /opt/adm/provider-auth.mjs", "test -f /opt/adm/agy-gateway.mjs", "/usr/bin/gh auth login --help | grep -q -- --no-expiring", "AGY_CLI_DISABLE_AUTO_UPDATE=true /usr/local/bin/agy --version >/dev/null", "test -d /opt/adm/node_modules", absent("chromium"), absent("sudo")].join(" && "));
   // The external MCP (TASK-238) loads, refuses to start without its public URL,
   // and its Code Mode sandbox (QuickJS worker and wasm) runs in this image.
   await run([
@@ -423,9 +470,11 @@ if (role === "adm-dev") {
   await smokeWorkspaceShellLocaleAndSudo();
   await smokeShellSessionTool();
   await smokeAgentShellEnvironment();
+  await smokeHasEveryTimezoneAdmTakes();
   await smokeInfisicalTokenInEveryShell();
   await smokeInfisicalRunReadsSecrets();
   await smokeClaudeCodeRunsAsTheWorkspaceUser();
+  await smokeAgyRunsAsTheWorkspaceUser();
   await smokeClaudeSessionSurvivesDetachAndRestart();
   await smokeClaudeAgentOnThePinnedClaude();
   await smokeBrowserMcp();
@@ -434,8 +483,9 @@ if (role === "adm-dev") {
   await smokeInitLeavesDockerDataAlone();
   await smokeCachesGoToScratch();
 } else if (role === "adm-bot") {
-  await run(["test -x /usr/local/bin/adm-dev-entrypoint", 'test "$(locale charmap)" = UTF-8', "! command -v gh >/dev/null 2>&1", "! command -v chromium >/dev/null 2>&1", "test -x /usr/bin/zsh", "test -f /opt/adm/runner.mjs", 'test "$(node --version)" = "v$ADM_NODE_VERSION"', "fnm --version >/dev/null", "claude --version >/dev/null", "command -v tmux >/dev/null", "curl --version >/dev/null", "test -x /usr/local/bin/adm-claude", "! command -v adm-browser-mcp >/dev/null 2>&1", `printf '%s' '{"id":"b","name":"b","role":"bot","environment":"pod","localRoot":"/workspace"}' > /tmp/bot.json && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ADM_WORKSPACE_CONFIG=/tmp/bot.json ADM_LIFECYCLE_URL=http://127.0.0.1:1 node /opt/adm/bot-mcp.mjs | grep -q promptAgent`].join(" && "));
+  await run(["test -x /usr/local/bin/adm-dev-entrypoint", 'test "$(locale charmap)" = UTF-8', "! command -v gh >/dev/null 2>&1", "! command -v chromium >/dev/null 2>&1", "! test -e /opt/adm/node_modules/@playwright/mcp", absent("agy"), "test -x /usr/bin/zsh", "test -f /opt/adm/runner.mjs", "test -f /opt/adm/browser-bridge.mjs", 'test "$(node --version)" = "v$ADM_NODE_VERSION"', "fnm --version >/dev/null", "claude --version >/dev/null", "command -v tmux >/dev/null", "curl --version >/dev/null", "test -x /usr/local/bin/adm-claude", "! command -v adm-browser-mcp >/dev/null 2>&1", `printf '%s' '{"id":"b","name":"b","role":"bot","environment":"pod","localRoot":"/workspace"}' > /tmp/bot.json && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ADM_WORKSPACE_CONFIG=/tmp/bot.json ADM_LIFECYCLE_URL=http://127.0.0.1:1 node /opt/adm/bot-mcp.mjs | grep -q promptAgent`, `printf '%s' '{"id":"b","name":"b","role":"bot","environment":"pod","localRoot":"/workspace","browserUrl":"http://browser:8931/mcp"}' > /tmp/bot-browser.json && printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | ADM_WORKSPACE_CONFIG=/tmp/bot-browser.json node /opt/adm/browser-bridge.mjs | grep -q browser_snapshot`].join(" && "));
   await smokeAgentShellEnvironment();
+  await smokeHasEveryTimezoneAdmTakes();
   await smokeCachesGoToScratch();
 } else {
   await execute("docker", ["run", "--rm", image, "/usr/local/bin/adm-dev-entrypoint", "--check", "bot"]);

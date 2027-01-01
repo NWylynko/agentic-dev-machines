@@ -3,7 +3,6 @@
 //! from the CLI or a bot's createAgent.
 
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 const TOKEN: &str = "synthetic-lifecycle-token";
 
@@ -48,12 +47,7 @@ impl Installation {
             .to_string(),
         );
         write("runner-url", &runner_url);
-        write("kubectl", FAKE_KUBECTL);
-        fs::set_permissions(
-            root.path().join("kubectl"),
-            fs::Permissions::from_mode(0o755),
-        )
-        .unwrap();
+        crate::support::write_python_kubectl(&root.path().join("kubectl"), FAKE_KUBECTL);
         write("token", &format!("{TOKEN}\n"));
         write("storage-release", "go");
         let (url, port) = lifecycle_url();

@@ -14,11 +14,25 @@
 //!
 //! Longhorn rewrites its settings from the `longhorn-default-setting`
 //! ConfigMap when it restarts, so each setting goes in both places.
-use crate::{Cli, workspaces};
+use crate::{
+    Cli,
+    cluster::{READ_LIMIT, ask},
+    workspaces,
+};
 use anyhow::{Context, Result, bail, ensure};
+use k8s_openapi::api::storage::v1::StorageClass;
+use kube::{
+    Api,
+    api::{DynamicObject, ListParams},
+    core::{ApiResource, GroupVersionKind},
+};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 pub const SCRATCH_STORAGE_CLASS: &str = "adm-scratch";
+pub const LONGHORN_PROVISIONER: &str = "driver.longhorn.io";
+/// Why a disk size is missing in `--json` on an installation without Longhorn.
+pub const NEEDS_LONGHORN: &str = "needs Longhorn";
 const LONGHORN_NAMESPACE: &str = "longhorn-system";
 const LONGHORN_DEFAULT_SETTING: &str = "longhorn-default-setting";
 const FILESYSTEM_TRIM_JOB: &str = "adm-filesystem-trim";
@@ -50,7 +64,7 @@ fn adm_storage_class(name: &str, parameters: Value) -> Value {
     json!({
         "apiVersion":"storage.k8s.io/v1","kind":"StorageClass",
         "metadata":{"name":name,"labels":{"app.kubernetes.io/managed-by":"adm"}},
-        "provisioner":"driver.longhorn.io",
+        "provisioner":LONGHORN_PROVISIONER,
         "reclaimPolicy":"Delete",
         "volumeBindingMode":"WaitForFirstConsumer",
         "allowVolumeExpansion":true,
@@ -79,15 +93,85 @@ pub fn replicated_storage_class(nodes: usize) -> Value {
     )
 }
 
+/// Whether this installation runs without Longhorn (ADM-295), which only
+/// `adm setup` decides: [`SCRATCH_STORAGE_CLASS`] then has another
+/// provisioner. Any doubt counts as Longhorn, so that a class that is missing
+/// or can't be read never turns its disk protection off.
+pub fn runs_without_longhorn(cli: &Cli) -> bool {
+    runs_without_longhorn_within(cli, READ_LIMIT)
+}
+
+/// `limit` is the lifecycle's; kubectl, in the CLI, has 10 s.
+pub fn runs_without_longhorn_within(cli: &Cli, limit: Duration) -> bool {
+    let provisioner = if cli.lifecycle_fence.is_some() {
+        ask(cli, limit, "read the scratch class", async |client| {
+            let classes: Api<StorageClass> = Api::all(client);
+            classes.get(SCRATCH_STORAGE_CLASS).await
+        })
+        .ok()
+        .map(|class| class.provisioner)
+        // What a class without one decodes to.
+        .filter(|provisioner| !provisioner.is_empty())
+    } else {
+        workspaces::kubectl(
+            cli,
+            &[
+                "get",
+                "storageclass",
+                SCRATCH_STORAGE_CLASS,
+                "-o",
+                "json",
+                "--request-timeout=10s",
+            ],
+            None,
+        )
+        .ok()
+        .and_then(|class| serde_json::from_slice::<Value>(&class).ok())
+        .and_then(|class| Some(class["provisioner"].as_str()?.to_owned()))
+    };
+    provisioner.is_some_and(|provisioner| provisioner != LONGHORN_PROVISIONER)
+}
+
+/// Longhorn's own objects of a kind, `Node` or `Volume`.
+fn longhorn_objects(cli: &Cli, limit: Duration, kind: &str) -> Result<Vec<Value>> {
+    let plural = format!("{}s", kind.to_lowercase());
+    if cli.lifecycle_fence.is_some() {
+        let kind = GroupVersionKind::gvk("longhorn.io", "v1beta2", kind);
+        let kind = ApiResource::from_gvk_with_plural(&kind, &plural);
+        let what = format!("list Longhorn {plural}");
+        let objects = ask(cli, limit, &what, async |client| {
+            Api::<DynamicObject>::namespaced_with(client, LONGHORN_NAMESPACE, &kind)
+                .list(&ListParams::default())
+                .await
+        })?;
+        return Ok(objects.items.iter().map(|object| json!(object)).collect());
+    }
+    let mut objects: Value = serde_json::from_slice(&workspaces::kubectl(
+        cli,
+        &[
+            "get",
+            &format!("{plural}.longhorn.io"),
+            "-n",
+            LONGHORN_NAMESPACE,
+            "-o",
+            "json",
+        ],
+        None,
+    )?)
+    .with_context(|| format!("decode Longhorn {plural}"))?;
+    Ok(serde_json::from_value(objects["items"].take()).unwrap_or_default())
+}
+
 /// Whether an existing class already is what ADM applies. Parameters,
 /// mount options and binding cannot change in place.
-fn storage_class_matches(existing: &Value, wanted: &Value) -> bool {
+pub fn storage_class_matches(existing: &Value, wanted: &Value) -> bool {
     [
         "provisioner",
         "parameters",
         "mountOptions",
         "reclaimPolicy",
         "volumeBindingMode",
+        "allowedTopologies",
     ]
     .iter()
     .all(|key| existing[key] == wanted[key])
@@ -95,7 +179,7 @@ fn storage_class_matches(existing: &Value, wanted: &Value) -> bool {
 
 /// Creates the class, or replaces it when it differs. Volumes already bound
 /// to the old class keep working; only new volumes get the new options.
-fn ensure_storage_class(cli: &Cli, wanted: &Value) -> Result<()> {
+pub fn ensure_storage_class(cli: &Cli, wanted: &Value) -> Result<()> {
     let name = wanted["metadata"]["name"]
         .as_str()
         .context("StorageClass without a name")?;
@@ -246,21 +330,8 @@ impl NodeDisk {
 }
 
 pub fn node_disks(cli: &Cli) -> Result<Vec<NodeDisk>> {
-    let nodes: Value = serde_json::from_slice(&workspaces::kubectl(
-        cli,
-        &[
-            "get",
-            "nodes.longhorn.io",
-            "-n",
-            LONGHORN_NAMESPACE,
-            "-o",
-            "json",
-        ],
-        None,
-    )?)
-    .context("decode Longhorn nodes")?;
     let mut disks = Vec::new();
-    for node in nodes["items"].as_array().into_iter().flatten() {
+    for node in longhorn_objects(cli, READ_LIMIT, "Node")? {
         let name = node["metadata"]["name"]
             .as_str()
             .unwrap_or_default()
@@ -286,32 +357,13 @@ pub fn node_disks(cli: &Cli) -> Result<Vec<NodeDisk>> {
 
 /// Real bytes each namespace's Longhorn volumes hold (per copy), largest first.
 pub fn namespace_disk_use(cli: &Cli) -> Result<Vec<(String, u64)>> {
-    namespace_disk_use_with(cli, workspaces::kubectl)
+    namespace_disk_use_within(cli, READ_LIMIT)
 }
 
-/// For `adm list`, inside the lifecycle's 1 s runtime-status bound.
-pub fn namespace_disk_use_bounded(cli: &Cli) -> Result<Vec<(String, u64)>> {
-    namespace_disk_use_with(cli, workspaces::kubectl_bounded)
-}
-
-type Kubectl = fn(&Cli, &[&str], Option<&[u8]>) -> Result<Vec<u8>>;
-
-fn namespace_disk_use_with(cli: &Cli, kubectl: Kubectl) -> Result<Vec<(String, u64)>> {
-    let volumes: Value = serde_json::from_slice(&kubectl(
-        cli,
-        &[
-            "get",
-            "volumes.longhorn.io",
-            "-n",
-            LONGHORN_NAMESPACE,
-            "-o",
-            "json",
-        ],
-        None,
-    )?)
-    .context("decode Longhorn volumes")?;
+/// `limit` is the lifecycle's; kubectl, in the CLI, has none.
+pub fn namespace_disk_use_within(cli: &Cli, limit: Duration) -> Result<Vec<(String, u64)>> {
     let mut totals: std::collections::BTreeMap<String, u64> = Default::default();
-    for volume in volumes["items"].as_array().into_iter().flatten() {
+    for volume in longhorn_objects(cli, limit, "Volume")? {
         let claim = &volume["status"]["kubernetesStatus"];
         // The shared repository bases volume shows up under whichever
         // workspace last mounted it through its read-only claim; it belongs
@@ -334,23 +386,8 @@ fn namespace_disk_use_with(cli: &Cli, kubectl: Kubectl) -> Result<Vec<(String, u
 /// Why Longhorn could not place a namespace's volumes, from each volume's
 /// `Scheduled` condition, e.g. "precheck new replica failed: insufficient storage".
 pub fn unscheduled_volumes(cli: &Cli, namespace: &str) -> Result<Vec<String>> {
-    let volumes: Value = serde_json::from_slice(&workspaces::kubectl(
-        cli,
-        &[
-            "get",
-            "volumes.longhorn.io",
-            "-n",
-            LONGHORN_NAMESPACE,
-            "-o",
-            "json",
-        ],
-        None,
-    )?)
-    .context("decode Longhorn volumes")?;
-    Ok(volumes["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
+    Ok(longhorn_objects(cli, READ_LIMIT, "Volume")?
+        .iter()
         .filter(|volume| volume["status"]["kubernetesStatus"]["namespace"] == namespace)
         .filter_map(|volume| {
             let condition = volume["status"]["conditions"]
@@ -462,7 +499,14 @@ pub fn ensure_room_for_workspace(
 /// (85%) and k3s eviction (95%), the biggest workspaces, and drift in the
 /// Longhorn configuration setup and update apply.
 pub fn disk_report(cli: &Cli, workspace_name: impl Fn(&str) -> Option<String>) -> Value {
-    let disks = match node_disks(cli) {
+    let (disks, without_longhorn) = std::thread::scope(|scope| {
+        let without_longhorn = scope.spawn(|| runs_without_longhorn(cli));
+        (node_disks(cli), without_longhorn.join().unwrap_or(false))
+    });
+    if without_longhorn {
+        return json!({"status":"unavailable","diskUnavailable":NEEDS_LONGHORN,"drift":crate::storage_classes::changed_copies(cli)});
+    }
+    let disks = match disks {
         Ok(disks) => disks,
         Err(error) => {
             return json!({"status":"unavailable","error":format!("{error:#}"),"action":"ADM requires Longhorn, see deploy/storage.md"});
@@ -562,6 +606,19 @@ pub fn disk_report(cli: &Cli, workspace_name: impl Fn(&str) -> Option<String>) -
 
 pub fn print_disk_report(disk: &Value) {
     println!("Disk:");
+    if disk["diskUnavailable"].is_string() {
+        println!("  not available: disk reports need Longhorn (deploy/storage.md)");
+        let changed = disk["drift"].as_array().cloned().unwrap_or_default();
+        for message in changed.iter().filter_map(Value::as_str) {
+            println!("  Warning: {message}");
+        }
+        if !changed.is_empty() {
+            println!(
+                "  Next: run `adm setup` to copy it again; volumes already created stay as they are."
+            );
+        }
+        return;
+    }
     if let Some(error) = disk["error"].as_str() {
         println!("  unavailable: {error}");
         if let Some(action) = disk["action"].as_str() {

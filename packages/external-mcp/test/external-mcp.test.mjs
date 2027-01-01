@@ -43,7 +43,7 @@ test("MCP calls without a token get 401 pointing at metadata that meets Claude's
     `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource"`,
   );
   const invalid = await mcp(replicas[0].url, "not-a-token", "tools/list");
-  assert.equal(invalid.status, 401);
+  assert.equal(invalid.status, 401, JSON.stringify(invalid.body));
   assert.match(invalid.headers.get("www-authenticate"), /invalid_token/);
 
   for (const path of [
@@ -282,6 +282,20 @@ test("a workspace Claude creates gets the installation's timezone and default mo
   const explicit = JSON.parse(chosen.value.stdout);
   assert.equal(explicit.timezone, "Europe/Berlin");
   assert.deepEqual(explicit.model, { provider: "openai", id: "gpt-6" });
+
+  // A zone that doesn't exist is refused, for one workspace and as the default (ADM-153).
+  for (const args of [
+    ["create", "--json", "lost", "--timezone", "Mars/Base"],
+    ["settings", "set", "default-timezone", "Mars/Base"],
+  ]) {
+    const refused = await execute(
+      replicas[0].url,
+      session.access_token,
+      `return await adm(${JSON.stringify(args)})`,
+    );
+    assert.notEqual(refused.value.exitCode, 0);
+    assert.match(refused.value.stderr, /no timezone "Mars\/Base"/);
+  }
 
   // The same connector rule as any create (ADM-218): the default ones, and an
   // opt-in one only when asked for.

@@ -1,9 +1,9 @@
-use crate::Cli;
+use crate::{Cli, storage_classes::Storage};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
 };
 
@@ -69,19 +69,18 @@ fn validate_value(value: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
-/// An IANA zone name such as America/Toronto or UTC. The workspace image has
-/// tzdata, so the name only has to be well formed here; glibc falls back to
-/// UTC for a name it cannot find.
+/// Every zone name of the workspace images' tzdata, aliases included, one per
+/// line. In the program, so that a Mac, Linux and the lifecycle container give
+/// the same answer. The image smoke test fails on a name an image doesn't have;
+/// a zone that is new in tzdata is added here by hand.
+const TIMEZONES: &str = include_str!("timezones.txt");
+
+/// An IANA zone name such as America/Toronto or UTC. For any other name glibc
+/// silently uses UTC, so a made-up one is refused here (ADM-153).
 pub fn validate_timezone(timezone: &str) -> Result<()> {
     ensure!(
-        !timezone.is_empty()
-            && timezone.len() <= 64
-            && timezone
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"/_+-".contains(&byte))
-            && timezone.starts_with(|c: char| c.is_ascii_alphabetic())
-            && !timezone.split('/').any(str::is_empty),
-        "timezone must be an IANA zone name such as America/Toronto or UTC"
+        TIMEZONES.lines().any(|known| known == timezone),
+        "there is no timezone {timezone:?}: give an IANA zone name such as America/Toronto or UTC, with its capital letters"
     );
     Ok(())
 }
@@ -201,7 +200,7 @@ pub fn save_config(config: &Config) -> Result<PathBuf> {
     Ok(path)
 }
 
-pub fn run(cli: &Cli) -> Result<()> {
+pub fn run(cli: &Cli, options: &crate::storage_classes::StorageOptions) -> Result<()> {
     let mut config = read_config()?;
     println!("ADM setup. Kubernetes access and storage must already be configured.");
     let image = match &config.image {
@@ -241,15 +240,41 @@ pub fn run(cli: &Cli) -> Result<()> {
                 *path = std::env::current_dir()?.join(&*path);
             }
             crate::setup_connection::preflight(&connection)?;
+            crate::helm_install::refuse_if_helm_owns(
+                &connection,
+                "To use it from this computer, run adm connect; to change it, change the chart's values",
+            )?;
+            let mut storage_class = config
+                .storage_class
+                .clone()
+                .expect("configured storage class");
+            let without_longhorn = crate::cluster_requirements::before_setup(
+                &connection,
+                &storage_class,
+                options.without_longhorn || io::stdin().is_terminal(),
+            )?;
+            ensure!(
+                without_longhorn || !options.without_longhorn,
+                "this cluster has Longhorn, and ADM uses it; run adm setup without --without-longhorn. Nothing was changed"
+            );
             crate::workspace_egress::before_setup(&connection)?;
+            let storage = if without_longhorn {
+                let copies = crate::storage_classes::choose(&connection, options, &storage_class)?;
+                storage_class = crate::longhorn_storage::REPLICATED_STORAGE_CLASS.to_owned();
+                config.storage_class = Some(storage_class.clone());
+                Storage::Copies(copies)
+            } else {
+                Storage::Longhorn
+            };
+            let control_image = default_role_image(cli, "CONTROL_IMAGE")?;
+            let images = crate::controller_rollout::pull_first(&connection, &control_image)?;
             crate::setup_control_plane::install(
                 &connection,
-                &default_role_image(cli, "CONTROL_IMAGE")?,
-                config
-                    .storage_class
-                    .as_deref()
-                    .expect("configured storage class"),
+                &control_image,
+                &storage_class,
+                &storage,
             )?;
+            drop(images);
             // Kept until every request below is done: dropping it closes the
             // port-forward.
             let forward = if connection.lifecycle_url_explicit {

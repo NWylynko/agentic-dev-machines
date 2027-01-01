@@ -1,0 +1,78 @@
+#!/usr/bin/env node
+// Claude Code's status line in a workspace (ADM-320): keeps how much of the
+// Claude limits is used in STATE/usage.json, which the runner reports for
+// `adm usage`, then prints what a person's own status line prints, if they set
+// one up. Of what Claude Code gives it (paths, the session's name) it keeps
+// only the two windows. https://code.claude.com/docs/en/statusline
+//   adm-claude-status-line STATE
+const fs = process.getBuiltinModule("node:fs");
+const path = process.getBuiltinModule("node:path");
+const { spawnSync } = process.getBuiltinModule("node:child_process");
+
+const state = process.argv[2];
+if (!state) {
+  process.stderr.write("usage: adm-claude-status-line STATE\n");
+  process.exit(2);
+}
+const read = (file) => {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (error) {
+    if (error.code === "ENOENT") return undefined;
+    // Damaged, by a person's edit or a lost node: as good as none.
+    if (error instanceof SyntaxError) return undefined;
+    throw error;
+  }
+};
+const text = fs.readFileSync(0, "utf8");
+const input = JSON.parse(text);
+
+const window = (given) =>
+  given && { usedPercentage: given.used_percentage, resetsAt: given.resets_at };
+const fiveHour = window(input.rate_limits?.five_hour);
+const sevenDay = window(input.rate_limits?.seven_day);
+if (fiveHour || sevenDay) {
+  const file = path.join(state, "usage.json");
+  const last = read(file);
+  const apiMs = input.cost?.total_api_duration_ms ?? 0;
+  // The status line also runs when nothing came from the API: the prompt cache
+  // expired, a window reset. Only a new answer brings new numbers, or an idle
+  // agent's old ones would look fresh. /clear puts apiMs back to 0.
+  const changed = (now, before) =>
+    now &&
+    (now.usedPercentage !== before?.usedPercentage ||
+      now.resetsAt !== before?.resetsAt);
+  if (
+    !last ||
+    (apiMs > 0 && apiMs !== last.apiMs) ||
+    changed(fiveHour, last.fiveHour) ||
+    changed(sevenDay, last.sevenDay)
+  ) {
+    // Its own name: Claude Code kills a run that a newer one overtakes.
+    const mine = `${file}.${process.pid}`;
+    fs.writeFileSync(
+      mine,
+      JSON.stringify({ at: Date.now(), apiMs, fiveHour, sevenDay }),
+    );
+    fs.renameSync(mine, file);
+  }
+}
+
+// ADM's --settings hide the person's own, so look where Claude Code would,
+// each time: /statusline changes it while Claude runs.
+const project = path.join(input.workspace?.project_dir ?? input.cwd, ".claude");
+const own = [
+  path.join(project, "settings.local.json"),
+  path.join(project, "settings.json"),
+  path.join(state, "config", "settings.json"),
+]
+  .map((file) => read(file)?.statusLine?.command)
+  .find(Boolean);
+if (own) {
+  const { status } = spawnSync(own, {
+    shell: true,
+    input: text,
+    stdio: ["pipe", "inherit", "inherit"],
+  });
+  process.exitCode = status ?? 1;
+}

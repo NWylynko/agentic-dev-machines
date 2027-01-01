@@ -112,8 +112,9 @@ pub fn set_lifecycle_release(container: &mut serde_json::Value, project_dir: &Pa
 
 /// The lifecycle container's environment names for the release's workspace
 /// images, read from the release directory's files of the same name.
-const RELEASE_IMAGE_ENV: [(&str, &str); 3] = [
+const RELEASE_IMAGE_ENV: [(&str, &str); 4] = [
     ("ADM_CODE_IMAGE", "CODE_IMAGE"),
+    ("ADM_BOT_IMAGE", "BOT_IMAGE"),
     ("ADM_WORKSPACE_IMAGE", "WORKSPACE_IMAGE"),
     ("ADM_REPOSITORIES_IMAGE", "REPOSITORIES_IMAGE"),
 ];
@@ -123,6 +124,33 @@ fn release_image_from_env(variable: &str) -> Option<String> {
         .ok()
         .map(|image| image.trim().to_owned())
         .filter(|image| !image.is_empty())
+}
+
+/// This release's `adm-code` image for a bot's browser Pod (ADM-404).
+pub(crate) fn browser_image() -> Option<String> {
+    release_image_from_env("ADM_CODE_IMAGE")
+}
+
+/// This release's `adm-code` image for a bot's browser Pod, or 503 when the
+/// lifecycle was not installed from a release (ADM-404, ADM-405).
+pub(crate) fn require_browser_image() -> Result<String> {
+    browser_image().ok_or_else(|| {
+        eprintln!("adm lifecycle: no ADM_CODE_IMAGE, so no bot browser can be made; it comes from adm setup and adm update of a release");
+        crate::lifecycle_http::Refusal::new(503, "NO_RELEASE_IMAGES")
+            .because("this ADM installation has no release adm-code image (ADM_CODE_IMAGE) for a bot browser".into())
+            .into()
+    })
+}
+
+/// Gives a bot created with `--browser` this release's `adm-code` image
+/// (ADM-404), never taking one from the caller.
+pub(crate) fn apply_browser_image(spec: &mut crate::lifecycle::CreateIntent) -> Result<()> {
+    if !spec.browser {
+        return Ok(());
+    }
+    crate::workspaces::require_bot_for_browser(&spec.role, spec.browser)?;
+    spec.browser_image = Some(require_browser_image()?);
+    Ok(())
 }
 
 /// A bot creating a coding agent cannot know which images the cluster's
@@ -147,6 +175,28 @@ pub fn apply_release_images_to_bot_create(spec: &mut serde_json::Value) -> Resul
         }
     }
     Ok(())
+}
+
+pub(crate) struct BotImages {
+    pub(crate) bot: String,
+    pub(crate) workspace: String,
+    pub(crate) repositories: String,
+}
+
+/// The images of a bot that a service makes (ADM-386): this release's, always.
+pub(crate) fn release_bot_images() -> Result<BotImages> {
+    let image = |variable: &str| {
+        release_image_from_env(variable).ok_or_else(|| {
+            eprintln!("adm lifecycle: no {variable}, so no bot can be made; it comes from adm setup and adm update of a release");
+            crate::lifecycle_http::Refusal::new(503, "NO_RELEASE_IMAGES")
+                .because("this ADM installation has no release images to make bots from".into())
+        })
+    };
+    Ok(BotImages {
+        bot: image("ADM_BOT_IMAGE")?,
+        workspace: image("ADM_WORKSPACE_IMAGE")?,
+        repositories: image("ADM_REPOSITORIES_IMAGE")?,
+    })
 }
 
 /// Hands the lifecycle container its release's workspace images, or removes

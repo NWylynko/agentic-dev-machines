@@ -8,7 +8,7 @@
 //! copy of it (its Longhorn replicas).
 use crate::longhorn_storage::{self, NodeDisk, human_bytes};
 use crate::{Cli, workspaces};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -172,6 +172,10 @@ fn node_entry(cli: &Cli, disk: &NodeDisk, volumes: &[StorageVolume]) -> Value {
 }
 
 pub fn storage_report(cli: &Cli) -> Result<Value> {
+    ensure!(
+        !longhorn_storage::runs_without_longhorn(cli),
+        "adm storage needs Longhorn, and this installation runs without it (deploy/storage.md). For a node's disk, run df on the node; kubectl describe node NAME says whether it is under disk pressure"
+    );
     let disks = longhorn_storage::node_disks(cli).context("read node disks from Longhorn")?;
     let volumes = storage_volumes(cli)?;
     let nodes: Vec<Value> = disks
@@ -387,7 +391,7 @@ fn print_storage_report(report: &Value) {
 /// Bytes of files per folder of the work volume's `.adm`, from the workspace
 /// container. `-xdev` skips the `/repos` FUSE mounts under `catalog`/`views`.
 const WORK_VOLUME_FOLDERS_SCRIPT: &str = r#"cd /workspace/.adm 2>/dev/null || exit 0
-for d in repositories git views runtime pi claude; do
+for d in repositories git views runtime pi claude agy; do
   [ -d "$d" ] && printf '%s %s\n' "$d" "$(find "$d" -xdev -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')"
 done
 exit 0"#;
@@ -400,6 +404,9 @@ exit 0"#;
 /// workspace's Pod can split the work volume, so without one (queued or
 /// stopped) `repos`, `agentHistory` and `other` are missing.
 pub fn workspace_disk(cli: &Cli, workspace: &workspaces::Workspace) -> Result<Value> {
+    if longhorn_storage::runs_without_longhorn(cli) {
+        return Ok(json!({"diskUnavailable":longhorn_storage::NEEDS_LONGHORN}));
+    }
     let volumes: Vec<StorageVolume> = storage_volumes(cli)?
         .into_iter()
         .filter(|volume| volume.namespace == workspace.namespace)
@@ -441,7 +448,7 @@ pub fn workspace_disk(cli: &Cli, workspace: &workspaces::Workspace) -> Result<Va
         .collect();
     let folder = |names: &[&str]| -> u64 { names.iter().filter_map(|n| folders.get(*n)).sum() };
     let repos = folder(&["repositories", "git", "views"]);
-    let history = folder(&["runtime", "pi", "claude"]);
+    let history = folder(&["runtime", "pi", "claude", "agy"]);
     Ok(json!({
         "totalBytes": total,
         "repos": repos,
@@ -455,6 +462,10 @@ pub fn workspace_disk(cli: &Cli, workspace: &workspaces::Workspace) -> Result<Va
 pub fn print_workspace_disk(disk: &Value) {
     if let Some(error) = disk["error"].as_str() {
         println!("Disk breakdown unavailable: {error}");
+        return;
+    }
+    if disk["diskUnavailable"].is_string() {
+        println!("Disk: not available without Longhorn");
         return;
     }
     let size = |key: &str| human_bytes(disk[key].as_u64().unwrap_or(0));

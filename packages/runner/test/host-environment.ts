@@ -14,6 +14,8 @@ const POD_VARIABLES = [
   "ADM_POD_UID",
   "ADM_GITHUB_API_URL",
   "ADM_INFISICAL_TOKEN_FROM_ADM",
+  "ADM_AGY_GATEWAY_URL",
+  "ADM_AGY_GATEWAY_TOKEN_FILE",
 ];
 for (const name of POD_VARIABLES) delete process.env[name];
 

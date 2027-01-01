@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 
-// Reproducible minimal patch to MIT-licensed @earendil-works/pi-coding-agent 1.11.0.
+// Reproducible minimal patch to MIT-licensed @earendil-works/pi-coding-agent 1.12.0.
 // Its upstream LICENSE is preserved in dependency installs and release archives.
 
 const packageRoot = resolve(
@@ -14,10 +14,10 @@ const manifest = JSON.parse(
 );
 if (
   manifest.name !== "@earendil-works/pi-coding-agent" ||
-  manifest.version !== "1.11.0"
+  manifest.version !== "1.12.0"
 )
   throw new Error(
-    `ADM InteractiveMode patch requires @earendil-works/pi-coding-agent@1.11.0; got ${manifest.name}@${manifest.version}`,
+    `ADM InteractiveMode patch requires @earendil-works/pi-coding-agent@1.12.0; got ${manifest.name}@${manifest.version}`,
   );
 
 // Apply one group of replacements to a file, each matching exactly `expected`
@@ -395,6 +395,125 @@ await patch("dist/modes/interactive/interactive-mode.js", [
             }
             return;
         }`,
+  ],
+]);
+
+await patch("dist/modes/interactive/interactive-mode.js", [
+  [
+    "    async handleClearCommand() {",
+    `    guardUnsupportedAction(action) {
+        const message = this.runtimeHost.remotePorts?.unsupportedAction?.(action);
+        if (!message) return false;
+        this.showWarning(message);
+        return true;
+    }
+    async handleClearCommand() {
+        if (this.guardUnsupportedAction("new")) return;`,
+  ],
+  [
+    "    showSessionSelector() {",
+    `    showSessionSelector() {
+        if (this.guardUnsupportedAction("resume")) return;`,
+  ],
+  [
+    "    async handleModelCommand(searchTerm) {",
+    `    async handleModelCommand(searchTerm) {
+        if (this.guardUnsupportedAction("model")) return;`,
+  ],
+  [
+    "    showModelSelector(initialSearchInput) {",
+    `    showModelSelector(initialSearchInput) {
+        if (this.guardUnsupportedAction("model")) return;`,
+  ],
+  [
+    "    showModelsSelector() {",
+    `    showModelsSelector() {
+        if (this.guardUnsupportedAction("model")) return;`,
+  ],
+  [
+    "    async cycleModel(direction) {",
+    `    async cycleModel(direction) {
+        if (this.guardUnsupportedAction("model")) return;`,
+  ],
+  [
+    "    handleThinkingCommand(searchTerm) {",
+    `    handleThinkingCommand(searchTerm) {
+        if (this.guardUnsupportedAction("thinking")) return;`,
+  ],
+  [
+    "    cycleThinkingLevel() {",
+    `    cycleThinkingLevel() {
+        if (this.guardUnsupportedAction("thinking")) return;`,
+  ],
+  [
+    "    async handleCompactCommand(customInstructions) {",
+    `    async handleCompactCommand(customInstructions) {
+        if (this.guardUnsupportedAction("compact")) return;`,
+  ],
+  [
+    "            const image = await readClipboardImage();\n            if (image) {",
+    `            const image = await readClipboardImage();
+            if (image) {
+                if (this.guardUnsupportedAction("images")) return;`,
+  ],
+  [
+    "    showTreeSelector(initialSelectedId) {",
+    `    showTreeSelector(initialSelectedId) {
+        if (this.guardUnsupportedAction("tree")) return;`,
+  ],
+  [
+    "    showUserMessageSelector() {",
+    `    showUserMessageSelector() {
+        if (this.guardUnsupportedAction("fork")) return;`,
+  ],
+  [
+    "    async handleImportCommand(text) {",
+    `    async handleImportCommand(text) {
+        if (this.guardUnsupportedAction("import")) return;`,
+  ],
+  [
+    "    async handleReloadCommand() {",
+    `    async handleReloadCommand() {
+        if (this.guardUnsupportedAction("reload")) return;`,
+  ],
+  [
+    "    showSettingsSelector() {",
+    `    showSettingsSelector() {
+        if (this.guardUnsupportedAction("settings")) return;`,
+  ],
+  [
+    "    showTrustSelector() {",
+    `    showTrustSelector() {
+        if (this.guardUnsupportedAction("trust")) return;`,
+  ],
+  [
+    "    async handleLoginCommand(providerRef) {",
+    `    async handleLoginCommand(providerRef) {
+        if (this.guardUnsupportedAction("login")) return;`,
+  ],
+  [
+    '    async showOAuthSelector(mode) {\n        if (mode === "login" && this.runtimeHost.remotePorts?.authActions) {',
+    `    async showOAuthSelector(mode) {
+        if (this.guardUnsupportedAction(mode === "logout" ? "logout" : "login")) return;
+        if (mode === "login" && this.runtimeHost.remotePorts?.authActions) {`,
+  ],
+]);
+
+await patch("dist/modes/interactive/interactive-mode.js", [
+  [
+    "    async handleBashCommand(command, excludeFromContext = false) {",
+    `    async handleBashCommand(command, excludeFromContext = false) {
+        if (this.guardUnsupportedAction("bash")) {
+            this.editor.setText("");
+            return;
+        }`,
+  ],
+]);
+
+await patch("dist/modes/interactive/interactive-mode.d.ts", [
+  [
+    "        authActions: { login(): Promise<void> };",
+    "        unsupportedAction?(action: string): string | undefined;\n        authActions: { login(): Promise<void> };",
   ],
 ]);
 
