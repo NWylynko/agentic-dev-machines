@@ -261,7 +261,7 @@ FROM scratch AS workspace-files
 COPY LICENSE /usr/share/licenses/adm/LICENSE
 COPY image/zshrc image/zsh-identity.zsh /usr/local/share/adm/
 COPY --from=js-build /out/runner.mjs /out/bot-mcp.mjs /out/browser-bridge.mjs /out/workspace-env.mjs /opt/adm/
-COPY --chmod=755 image/adm-dev-entrypoint image/adm-after-lease image/adm-init-workspace image/adm-shell-session image/adm-node-cache-links /usr/local/bin/
+COPY --chmod=755 image/adm-dev-entrypoint image/adm-after-lease image/adm-init-workspace image/adm-shell-session image/adm-agy-screen image/adm-node-cache-links /usr/local/bin/
 
 FROM workspace-tools AS adm-workspace
 COPY --link --from=runtime-modules /src/node_modules /opt/adm/node_modules

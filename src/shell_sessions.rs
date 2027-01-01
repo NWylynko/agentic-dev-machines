@@ -24,19 +24,20 @@ const HEARTBEAT: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
 
-/// The connection to one workspace's `dev` container.
-struct Connection<'a> {
-    cli: &'a Cli,
-    workspace: &'a Workspace,
+/// The connection to a tool in one workspace's `dev` container.
+pub(crate) struct Connection<'a> {
+    pub(crate) cli: &'a Cli,
+    pub(crate) workspace: &'a Workspace,
+    pub(crate) tool: &'static str,
 }
 
-struct ToolResult {
+pub(crate) struct ToolResult {
     code: Option<i32>,
     stderr: String,
 }
 
 impl Connection<'_> {
-    fn exec(&self, flags: &[&str], arguments: &[&str]) -> Result<Command> {
+    pub(crate) fn exec(&self, flags: &[&str], arguments: &[&str]) -> Result<Command> {
         let mut command = self.cli.kubectl_command()?;
         command
             .args(["exec", "-n", &self.workspace.namespace])
@@ -46,14 +47,18 @@ impl Connection<'_> {
                 crate::workspaces::workspace_container_name(&self.workspace.role),
             ])
             .args(flags)
-            .args(["--", TOOL])
+            .args(["--", self.tool])
             .args(arguments);
         Ok(command)
     }
 
     /// One bounded request. `None` for the code means it timed out or was stopped,
     /// which says nothing about the session.
-    fn request(&self, arguments: &[&str], stop: Option<&AtomicBool>) -> Result<ToolResult> {
+    pub(crate) fn request(
+        &self,
+        arguments: &[&str],
+        stop: Option<&AtomicBool>,
+    ) -> Result<ToolResult> {
         let mut child = self
             .exec(&[], arguments)?
             .stdin(Stdio::null())
@@ -121,10 +126,10 @@ impl Connection<'_> {
 
 /// The client's terminal settings. A kubectl killed while it has the terminal in raw
 /// mode never restores them, and later messages would stair-step.
-struct TerminalSettings(libc::termios);
+pub(crate) struct TerminalSettings(libc::termios);
 
 impl TerminalSettings {
-    fn capture() -> Result<Self> {
+    pub(crate) fn capture() -> Result<Self> {
         let mut settings = std::mem::MaybeUninit::<libc::termios>::uninit();
         // SAFETY: tcgetattr fills the struct when it returns 0, checked before use.
         if unsafe { libc::tcgetattr(libc::STDIN_FILENO, settings.as_mut_ptr()) } != 0 {
@@ -134,7 +139,7 @@ impl TerminalSettings {
         Ok(Self(unsafe { settings.assume_init() }))
     }
 
-    fn restore(&self) {
+    pub(crate) fn restore(&self) {
         // SAFETY: self.0 came from tcgetattr. Failure leaves the terminal as it was.
         unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.0) };
     }
@@ -147,7 +152,11 @@ pub fn open(
     existing: Option<&str>,
     launch: &[String],
 ) -> Result<()> {
-    let connection = Connection { cli, workspace };
+    let connection = Connection {
+        cli,
+        workspace,
+        tool: TOOL,
+    };
     let token = uuid::Uuid::new_v4().simple().to_string();
     let session = match existing {
         Some(session) => session.to_owned(),
@@ -169,7 +178,8 @@ pub fn open(
     );
     let stop = AtomicBool::new(false);
     thread::scope(|scope| {
-        let heartbeat = scope.spawn(|| send_heartbeats(&connection, &session, &token, &stop));
+        let heartbeat =
+            scope.spawn(|| send_heartbeats(&connection, &["beat", &session, &token], &stop));
         let result = stay_connected(&connection, &terminal, &session, &token, launch);
         stop.store(true, Ordering::Relaxed);
         heartbeat.thread().unpark();
@@ -177,8 +187,9 @@ pub fn open(
     })
 }
 
-/// Lets the Pod tell this client from the stale one a dropped connection leaves there.
-fn send_heartbeats(connection: &Connection, session: &str, token: &str, stop: &AtomicBool) {
+/// Lets the Pod tell this client from the stale one a dropped connection leaves
+/// there. `beat` is the tool's own command for it.
+pub(crate) fn send_heartbeats(connection: &Connection, beat: &[&str], stop: &AtomicBool) {
     let interval = std::env::var("ADM_SHELL_HEARTBEAT_SECONDS")
         .ok()
         .and_then(|seconds| seconds.parse().ok())
@@ -188,8 +199,8 @@ fn send_heartbeats(connection: &Connection, session: &str, token: &str, stop: &A
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        // A missed heartbeat only affects what `adm shells` shows.
-        let _ = connection.request(&["beat", session, token], Some(stop));
+        // The Pod allows for a missed one.
+        let _ = connection.request(beat, Some(stop));
     }
 }
 
@@ -282,7 +293,11 @@ fn log_drop(cli: &Cli, session: &str, code: Option<i32>, stderr: &str) {
 
 /// `adm shells NAME`.
 pub fn list(cli: &Cli, workspace: &Workspace) -> Result<()> {
-    let connection = Connection { cli, workspace };
+    let connection = Connection {
+        cli,
+        workspace,
+        tool: TOOL,
+    };
     let output = connection
         .exec(&[], &["list"])?
         .stdin(Stdio::null())

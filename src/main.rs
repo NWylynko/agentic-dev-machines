@@ -3,6 +3,7 @@ mod agent_slots;
 mod agent_states;
 mod agents_file;
 mod agy_gateway;
+mod agy_screen;
 mod auto_name;
 mod bot_keys;
 mod bot_maker;
@@ -205,7 +206,7 @@ pub enum Action {
     },
     /// Open an agent in its own harness (Pi, Claude Code or agy), like adm NAME.
     ///
-    /// Leaving: in Claude Code, Ctrl-b d detaches and leaves it running. Ctrl-C goes to Claude Code, and twice quits it. In Pi and agy, Ctrl-C detaches and the agent keeps running.
+    /// Leaving: in Claude Code, Ctrl-b d detaches and leaves it running. Ctrl-C goes to Claude Code, and twice quits it. In agy, Ctrl-b d leaves it and Ctrl-C goes to agy; it finishes its turn. In Pi, Ctrl-C detaches and the agent keeps running.
     Attach {
         name: String,
         /// Show runtime diagnostics (Pi only).
@@ -742,7 +743,7 @@ impl Cli {
         let workspace = format!(
             "  {:<16} {}\n{workspace}",
             "NAME",
-            "Open agent NAME in its own harness (Pi or Claude Code), like adm attach NAME; leave Claude Code with Ctrl-b d (Ctrl-C goes to it)"
+            "Open agent NAME in its own harness (Pi, Claude Code or agy), like adm attach NAME; leave Claude Code and agy with Ctrl-b d (Ctrl-C goes to them)"
         );
         let management = command
             .get_subcommands()
@@ -2154,7 +2155,7 @@ fn attaches_terminal(options: &CreateOptions) -> bool {
 }
 
 /// `adm NAME` and `adm attach NAME` (TASK-255): open the workspace's agent in
-/// its own harness, the Pi terminal or Claude Code's tmux session.
+/// its own harness: the Pi terminal, Claude Code's tmux session or agy's.
 fn open_agent(
     cli: &Cli,
     workspace: &workspaces::Workspace,
@@ -2192,12 +2193,17 @@ fn open_agent(
         ] {
             anyhow::ensure!(
                 !given,
-                "{option} is for a Pi agent; {} runs agy, which has one conversation per workspace",
+                "{option} is for a Pi agent; {} runs agy, whose chats are its own (/new, /resume)",
                 workspace.name
             );
         }
-        let workspace = workspace_power::awake(cli, workspace.clone())?;
-        return runtime_access::attach(cli, &workspace, runtime_access::AttachOptions::default());
+        anyhow::ensure!(
+            std::io::stdin().is_terminal() && std::io::stdout().is_terminal(),
+            "{} runs agy, whose screen opens only in a terminal; use adm status, adm prompt or adm history {} instead",
+            workspace.name,
+            workspace.name
+        );
+        return agy_screen::open(cli, &workspace_power::awake(cli, workspace.clone())?);
     }
     if !is_claude(workspace) {
         let workspace = workspace_power::awake(cli, workspace.clone())?;
@@ -2287,24 +2293,15 @@ fn run(cli: &Cli) -> Result<()> {
                 }
                 return attach_claude(cli, &workspace);
             }
-            // An agy agent opens in ADM's terminal when created at a terminal.
+            // An agy agent opens on agy's own screen (ADM-406).
             if is_agy(&workspace) {
                 if !attaches_terminal(options) {
                     return print_created(&workspace, options.json);
                 }
-                eprintln!(
-                    "adm: workspace {} is ready; attaching to its agy agent",
-                    workspace.name
-                );
-                return runtime_access::attach(
-                    cli,
-                    &workspace,
-                    runtime_access::AttachOptions::default(),
-                )
-                .with_context(|| {
+                return agy_screen::open_created(cli, &workspace).with_context(|| {
                     format!(
-                        "workspace {} was created with ID {}, but attach failed; recover with `adm attach {}`",
-                        workspace.name, workspace.id, workspace.id
+                        "workspace {} was created with ID {}, but its screen did not open; try again with `adm {}`",
+                        workspace.name, workspace.id, workspace.name
                     )
                 });
             }

@@ -356,6 +356,23 @@ export function inputRoutes(runner: Runner) {
     });
   });
 
+  // Before `adm NAME` attaches to agy's own screen (ADM-406).
+  routes.post("/screen", withId, async (c) => {
+    const id = c.get("id");
+    await body(c.env.incoming);
+    return runner.serialized(async () => {
+      await runner.assertActive(id, c.get("signal"));
+      const { agy } = openedWorkspace(runner, id);
+      if (!agy)
+        throw new ApiError(
+          409,
+          "NO_AGY_SCREEN",
+          "Only an agy agent has agy's own screen",
+        );
+      return reply(c, 200, { id, ...(await agy.openScreen()) });
+    });
+  });
+
   for (const path of ["/resume", "/retry"])
     routes.post(path, active, async (c) => {
       await body(c.env.incoming);

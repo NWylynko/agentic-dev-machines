@@ -483,7 +483,8 @@ function runtimeAction(method: string, pathname: string): string {
   if (method === "DELETE") return "delete";
   if (method === "PUT" && endpoint === "model") return "model";
   if (method !== "POST") return "read";
-  if (endpoint === "input") return "prompt";
+  // agy's own screen is where a person types prompts (ADM-406).
+  if (endpoint === "input" || endpoint === "screen") return "prompt";
   if (endpoint === "abort") return "abort";
   // Only the lifecycle itself may drain (ADM-68), or ask for a turn (ADM-379).
   if (["drain", "agent-ready", "owner-turn"].includes(endpoint ?? ""))
