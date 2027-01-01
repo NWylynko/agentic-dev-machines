@@ -91,6 +91,14 @@ The linked doc has the full rule.
 - A command that changes the control plane from a person's computer first asks whether Helm owns the installation. What setup changes in the manifests, `scripts/build-chart.mjs` changes too ([cluster setup](docs/areas/cluster-setup.md)).
 - A new tool never goes in a role image or on top of ADM's files ([images](docs/areas/images.md)).
 
+# Comments
+
+Comments are rare. Write one only for what the code can't show: a value or protocol repeated in another file, language or repository, a limit or quirk of something outside, or a trap that the next change would fall into. Don't say what the code does, and don't tell its history or name its ticket: that goes in the commit message or a doc.
+
+Keep comments that a tool reads: `///` on a clap command or argument is the text of `adm help`, and linters, Dockerfiles and pinned actions (`# v4`) have theirs.
+
+In code you're already changing, delete comments that break this rule and correct those that are out of date. Don't clean up the rest of the repository.
+
 # How to test
 
 - `npm run ci` is all that CI's `verify` runs. Commit first, then run it (or only the suites you touched), then push. Then run the cluster tests on the branch: `gh workflow run cluster-tests.yml --ref BRANCH` ([CI](docs/areas/ci.md), [tests](docs/areas/tests.md)).
