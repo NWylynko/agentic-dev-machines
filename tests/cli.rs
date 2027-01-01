@@ -290,6 +290,7 @@ fn start_runner_stub(upstreams: PathBuf) -> (String, u16, std::thread::JoinHandl
                 && first_line.contains("/screen ")
             {
                 // An agy workspace's runner opens agy's screen (ADM-406).
+                assert!(headers.contains("Bearer fixture-pod-identity"), "{headers}");
                 let root = upstreams.parent().unwrap();
                 let request = first_line.rsplit_once(' ').unwrap().0;
                 let mut requests = fs::OpenOptions::new()
@@ -837,6 +838,9 @@ elif args[:3] == ['-n','adm-system','delete'] and 'app.kubernetes.io/name=adm-im
         items=[v for v in json.loads(volumes.read_text())['items'] if not v['status']['kubernetesStatus']['pvcName'].startswith('adm-image-cache-')]
         volumes.write_text(json.dumps({'items':items}))
     print('pod "adm-image-cache-6d5f9-x7k2q" deleted')
+elif args and args[0] == 'exec' and args[-2:] == ['cat', '/var/run/secrets/kubernetes.io/serviceaccount/token']:
+    # The Pod's identity; never that of a Pod these tests run in.
+    print('fixture-pod-identity')
 elif args and args[0] == 'exec':
     (pathlib.Path(__file__).parent / 'exec-args.json').write_text(json.dumps(args))
     exec_root = os.environ.get('ADM_TEST_EXEC_ROOT') or str(pathlib.Path(__file__).parent / 'pv')
@@ -916,6 +920,8 @@ elif args and args[0] == 'port-forward':
     address = args[args.index('--address') + 1] if '--address' in args else '127.0.0.1'
     local, remote = args[-1].split(':')
     target = int((here / 'port-forward-target').read_text()) if (here / 'port-forward-target').exists() else int(remote)
+    # Nothing listens on port 1. 7432 can be the real runner of a Pod these tests run in.
+    if target == 7432: target = 1
     server = socket.socket(); server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server.bind((address, int(local or 0))); server.listen(16)
     print(f'Forwarding from {address}:{server.getsockname()[1]} -> {remote}', flush=True)
@@ -8801,8 +8807,7 @@ fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
 fn adm_name_opens_agys_own_screen_and_says_what_is_in_the_way() {
     let root = fixture();
     let project = install_terminal_fixture(root.path());
-    // The workspace's runner is the stub. The forward's default is the Pod's own
-    // port, which on a machine that runs a runner is that one.
+    // The workspace's runner is the stub.
     let runner_url = fs::read_to_string(root.path().join("runner-url")).unwrap();
     fs::write(
         root.path().join("port-forward-target"),
