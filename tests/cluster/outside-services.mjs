@@ -24,7 +24,7 @@ const anthropic = startTuiFake();
 const send = (response, status, value) =>
   response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
 
-// Tracker's tickets for the agent queue test (tests/cluster/kueue.test.mjs):
+// Tracker's tickets for the agent queue test (tests/cluster/agent-queue.test.mjs):
 // the lifecycle reads a queued agent's priority through the installation's
 // `tracker` MCP connector. Any other key is an error, as for a missing ticket.
 const TRACKER_TOKEN = "tracker-ci-token";

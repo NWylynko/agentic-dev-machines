@@ -1761,7 +1761,7 @@ fn valid_agents_file_report(agents_file: &Value) -> bool {
     }
 }
 
-/// A runtime's armed or failed wakeup (ADM-192, `runtimeWakeupReport` in
+/// A runtime's armed or failed wakeup (ADM-192, `runtimeScheduleReport` in
 /// packages/runner/src/main.ts).
 fn valid_wakeup_report(wakeup: &Value) -> bool {
     wakeup.as_object().is_some_and(|object| {
