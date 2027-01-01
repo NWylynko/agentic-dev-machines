@@ -13625,6 +13625,16 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                         if fs::remove_file(root.join("lose-schedule-answer")).is_ok() {
                             return;
                         }
+                        // A misled Pod sends the lifecycle somewhere else.
+                        if let Ok(told) = fs::read_to_string(root.join("redirect-schedule")) {
+                            let (location, body) = told.split_once('\n').unwrap();
+                            let _ = write!(
+                                stream,
+                                "HTTP/1.1 307 X\r\nlocation: {location}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            return;
+                        }
                         let told: Value = fs::read(root.join("owner-schedule"))
                             .map_or(json!([200, {"timezone":"Etc/UTC","tasks":[]}]), |told| {
                                 serde_json::from_slice(&told).unwrap()

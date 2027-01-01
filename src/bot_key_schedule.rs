@@ -116,7 +116,7 @@ fn list(call: &Call) -> Answer<Schedule> {
     let bot = running_bot(call)?;
     let answer = ask(call, &bot, &json!({})).map_err(|failed| match failed {
         Failed::Refused(refusal) => refusal,
-        Failed::NotAsked | Failed::Unclear => unavailable(&bot),
+        Failed::NotAsked | Failed::Declined | Failed::Unclear => unavailable(&bot),
     })?;
     let schedule = read_schedule(answer).map_err(|error| {
         eprintln!(
@@ -207,7 +207,7 @@ fn delete(call: &Call) -> Answer<Value> {
 fn do_change(call: &Call, bot: &Workspace, asked: &Value) -> Result<Value> {
     let answer = ask(call, bot, asked).map_err(|failed| match failed {
         Failed::Refused(refusal) => refusal,
-        Failed::NotAsked => unavailable(bot),
+        Failed::NotAsked | Failed::Declined => unavailable(bot),
         Failed::Unclear => unconfirmed(bot),
     })?;
     eprintln!(
@@ -249,6 +249,8 @@ enum Failed {
     Refused(Refusal),
     /// The runner didn't get the request.
     NotAsked,
+    /// The runner said no for a reason of its own.
+    Declined,
     /// It may have.
     Unclear,
 }
@@ -291,8 +293,8 @@ fn ask(call: &Call, bot: &Workspace, asked: &Value) -> std::result::Result<Value
                 "adm lifecycle: bot {} ({}) did not answer for its schedule: HTTP {status}",
                 bot.name, bot.id
             );
-            return Err(if status < 500 {
-                Failed::NotAsked
+            return Err(if (400..500).contains(&status) {
+                Failed::Declined
             } else {
                 Failed::Unclear
             });

@@ -286,6 +286,25 @@ fn every_refusal_is_in_adms_words_and_a_bot_is_never_started() {
     site.runner_answers(200, &json!({"task":another}));
     refused(site.change(&key, LOOP, pause()), 504, "CHANGE_UNCONFIRMED");
 
+    // It sends the lifecycle elsewhere, with and without a JSON body: nobody
+    // goes there, and the runner did get the request.
+    let elsewhere = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    elsewhere.set_nonblocking(true).unwrap();
+    let redirect = site.fixture.file("redirect-schedule");
+    for body in [error("LOOP_NOT_FOUND").to_string(), String::new()] {
+        let location = format!("http://{}/x", elsewhere.local_addr().unwrap());
+        fs::write(&redirect, format!("{location}\n{body}")).unwrap();
+        refused(site.schedule(&key), 503, "BOT_UNAVAILABLE");
+        refused(site.change(&key, LOOP, pause()), 504, "CHANGE_UNCONFIRMED");
+        refused(site.delete(&key, LOOP), 504, "CHANGE_UNCONFIRMED");
+    }
+    assert_eq!(
+        elsewhere.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock,
+        "the redirect was followed"
+    );
+    fs::remove_file(&redirect).unwrap();
+
     // Its runner can't have got the request: nothing was changed.
     site.asked();
     let fixture = &site.fixture;

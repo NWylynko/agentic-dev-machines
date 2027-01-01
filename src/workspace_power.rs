@@ -810,6 +810,8 @@ pub(crate) fn call_runner_within(
     let ip = crate::manager_messages::workspace_pod_ip(cli, w, address_limit).context(NotAsked)?;
     let call = LifecycleCall::to(w);
     let response = reqwest::blocking::Client::builder()
+        // A misled Pod must not send the lifecycle to an address of its choice.
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(2))
         .timeout(timeout)
         .build()?
