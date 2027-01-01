@@ -314,6 +314,12 @@ export class AgyScreen {
     return attached;
   }
 
+  /** agy's last line while a question is open: "⚑ 1 needs you". */
+  private async needsSomebody() {
+    const screen = await tmuxIfOpen("capture-pane", "-p", "-t", `=${SESSION}:`);
+    return /⚑ \d+ needs? you/.test(screen?.trimEnd().split("\n").at(-1) ?? "");
+  }
+
   private async state(): Promise<{
     activity: AgyScreenActivity;
     changedAt: number;
@@ -334,10 +340,12 @@ export class AgyScreen {
         return { activity: "unknown", changedAt };
       if (state === "authenticating")
         return { activity: "starting", changedAt };
-      if (state === "working" || state === "idle")
-        return { activity: state, changedAt };
-      // Neither at work nor done: agy wants something from a person.
-      return { activity: "waiting", changedAt };
+      if (state === "idle") return { activity: "idle", changedAt };
+      // agy says tool_use for a running tool and for a question alike.
+      if (state === "tool_use" && (await this.needsSomebody()))
+        return { activity: "waiting", changedAt };
+      // Also a state that ADM doesn't know: never end agy at work.
+      return { activity: "working", changedAt };
     } catch (error) {
       if (missing(error)) return { activity: "unknown", changedAt: 0 };
       throw error;

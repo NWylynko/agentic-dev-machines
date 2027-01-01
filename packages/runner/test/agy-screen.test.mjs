@@ -354,6 +354,10 @@ test(
     await client.type("hold");
     await fx.status("running");
     await client.detach();
+    // A running tool, which agy reports with the same state as a question.
+    await eventually("the tool runs", async () =>
+      (await fx.log()).some((entry) => entry.agent_state === "tool_use"),
+    );
     const left = await fx.get();
     assert.deepEqual([left.status, left.screen], ["running", "detached"]);
     assert.equal((await fx.prompt("now?")).status, 409);

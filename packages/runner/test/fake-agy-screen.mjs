@@ -4,8 +4,8 @@
 // change, and exits 0 on SIGTERM. Each line typed is a prompt, except:
 //   /new            a new conversation, with no name yet
 //   /quit, /crash   exit with 0, or with 3 and a message
-//   hold            work until SIGUSR1
-//   ask             a state that is none of working, idle and authenticating
+//   hold            run a tool until SIGUSR1
+//   ask             ask a question, and wait
 //   garble, forget  leave a state file that can't be read, or none
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -106,8 +106,10 @@ export function runScreen({ args, store, record, readSession, writeSession }) {
     }
     say(line, ["hold", "ask"].includes(line) ? undefined : `screen: ${line}`);
     show("working");
-    if (line === "hold") return;
-    show(line === "ask" ? "waiting_for_user" : "idle");
+    // Real agy says tool_use for a question too; only its last line tells.
+    if (line === "ask")
+      console.log("Question 1/1: A or B?\n  A\n  B\n ⚑ 1 needs you");
+    show(["hold", "ask"].includes(line) ? "tool_use" : "idle");
   });
   return new Promise(() => {}); // until it exits
 }
