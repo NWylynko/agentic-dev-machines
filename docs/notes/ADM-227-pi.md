@@ -6,6 +6,8 @@
 
 **Terminal:** Pi 1.11.0 calls `runtimeHost.takeUnreportedDiagnostics()` after a session change, and without it a reconnect left "Working" on the screen for good; `/tree` calls `sessionManager.getEntry()`. `native-runtime.test.ts` now reads Pi's source and fails on any runtime, session or session manager member that ADM lacks. It also found that `/reload` had never worked in `adm attach`: `reload` was on the resource loader, and Pi calls it on the session.
 
+**Token counts (ADM-373):** requests that 1.5.0 wrote, of an agent and a bot, read the same from the database that 1.12.0 converted. Old counts reach the lifecycle with the next lease renewal, up to 10 s after a start. `token-use.test.mjs` now also reads them from the conversation alone, without the ledger.
+
 **1.12.0 instead of 1.11.0:** everything above was found and tested with 1.11.0. 1.12.0's published `pi-durable` has the same storage code and schema version, and what it changes in the parts ADM uses only adds fields. It also mends compactions that stopped at a token limit at high thinking levels, after which every later message of the conversation failed. What it removes (Chord's app kit and workers) ADM never used.
 
 **Overrides:** none are left. Pi 1.12.0 pins the patched semver, and cross-spawn, minimatch and ws are newer than the overrides were or the same.

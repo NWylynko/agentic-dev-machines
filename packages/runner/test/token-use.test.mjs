@@ -438,6 +438,26 @@ test(
     await until(() => taken().size === 13, "the turn after a restart");
     for (const { id, sent } of taken().values())
       assert.equal(sent, 1, `${id} is sent once`);
+
+    // A conversation from before the ledger: its entries have the same counts.
+    const kept = [...taken().values()].filter(({ kind }) => kind === "main");
+    assert.equal(kept.length, 12);
+    await runner.stop();
+    for (const suffix of ["", "-wal", "-shm"])
+      await rm(
+        join(directory, `pi/state/sessions/pi/token-use.sqlite${suffix}`),
+        { force: suffix !== "" },
+      );
+    runner = await start();
+    const again = () => kept.map(({ id }) => taken().get(id));
+    await until(
+      () => again().every(({ sent }) => sent === 2),
+      "the requests read from the conversation",
+    );
+    assert.deepEqual(
+      again(),
+      kept.map((request) => ({ ...request, sent: 2 })),
+    );
     onlyCounts(lifecycle, first, runner);
   },
 );
