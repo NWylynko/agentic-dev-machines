@@ -1,7 +1,7 @@
 // agy's own screen (ADM-406): the real runner over HTTP, the real
 // image/adm-agy-screen and a real tmux server of the test's own, with fake-agy.mjs
 // as agy. What is typed goes through a PTY, as from `adm NAME`.
-import { withoutHostAdmEnvironment } from "./host-environment.ts";
+import "./host-environment.ts";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
@@ -23,6 +23,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { askIdle, followDrain } from "./drain-stream.mjs";
 import { startRunner } from "./http-fixture.mjs";
+import { withoutHostAdmEnvironment } from "./host-environment.ts";
 
 const run = promisify(execFile);
 const fakeAgy = fileURLToPath(new URL("./fake-agy.mjs", import.meta.url));
