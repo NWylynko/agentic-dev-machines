@@ -21,6 +21,7 @@ import type {
   EntryRecord,
 } from "@earendil-works/pi-durable";
 import { AgyMcpProxy, type AgyMcpServerConfig } from "./agy-mcp-proxy.ts";
+import { AgyScreen, type AgyScreenLook } from "./agy-screen.ts";
 import {
   AgyViewTracker,
   nextAgyConversationId,
@@ -70,6 +71,9 @@ const MAX_CACHED_INPUTS = 256;
 const MAX_TRACKED_TURNS = 64;
 const CUT_OFF_RESUME_MAX_ATTEMPTS = 3;
 const CUT_OFF_RESUME_RETRY_DELAY_MS = 500;
+/** Heartbeats and agy's own state only show on a look, so an open screen gets one this often. */
+const SCREEN_LOOK_MS = 1_000;
+const GATEWAY_VARIABLES = ["ADM_AGY_GATEWAY_URL", "ADM_AGY_GATEWAY_TOKEN_FILE"];
 
 export type AgyAgentStatus = {
   status: "starting" | "idle" | "running" | "waiting" | "error";
@@ -77,6 +81,10 @@ export type AgyAgentStatus = {
   waitingFor?: string;
   pendingQuestions?: PendingQuestion[];
   sessionId?: string;
+  /** agy's own screen has the conversation (ADM-406). */
+  screen?: "attached" | "detached";
+  /** Why the last screen ended, when it ended badly. */
+  screenError?: string;
 };
 
 export type AgyInputResult = InputResult & {
@@ -121,6 +129,10 @@ export function agyAgentUnsupported(action: string): ApiError {
   );
 }
 
+const HISTORY_WITHOUT_SCREEN =
+  "agy's own screen is open; what is said there is added once it is closed";
+const HISTORY_NOT_RELOADED =
+  "What was said on agy's own screen is missing, because agy could not load the conversation";
 const CUT_OFF =
   "The turn was cut off: agy stopped before it finished, and it was not carried on";
 
@@ -311,6 +323,8 @@ export class AgySession {
   private savedActiveTurn?: SavedActiveTurn;
   private pendingCutOff?: SavedActiveTurn;
   private cutOffChecked = false;
+  /** While it is decided what becomes of it, which takes writes to disk. */
+  private decidingCutOff = false;
   private cutOffResumeEnabled = false;
   private admitCutOffResume?: (resume: () => Promise<void>) => Promise<void>;
   private cutOffResumeTimer?: ReturnType<typeof setTimeout>;
@@ -319,6 +333,15 @@ export class AgySession {
   private loadedConnectorsKey = "";
   private stateWrite: Promise<void> = Promise.resolve();
   private inputsWrite: Promise<void> = Promise.resolve();
+  private readonly screen: AgyScreen;
+  /** From before a screen starts until its agy is gone: `agy acp` may not run. */
+  private screenOpen = false;
+  private screenLook?: AgyScreenLook;
+  private screenError?: string;
+  /** The reload after a screen, which has what was said there. */
+  private reload?: Promise<void>;
+  private reloadError?: string;
+  private activating = false;
 
   constructor(config: WorkspaceConfig, options?: AgySessionOptions) {
     this.config = config;
@@ -336,6 +359,11 @@ export class AgySession {
     this.abortDeadlineMs = options?.abortDeadlineMs ?? ABORT_DEADLINE_MS;
     this.killGraceMs = options?.killGraceMs ?? KILL_GRACE_MS;
     this.exitGraceMs = options?.exitGraceMs ?? EXIT_GRACE_MS;
+    this.screen = new AgyScreen(
+      this.state,
+      this.instructionsDirectory,
+      this.killGraceMs,
+    );
     this.connectors = options?.connectors;
     this.agentsFile = options?.agentsFile;
     this.browserCommand =
@@ -396,12 +424,28 @@ export class AgySession {
   }
 
   /**
+   * When the runner opens the workspace: ends a screen that an earlier runner
+   * left, and loads the saved conversation in the background. Status says
+   * "starting" from the first moment, never "idle" about a turn that was cut off.
+   */
+  async startSavedConversation(): Promise<void> {
+    this.activating = true;
+    try {
+      await this.endLeftOverScreen();
+      if (await this.hasSavedSession()) void this.startBackground();
+    } finally {
+      this.activating = false;
+      this.emitChange();
+    }
+  }
+
+  /**
    * Starts `agy` in the background (for a saved conversation at runner boot)
    * so HTTP routes serve immediately and report `status: "starting"` until
    * `session/load` completes.
    */
-  startBackground(): void {
-    void this.start()
+  startBackground(): Promise<void> {
+    return this.start()
       .then(() => {
         this.scheduleCutOffResume();
       })
@@ -481,6 +525,7 @@ export class AgySession {
   async start(): Promise<void> {
     for (;;) {
       if (this.shutDown) throw closedForGood();
+      if (this.screenOpen) throw this.screenInUse();
       if (this.proc && this.ready && !this.proc.closed) return;
       if (this.startPromise) {
         if (this.startEpoch === this.epoch) return this.startPromise;
@@ -500,6 +545,7 @@ export class AgySession {
   private async doStart(myEpoch: number): Promise<void> {
     this.ready = false;
     this.exitError = undefined;
+    this.reloadError = undefined;
     this.turnError = undefined;
     this.emitChange();
 
@@ -537,21 +583,8 @@ export class AgySession {
 
     try {
       await guarded(this.waitForExiting());
-      await guarded(mkdir(this.state, { recursive: true }));
-      await guarded(mkdir(this.instructionsDirectory, { recursive: true }));
-      await guarded(this.proxy.ensureStarted());
-      if (this.googleProxy) {
-        await guarded(this.googleProxy.start());
-        this.certRenewalNeeded = false;
-        const home = this.env?.HOME ?? process.env.HOME;
-        if (!home)
-          throw new Error(
-            "HOME is required to write agy's placeholder login file",
-          );
-        await guarded(writePlaceholderAgyLogin(home));
-      }
-      await guarded(this.refreshGuidance());
-      await guarded(this.proxy.syncUpstreams());
+      await guarded(this.endLeftOverScreen());
+      await guarded(this.prepareAgy());
       this.proxy.clearFailedToolList();
       const mcpServers = this.buildMcpServers();
       const connectorsKey = this.connectorsSnapshotKey();
@@ -669,6 +702,184 @@ export class AgySession {
     }
   }
 
+  /** What agy needs around it, over ACP and on its own screen alike. */
+  private async prepareAgy() {
+    await mkdir(this.instructionsDirectory, { recursive: true });
+    await this.proxy.ensureStarted();
+    if (this.googleProxy) {
+      await this.googleProxy.start();
+      this.certRenewalNeeded = false;
+      await writePlaceholderAgyLogin(this.home());
+    }
+    await this.refreshGuidance();
+    await this.proxy.syncUpstreams();
+  }
+
+  private home(): string {
+    const home = this.env?.HOME ?? process.env.HOME;
+    if (!home)
+      throw new Error("HOME is required to write agy's own files there");
+    return home;
+  }
+
+  /**
+   * Hands the conversation to agy's own screen in tmux session `agy` (ADM-406),
+   * for `adm NAME` to attach to; an open one stays. It and `agy acp` take turns:
+   * this refuses while a turn runs, and ends the ACP process first. The screen
+   * ends when agy does, or once everybody left it and agy is done.
+   */
+  async openScreen(): Promise<{ opened: boolean }> {
+    return this.serialized(async () => {
+      if (this.shutDown) throw closedForGood();
+      if (this.screenOpen) {
+        this.screen.expectClient();
+        if ((await this.screen.look()).running) return { opened: false };
+        await this.endScreen();
+      }
+      await this.reload;
+      await this.waitForStartup();
+      const { status } = await this.status();
+      if (status === "running" || status === "starting")
+        throw new ApiError(
+          409,
+          "AGENT_BUSY",
+          `agy is working on a turn, so its screen can't open yet. See when it is done with adm status ${this.config.name}, or stop the turn with adm abort ${this.config.name}; then adm ${this.config.name} opens it`,
+        );
+      await this.close();
+      this.screenOpen = true;
+      this.screenLook = undefined;
+      this.screenError = undefined;
+      try {
+        if (await this.screen.leftOver()) await this.takeBackFromScreen();
+        await this.prepareAgy();
+        const saved = await this.savedSession();
+        if (this.shutDown) throw closedForGood();
+        await this.screen.open({
+          command: this.command,
+          cwd: this.cwd,
+          home: this.home(),
+          model: this.config.model?.id,
+          conversation: saved?.sessionId,
+          mcpServers: this.buildMcpServers(),
+          env: {
+            ...this.env,
+            ...this.googleProxy?.agyEnv({ ...process.env, ...this.env }),
+          },
+          withoutEnv: this.googleProxy ? GATEWAY_VARIABLES : [],
+        });
+        this.screenLook = await this.screen.look();
+      } catch (error) {
+        await this.endScreen();
+        throw error;
+      }
+      this.exitError = undefined;
+      this.turnError = undefined;
+      this.notResumedError = undefined;
+      this.log("info", "agy_screen_opened", { pid: this.screen.pid });
+      this.emitChange();
+      this.watchScreen();
+      return { opened: true };
+    });
+  }
+
+  /** Ends the screen once it is over, and passes on what changes on it. */
+  private watchScreen() {
+    const timer = setTimeout(() => {
+      void this.serialized(async () => {
+        if (!this.screenOpen || this.shutDown) return;
+        const before = this.screenLook;
+        const look = await this.lookAtScreen();
+        if (look.over) return this.endScreen();
+        if (look.activity === before?.activity) return;
+        // agy reads its guidance on every turn.
+        if (look.activity === "idle") await this.refreshGuidance();
+        this.emitChange();
+      })
+        .catch((error) =>
+          this.log("error", "agy_screen_look_failed", {
+            error: error instanceof Error ? error.message : String(error),
+          }),
+        )
+        .finally(() => {
+          if (this.screenOpen && !this.shutDown) this.watchScreen();
+        });
+    }, SCREEN_LOOK_MS);
+    timer.unref();
+  }
+
+  private async lookAtScreen(): Promise<AgyScreenLook> {
+    return (this.screenLook = await this.screen.look());
+  }
+
+  /**
+   * Ends the screen and loads the conversation over ACP again, with what was
+   * said there. Throws, and keeps ACP out, while the screen's agy won't go.
+   */
+  private async endScreen() {
+    if (!this.screenOpen) return;
+    const failure = this.screen.pid ? await this.screen.failure() : undefined;
+    // Before the terminal that shows the screen lets go of it.
+    this.screenError = failure;
+    await this.takeBackFromScreen();
+    if (this.googleProxy) await this.googleProxy.stop();
+    this.screenOpen = false;
+    this.screenLook = undefined;
+    this.log(failure ? "error" : "info", "agy_screen_ended", {
+      ...(failure ? { error: failure } : {}),
+    });
+    this.emitChange();
+    if (!this.shutDown && this.sessionId)
+      this.reload = this.startBackground().then(() => {
+        this.reloadError = this.exitError;
+      });
+  }
+
+  /** Ends the screen's agy and goes on with the conversation it was in. */
+  private async takeBackFromScreen() {
+    const conversation = await this.screen.end();
+    const saved = await this.savedSession();
+    this.sessionId = conversation?.id ?? saved?.sessionId;
+    if (!conversation) return;
+    this.lastWorkedAtMs = Math.max(
+      this.lastWorkedAtMs ?? saved?.lastWorkedAt ?? 0,
+      Math.round(conversation.lastWorkedAt),
+    );
+    await this.persistSession();
+  }
+
+  /** A screen that a runner which died had open (ADM-406). */
+  private async endLeftOverScreen() {
+    if (this.screenOpen || !(await this.screen.leftOver())) return;
+    this.log("info", "agy_screen_left_over", {});
+    await this.takeBackFromScreen();
+  }
+
+  private savedSession() {
+    return readStateFile<SavedSession>(join(this.state, "session.json"));
+  }
+
+  private screenInUse(): ApiError {
+    const { name } = this.config;
+    return new ApiError(
+      409,
+      "AGY_SCREEN_OPEN",
+      `${name} is in use on agy's own screen (adm ${name}), so nothing was sent. Type it there, or send it again once everybody left that screen and agy is done; adm abort ${name} closes the screen, and stops what agy is doing on it`,
+    );
+  }
+
+  /** For who needs the conversation now: ends a screen that nobody uses. */
+  private async endUnusedScreen() {
+    if (!this.screenOpen) return;
+    const { over, attached, expected, activity } = await this.lookAtScreen();
+    if (
+      over ||
+      (!attached &&
+        !expected &&
+        (activity === "idle" || activity === "waiting"))
+    )
+      await this.endScreen();
+  }
+
   /**
    * Stops any in-flight start and terminates the child process (SIGTERM, then
    * SIGKILL after `killGraceMs`), returning only once no process remains alive.
@@ -717,36 +928,53 @@ export class AgySession {
   async shutdown(): Promise<void> {
     this.shutDown = true;
     await this.close();
-    await this.proxy.close();
+    // After what is under way, which may be opening one.
+    try {
+      await this.serialized(() => this.endScreen());
+    } finally {
+      await this.proxy.close();
+    }
   }
 
   async status(): Promise<AgyAgentStatus> {
     const sessionId = this.sessionId;
-    if (this.startPromise && this.startEpoch === this.epoch)
-      return { status: "starting", ...(sessionId ? { sessionId } : {}) };
+    if (this.screenOpen) return this.screenStatus();
+    const { screenError } = this;
+    const common = {
+      ...(sessionId ? { sessionId } : {}),
+      ...(screenError ? { screenError } : {}),
+    };
+    if (
+      this.activating ||
+      (this.startPromise && this.startEpoch === this.epoch)
+    )
+      return { status: "starting", ...common };
     if (this.exitError)
       return {
         status: "error",
         error: this.exitError,
-        ...(sessionId ? { sessionId } : {}),
+        ...common,
       };
     // Not started yet (no input since the runner opened it), or closed.
     if (!this.proc)
-      return { status: "idle", ...(sessionId ? { sessionId } : {}) };
-    if (!this.ready)
-      return { status: "starting", ...(sessionId ? { sessionId } : {}) };
+      return {
+        status: "idle",
+        ...(screenError ? { error: screenError } : {}),
+        ...common,
+      };
+    if (!this.ready) return { status: "starting", ...common };
     // A saved turn cut off by a restart is about to be carried on (or capped):
     // stay "starting" until resumeCutOffTurn() decides so status never flickers
     // through an error-free "idle".
-    if (this.cutOffResumeEnabled && this.pendingCutOff)
-      return { status: "starting", ...(sessionId ? { sessionId } : {}) };
+    if (this.decidingCutOff || (this.cutOffResumeEnabled && this.pendingCutOff))
+      return { status: "starting", ...common };
     if (this.activeTurn || this.proc.openPrompts.size > 0)
-      return { status: "running", ...(sessionId ? { sessionId } : {}) };
+      return { status: "running", ...common };
     if (this.turnError)
       return {
         status: "error",
         error: this.turnError,
-        ...(sessionId ? { sessionId } : {}),
+        ...common,
       };
     if (this.historyState.pendingQuestion)
       return {
@@ -755,12 +983,34 @@ export class AgySession {
         ...(this.historyState.pendingQuestion.questions
           ? { pendingQuestions: this.historyState.pendingQuestion.questions }
           : {}),
-        ...(sessionId ? { sessionId } : {}),
+        ...common,
       };
     return {
       status: "idle",
-      ...(this.notResumedError ? { error: this.notResumedError } : {}),
-      ...(sessionId ? { sessionId } : {}),
+      ...((this.notResumedError ?? screenError)
+        ? { error: this.notResumedError ?? screenError }
+        : {}),
+      ...common,
+    };
+  }
+
+  private async screenStatus(): Promise<AgyAgentStatus> {
+    // Until it has started, and while it ends, there is nothing to look at.
+    const look = this.screen.pid ? await this.screen.look() : undefined;
+    const common = {
+      screen: look?.attached ? ("attached" as const) : ("detached" as const),
+      ...(this.sessionId ? { sessionId: this.sessionId } : {}),
+    };
+    if (!look?.running || look.activity === "starting")
+      return { status: "starting", ...common };
+    if (look.activity === "working") return { status: "running", ...common };
+    if (look.activity === "waiting")
+      return { status: "waiting", waitingFor: "agy's screen", ...common };
+    if (look.activity === "idle") return { status: "idle", ...common };
+    return {
+      status: "error",
+      error: `agy's screen doesn't say what it is doing; adm abort ${this.config.name} closes it`,
+      ...common,
     };
   }
 
@@ -868,10 +1118,14 @@ export class AgySession {
     return this.lastWorkedAtMs;
   }
 
-  /** agy's child PID and its last live activity time, for idle checks. */
-  presence() {
+  /** agy's PID, whether somebody has its screen open, and its last live activity time, for idle checks. */
+  async presence() {
+    const look =
+      this.screenOpen && this.screen.pid ? await this.screen.look() : undefined;
+    if (look) this.lastActivityAt = Date.now();
     return {
-      pid: this.proc?.child.pid,
+      pid: this.screen.pid ?? this.proc?.child.pid,
+      attached: look !== undefined && (look.attached || look.expected),
       lastSeenAt: this.lastActivityAt,
     };
   }
@@ -901,6 +1155,7 @@ export class AgySession {
         const cached = this.deliveredInputs.get(requestId);
         if (cached) return cached;
       }
+      await this.endUnusedScreen();
 
       if (!this.proc || !this.ready || this.proc.closed) await this.start();
       const callEpoch = this.epoch;
@@ -1016,6 +1271,7 @@ export class AgySession {
         );
       }
       this.notResumedError = undefined;
+      this.screenError = undefined;
       return admitted;
     });
   }
@@ -1028,7 +1284,16 @@ export class AgySession {
   private async resumeCutOffTurnUnlocked(): Promise<boolean> {
     this.clearCutOffResumeTimer();
     if (this.shutDown || !this.pendingCutOff) return false;
-    const cutOff = this.pendingCutOff;
+    this.decidingCutOff = true;
+    try {
+      return await this.decideCutOffTurn(this.pendingCutOff);
+    } finally {
+      this.decidingCutOff = false;
+      this.emitChange();
+    }
+  }
+
+  private async decideCutOffTurn(cutOff: SavedActiveTurn): Promise<boolean> {
     this.pendingCutOff = undefined;
     this.cutOffChecked = true;
 
@@ -1171,6 +1436,9 @@ export class AgySession {
    */
   async abort(): Promise<AgyAgentStatus> {
     return this.serialized(async () => {
+      // Whoever has it open, and whatever agy is doing there: this is the way out.
+      await this.endScreen();
+      this.screenError = undefined;
       // An owner abort cancels any pending or future cut-off carry-on for this turn.
       this.clearCutOffResumeTimer();
       this.pendingCutOff = undefined;
@@ -1221,6 +1489,13 @@ export class AgySession {
   }
 
   async history(page: HistoryPage) {
+    if (this.screenOpen) await this.serialized(() => this.endUnusedScreen());
+    await this.reload;
+    const note = this.screenOpen
+      ? { note: HISTORY_WITHOUT_SCREEN }
+      : this.reloadError
+        ? { note: `${HISTORY_NOT_RELOADED}: ${this.reloadError}` }
+        : {};
     const all = this.historyState.events;
     const total = all.length;
     const from =
@@ -1239,6 +1514,7 @@ export class AgySession {
         nextAfter: events.at(-1)?.seq ?? 0,
         hasMore: false as const,
         hasEarlier: from > 0,
+        ...note,
       };
     const nextAfter = events.at(-1)?.seq ?? page.after;
     return {
@@ -1246,6 +1522,7 @@ export class AgySession {
       events,
       nextAfter,
       hasMore: nextAfter < total,
+      ...note,
     };
   }
 
@@ -1411,8 +1688,7 @@ export class AgySession {
       ? { ...process.env, ...this.env }
       : { ...process.env };
     if (this.googleProxy) {
-      delete childEnv.ADM_AGY_GATEWAY_URL;
-      delete childEnv.ADM_AGY_GATEWAY_TOKEN_FILE;
+      for (const name of GATEWAY_VARIABLES) delete childEnv[name];
       Object.assign(childEnv, this.googleProxy.agyEnv(childEnv));
     }
     const child = spawn(

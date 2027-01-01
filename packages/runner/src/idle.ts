@@ -204,7 +204,8 @@ export class IdleWatch {
     const claude = await workspace.claudeCode?.presence();
     if (claude?.attached) reasons.push("someone attached to Claude Code");
     touched = Math.max(touched, claude?.lastSeenAt ?? 0);
-    const agy = workspace.agy?.presence();
+    const agy = await workspace.agy?.presence();
+    if (agy?.attached) reasons.push("someone attached to agy");
     touched = Math.max(touched, agy?.lastSeenAt ?? 0);
     if (workspace.config.environment === "pod") {
       const shell = await shellAttachedAt();

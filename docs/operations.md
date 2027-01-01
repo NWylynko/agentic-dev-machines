@@ -40,7 +40,7 @@ Workspace clocks use the installation's timezone, the `default-timezone` setting
 
 ```sh
 adm status my-project
-adm my-project          # open its agent (Pi or Claude Code); same as adm attach my-project
+adm my-project          # open its agent (Pi, Claude Code or agy); same as adm attach my-project
 ```
 
 Workspace Pods start and supervise their own agents independently of the management host, CLI, SSH, and terminal connections. `adm serve` starts no host-side agent runtime.
@@ -524,6 +524,8 @@ A create without `--harness` uses the installation's `default-harness` setting (
 One workspace runs one harness. `adm create NAME --role bot --harness claude [--prompt TASK]` makes a Claude bot: its Claude Code runs in the bot container in `~`, there is no Pi agent, and every coding agent it manages (created by it, adopted, or made with `adm create --manager BOT`) reports back to its Claude, typed into the session as `[agent NAME ID] text`. If Claude isn't running the report fails back to the agent (409). Its control tools are the `mcp__bot__*` tools (no `sendMessage` or `saveProfile`: it talks to you in its own session and its purpose comes from its prompt and files). Goals, loops, model change and resume answer 409 `CLAUDE_CODE_AGENT`; it paces itself with `scheduleWakeup`.
 
 Every coding image (`adm-code`) ships Claude Code (pinned, auto-update off) and tmux. `adm NAME` on a Claude agent runs `adm-claude attach` in the workspace container: it starts one `claude --remote-control NAME` in the tmux session `claude`, in the workspace's working directory, if none is running, then attaches your terminal. Leave with `Ctrl-b d`, which Claude's status line at the bottom of the screen also says. Don't use `Ctrl-C`: it goes to Claude Code, and pressed twice it quits it (`adm NAME` starts it again). After detaching, Claude keeps running with no terminal attached, so the Claude desktop/mobile apps and claude.ai/code can keep using it through Remote Control.
+
+`adm NAME` on an agy agent opens agy's own screen on the agent's conversation. Leave with `Ctrl-b d`: agy finishes the turn it is on, and then ADM takes the conversation back, with everything said there in `adm history`. `Ctrl-C` goes to agy. While the screen is in use, `adm prompt` says so and sends nothing; `adm abort NAME` closes the screen, whoever has it open. It can't open while agy works on a turn. A workspace from before this needs `adm update-workspace NAME` first.
 
 Claude's config dir is `/workspace/.adm/claude/config` (`CLAUDE_CONFIG_DIR`) on the private volume, so its login, folder-trust answer, settings and conversations survive Pod restarts and moves. `/workspace/.adm/claude/enabled` marks that the workspace runs Claude; the container entrypoint then starts the session again on every Pod start (`adm-claude boot`, failures go to the container log and the next `adm NAME` shows them). After a restart a Claude agent continues its conversation (`--continue`). If you exit Claude, the session ends and the next `adm NAME` starts it again.
 

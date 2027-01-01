@@ -1,0 +1,54 @@
+#!/bin/sh
+# agy's own screen (ADM-406): the tmux session `agy`, which the runner starts and
+# ends (packages/runner/src/agy-screen.ts). This is the part that others run.
+#
+# A dropped `kubectl exec` leaves its tmux client behind on a terminal nobody
+# reads, and tmux keeps counting it as attached. So each `adm NAME` has a token
+# file with its client's PID, and touches it while it is connected (`beat`). The
+# runner counts only clients with a recent beat and detaches the others.
+#
+#   attach TOKEN   connect this terminal to the screen
+#   beat TOKEN     the client with TOKEN is still there
+#   title DIR      agy's title command: keeps the state agy gives on stdin
+set -eu
+screen=${ADM_AGY_STATE:-/workspace/.adm/agy}/screen
+umask 077
+
+select_client() {
+  case "$1" in
+    "" | *[!A-Za-z0-9-]*) echo "adm: invalid client token" >&2; exit 2 ;;
+  esac
+  client=$screen/clients/$1
+}
+
+# A reader never sees half a file.
+keep() {
+  printf '%s\n' "$json" > "$1.$$"
+  mv -f "$1.$$" "$1"
+}
+
+case "${1:-}:$#" in
+  attach:2)
+    select_client "$2"
+    mkdir -p "$screen/clients"
+    printf '%s\n' "$$" > "$client"
+    # kubectl exec passes no TERM; tmux needs one to draw the client.
+    TERM=xterm-256color exec tmux attach-session -t =agy
+    ;;
+  beat:2)
+    select_client "$2"
+    touch -c "$client"
+    ;;
+  title:2)
+    json=$(cat)
+    keep "$2/state.json"
+    # agy names no conversation before its first prompt, so one that has a name
+    # can be loaded again.
+    case "$json" in
+      *'"conversation_id":""'*) ;;
+      *'"conversation_id":"'*) keep "$2/conversation.json" ;;
+    esac
+    echo agy
+    ;;
+  *) echo "usage: adm-agy-screen attach TOKEN | beat TOKEN | title DIR" >&2; exit 2 ;;
+esac

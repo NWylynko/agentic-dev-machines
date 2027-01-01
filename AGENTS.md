@@ -75,6 +75,7 @@ The linked doc has the full rule.
 - No ADM Pod has an `emptyDir`. pnpm's store is copied, never linked ([storage and Docker](docs/areas/storage-and-docker.md)).
 - Every git the `/repos` sidecar runs goes through the image's wrapper; never fix fsmonitor in a repository's config ([repositories](docs/areas/repositories.md)).
 - Rows of `agent_states` and `token_use` are never removed ([usage](docs/areas/usage.md)).
+- Two agy processes never have one conversation open: only `AgySession` starts agy, over ACP or on its own screen ([agy](docs/areas/agy.md)).
 - Type text into Claude only through `input()`, never press ctrl+s blindly, and never read a transcript whole ([Claude Code](docs/areas/claude-code.md)).
 
 **Releases and CI**

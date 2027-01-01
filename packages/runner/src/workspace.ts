@@ -1766,7 +1766,7 @@ export class Workspace {
 
   async activate() {
     if (this.agy && !this.passive && !this.closed) {
-      if (await this.agy.hasSavedSession()) this.agy.startBackground();
+      await this.agy.startSavedConversation();
       return;
     }
     if (!this.startsDurableWork()) return;

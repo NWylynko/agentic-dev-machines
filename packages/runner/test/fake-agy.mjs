@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { request as httpRequest } from "node:http";
 import { connect as tlsConnect } from "node:tls";
 import readline from "node:readline";
+import { runScreen } from "./fake-agy-screen.mjs";
 
 const store = process.env.FAKE_AGY_STORE;
 if (!store) throw new Error("FAKE_AGY_STORE is required");
@@ -59,7 +60,16 @@ function writeSession(sessionId, data) {
 const aliveFile = join(store, `alive-${process.pid}`);
 const concurrentAlive = readdirSync(store)
   .filter((name) => name.startsWith("alive-"))
-  .map((name) => Number(name.slice("alive-".length)));
+  .map((name) => Number(name.slice("alive-".length)))
+  // A signal can end one before it removes its file; a dead one is no overlap.
+  .filter((pid) => {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, "utf8") !== "";
+    } catch (error) {
+      if (["ENOENT", "ESRCH"].includes(error.code)) return false;
+      throw error;
+    }
+  });
 writeFileSync(aliveFile, String(process.pid));
 function cleanupAlive() {
   try {
@@ -122,6 +132,10 @@ record({
   concurrentAlive,
 });
 writeFileSync(join(store, "pid"), String(process.pid));
+
+// agy's own screen in a terminal (ADM-406), not the ACP server.
+if (cliArgs[0] !== "acp")
+  await runScreen({ args: cliArgs, store, record, readSession, writeSession });
 
 let heldInit = null;
 /** @type {{ id: number | string; sessionId: string; text: string }[]} */

@@ -170,6 +170,7 @@ fn interactive_cli(
     command
         .env("XDG_CONFIG_HOME", root.join("config"))
         .env("ADM_ATTACH_TEST_ROOT", root)
+        .env("ADM_SHELL_HEARTBEAT_SECONDS", "1")
         .env("PATH", path)
         .arg("--project-dir")
         .arg(project)
@@ -285,6 +286,36 @@ fn start_runner_stub(upstreams: PathBuf) -> (String, u16, std::thread::JoinHandl
                             .to_owned(),
                     ),
                 }
+            } else if first_line.starts_with("POST /v1/workspaces/")
+                && first_line.contains("/screen ")
+            {
+                // An agy workspace's runner opens agy's screen (ADM-406).
+                let root = upstreams.parent().unwrap();
+                let request = first_line.rsplit_once(' ').unwrap().0;
+                let mut requests = fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(root.join("screen-requests"))
+                    .unwrap();
+                writeln!(requests, "{request}").unwrap();
+                let answer: Value = fs::read(root.join("screen-answer.json"))
+                    .map(|answer| serde_json::from_slice(&answer).unwrap())
+                    .unwrap_or(json!({"status": "200 OK", "body": {"opened": true}}));
+                let status = match answer["status"].as_str().unwrap() {
+                    "200 OK" => "200 OK",
+                    "404 Not Found" => "404 Not Found",
+                    _ => "409 Conflict",
+                };
+                (status, answer["body"].to_string())
+            } else if first_line.starts_with("GET /v1/workspaces/")
+                && upstreams
+                    .parent()
+                    .unwrap()
+                    .join("workspace-answer.json")
+                    .exists()
+            {
+                let answer = upstreams.parent().unwrap().join("workspace-answer.json");
+                ("200 OK", fs::read_to_string(answer).unwrap())
             } else if first_line.starts_with("GET /health ") {
                 ("200 OK", r#"{"status":"ok"}"#.to_owned())
             } else if first_line.starts_with("GET /v1/provider-auth/providers ") {
@@ -8763,37 +8794,121 @@ fn adm_name_opens_an_agent_in_its_own_harness_and_never_creates() {
     assert!(!root.path().join("last-manifest.json").exists());
 }
 
-// ADM-393 (piece 6): `adm NAME`, `adm attach NAME`, and `adm create --harness agy`
-// at a terminal open ADM's terminal on the agy workspace; `--new` and
-// `--diagnostics` are refused with a plain message.
+// ADM-406: `adm NAME`, `adm attach NAME` and `adm create --harness agy` at a
+// terminal open agy's own screen: the runner opens it, then the terminal attaches
+// to it in the Pod, and keeps saying that it is there. Never ADM's Pi terminal.
 #[test]
-fn adm_name_opens_an_agy_agent_and_refuses_pi_attach_flags() {
+fn adm_name_opens_agys_own_screen_and_says_what_is_in_the_way() {
     let root = fixture();
     let project = install_terminal_fixture(root.path());
+    // The workspace's runner is the stub. The forward's default is the Pod's own
+    // port, which on a machine that runs a runner is that one.
+    let runner_url = fs::read_to_string(root.path().join("runner-url")).unwrap();
+    fs::write(
+        root.path().join("port-forward-target"),
+        runner_url.rsplit_once(':').unwrap().1.trim_end_matches('/'),
+    )
+    .unwrap();
+    // The Pod's image/adm-agy-screen: an attach lasts until a beat came.
+    let helper = root.path().join("herdr-bin/adm-agy-screen");
+    fs::write(
+        &helper,
+        r#"#!/bin/sh
+root=$(dirname "$0")/..
+printf '%s\n' "$*" >> "$root/screen-calls"
+if [ "$1" = attach ] && [ ! -f "$root/leave-at-once" ]; then
+  while ! grep -q "^beat $2" "$root/screen-calls"; do sleep 0.05; done
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+    let calls = |file: &str| {
+        let text = fs::read_to_string(root.path().join(file)).unwrap_or_default();
+        let _ = fs::remove_file(root.path().join(file));
+        text.lines().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let runner_says = |status: &str, body: Value| {
+        fs::write(
+            root.path().join("screen-answer.json"),
+            json!({"status": status, "body": body}).to_string(),
+        )
+        .unwrap();
+    };
 
-    // Creating an agy workspace at a terminal opens it right away.
-    let (status, stderr) = interactive_cli(
-        root.path(),
-        &project,
-        &["create", "agy-dev", "--no-repositories", "--harness", "agy"],
-    );
-    assert!(status.success(), "{stderr}");
-    let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
-    assert_eq!(
-        attached.lines().count(),
-        1,
-        "create at a terminal must open the terminal: {attached}"
-    );
-
-    // `adm NAME` and `adm attach NAME` both open the terminal.
-    for command in [&["agy-dev"][..], &["attach", "agy-dev"][..]] {
+    for command in [
+        &["create", "agy-dev", "--no-repositories", "--harness", "agy"][..],
+        &["agy-dev"],
+        &["attach", "agy-dev"],
+    ] {
         let (status, stderr) = interactive_cli(root.path(), &project, command);
         assert!(status.success(), "{command:?}: {stderr}");
+        let id = listed_workspace(root.path(), "agy-dev")["id"].clone();
+        assert_eq!(
+            calls("screen-requests"),
+            [format!(
+                "POST /v1/workspaces/{}/screen",
+                id.as_str().unwrap()
+            )],
+            "{command:?}"
+        );
+        let screen = calls("screen-calls");
+        let token = screen[0].strip_prefix("attach ").unwrap().to_owned();
+        assert!(token.len() > 20, "{screen:?}");
+        assert_eq!(screen[1], format!("beat {token}"), "{screen:?}");
+        assert!(stderr.contains("Ctrl-b d leaves"), "{command:?}: {stderr}");
     }
-    let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
-    assert_eq!(attached.lines().count(), 3, "{attached}");
 
-    // `--new` and `--diagnostics` are refused with a plain message and never start the terminal.
+    // A working agent: `adm NAME` fails and says so; a create has done its part.
+    let busy = "agy is working on a turn, so its screen can't open yet";
+    runner_says(
+        "409 Conflict",
+        json!({"error": {"code": "AGENT_BUSY", "message": busy}}),
+    );
+    let (status, stderr) = interactive_cli(root.path(), &project, &["agy-dev"]);
+    assert!(!status.success() && stderr.contains(busy), "{stderr}");
+    // This fixture has no Pod that takes a `--prompt`; the stub plays the turn.
+    let task = [
+        "create",
+        "agy-task",
+        "--no-repositories",
+        "--harness",
+        "agy",
+    ];
+    let (status, stderr) = interactive_cli(root.path(), &project, &task);
+    assert!(status.success(), "{stderr}");
+    assert!(
+        stderr.contains("agy-task is working on its task")
+            && stderr.contains("adm agy-task opens agy's screen once it is done"),
+        "{stderr}"
+    );
+
+    // A workspace whose runner is older than the screen.
+    runner_says(
+        "404 Not Found",
+        json!({"error": {"code": "NOT_FOUND", "message": "Unknown endpoint"}}),
+    );
+    let (status, stderr) = interactive_cli(root.path(), &project, &["agy-dev"]);
+    assert!(!status.success());
+    assert!(
+        stderr.contains("adm update-workspace agy-dev") && !stderr.contains("404"),
+        "{stderr}"
+    );
+    assert!(calls("screen-calls").is_empty(), "nothing to attach to");
+
+    // agy that fails at once takes its last words from the terminal.
+    runner_says("200 OK", json!({"opened": true}));
+    fs::write(root.path().join("leave-at-once"), "").unwrap();
+    fs::write(
+        root.path().join("workspace-answer.json"),
+        json!({"status": "idle", "screenError": "agy's screen ended with status 3:\nno such model"})
+            .to_string(),
+    )
+    .unwrap();
+    let (status, stderr) = interactive_cli(root.path(), &project, &["agy-dev"]);
+    assert!(!status.success());
+    assert!(stderr.contains("status 3:\nno such model"), "{stderr}");
+
     for flag in ["--new", "--diagnostics"] {
         let (status, stderr) = interactive_cli(root.path(), &project, &["attach", "agy-dev", flag]);
         assert!(!status.success(), "{flag} must be refused");
@@ -8802,11 +8917,15 @@ fn adm_name_opens_an_agy_agent_and_refuses_pi_attach_flags() {
             "{flag}: {stderr}"
         );
     }
-    let attached = fs::read_to_string(root.path().join("attach-invocations.jsonl")).unwrap();
-    assert_eq!(
-        attached.lines().count(),
-        3,
-        "refused flags must not start the terminal: {attached}"
+    let piped = adm(root.path(), &["agy-dev"]);
+    assert!(!piped.status.success());
+    assert!(
+        String::from_utf8_lossy(&piped.stderr).contains("opens only in a terminal"),
+        "{piped:?}"
+    );
+    assert!(
+        !root.path().join("attach-invocations.jsonl").exists(),
+        "never ADM's own terminal"
     );
 }
 
