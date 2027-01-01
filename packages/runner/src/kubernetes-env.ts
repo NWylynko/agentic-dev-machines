@@ -1,5 +1,5 @@
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import type { Context } from "@earendil-works/chord";
+import type { Context } from "@earendil-works/chord/context";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import {
   ExecutionError,
@@ -353,6 +353,9 @@ export class KubernetesExecutionEnv implements ExecutionEnv {
   }
   flushFile(path: string, context: Context) {
     return this.invoke<void, FileError>("flushFile", [path], context);
+  }
+  flushDir(path: string, context: Context) {
+    return this.invoke<void, FileError>("flushDir", [path], context);
   }
   renameFile(sourcePath: string, destinationPath: string, context: Context) {
     return this.invoke<void, FileError>(
