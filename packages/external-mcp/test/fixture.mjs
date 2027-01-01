@@ -103,6 +103,17 @@ async function startRunnerStub() {
       if (body.stop) schedule.wakeup = null;
       return reply(200, { wakeup: null });
     }
+    if (schedule && match[2] === "loops/delete") {
+      const { id } = JSON.parse(raw);
+      scheduleChanges.push([match[2], { id }]);
+      const index = schedule.loops.findIndex((loop) => loop.id === id);
+      if (index < 0)
+        return reply(404, {
+          error: { code: "LOOP_NOT_FOUND", message: "Loop not found" },
+        });
+      schedule.loops.splice(index, 1);
+      return reply(200, { deleted: true });
+    }
     if (schedule && ["goals", "loops"].includes(match[2])) {
       const body = JSON.parse(raw);
       scheduleChanges.push([match[2], body]);

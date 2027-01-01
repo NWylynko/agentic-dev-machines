@@ -97,6 +97,7 @@ export const agyAgentUnsupportedActions = new Set([
   "bash",
   "goals",
   "loops",
+  "loops/delete",
   "wakeup",
   "model",
   "models",

@@ -117,7 +117,7 @@ export function refuseUnsupported(
   // A Claude bot keeps its wakeups (TASK-225), armed by its Claude through the
   // bot MCP server (target claude), and its loops (ADM-202).
   const botSchedule =
-    (action === "wakeup" || action === "loops") &&
+    ["wakeup", "loops", "loops/delete"].includes(action) &&
     claude?.config.role === "bot";
   if (claude && claudeAgentUnsupportedActions.has(action) && !botSchedule)
     throw claudeAgentUnsupported(action);

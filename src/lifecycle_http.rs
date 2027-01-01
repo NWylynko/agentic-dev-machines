@@ -87,6 +87,7 @@ pub(crate) fn serve(listener: std::net::TcpListener, api: Api) -> Result<()> {
             .merge(crate::external_mcp::routes())
             .merge(crate::claude_login::routes())
             .merge(crate::bot_keys::routes())
+            .merge(crate::bot_key_schedule::routes())
             .merge(crate::bot_maker::routes())
             .merge(crate::agy_gateway::routes())
             .fallback(no_such_path)
@@ -315,8 +316,8 @@ enum Access {
     PodWithoutControl,
     /// The operator, or a process in the lifecycle's own Pod.
     ThisPod,
-    /// The key of one bot (`bot_keys.rs`), which opens nothing else. The
-    /// handler looks up whose it is.
+    /// The key of one bot (`bot_keys.rs`, `bot_key_schedule.rs`), which opens
+    /// nothing else. The handler looks up whose it is.
     BotKey,
     /// A bot maker's key (`bot_maker.rs`), in the same way.
     MakerKey,

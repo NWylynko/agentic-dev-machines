@@ -290,13 +290,14 @@ adm loops set release-bot --every 6h 'Check for a new release.'
 adm loops list                      # every bot, with its last and next run
 adm loops run toronto-events ID     # now as well; the plan stays
 adm loops stop toronto-events ID    # pause it; adm loops resume starts it again
+adm loops delete toronto-events --id ID   # remove it for good
 adm loops set toronto-events --id ID --daily 08:15   # change only what you name
 ```
 
 - **When:** `--daily` is a time on the bot's own clock (its timezone). On a day the clock changes it still runs once: a time that is skipped runs right after the gap, and one that comes twice runs the first time.
 - **`--new-chat`** empties the chat before each run, so a run costs no more than the job itself. The prompt must then stand on its own; files, other loops and the wakeup stay.
 - **A run is put off, not dropped,** while the bot works, waits for an answer or has unsent text in its input box (a run without `--new-chat` queues behind a turn). `adm status BOT` and `adm loops list` say what it waits for.
-- **Missed runs** count as one. A bot that is stopped runs nothing until it is started; runs missed while a loop was stopped are not made up for.
+- **Missed runs** count as one. A bot that is stopped runs nothing until it is started; runs missed while a loop was stopped are not made up for, and neither is one that was waiting when you stopped it.
 - **The bot itself** has the same with its tool `saveLoop`, for its own loops only. `scheduleWakeup` is for the one next check that it times itself. With `clearChat` it empties its own chat between unrelated jobs; `adm status BOT` shows when and why.
 
 The loops belong to the bot, so they follow it into every chat. Pi coding agents have loops too, without `--new-chat`. Bots from before this release need `adm update-workspace BOT` first.
@@ -444,7 +445,7 @@ adm create reader --role bot --no-control --mcp CONNECTOR
 - **It still has the internet and its harness's login.** A misled bot can use that login, and send out whatever it can read. For a Claude bot that is the access token of the shared Claude account.
 - It is set at create and never changes. `adm inspect NAME` shows it as `Control`. For a bot with control, create another one.
 
-**Your own website can talk to one bot.** A key lets one service pass your messages to one bot and read its answers, and nothing else in ADM:
+**Your own website can talk to one bot.** A key lets one service pass your messages to one bot, read its answers, and see and change when its scheduled tasks run, and nothing else in ADM:
 
 ```sh
 adm bot-key create BOT    # prints the key, once
@@ -456,6 +457,7 @@ adm bot-key revoke BOT    # the key stops working at once
 - The key belongs to the bot, not to its name: a new bot with the same name needs a new one. It works for a bot without control too, and gives the bot nothing.
 - The service must run in the cluster and reach `http://adm-lifecycle.adm-system.svc.cluster.local:7433`. The calls are in [the lifecycle API](lifecycle-api.md#a-bots-key).
 - The bot needs this release: `adm update`, then `adm update-workspace BOT`, then make the key.
+- **Its schedule:** the service can list the bot's loops and pending wakeup with their prompts, pause, resume, run or retime a loop, and delete either. It can't make a loop or change a prompt: that stays between you and the bot. It works while the bot works, but not while it is stopped, and looking never starts a bot.
 - The service sees the last text of a Claude bot's turn, and what a Pi bot sent with `sendMessage`. A Claude bot that asks with its question screen waits for you at its terminal.
 
 **Your own website can make bots.** A bot maker's key lets one service make bots, list them and delete them, and nothing else in ADM:

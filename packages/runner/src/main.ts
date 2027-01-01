@@ -486,12 +486,18 @@ function runtimeAction(method: string, pathname: string): string {
   // agy's own screen is where a person types prompts (ADM-406).
   if (endpoint === "input" || endpoint === "screen") return "prompt";
   if (endpoint === "abort") return "abort";
-  // Only the lifecycle itself may drain (ADM-68), or ask for a turn (ADM-379).
-  if (["drain", "agent-ready", "owner-turn"].includes(endpoint ?? ""))
+  // Only the lifecycle itself may drain (ADM-68), or ask for a turn (ADM-379)
+  // or the schedule for the bot's key (ADM-387).
+  if (
+    ["drain", "agent-ready", "owner-turn", "owner-schedule"].includes(
+      endpoint ?? "",
+    )
+  )
     return "lifecycle";
   if (endpoint === "resume" || endpoint === "retry") return "resume";
   if (endpoint === "goals") return "goal";
-  if (endpoint === "loops" || endpoint === "wakeup") return "loop";
+  if (["loops", "loops/delete", "wakeup"].includes(endpoint ?? ""))
+    return "loop";
   if (endpoint === "queue/clear" || endpoint === "clear") return "prompt";
   return "read";
 }

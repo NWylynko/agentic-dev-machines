@@ -1,6 +1,7 @@
 //! A key with which one service passes the owner's messages to one bot (ADM-379),
-//! such as a website the owner chats on. It opens three calls and nothing else:
-//! send the bot a message, ask whether it works, read what it answered.
+//! such as a website the owner chats on. Three calls are here: send the bot a
+//! message, ask whether it works, read what it answered. Those for the bot's
+//! schedule are in `bot_key_schedule.rs`, and it opens nothing else.
 //!
 //! The key names the bot, by its immutable ID, so no call does. Only its
 //! SHA-256 is stored, and it is looked up on every call, so a revoke works at
@@ -44,7 +45,7 @@ const LINE_BREAKS: [char; 7] = [
 
 #[derive(Subcommand, Debug)]
 pub enum BotKeyAction {
-    /// Make a key for one bot and print it, once. Whoever has it can send this bot messages that it reads as yours, and read its answers; nothing else.
+    /// Make a key for one bot and print it, once. Whoever has it can send this bot messages that it reads as yours, read its answers, and see and change when its scheduled tasks run; nothing else.
     Create {
         #[arg(value_name = "BOT|ID")]
         bot: String,
@@ -142,7 +143,7 @@ pub(crate) fn new_key(prefix: &str) -> Result<String> {
 // --- The key's side ---------------------------------------------------------------
 
 /// The bot whose key the caller has.
-fn bot_of(call: &Call, store: &WorkspaceStore) -> Result<Workspace> {
+pub(crate) fn bot_of(call: &Call, store: &WorkspaceStore) -> Result<Workspace> {
     let digest = call
         .authorization()
         .strip_prefix("Bearer ")
@@ -292,9 +293,9 @@ fn unconfirmed(bot: &Workspace) -> Refusal {
     ))
 }
 
-fn release_too_old(bot: &Workspace) -> Refusal {
+pub(crate) fn release_too_old(bot: &Workspace) -> Refusal {
     Refusal::new(409, "BOT_RELEASE_TOO_OLD").because(format!(
-        "bot {} runs an older ADM release that knows no keys; run adm update-workspace {}",
+        "bot {} runs an older ADM release that can't do this; run adm update-workspace {}",
         bot.name, bot.name
     ))
 }
