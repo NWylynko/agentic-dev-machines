@@ -13,7 +13,7 @@
   "scripts": {
     "postinstall": "node scripts/patch-pi-interactive.mjs",
     "ci": "node scripts/ci.mjs",
-    "audit:go": "go run -C packages/repositories golang.org/x/vuln/cmd/govulncheck@v1.12.0 ./...",
+    "audit:go": "go run -C packages/repositories golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...",
     "audit:rust": "scripts/cargo-audit.sh",
     "test": "node scripts/pinned-claude.mjs node scripts/run-suites.mjs node terminal",
     "test:rust": "scripts/cargo-nextest.sh node scripts/run-suites.mjs rust",
