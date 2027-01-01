@@ -296,6 +296,9 @@ class DurableSessionManagerProjection {
   getSessionDir() {
     return this.getCwd();
   }
+  getCustomSessionDir() {
+    return undefined;
+  }
   usesDefaultSessionDir() {
     return false;
   }
@@ -308,6 +311,9 @@ class DurableSessionManagerProjection {
   }
   getEntries() {
     return sessionEntries(this.runtime.connection);
+  }
+  getEntry(id: string) {
+    return this.getEntries().find((entry) => entry.id === id);
   }
   getEntryCount() {
     return this.getEntries().length;
@@ -619,11 +625,6 @@ export class DurableInteractiveRuntime {
       throw new Error(
         "Pi extensions are discovered but not activated for Durable conversations",
       );
-    },
-    reload: async (options?: { beforeSessionStart?: () => void }) => {
-      await this.reloadResources();
-      options?.beforeSessionStart?.();
-      await this.session.bindExtensions();
     },
   };
 
@@ -1287,6 +1288,11 @@ export class DurableInteractiveRuntime {
         }
         await runtime.presentModelCatalog();
       },
+      reload: async (options?: { beforeSessionStart?: () => void }) => {
+        await runtime.reloadResources();
+        options?.beforeSessionStart?.();
+        await session.bindExtensions({ uiContext: runtime.extensionUi });
+      },
       getAvailableTools: () => runtime.toolDefinitions,
       getActiveToolNames: () =>
         runtime.toolDefinitions.map((tool) => tool.name),
@@ -1798,6 +1804,10 @@ export class DurableInteractiveRuntime {
       }),
     );
     return { cancelled: false };
+  }
+  // Pi reports these after a session change. The runner has no such list.
+  takeUnreportedDiagnostics(): [] {
+    return [];
   }
   setBeforeSessionInvalidate(callback?: () => void) {
     this.beforeSessionInvalidate = callback;

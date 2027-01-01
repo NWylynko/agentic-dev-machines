@@ -1102,8 +1102,20 @@ fn workspace_activity(workspace: &workspaces::Workspace) -> Value {
     if workspace.phase == "deleted" {
         json!({"status":"deleted"})
     } else if !workspace.agent_enabled {
-        // Only a workspace with no agent (harness none, TASK-268).
-        json!({"status":"none"})
+        // Only a workspace with no agent (harness none, TASK-268). When it is
+        // ready and its runtime could not be read, report that instead of
+        // hiding it behind `none` (ADM-340).
+        if workspace.phase == "ready"
+            && let Some(activity) = workspace
+                .runtime_status
+                .as_ref()
+                .and_then(|status| status.get("activity"))
+            && activity["status"] == "unavailable"
+        {
+            activity.clone()
+        } else {
+            json!({"status":"none"})
+        }
     } else {
         workspace
             .runtime_status
@@ -3489,4 +3501,79 @@ fn configure_defaults(cli: &mut Cli, matches: &clap::ArgMatches) -> Result<()> {
         _ => unreachable!(),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_agent_workspace(phase: &str, runtime_status: Option<Value>) -> workspaces::Workspace {
+        serde_json::from_value(json!({
+            "id": "e39f7d2667d64ca8a75c9c926611991d",
+            "name": "shell-only",
+            "role": "coding",
+            "namespace": "adm-e39f7d2667d64ca8",
+            "phase": phase,
+            "runtime_status": runtime_status,
+            "image": "adm-dev:test",
+            "storage_class": "adm-replicated",
+            "storage_size": "1Gi",
+            "cpu": "1",
+            "memory": "1Gi",
+            "agent_enabled": false,
+            "repositories": false,
+            "harness": "none",
+            "model": null,
+            "herdr_space": null,
+            "created_at": 1,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn no_agent_workspace_activity_surfaces_unavailable_only_when_ready() {
+        let unavailable = json!({
+            "status": "unavailable",
+            "error": "runtime status request failed: operation timed out"
+        });
+        // Ready + unavailable runtime status -> surfaces it with its reason.
+        let ready_hung = no_agent_workspace(
+            "ready",
+            Some(json!({"podPhase": "Running", "ready": true, "activity": unavailable})),
+        );
+        assert_eq!(workspace_activity(&ready_hung), unavailable);
+
+        // Ready + answering runtime -> `none`.
+        let ready_ok = no_agent_workspace(
+            "ready",
+            Some(json!({"podPhase": "Running", "ready": true, "activity": {"status": "none"}})),
+        );
+        assert_eq!(workspace_activity(&ready_ok), json!({"status": "none"}));
+
+        // Ready + missing runtime_status (older lifecycle) -> `none`.
+        let older = no_agent_workspace("ready", None);
+        assert_eq!(workspace_activity(&older), json!({"status": "none"}));
+
+        // Non-ready phases stay `none`, even when runtime_status reports something else.
+        for (phase, activity) in [
+            ("stopped", json!({"status": "stopped", "since": 1})),
+            ("provisioning", unavailable.clone()),
+            ("starting", unavailable.clone()),
+            (
+                "queued",
+                json!({"status": "queued", "place": 1, "waiting": 1}),
+            ),
+        ] {
+            let workspace = no_agent_workspace(phase, Some(json!({"activity": activity})));
+            assert_eq!(
+                workspace_activity(&workspace),
+                json!({"status": "none"}),
+                "{phase}"
+            );
+        }
+
+        // Deleted stays `deleted`.
+        let deleted = no_agent_workspace("deleted", None);
+        assert_eq!(workspace_activity(&deleted), json!({"status": "deleted"}));
+    }
 }
