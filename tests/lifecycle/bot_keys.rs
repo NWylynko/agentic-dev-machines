@@ -7,15 +7,15 @@ use super::*;
 
 const RELEASE: &str = "v9.9.9";
 /// In every message here, so that no log may have it.
-const PRIVATE: &str = "zebra-quartz";
+pub(super) const PRIVATE: &str = "zebra-quartz";
 
-struct Site {
-    fixture: MaintenanceFixture,
+pub(super) struct Site {
+    pub(super) fixture: MaintenanceFixture,
     proxy: u16,
 }
 
 impl Site {
-    fn start() -> Self {
+    pub(super) fn start() -> Self {
         let authority = format!("http://127.0.0.1:{}", contract::serve(contract::authority));
         let fixture = with_power_runner(start_maintenance_fixture_with_env(
             Some(RELEASE),
@@ -26,13 +26,13 @@ impl Site {
         Self { fixture, proxy }
     }
 
-    fn adm(&self, arguments: &[&str]) -> std::process::Output {
+    pub(super) fn adm(&self, arguments: &[&str]) -> std::process::Output {
         run_released_adm(&self.fixture, RELEASE, self.proxy, arguments)
     }
 
     /// `adm bot-key create`, whose stdout is the key and a line end.
     #[track_caller]
-    fn key(&self, bot: &str) -> String {
+    pub(super) fn key(&self, bot: &str) -> String {
         let made = self.adm(&["bot-key", "create", bot]);
         let stderr = String::from_utf8(made.stderr).unwrap();
         assert!(made.status.success(), "{stderr}");
@@ -48,7 +48,7 @@ impl Site {
         key.to_owned()
     }
 
-    fn call(&self, key: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
+    pub(super) fn call(&self, key: &str, method: &str, path: &str, body: Value) -> (u16, Value) {
         self.fixture.with_token(key, method, path, &body)
     }
 
@@ -96,7 +96,7 @@ impl Site {
 }
 
 #[track_caller]
-fn refused((status, answer): (u16, Value), expected: u16, code: &str) {
+pub(super) fn refused((status, answer): (u16, Value), expected: u16, code: &str) {
     assert_eq!(
         (status, &answer["error"]["code"]),
         (expected, &json!(code)),
@@ -286,7 +286,7 @@ fn a_keys_message_wakes_a_stopped_bot_and_arrives_once() {
 
 /// Point 4 of the ticket: every other route, bot and agent.
 #[test]
-fn a_key_opens_its_three_calls_for_its_own_bot_and_nothing_else() {
+fn a_key_opens_its_own_calls_for_its_own_bot_and_nothing_else() {
     let site = Site::start();
     let bot = site.fixture.bot("reader");
     let other = site.fixture.bot("other");

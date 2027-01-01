@@ -6,6 +6,8 @@ mod agy_gateway;
 mod agy_login;
 #[path = "lifecycle/bot_browser.rs"]
 mod bot_browser;
+#[path = "lifecycle/bot_key_schedule.rs"]
+mod bot_key_schedule;
 #[path = "lifecycle/bot_keys.rs"]
 mod bot_keys;
 #[path = "lifecycle/bot_maker.rs"]
@@ -13547,7 +13549,9 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                 let wanted = match (method, action.as_str()) {
                     ("POST", "input" | "clear") => "prompt",
                     ("POST", "agent-messages") => "message",
-                    ("POST", "drain" | "agent-ready" | "owner-turn") => "lifecycle",
+                    ("POST", "drain" | "agent-ready" | "owner-turn" | "owner-schedule") => {
+                        "lifecycle"
+                    }
                     ("POST", "abort") => "abort",
                     _ => "read",
                 };
@@ -13613,6 +13617,20 @@ fn start_power_runner(root: &Path, lifecycle: String) -> u16 {
                             |told| (if told.contains("NOT_FOUND") { 404 } else { 200 }, told),
                         );
                         answer(&mut stream, status, told);
+                    }
+                    // What it does with the bot's schedule (ADM-387).
+                    "owner-schedule" => {
+                        log("schedule-calls", json!({"id":id,"asked":body}).to_string());
+                        // It may have done it, and its answer is lost.
+                        if fs::remove_file(root.join("lose-schedule-answer")).is_ok() {
+                            return;
+                        }
+                        let told: Value = fs::read(root.join("owner-schedule"))
+                            .map_or(json!([200, {"timezone":"Etc/UTC","tasks":[]}]), |told| {
+                                serde_json::from_slice(&told).unwrap()
+                            });
+                        let status = told[0].as_u64().unwrap() as u16;
+                        answer(&mut stream, status, told[1].to_string());
                     }
                     "input" | "agent-messages" => {
                         log("deliveries", format!("{id} {}", body["requestId"]));

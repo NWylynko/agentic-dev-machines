@@ -80,6 +80,7 @@ const CLAUDE_READY_DEADLINE_MS = Number(
 export const claudeAgentUnsupportedActions = new Set([
   "goals",
   "loops",
+  "loops/delete",
   "wakeup",
   "model",
   "resume",

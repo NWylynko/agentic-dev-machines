@@ -1,5 +1,5 @@
 //! `adm loops` (ADM-131, ADM-202): what a workspace's agent has scheduled, its
-//! goals, loops and pending wakeup, and setting, running and stopping them.
+//! goals, loops and pending wakeup, and setting, running, stopping and deleting them.
 //!
 //! They live in the runner's `adm.schedule` document on the workspace's
 //! volume, so only a running workspace can list or change them. Stopping one uses the
@@ -64,6 +64,14 @@ pub enum LoopsAction {
         /// Workspace name or immutable ID.
         name: String,
         /// ID from adm loops list --all.
+        id: String,
+    },
+    /// Delete a loop for good; stop keeps it, so that it can be resumed.
+    Delete {
+        /// Workspace name or immutable ID.
+        name: String,
+        /// ID from adm loops list --all.
+        #[arg(long)]
         id: String,
     },
     /// Stop one goal, loop or the pending wakeup, or all of them.
@@ -166,6 +174,7 @@ pub fn run(cli: &Cli, action: &LoopsAction) -> Result<()> {
         LoopsAction::Resume { name, id } => {
             change(cli, name, &json!({"id":id,"status":"active"}), "Resumed")
         }
+        LoopsAction::Delete { name, id } => delete(cli, name, id),
         LoopsAction::Stop { name, id, .. } => stop(cli, name, id.as_deref()),
     }
 }
@@ -207,6 +216,17 @@ fn change(cli: &Cli, name: &str, body: &Value, done: &str) -> Result<()> {
         text(&record["id"]),
         when(&record)
     );
+    Ok(())
+}
+
+fn delete(cli: &Cli, name: &str, id: &str) -> Result<()> {
+    let workspace = running_workspace(cli, name)?;
+    cli.request(
+        "POST",
+        &format!("/v1/workspaces/{}/loops/delete", workspace.id),
+        Some(&json!({"id":id})),
+    )?;
+    println!("Deleted loop {id}");
     Ok(())
 }
 

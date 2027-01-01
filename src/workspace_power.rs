@@ -784,6 +784,20 @@ pub(crate) fn call_runner(
     call_runner_within(cli, w, endpoint, body, timeout, RUNNER_ADDRESS_LIMIT)
 }
 
+/// In an error of `call_runner_within`: the runner didn't get the request.
+#[derive(Debug)]
+pub(crate) struct NotAsked;
+
+impl std::fmt::Display for NotAsked {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("its runner was not reached")
+    }
+}
+
+/// What a runner answers, a bot's whole schedule included. It comes from a
+/// workspace's own Pod, which must not fill the lifecycle's memory.
+const MAX_RUNNER_ANSWER_BYTES: u64 = 16 * 1024 * 1024;
+
 /// `address_limit`: how long Kubernetes may take to say where the runner is.
 pub(crate) fn call_runner_within(
     cli: &Cli,
@@ -793,7 +807,7 @@ pub(crate) fn call_runner_within(
     timeout: Duration,
     address_limit: Duration,
 ) -> Result<(u16, Value)> {
-    let ip = crate::manager_messages::workspace_pod_ip(cli, w, address_limit)?;
+    let ip = crate::manager_messages::workspace_pod_ip(cli, w, address_limit).context(NotAsked)?;
     let call = LifecycleCall::to(w);
     let response = reqwest::blocking::Client::builder()
         .connect_timeout(Duration::from_secs(2))
@@ -806,10 +820,23 @@ pub(crate) fn call_runner_within(
         ))
         .bearer_auth(&call.0)
         .json(body)
-        .send()?;
+        .send()
+        .map_err(|error| {
+            let reached = !error.is_connect();
+            let error = anyhow::Error::new(error);
+            if reached {
+                error
+            } else {
+                error.context(NotAsked)
+            }
+        })?;
     let status = response.status().as_u16();
-    let answer = response
-        .json()
+    let mut answer = Vec::new();
+    response
+        .take(MAX_RUNNER_ANSWER_BYTES)
+        .read_to_end(&mut answer)
+        .with_context(|| format!("read the runner's answer {status}"))?;
+    let answer = serde_json::from_slice(&answer)
         .with_context(|| format!("runner answered {status} without JSON"))?;
     Ok((status, answer))
 }

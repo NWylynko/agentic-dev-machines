@@ -109,6 +109,7 @@ import {
   checkClearChat,
   CLEAR_CHAT_LOOP,
   clearChatAnswer,
+  dropLoop,
   loopRunOver,
   type WakeupRecord,
 } from "./schedule.ts";
@@ -120,6 +121,7 @@ import {
 } from "./fresh-conversation.ts";
 import { coalesced } from "./coalesce.ts";
 import { shortReason } from "./drain.ts";
+import { changeOwnerSchedule, ownerSchedule } from "./owner-schedule.ts";
 import {
   isOwnerRequest,
   OWNER_MESSAGES_KEPT,
@@ -1829,6 +1831,36 @@ export class Workspace {
         this.config.role === "bot",
         requestId,
       ),
+    );
+  }
+
+  /** `adm loops delete` (ADM-387). */
+  deleteLoop(id: unknown) {
+    return this.withAdmission(() =>
+      this.conversation.commit(async (tx) => {
+        const doc = await tx.doc(scheduleDocument, this.conversation.id);
+        if (typeof id !== "string" || !dropLoop(doc, id))
+          throw new ApiError(404, "LOOP_NOT_FOUND", "Loop not found");
+        return { deleted: true };
+      }, context),
+    );
+  }
+
+  /** What a service with the bot's key sees of its schedule (ADM-387). */
+  async ownerSchedule() {
+    for (;;) {
+      const { conversation } = this;
+      const schedule = ownerSchedule(
+        await this.harness.snapshot(scheduleDocument, conversation.id, context),
+      );
+      // The chat may have changed meanwhile, and its loops moved with it.
+      if (this.conversation === conversation) return schedule;
+    }
+  }
+
+  changeOwnerSchedule(input: Record<string, unknown>) {
+    return this.withAdmission(() =>
+      changeOwnerSchedule(this.conversation, input, this.loopTask),
     );
   }
 

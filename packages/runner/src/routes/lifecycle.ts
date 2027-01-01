@@ -44,18 +44,37 @@ export function lifecycleRoutes(runner: Runner) {
     );
   });
 
+  const openedBot = (id: string) => {
+    const workspace = openedWorkspace(runner, id);
+    if (workspace.config.role !== "bot")
+      throw new ApiError(409, "NOT_A_BOT", "Only a bot has a key");
+    return workspace;
+  };
+
   // What a service with the bot's key asks (ADM-379): what the bot does now,
   // and its last turn, or the one that read `requestId`.
   routes.post("/owner-turn", withId, async (c) => {
     const { requestId } = await body(c.env.incoming);
-    const workspace = openedWorkspace(runner, c.get("id"));
-    if (workspace.config.role !== "bot")
-      throw new ApiError(409, "NOT_A_BOT", "Only a bot has a key");
+    const workspace = openedBot(c.get("id"));
     const asked = typeof requestId === "string" ? requestId : undefined;
     return reply(
       c,
       200,
       await (workspace.claudeCode ?? workspace).ownerTurn(asked),
+    );
+  });
+
+  // The same service's look at the bot's schedule, or its one change to it
+  // (ADM-387).
+  routes.post("/owner-schedule", withId, async (c) => {
+    const change = await body(c.env.incoming);
+    const workspace = openedBot(c.get("id"));
+    return reply(
+      c,
+      200,
+      change.action === undefined
+        ? await workspace.ownerSchedule()
+        : await runner.serialized(() => workspace.changeOwnerSchedule(change)),
     );
   });
   return routes;

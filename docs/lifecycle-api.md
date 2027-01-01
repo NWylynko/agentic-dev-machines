@@ -58,7 +58,7 @@ For an explicitly managed endpoint, forward the private Service and set `ADM_LIF
 
 ADM-379, `src/bot_keys.rs`. `POST /v1/workspaces/{botId}/bot-key` (operator) answers `201 {key}`, once: 409 `BOT_KEY_EXISTS` when the bot has one, 400 `NOT_A_BOT`. `DELETE` on it answers `{revoked:true}`, or 404 `BOT_KEY_NOT_FOUND`.
 
-`Authorization: Bearer admbot_…` opens these three routes, for its own bot, and every other one answers it 401 `UNAUTHORIZED` (`GET /health` needs no login). No other caller can use them.
+`Authorization: Bearer admbot_…` opens the routes below, for its own bot, and every other one answers it 401 `UNAUTHORIZED` (`GET /health` needs no login). No other caller can use them.
 
 - `POST /v1/bot-key/messages` `{requestId, text}` (`requestId`: 1 to 64 of `A-Za-z0-9._-`; `text`: 1 to 20,000 characters, not blank) answers `202 {requestId, status:"accepted"}`. A stopped bot is started. The same ID and text again is 202 and never read twice; with another text it is 409 `REQUEST_ID_REUSED`.
 - `GET /v1/bot-key/messages/{requestId}` answers `{requestId, status, turn}`, the turn that read the message. `turn` is null while the bot hasn't read it, or can't be asked now.
@@ -67,6 +67,23 @@ ADM-379, `src/bot_keys.rs`. `POST /v1/workspaces/{botId}/bot-key` (operator) ans
 `status` is `idle`, `working`, `waiting` (on its own question), `error`, `starting`, `stopping`, `stopped` or `unreachable`. A turn is `{id, requestIds, state, text}`: `state` is `working` (`text` null), `finished` (`text` null when the bot said nothing) or `failed`, which can become `working` again after a restart. One turn can have read several messages.
 
 Errors: 400 `INVALID_REQUEST`; 401 `UNAUTHORIZED`; 404 `MESSAGE_NOT_FOUND`; 409 `REQUEST_ID_REUSED`, `BOT_MESSAGE_REFUSED`, `WORKSPACE_STOPPING`, `BOT_RELEASE_TOO_OLD`; 410 `BOT_DELETED`, `TURN_NOT_KEPT`; 413 `REQUEST_TOO_LARGE`; 503 (`BOT_UNAVAILABLE` and others); 504 `MESSAGE_UNCONFIRMED`. After no answer, 503 or 504, send the same message with the same ID again.
+
+### The bot's schedule
+
+ADM-387, `src/bot_key_schedule.rs`, with the same key.
+
+- `GET /v1/bot-key/schedule` answers `{timezone, tasks:[{id, kind, prompt, daily, everySeconds, newChat, state, lastRunFailed, nextAt, lastAt}]}`: the loops in the order they were made, then the pending wakeup.
+  - `timezone` is the clock that `daily` (`HH:MM`) is on. `nextAt` and `lastAt` are milliseconds since 1970, or null.
+  - `kind` is `loop` or `wakeup`. A loop has either `daily` or `everySeconds`, a wakeup neither.
+  - `state` is `active` or `paused` (`adm loops stop`); a paused loop has no `nextAt`. Why a run failed isn't told.
+  - Left out: the bot's own clear of its chat, and a wakeup whose delivery failed.
+- `POST /v1/bot-key/schedule/{id}` `{requestId, action}` changes a loop and answers 200 with it as it is now. Any other field is a 400.
+  - `pause` also drops a run that waits for the bot. `resume` waits for the next time. `run` runs an active loop once now, and the plan stays.
+  - `retime` takes `daily` or `everySeconds` (300 to 31622400) too. A paused loop stays paused.
+  - The same `requestId` with the same change again changes nothing and answers 200 with the loop as it is by then. With another change it is 409.
+- `DELETE /v1/bot-key/schedule/{id}` answers `200 {deleted:true}`, also when it was gone already. For a wakeup this stops it.
+
+Errors: 400 `INVALID_REQUEST`; 401 `UNAUTHORIZED`; 404 `LOOP_NOT_FOUND`; 409 `LOOP_STOPPED` (`run` on a paused loop), `TASK_IS_WAKEUP` (a POST for a wakeup), `REQUEST_ID_REUSED`, `BOT_RELEASE_TOO_OLD`, `BOT_STOPPED` (also while it starts or stops: the schedule is on its volume, and nothing here starts a bot); 410 `BOT_DELETED`; 413 `REQUEST_TOO_LARGE`; 503 (`BOT_UNAVAILABLE` and others), nothing was changed; 504 `CHANGE_UNCONFIRMED`, it may have been. After no answer, 503 or 504, send the same change with the same ID again.
 
 ## A bot maker's key
 

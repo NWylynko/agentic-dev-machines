@@ -5,6 +5,7 @@ mod agents_file;
 mod agy_gateway;
 mod agy_screen;
 mod auto_name;
+mod bot_key_schedule;
 mod bot_keys;
 mod bot_maker;
 mod bot_messages;

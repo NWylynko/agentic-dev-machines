@@ -38,6 +38,11 @@ export function scheduleRoutes(runner: Runner) {
     );
   });
 
+  routes.post("/loops/delete", active, async (c) => {
+    const { id } = await body(c.env.incoming);
+    return change(runner, c, (workspace) => workspace.deleteLoop(id));
+  });
+
   // A bot's own next check-in (TASK-225), also armed by its Claude Code
   // through the bot MCP server with target claude.
   routes.post("/wakeup", active, async (c) => {

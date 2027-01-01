@@ -75,7 +75,7 @@ export type WakeupRecord = {
 export const minimumWakeupDelaySeconds = 60;
 export const maximumWakeupDelaySeconds = 3600;
 
-type ScheduleState = {
+export type ScheduleState = {
   goals: GoalRecord[];
   loops: LoopRecord[];
   wakeup?: WakeupRecord | null;
@@ -855,7 +855,7 @@ function checkLoopFields(body: Record<string, unknown>, isBot: boolean) {
  * Makes a loop, or changes, stops, resumes or runs the one with `id`: for the
  * HTTP route and the model's saveLoop tool alike.
  */
-async function saveLoop(
+export async function saveLoop(
   tx: Tx,
   conversationId: ConversationId,
   body: Record<string, unknown>,
@@ -923,8 +923,11 @@ async function saveLoop(
       : replaced
         ? "stopped"
         : (current.taskStatus ?? "running"),
+    // Stopping drops a run that waits, so that resuming never starts it.
     pendingRequestId:
-      current?.pendingRequestId || (body.run ? requestIdFor(id, now) : ""),
+      status === "cancelled"
+        ? ""
+        : current?.pendingRequestId || (body.run ? requestIdFor(id, now) : ""),
   });
   if (current) doc.loops[index] = next;
   else doc.loops.push(next);
@@ -935,6 +938,16 @@ async function saveLoop(
       { ownership: { kind: "conversation" }, conversationId, background: true },
     );
   return publicLoop(next);
+}
+
+/**
+ * Removes a loop for good (ADM-387); stopping one keeps it. Its task finds it
+ * gone when it wakes, and ends. Returns whether there was one.
+ */
+export function dropLoop(doc: ScheduleState, loopId: string) {
+  const index = doc.loops.findIndex((loop) => loop.id === loopId);
+  if (index >= 0) doc.loops.splice(index, 1);
+  return index >= 0;
 }
 
 /** The one new chat a bot can have asked for; asking again replaces it. */

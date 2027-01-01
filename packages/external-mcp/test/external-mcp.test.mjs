@@ -686,6 +686,21 @@ test(
         ["quiet", 0],
       ],
     );
+
+    // ADM-387: a deleted loop is gone, a stopped one only hidden.
+    await adm("loops", "stop", "morning", "new-1");
+    const all = async () => (await adm("loops", "list", "--all")).stdout;
+    assert.match(await all(), /stopped +write the report/);
+    changes();
+    const deleted = await adm("loops", "delete", "morning", "--id", "new-1");
+    assert.equal(deleted.stdout, "Deleted loop new-1\n", deleted.stderr);
+    assert.deepEqual(changes(), [["loops/delete", { id: "new-1" }]]);
+    assert.doesNotMatch(await all(), /write the report/);
+    assert.match(await all(), /look at the queue/);
+    const again = await adm("loops", "delete", "morning", "--id", "new-1");
+    assert.equal(again.code, 1);
+    assert.match(again.stderr, /Loop not found/);
+    assert.equal((await adm("loops", "delete", "morning")).code, 2);
   },
 );
 

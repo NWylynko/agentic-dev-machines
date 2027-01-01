@@ -8,7 +8,7 @@ import {
 } from "@earendil-works/pi-durable";
 
 /** The workspace's timezone: the Pod's TZ, from adm setup; UTC without one. */
-const workspaceTimeZone = () =>
+export const workspaceTimeZone = () =>
   Intl.DateTimeFormat().resolvedOptions().timeZone;
 
 /** `at` on the wall clock of `timeZone`, e.g. `Tue 2026-11-17 21:17 America/Toronto (UTC-05:00)`. */
