@@ -147,6 +147,7 @@ async function startProject(t, { useDejavu = true } = {}) {
 }
 
 const all = ["one", "step", "two"];
+const lastLine = (output) => output.trimEnd().split("\n").at(-1);
 // As in a workspace, and as in CI's verify.
 const logins = {
   "a token": (url) => ({ DEJAVU_URL: url, DEJAVU_TOKEN: LOGIN }),
@@ -184,6 +185,7 @@ for (const [kind, login] of Object.entries(logins))
     assert.equal(first.status, 0, first.output);
     assert.deepEqual(first.ran, all);
     assert.equal(first.everyTestRan, project.tree);
+    assert.equal(lastLine(first.output), "ci passed, with every test run");
     assert.equal(service.runs[0].branch, "agent/small");
     assert.equal(service.runs[0].tree, project.tree);
 
@@ -191,6 +193,7 @@ for (const [kind, login] of Object.entries(logins))
     assert.equal(second.status, 0, second.output);
     assert.deepEqual(second.ran, ["step"], second.output);
     assert.equal(second.everyTestRan, undefined, "a run that left tests out never counts as a full one");
+    assert.equal(lastLine(second.output), "ci passed, without the tests that had passed on this code before");
 
     // Some passed: the rest runs, and that is no full run either.
     service.runs[0].completion = "incomplete";
@@ -199,11 +202,13 @@ for (const [kind, login] of Object.entries(logins))
     assert.equal(partly.status, 0, partly.output);
     assert.deepEqual(partly.ran, ["step", "two"], partly.output);
     assert.equal(partly.everyTestRan, undefined);
+    assert.equal(lastLine(partly.output), "ci passed, without the tests that had passed on this code before");
 
     const full = await ci({ args: ["--no-skip"] });
     assert.equal(full.status, 0, full.output);
     assert.deepEqual(full.ran, all, "main leaves nothing out");
     assert.equal(full.everyTestRan, project.tree);
+    assert.equal(lastLine(full.output), "ci passed, with every test run");
 
     // A failure is recorded once, stops the next run at once, and runs again only on purpose.
     await writeFile(breakIt, "");
@@ -223,6 +228,7 @@ for (const [kind, login] of Object.entries(logins))
     assert.equal(down.status, 0, down.output);
     assert.deepEqual(down.ran, all);
     assert.equal(down.everyTestRan, project.tree);
+    assert.equal(lastLine(down.output), "ci passed, with every test run");
   });
 
 // ADM-303: Déjà vu doesn't compare images, so a workspace on another build
@@ -235,14 +241,31 @@ test("in another image than .dev-image names, npm run ci runs every test and tel
   assert.equal(service.runs.length, 1);
   const before = service.requests;
   for (const DEV_IMAGE of [otherBuild, "ghcr.io/example/dev:sha-1", ""]) {
-    const { status, output, ran } = await project.ci({ path, env: { ...login, DEV_IMAGE } });
+    const { status, output, ran, everyTestRan } = await project.ci({ path, env: { ...login, DEV_IMAGE } });
     assert.equal(status, 0, output);
     assert.deepEqual(ran, all, output);
+    assert.equal(everyTestRan, undefined, output);
     assert.match(output, /nothing is saved/);
+    assert.equal(lastLine(output), "ci passed, without a verdict from dejavu for every suite");
   }
   assert.equal(service.requests, before);
   const sameBuild = await project.ci({ path, env: { ...login, DEV_IMAGE: devImage.replace(":sha-1", "") } });
   assert.deepEqual(sameBuild.ran, ["step"], sameBuild.output);
+  assert.equal(sameBuild.everyTestRan, undefined, sameBuild.output);
+  assert.equal(lastLine(sameBuild.output), "ci passed, without the tests that had passed on this code before");
+});
+
+// ADM-349: without verdicts from dejavu, npm run ci doesn't record a full run,
+// and its last line doesn't claim that tests were left out.
+test("when dejavu gives no verdict, npm run ci doesn't claim that tests were left out", async (t) => {
+  const project = await startProject(t);
+  const broken = await mkdtemp(join(project.folder, "broken-"));
+  await writeFile(join(broken, "dejavu"), "#!/bin/sh\nexit 3\n", { mode: 0o755 });
+  const { status, output, ran, everyTestRan } = await project.ci({ path: `${broken}${delimiter}${pathWithoutDejavu}` });
+  assert.equal(status, 0, output);
+  assert.deepEqual(ran, all, output);
+  assert.equal(everyTestRan, undefined, output);
+  assert.equal(lastLine(output), "ci passed, without a verdict from dejavu for every suite");
 });
 
 test("exactly the suites of the jobs outside the image say so, every time", async (t) => {
