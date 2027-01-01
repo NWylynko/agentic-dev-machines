@@ -19,7 +19,18 @@ export function bashRoutes(runner: Runner) {
   const operationOf = (c: Context) =>
     decodeURIComponent(c.req.path.split("/")[5]!);
 
+  const refuseAgyBash = (c: Context) => {
+    const workspace = runner.workspaces.get(c.get("id"));
+    if (workspace?.agy)
+      throw new ApiError(
+        409,
+        "AGY_AGENT",
+        `!command is not supported for agy agents; use adm shell ${workspace.config.name}`,
+      );
+  };
+
   routes.post("/bash", withId, async (c) => {
+    refuseAgyBash(c);
     const { command, requestId, excludeFromContext } = await body(
       c.env.incoming,
     );
@@ -48,6 +59,7 @@ export function bashRoutes(runner: Runner) {
   // With any method: the operation and the workspace are looked at first.
   for (const path of ["", "/events", "/abort"])
     routes.use(`/bash/:operation${path}`, withId, async (c, next) => {
+      refuseAgyBash(c);
       operationOf(c);
       c.set("workspace", opened(c));
       await next();

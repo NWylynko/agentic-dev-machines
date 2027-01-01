@@ -194,9 +194,49 @@ process.on("SIGUSR1", () => {
   if (openPrompts.length) {
     const current = openPrompts.pop();
     const session = readSession(current.sessionId);
+    if (current.failToolCallId) {
+      const toolFail = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: current.failToolCallId,
+        name: "run_command",
+        rawInput: { command: "long-cmd" },
+        status: "failed",
+        rawOutput: { error: "exit code 1 after steer" },
+      };
+      const replyChunk = {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "tool failed after steer" },
+        messageId: `step-${session.updates.length + 1}`,
+      };
+      session.updates.push(
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: current.failToolCallId,
+          name: "run_command",
+          rawInput: { command: "long-cmd" },
+          status: "failed",
+          rawOutput: { error: "exit code 1 after steer" },
+        },
+        replyChunk,
+      );
+      writeSession(current.sessionId, session);
+      notify(current.sessionId, toolFail);
+      notify(current.sessionId, replyChunk);
+      send({
+        jsonrpc: "2.0",
+        id: current.id,
+        result: { stopReason: "end_turn" },
+      });
+      return;
+    }
     const reply =
-      current.text === "steer-hold" ? "steered-done" : `done: ${current.text}`;
-    const msgId = `step-${session.updates.length + 1}`;
+      current.text === "steer-hold"
+        ? "steered-done"
+        : current.text === "stream-hold"
+          ? "part 2"
+          : `done: ${current.text}`;
+    const msgId =
+      current.streamMessageId ?? `step-${session.updates.length + 1}`;
     const chunk = {
       sessionUpdate: "agent_message_chunk",
       content: { type: "text", text: reply },
@@ -403,8 +443,10 @@ rl.on("line", (line) => {
     }
 
     // Steering: if a prompt is already open, answer the first with end_turn at once!
+    let inheritedFailToolCallId;
     if (openPrompts.length) {
       const first = openPrompts.shift();
+      inheritedFailToolCallId = first.failToolCallId;
       send({
         jsonrpc: "2.0",
         id: first.id,
@@ -457,8 +499,148 @@ rl.on("line", (line) => {
       (process.env.FAKE_AGY_HOLD_RESUME === "1" &&
         text.startsWith("[ADM] Your workspace restarted"))
     ) {
-      openPrompts.push({ id: msg.id, sessionId, text });
+      openPrompts.push({
+        id: msg.id,
+        sessionId,
+        text,
+        ...(inheritedFailToolCallId
+          ? { failToolCallId: inheritedFailToolCallId }
+          : {}),
+      });
       record({ event: "prompt_held", id: msg.id, text });
+      return;
+    }
+
+    if (text === "tool-text-then-fail") {
+      const callId = `tc-ttf-${session.updates.length + 1}`;
+      const toolStart = {
+        sessionUpdate: "tool_call",
+        toolCallId: callId,
+        name: "run_command",
+        rawInput: { command: "check-build" },
+        status: "in_progress",
+      };
+      const midText = {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "still checking build..." },
+        messageId: `mid-${session.updates.length + 1}`,
+      };
+      const toolFail = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: callId,
+        name: "run_command",
+        rawInput: { command: "check-build" },
+        status: "failed",
+        rawOutput: { error: "build failed with exit 2" },
+      };
+      const endText = {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "build failed" },
+        messageId: `end-${session.updates.length + 2}`,
+      };
+      session.updates.push(
+        {
+          sessionUpdate: "tool_call",
+          toolCallId: callId,
+          name: "run_command",
+          rawInput: { command: "check-build" },
+          status: "failed",
+          rawOutput: { error: "build failed with exit 2" },
+        },
+        midText,
+        endText,
+      );
+      writeSession(sessionId, session);
+      notify(sessionId, toolStart);
+      notify(sessionId, midText);
+      notify(sessionId, toolFail);
+      notify(sessionId, endText);
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+
+    if (text === "tool-hold-then-fail") {
+      const callId = `tc-htf-${session.updates.length + 1}`;
+      const toolStart = {
+        sessionUpdate: "tool_call",
+        toolCallId: callId,
+        name: "run_command",
+        rawInput: { command: "long-cmd" },
+        status: "in_progress",
+      };
+      notify(sessionId, toolStart);
+      openPrompts.push({
+        id: msg.id,
+        sessionId,
+        text,
+        failToolCallId: callId,
+      });
+      record({ event: "prompt_held", id: msg.id, text });
+      return;
+    }
+
+    if (text === "stream-hold") {
+      const streamMessageId = `stream-${session.updates.length + 1}`;
+      const pieces = [
+        "streaming ",
+        ...Array.from({ length: 12 }, (_, i) => `c${i} `),
+      ];
+      for (const piece of pieces) {
+        const chunk = {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: piece },
+          messageId: streamMessageId,
+        };
+        session.updates.push(chunk);
+        notify(sessionId, chunk);
+      }
+      writeSession(sessionId, session);
+      openPrompts.push({ id: msg.id, sessionId, text, streamMessageId });
+      record({ event: "prompt_held", id: msg.id, text });
+      return;
+    }
+
+    if (text.startsWith("tool-call:") || text.startsWith("tool-fail:")) {
+      const failed = text.startsWith("tool-fail:");
+      const arg = text.slice(text.indexOf(":") + 1).trim();
+      const callId = `tc-${session.updates.length + 1}`;
+      const toolStart = {
+        sessionUpdate: "tool_call",
+        toolCallId: callId,
+        name: "run_command",
+        rawInput: { command: arg },
+        status: "in_progress",
+      };
+      const toolEnd = {
+        sessionUpdate: "tool_call_update",
+        toolCallId: callId,
+        name: "run_command",
+        rawInput: { command: arg },
+        status: failed ? "failed" : "completed",
+        ...(failed ? { rawOutput: { error: `command failed: ${arg}` } } : {}),
+      };
+      const replayedTool = {
+        sessionUpdate: "tool_call",
+        toolCallId: callId,
+        name: "run_command",
+        rawInput: { command: arg },
+        status: failed ? "failed" : "completed",
+        ...(failed ? { rawOutput: { error: `command failed: ${arg}` } } : {}),
+      };
+      const replyChunk = {
+        sessionUpdate: "agent_message_chunk",
+        content: {
+          type: "text",
+          text: failed ? `saw failure: ${arg}` : `ran: ${arg}`,
+        },
+        messageId: `tool-reply-${session.updates.length + 1}`,
+      };
+      session.updates.push(replayedTool, replyChunk);
+      writeSession(sessionId, session);
+      notify(sessionId, toolStart);
+      notify(sessionId, toolEnd);
+      notify(sessionId, replyChunk);
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       return;
     }
 
@@ -687,6 +869,63 @@ rl.on("line", (line) => {
         method: "fs/read_text_file",
         params: { path: "/tmp/nope" },
       });
+      return;
+    }
+
+    if (text === "ask-two") {
+      const longQuestion =
+        "Which deployment strategy should we use for the workspace rollout when multiple nodes are under heavy memory pressure and Longhorn replicas are still rebuilding across availability zones?";
+      const questions = [
+        {
+          header: "Rollout",
+          question: longQuestion,
+          options: [
+            {
+              label: "Rolling update",
+              description: "Replace one Pod at a time with zero downtime",
+            },
+            {
+              label: "Recreate",
+              description: "Stop the old Pod before starting the replacement",
+            },
+          ],
+          is_multi_select: false,
+        },
+        {
+          header: "Verification",
+          question: "Which checks should run afterwards?",
+          options: [
+            {
+              label: "Smoke suite",
+              description: "Fast health and readiness verification",
+            },
+            {
+              label: "Full cluster tests",
+              description: "Run workspaces, queue, and storage suites",
+            },
+          ],
+          is_multi_select: true,
+        },
+        { question: "What should the change note say?" },
+      ];
+      const tc = {
+        sessionUpdate: "tool_call",
+        toolCallId: "ask-two-1",
+        name: "ask_question",
+        args: { questions },
+        rawInput: { questions },
+        status: "in_progress",
+      };
+      const tcu = {
+        ...tc,
+        sessionUpdate: "tool_call_update",
+        status: "pending",
+      };
+      session.updates.push(tcu);
+      writeSession(sessionId, session);
+      notify(sessionId, tc);
+      notify(sessionId, tcu);
+      send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       return;
     }
 

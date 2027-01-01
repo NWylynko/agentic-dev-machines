@@ -964,6 +964,10 @@ impl WorkspaceStore {
         store.import_workspace_catalogs()?;
         Ok(store)
     }
+    /// Checks that no newer lifecycle owner has taken over the database.
+    pub(crate) fn check_store_fence(&self) -> Result<()> {
+        ensure_store_fence(&self.connection, self.fencing_token)
+    }
     /// Runs `change` in one transaction, with this lifecycle's fencing token.
     pub(crate) fn change<T>(
         &mut self,
@@ -1176,7 +1180,7 @@ impl WorkspaceStore {
                     "workspace {} is not ready for an image update",
                     workspace.name
                 );
-                workspace.apply_update(request)?;
+                workspace.apply_update(request, &transaction)?;
                 workspace.last_error = None;
                 let changed = transaction.execute(
                     "UPDATE workspaces SET spec=?2,fencing_token=?3 WHERE id=?1 AND phase IN ('ready','stopped') AND fencing_token<=?3",
@@ -2723,6 +2727,9 @@ pub(crate) fn isolation_policy(
     if w.role == "coding" {
         // The Docker engine pulls Docker Hub images through the image cache.
         egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":lifecycle_namespace}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":IMAGE_CACHE_NAME}}}],"ports":[{"protocol":"TCP","port":IMAGE_CACHE_PORT}]}));
+        if crate::is_agy(w) {
+            egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":lifecycle_namespace}},"podSelector":{"matchLabels":{"app.kubernetes.io/name":AGY_GATEWAY_NAME}}}],"ports":[{"protocol":"TCP","port":AGY_GATEWAY_PORT}]}));
+        }
         ingress.push(json!({"from":[{"namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"bot"}},"podSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"bot"}}}],"ports":[{"protocol":"TCP","port":7432}]}));
     } else if !w.no_control {
         egress.push(json!({"to":[{"namespaceSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}},"podSelector":{"matchLabels":{"app.kubernetes.io/managed-by":MANAGED_BY,"adm.dev/role":"coding"}}}],"ports":[{"protocol":"TCP","port":7432}]}));
@@ -2799,7 +2806,8 @@ pub(crate) fn manifest(
     }
     let runtime_config = json!({"apiVersion":"v1","kind":"ConfigMap","metadata":metadata(w,"workspace-runtime"),"data":{"workspace.json":serde_json::to_string(&workspace_config)?}});
     let service = json!({"apiVersion":"v1","kind":"Service","metadata":metadata(w,"workspace"),"spec":{"selector":labels,"ports":[{"name":"http","port":7432,"targetPort":7432}]}});
-    let mounts = vec![
+    let is_agy_coding = w.role == "coding" && crate::is_agy(w);
+    let mut mounts = vec![
         json!({"name":"work","mountPath":"/workspace","mountPropagation":"HostToContainer"}),
         // On the scratch disk, not an emptyDir: `kubectl drain` refuses a node
         // whose Pods have one (ADM-126).
@@ -2808,12 +2816,18 @@ pub(crate) fn manifest(
         json!({"name":"runtime-token","mountPath":"/var/run/secrets/kubernetes.io/serviceaccount","readOnly":true}),
         json!({"name":"scratch","mountPath":SCRATCH_MOUNT}),
     ];
-    let volumes = vec![
+    let mut volumes = vec![
         json!({"name":"work","persistentVolumeClaim":{"claimName":"work"}}),
         scratch_volume(&labels),
         json!({"name":"runtime-config","configMap":{"name":"workspace-runtime","items":[{"key":"workspace.json","path":"workspace.json"}]}}),
         json!({"name":"runtime-token","projected":{"sources":[{"serviceAccountToken":{"audience":"adm-lifecycle","expirationSeconds":3600,"path":"token"}}]}}),
     ];
+    if is_agy_coding {
+        mounts.push(
+            json!({"name":"agy-gateway-token","mountPath":AGY_GATEWAY_TOKEN_MOUNT,"readOnly":true}),
+        );
+        volumes.push(json!({"name":"agy-gateway-token","projected":{"sources":[{"serviceAccountToken":{"audience":AGY_GATEWAY_NAME,"expirationSeconds":3600,"path":"token"}}]}}));
+    }
     // workingDir is never /repos: runc (root) cannot stat the sidecar's UID 1000 FUSE catalog there.
     let mut dev = json!({"name":workspace_container_name(&w.role),"image":w.image,"imagePullPolicy":"IfNotPresent","workingDir":"/workspace","ports":[{"name":"http","containerPort":7432}],"securityContext":workspace_security_context(),"resizePolicy":IN_PLACE_RESIZE.clone(),"volumeMounts":mounts,"readinessProbe":{"httpGet":{"path":"/ready","port":7432},"periodSeconds":1,"failureThreshold":6},"livenessProbe":{"httpGet":{"path":"/health","port":7432},"initialDelaySeconds":10,"periodSeconds":10,"failureThreshold":3}});
     let lifecycle_url =
@@ -2845,11 +2859,17 @@ pub(crate) fn manifest(
         env.push(json!({"name":"TESTCONTAINERS_HOST_OVERRIDE","value":"docker"}));
         // The project's scripts/dejavu compares this with the repo's .dev-image.
         env.push(json!({"name":"DEV_IMAGE","value":w.image}));
+        if is_agy_coding {
+            let agy_gateway_url = format!(
+                "http://{AGY_GATEWAY_NAME}.{lifecycle_namespace}.svc.cluster.local:{AGY_GATEWAY_PORT}"
+            );
+            env.push(json!({"name":"ADM_AGY_GATEWAY_URL","value":agy_gateway_url}));
+            env.push(json!({"name":"ADM_AGY_GATEWAY_TOKEN_FILE","value":AGY_GATEWAY_TOKEN_FILE}));
+        }
     }
     for reference in &w.credential_env {
         dev["env"].as_array_mut().unwrap().push(json!({"name":reference.name,"valueFrom":{"secretKeyRef":{"name":reference.secret_name,"key":reference.key}}}));
     }
-    let mut volumes = volumes;
     let mut sidecar_mounts = vec![
         json!({"name":"work","mountPath":"/workspace","mountPropagation":"Bidirectional"}),
         json!({"name":"runtime-token","mountPath":"/var/run/secrets/kubernetes.io/serviceaccount","readOnly":true}),
@@ -2919,7 +2939,11 @@ pub(crate) fn manifest(
             .unwrap()
             .push(crate::node_cache::bot_mount());
     }
-    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata(w,"workspace"),"spec":{"replicas":replicas(w),"progressDeadlineSeconds":crate::pod_wait::PROGRESS_DEADLINE_SECONDS,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},"spec":{"serviceAccountName":"adm-runtime","automountServiceAccountToken":false,"terminationGracePeriodSeconds":30,"initContainers":init_containers,"containers":containers,"volumes":volumes}}}});
+    let mut pod_labels = labels.clone();
+    if is_agy_coding {
+        pod_labels["adm.dev/harness"] = json!(crate::claude_agents::AGY_HARNESS);
+    }
+    let deployment = json!({"apiVersion":"apps/v1","kind":"Deployment","metadata":metadata(w,"workspace"),"spec":{"replicas":replicas(w),"progressDeadlineSeconds":crate::pod_wait::PROGRESS_DEADLINE_SECONDS,"strategy":{"type":"Recreate"},"selector":{"matchLabels":labels},"template":{"metadata":{"labels":pod_labels},"spec":{"serviceAccountName":"adm-runtime","automountServiceAccountToken":false,"terminationGracePeriodSeconds":30,"initContainers":init_containers,"containers":containers,"volumes":volumes}}}});
     let mut deployment = deployment;
     deployment["spec"]["template"]["spec"]["affinity"] = json!({"podAntiAffinity":{"preferredDuringSchedulingIgnoredDuringExecution":[workspace_spread_term(w)]}});
     if w.role == "coding" {
@@ -2957,6 +2981,10 @@ pub(crate) fn has_no_pods(w: &Workspace) -> bool {
 }
 
 const IGNORED_PATHS_MOUNT: &str = "/var/lib/adm-ignored";
+const AGY_GATEWAY_NAME: &str = "adm-agy-gateway";
+const AGY_GATEWAY_PORT: u16 = 7436;
+const AGY_GATEWAY_TOKEN_MOUNT: &str = "/var/run/adm-agy-gateway";
+const AGY_GATEWAY_TOKEN_FILE: &str = "/var/run/adm-agy-gateway/token";
 /// The workspace user's home, mounted from `home` on the volume.
 const WORKSPACE_HOME: &str = "/home/node";
 const WORKSPACE_HOME_SEED: &str = "if [ ! -d /workspace/home ]; then rm -rf /workspace/.adm/home-seed; cp -a /home/node /workspace/.adm/home-seed; mv /workspace/.adm/home-seed /workspace/home; fi";
@@ -3358,6 +3386,7 @@ impl Workspace {
     pub(crate) fn apply_update(
         &mut self,
         update: &crate::lifecycle::OperationRequest,
+        connection: &Connection,
     ) -> Result<()> {
         let crate::lifecycle::OperationRequest::Update {
             image,
@@ -3380,6 +3409,10 @@ impl Workspace {
         }
         if let Some(timezone) = timezone {
             self.timezone = Some(timezone.clone());
+        } else if self.timezone.is_none() {
+            // ADM-383: keep a workspace's own timezone; only one with no zone
+            // at all gets the installation's default at its next update.
+            self.timezone = crate::installation_defaults::default_timezone(connection)?;
         }
         if *browser {
             self.browser_image = Some(crate::client_release::require_browser_image()?);
@@ -3490,6 +3523,9 @@ pub fn upgrade_persisted(cli: &Cli, workspace_id: &str) -> Result<Workspace> {
     let previous_holder = cli
         .store()?
         .revoke_runtime_lease_for_update(workspace_id, operation_id)?;
+    if crate::is_agy(&workspace) {
+        crate::agy_gateway::recheck(cli, "agy workspace update");
+    }
     let attempt = uuid::Uuid::new_v4().to_string();
     eprintln!(
         "adm: update workspace {} ({}) image {}",
@@ -4214,6 +4250,237 @@ mod resource_request_tests {
                 }
             }
             assert_eq!(sized_by_limit_range, governed, "{role}");
+        }
+    }
+
+    fn test_workspace(
+        role: &str,
+        harness: Option<&str>,
+        no_control: bool,
+        browser: bool,
+    ) -> Workspace {
+        let mut spec = json!({
+            "id": "e39f7d2667d64ca8a75c9c926611991d",
+            "name": "worker",
+            "role": role,
+            "namespace": "adm-e39f7d2667d64ca8",
+            "phase": "ready",
+            "image": "adm-code:test",
+            "storage_class": "adm-replicated",
+            "storage_size": "8Gi",
+            "cpu": if role == "coding" { "2" } else { "500m" },
+            "memory": if role == "coding" { "4Gi" } else { "1Gi" },
+            "agent_enabled": true,
+            "repositories": role == "coding",
+            "cwd": "/repos",
+            "model": null,
+            "credential_env": [],
+            "herdr_space": null,
+            "no_control": no_control,
+            "created_at": 1,
+            "last_error": null
+        });
+        if let Some(h) = harness {
+            spec["harness"] = json!(h);
+        }
+        if browser {
+            spec["browser_image"] = json!("adm-code:test");
+        }
+        serde_json::from_value(spec).unwrap()
+    }
+
+    /// ADM-393 (piece 5e): only an agy coding workspace's Pod gets the harness
+    /// label, the second projected token (audience adm-agy-gateway), gateway
+    /// env vars, and egress to adm-agy-gateway:7436. Every other workspace's
+    /// isolation policy and Deployment stay byte-for-byte unchanged.
+    #[test]
+    fn only_agy_workspaces_get_gateway_token_label_env_and_egress() {
+        let egress = crate::workspace_egress::EgressPolicy::closed();
+        let agy = test_workspace("coding", Some("agy"), false, false);
+        let agy_manifest = manifest(&agy, &egress).unwrap();
+        let items = agy_manifest["items"].as_array().unwrap();
+        let find = |kind: &str, name: &str| {
+            items
+                .iter()
+                .find(|item| item["kind"] == kind && item["metadata"]["name"] == name)
+                .unwrap()
+        };
+
+        // Deployment: Pod template gets adm.dev/harness: agy, selector stays unchanged.
+        let deployment = find("Deployment", "workspace");
+        assert_eq!(
+            deployment["spec"]["selector"]["matchLabels"].get("adm.dev/harness"),
+            None,
+            "immutable Deployment selector must not gain adm.dev/harness"
+        );
+        assert_eq!(
+            deployment["spec"]["template"]["metadata"]["labels"]["adm.dev/harness"],
+            "agy"
+        );
+        // Docker engine Pod must NOT get adm.dev/harness.
+        let docker = find("Deployment", "docker");
+        assert_eq!(
+            docker["spec"]["template"]["metadata"]["labels"].get("adm.dev/harness"),
+            None
+        );
+
+        let pod = &deployment["spec"]["template"]["spec"];
+        let volumes = pod["volumes"].as_array().unwrap();
+        let gw_vol = volumes
+            .iter()
+            .find(|v| v["name"] == "agy-gateway-token")
+            .expect("agy Pod needs a second projected token volume");
+        assert_eq!(
+            gw_vol["projected"],
+            json!({
+                "sources": [{
+                    "serviceAccountToken": {
+                        "audience": "adm-agy-gateway",
+                        "expirationSeconds": 3600,
+                        "path": "token"
+                    }
+                }]
+            })
+        );
+        // Mounted read-only at a path of its own on `dev` only (not sidecar or initContainers).
+        let dev = &pod["containers"][0];
+        assert_eq!(dev["name"], "dev");
+        let gw_mount = dev["volumeMounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "agy-gateway-token")
+            .expect("dev container mounts agy-gateway-token");
+        assert_eq!(gw_mount["readOnly"], true);
+        let mount_path = gw_mount["mountPath"].as_str().unwrap();
+        assert_ne!(mount_path, "/var/run/secrets/kubernetes.io/serviceaccount");
+        for other in pod["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .skip(1)
+            .chain(pod["initContainers"].as_array().unwrap().iter())
+        {
+            assert!(
+                !other["volumeMounts"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|m| m["name"] == "agy-gateway-token"),
+                "only dev container may mount agy-gateway-token: {other}"
+            );
+        }
+
+        let env = dev["env"].as_array().unwrap();
+        assert!(
+            env.contains(&json!({
+                "name": "ADM_AGY_GATEWAY_URL",
+                "value": "http://adm-agy-gateway.adm-system.svc.cluster.local:7436"
+            })),
+            "missing ADM_AGY_GATEWAY_URL: {env:?}"
+        );
+        assert!(
+            env.contains(&json!({
+                "name": "ADM_AGY_GATEWAY_TOKEN_FILE",
+                "value": format!("{mount_path}/token")
+            })),
+            "missing ADM_AGY_GATEWAY_TOKEN_FILE: {env:?}"
+        );
+
+        // Isolation policy allows adm-agy-gateway:7436 (main port only).
+        let agy_policy = isolation_policy(&agy, &egress).unwrap();
+        let gateway_rule = json!({
+            "to": [{
+                "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "adm-system"}},
+                "podSelector": {"matchLabels": {"app.kubernetes.io/name": "adm-agy-gateway"}}
+            }],
+            "ports": [{"protocol": "TCP", "port": 7436}]
+        });
+        assert!(
+            agy_policy["spec"]["egress"]
+                .as_array()
+                .unwrap()
+                .contains(&gateway_rule),
+            "agy isolation policy missing gateway rule: {agy_policy}"
+        );
+        assert!(!agy_policy.to_string().contains("7438"));
+        assert!(!agy_policy.to_string().contains("7437"));
+
+        // Removing the single gateway rule from agy's policy yields byte-for-byte
+        // the exact same isolation policy as a Pi coding workspace.
+        let pi = test_workspace("coding", None, false, false);
+        let pi_policy = isolation_policy(&pi, &egress).unwrap();
+        let mut agy_without_gw = agy_policy.clone();
+        agy_without_gw["spec"]["egress"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|rule| rule != &gateway_rule);
+        assert_eq!(
+            serde_json::to_string(&agy_without_gw).unwrap(),
+            serde_json::to_string(&pi_policy).unwrap()
+        );
+
+        // Every non-agy workspace keeps its isolation policy and Deployment
+        // byte-for-byte unchanged (no adm.dev/harness, no second token, no env,
+        // no gateway egress).
+        let pi_manifest = manifest(&pi, &egress).unwrap();
+        let pi_deployment = pi_manifest["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["kind"] == "Deployment" && i["metadata"]["name"] == "workspace")
+            .unwrap()
+            .clone();
+        for (label, other) in [
+            ("pi default", test_workspace("coding", None, false, false)),
+            (
+                "pi explicit",
+                test_workspace("coding", Some("pi"), false, false),
+            ),
+            (
+                "claude",
+                test_workspace("coding", Some("claude"), false, false),
+            ),
+            ("none", test_workspace("coding", Some("none"), false, false)),
+            ("bot", test_workspace("bot", None, false, false)),
+            ("bot no-control", test_workspace("bot", None, true, false)),
+            ("bot browser", test_workspace("bot", None, false, true)),
+        ] {
+            let policy = isolation_policy(&other, &egress).unwrap();
+            let policy_text = serde_json::to_string(&policy).unwrap();
+            assert!(
+                !policy_text.contains("adm-agy-gateway") && !policy_text.contains("7436"),
+                "{label} isolation policy must not mention agy gateway: {policy_text}"
+            );
+            let m = manifest(&other, &egress).unwrap();
+            let dep = m["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["kind"] == "Deployment" && i["metadata"]["name"] == "workspace")
+                .unwrap();
+            let dep_text = serde_json::to_string(dep).unwrap();
+            assert!(
+                !dep_text.contains("adm.dev/harness")
+                    && !dep_text.contains("adm-agy-gateway")
+                    && !dep_text.contains("agy-gateway-token")
+                    && !dep_text.contains("ADM_AGY_GATEWAY"),
+                "{label} Deployment must not contain agy gateway fields: {dep_text}"
+            );
+            // Coding harnesses (pi, claude, none) produce the exact same
+            // Deployment and isolation policy byte-for-byte.
+            if other.role == "coding" {
+                assert_eq!(
+                    policy_text,
+                    serde_json::to_string(&pi_policy).unwrap(),
+                    "{label} isolation policy must be byte-for-byte identical to Pi"
+                );
+                assert_eq!(
+                    dep_text,
+                    serde_json::to_string(&pi_deployment).unwrap(),
+                    "{label} Deployment must be byte-for-byte identical to Pi"
+                );
+            }
         }
     }
 }

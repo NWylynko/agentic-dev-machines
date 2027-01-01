@@ -204,6 +204,13 @@ fn admit_and_wake(
     warnings: Vec<String>,
 ) -> Answer<Admitted> {
     let receipt = admit(store, request)?;
+    if matches!(request, OperationRequest::Delete { .. })
+        && store
+            .find(&receipt.workspace_id)
+            .is_ok_and(|workspace| crate::is_agy(&workspace))
+    {
+        crate::agy_gateway::recheck(call.cli(), "agy workspace destroyed");
+    }
     crate::workspace_power::end_superseded_drain(store, &receipt.workspace_id)?;
     if receipt.status != "completed" {
         call.wake(&receipt.operation_id);

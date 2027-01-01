@@ -1525,6 +1525,9 @@ registryRoutes.get(
       name: agent.config.name,
       harness: agent.harness,
       ...(await agent.status()),
+      ...(agent.harness === "agy"
+        ? { conversationId: agent.viewConversationId() }
+        : {}),
       ...(agent.harness === "claude"
         ? {
             promptCache: await agent.promptCache(),

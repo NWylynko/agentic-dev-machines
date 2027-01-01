@@ -1,5 +1,7 @@
 #[path = "lifecycle/agent_states.rs"]
 mod agent_states;
+#[path = "lifecycle/agy_gateway.rs"]
+mod agy_gateway;
 #[path = "lifecycle/agy_login.rs"]
 mod agy_login;
 #[path = "lifecycle/bot_browser.rs"]
@@ -645,7 +647,7 @@ elif args[:3] == ['get','deployment','adm-lifecycle']:
 elif args[:3] == ['get','pvc','adm-lifecycle-state']:
     print(json.dumps({'metadata':{'name':'adm-lifecycle-state','namespace':'adm-system'},'spec':{'storageClassName':'lifecycle-storage'}}))
 elif args[:2] == ['create','--dry-run=client']:
-    for item in [{'kind':'Namespace','metadata':{'name':'adm-system'}},{'kind':'PersistentVolumeClaim','metadata':{'name':'adm-lifecycle-state','namespace':'adm-system'},'spec':{}},{'kind':'PersistentVolumeClaim','metadata':{'name':'adm-repository-bases','namespace':'adm-system'},'spec':{}},{'kind':'Deployment','metadata':{'name':'adm-lifecycle','namespace':'adm-system'},'spec':{'template':{'spec':{'initContainers':[{'name':'init','image':'unset'}],'containers':[{'name':'lifecycle','image':'unset'}]}}}},{'kind':'Deployment','metadata':{'name':'adm-failover','namespace':'adm-system'},'spec':{'template':{'spec':{'containers':[{'name':'failover','image':'unset'}]}}}},{'kind':'DaemonSet','metadata':{'name':'adm-node-cache','namespace':'adm-system'},'spec':{'template':{'spec':{'containers':[{'name':'node-cache','image':'unset'}]}}}}]:
+    for item in [{'kind':'Namespace','metadata':{'name':'adm-system'}},{'kind':'PersistentVolumeClaim','metadata':{'name':'adm-lifecycle-state','namespace':'adm-system'},'spec':{}},{'kind':'PersistentVolumeClaim','metadata':{'name':'adm-repository-bases','namespace':'adm-system'},'spec':{}},{'kind':'Deployment','metadata':{'name':'adm-lifecycle','namespace':'adm-system'},'spec':{'template':{'spec':{'initContainers':[{'name':'init','image':'unset'}],'containers':[{'name':'lifecycle','image':'unset'}]}}}},{'kind':'Deployment','metadata':{'name':'adm-failover','namespace':'adm-system'},'spec':{'template':{'spec':{'containers':[{'name':'failover','image':'unset'}]}}}},{'kind':'DaemonSet','metadata':{'name':'adm-node-cache','namespace':'adm-system'},'spec':{'template':{'spec':{'containers':[{'name':'node-cache','image':'unset'}]}}}},{'kind':'Deployment','metadata':{'name':'adm-agy-gateway','namespace':'adm-system'},'spec':{'template':{'spec':{'containers':[{'name':'agy-gateway','image':'unset'}]}}}}]:
         print(json.dumps(item))
 elif args[:5] == ['-n','adm-system','get','configmap','adm-external-mcp']:
     pass  # no external MCP URL (TASK-238): update leaves it unserved
@@ -689,6 +691,32 @@ elif args[:3] == ['create','--raw','/apis/authentication.k8s.io/v1/tokenreviews'
     elif request['spec']['token']=='other-workspace-token':
         user={'username':'system:serviceaccount:adm-foreign:adm-runtime','extra':{'authentication.kubernetes.io/pod-uid':['f8a58e8d-91e7-4a5e-9da8-2591dfbb9fde']}}
         print(json.dumps({'status':{'authenticated':True,'audiences':['adm-lifecycle'],'user':user}}))
+    elif request['spec']['token']=='agy-gateway-token':
+        wanted=request['spec'].get('audiences',[])
+        if 'adm-lifecycle' in wanted:
+            user={'username':'system:serviceaccount:adm-system:adm-agy-gateway','extra':{'authentication.kubernetes.io/pod-uid':['9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d']}}
+            print(json.dumps({'status':{'authenticated':True,'audiences':['adm-lifecycle'],'user':user}}))
+        else:
+            print(json.dumps({'status':{'authenticated':False}}))
+    elif request['spec']['token'].startswith('agy-gateway-token:'):
+        _,namespace,sa,aud,uid=request['spec']['token'].split(':')
+        wanted=request['spec'].get('audiences',[])
+        if aud in wanted:
+            user={'username':'system:serviceaccount:'+namespace+':'+sa}
+            if uid: user['extra']={'authentication.kubernetes.io/pod-uid':[uid]}
+            print(json.dumps({'status':{'authenticated':True,'audiences':[aud],'user':user}}))
+        else:
+            print(json.dumps({'status':{'authenticated':False}}))
+    elif request['spec']['token'].startswith('agy-pod-token:'):
+        parts=request['spec']['token'].split(':')
+        namespace,sa,uid=(parts[1],'adm-runtime',parts[2]) if len(parts)==3 else (parts[1],parts[2],parts[3])
+        wanted=request['spec'].get('audiences',[])
+        if 'adm-agy-gateway' in wanted:
+            user={'username':'system:serviceaccount:'+namespace+':'+sa}
+            if uid: user['extra']={'authentication.kubernetes.io/pod-uid':[uid]}
+            print(json.dumps({'status':{'authenticated':True,'audiences':['adm-agy-gateway'],'user':user}}))
+        else:
+            print(json.dumps({'status':{'authenticated':False}}))
     else:
         print(json.dumps({'status':{'authenticated':False,'audiences':['adm-lifecycle']}}))
 elif args[:2] == ['create','--raw'] and args[2].endswith('/serviceaccounts/adm-runtime/token'):
@@ -775,6 +803,10 @@ elif args[:2] == ['get','pods']:
         if selector.startswith('adm.dev/workspace-id='): selected_workspace=selector.split('=',1)[1]
     runtime_ip=(root/'runtime-ip').read_text() if (root/'runtime-ip').exists() else None
     selected_namespace=args[args.index('-n')+1] if '-n' in args else None
+    if selected_namespace=='adm-system' and '-l' in args and args[args.index('-l')+1]=='app.kubernetes.io/name=adm-agy-gateway':
+        pods=json.loads((root/'gateway-pods.json').read_text()) if (root/'gateway-pods.json').exists() else []
+        print(json.dumps({'kind':'PodList','items':pods}))
+        sys.exit(0)
     for namespace, resource in state.items():
         if selected_namespace and namespace != selected_namespace: continue
         workspace_id=resource['metadata']['labels'].get('adm.dev/workspace-id')
@@ -5870,6 +5902,141 @@ fn update_workspace_leaves_a_stock_workspace_on_the_installed_release_running() 
     fixture.update_workspace(proxy, &names, &all, &all);
 }
 
+/// ADM-383: an update keeps a workspace's own timezone, whether chosen at
+/// create or filled from an earlier default, and `update-check` does not treat
+/// a differing `default-timezone` as behind. Only a workspace with no timezone
+/// gets the default at its update; resuming the same operation ID after a
+/// lifecycle restart gives the same result.
+#[test]
+fn update_workspace_keeps_a_workspace_timezone() {
+    let mut fixture = start_maintenance_fixture();
+    let proxy = start_lifecycle_proxy(fixture.root.path(), fixture.port);
+
+    // Created while default-timezone is unset: no zone at all.
+    let zoneless = fixture.ready_workspace(stock_workspace_spec("zoneless"));
+    let zoneless_resume = fixture.ready_workspace(stock_workspace_spec("zoneless-resume"));
+    assert!(zoneless["timezone"].is_null(), "{zoneless}");
+    assert!(zoneless_resume["timezone"].is_null(), "{zoneless_resume}");
+
+    set_setting(&fixture.url, "default-timezone", "Etc/UTC");
+    let mut bot_spec = stock_workspace_spec("bot");
+    bot_spec["role"] = json!("bot");
+    bot_spec["image"] = json!("ghcr.io/example/adm-bot:v9.9.8");
+    bot_spec["timezone"] = json!("America/Toronto");
+    let bot = fixture.ready_workspace(bot_spec);
+    assert_eq!(bot["timezone"], "America/Toronto", "{bot}");
+
+    let deployed_tz = |fixture: &MaintenanceFixture, workspace: &Value| {
+        fixture.applied_deployment(workspace)["spec"]["template"]["spec"]["containers"][0]["env"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["name"] == "TZ")
+            .and_then(|entry| entry["value"].as_str())
+            .map(str::to_owned)
+    };
+    let stored_tz = |fixture: &MaintenanceFixture, workspace: &Value| {
+        let (status, found) = fixture.admin(
+            "GET",
+            &format!("/v1/workspaces/{}", workspace["id"].as_str().unwrap()),
+            None,
+        );
+        assert_eq!(status, 200, "{found}");
+        found["timezone"].as_str().map(str::to_owned)
+    };
+
+    // First image update while default-timezone is Etc/UTC: the bot keeps
+    // America/Toronto and the zoneless workspace gets the default.
+    fixture.update_workspace(
+        proxy,
+        &["bot", "zoneless"],
+        &[&bot, &zoneless],
+        &[&bot, &zoneless],
+    );
+    assert_eq!(
+        stored_tz(&fixture, &bot).as_deref(),
+        Some("America/Toronto")
+    );
+    assert_eq!(
+        deployed_tz(&fixture, &bot).as_deref(),
+        Some("America/Toronto")
+    );
+    assert_eq!(stored_tz(&fixture, &zoneless).as_deref(), Some("Etc/UTC"));
+    assert_eq!(deployed_tz(&fixture, &zoneless).as_deref(), Some("Etc/UTC"));
+
+    // Neither is behind on the same release, even after default-timezone changes.
+    fixture.update_workspace(proxy, &["bot", "zoneless"], &[&bot, &zoneless], &[]);
+    set_setting(&fixture.url, "default-timezone", "Europe/London");
+    fixture.update_workspace(proxy, &["bot", "zoneless"], &[&bot, &zoneless], &[]);
+
+    // A later image update after default-timezone changed still keeps each zone.
+    let output = run_released_adm(
+        &fixture,
+        "v9.9.10",
+        proxy,
+        &["update-workspace", "bot", "zoneless"],
+    );
+    let report = update_report(&fixture, &output);
+    assert!(output.status.success(), "{report}");
+    assert_eq!(
+        stored_tz(&fixture, &bot).as_deref(),
+        Some("America/Toronto")
+    );
+    assert_eq!(
+        deployed_tz(&fixture, &bot).as_deref(),
+        Some("America/Toronto")
+    );
+    assert_eq!(stored_tz(&fixture, &zoneless).as_deref(), Some("Etc/UTC"));
+    assert_eq!(deployed_tz(&fixture, &zoneless).as_deref(), Some("Etc/UTC"));
+
+    // Resuming a failed update with the same operation ID after a lifecycle
+    // restart (and another default-timezone change) keeps the same result for
+    // both a workspace with a zone and one that got the default at admission.
+    let fail_update = |fixture: &MaintenanceFixture, version: &str, name: &str| {
+        fs::write(fixture.root.path().join("fail-wait"), "yes").unwrap();
+        let failed = run_released_adm(fixture, version, proxy, &["update-workspace", name]);
+        fs::remove_file(fixture.root.path().join("fail-wait")).unwrap();
+        let report = update_report(fixture, &failed);
+        assert!(!failed.status.success(), "{report}");
+        String::from_utf8_lossy(&failed.stderr)
+            .split("--operation-id ")
+            .nth(1)
+            .unwrap_or_else(|| panic!("{report}"))
+            .split('`')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let bot_op = fail_update(&fixture, "v9.9.11", "bot");
+    let zoneless_op = fail_update(&fixture, "v9.9.11", "zoneless-resume");
+    set_setting(&fixture.url, "default-timezone", "Asia/Tokyo");
+    fixture.restart();
+
+    for (workspace, op, expected_tz) in [
+        (&bot, bot_op, "America/Toronto"),
+        (&zoneless_resume, zoneless_op, "Europe/London"),
+    ] {
+        let resumed = run_released_adm(
+            &fixture,
+            "v9.9.11",
+            proxy,
+            &[
+                "update-workspace",
+                workspace["id"].as_str().unwrap(),
+                "--operation-id",
+                &op,
+            ],
+        );
+        let report = update_report(&fixture, &resumed);
+        assert!(resumed.status.success(), "{report}");
+        assert_eq!(stored_tz(&fixture, workspace).as_deref(), Some(expected_tz));
+        assert_eq!(
+            deployed_tz(&fixture, workspace).as_deref(),
+            Some(expected_tz)
+        );
+    }
+}
+
 /// ADM-303: a workspace learns its image build from `DEV_IMAGE`. One that an
 /// older release started has none: a new lifecycle and `adm update` leave it
 /// running, and only `adm update-workspace` replaces it.
@@ -9666,12 +9833,14 @@ fn agy_coding_agents_require_login_send_initial_task_once_and_refuse_bots_and_at
             .contains(&format!("/v1/workspaces/{task_id}/abort"))
     );
 
-    let expected_attach = "agy-task runs agy, which has no screen in ADM yet: use adm prompt agy-task, adm history agy-task and adm status agy-task, or adm shell agy-task";
-    for args in [&["agy-task"][..], &["attach", "agy-task"][..]] {
-        let refused = adm(args);
-        assert!(!refused.status.success(), "{args:?} must be refused");
+    for flag in ["--new", "--diagnostics"] {
+        let refused = adm(&["attach", "agy-task", flag]);
+        assert!(!refused.status.success(), "{flag} must be refused");
         let stderr = String::from_utf8_lossy(&refused.stderr);
-        assert!(stderr.contains(expected_attach), "{args:?}: {stderr}");
+        assert!(
+            stderr.contains(&format!("{flag} is for a Pi agent")) && stderr.contains("agy"),
+            "{flag}: {stderr}"
+        );
     }
 
     let loops_refused = adm(&["loops", "list", "agy-task"]);

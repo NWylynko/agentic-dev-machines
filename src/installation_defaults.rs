@@ -144,25 +144,38 @@ fn move_default(connected: &Cli, retired: &RetiredDefault) -> Result<()> {
     std::fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))
 }
 
-/// Fills the timezone of a create, or of an image update, that names none
-/// from the `default-timezone` setting. A create's model comes from the
-/// harness's default-model setting (`models::admit_create_model`). A made-up
-/// zone stored before they were checked is refused with the way out (ADM-153).
-pub fn apply_to_request(store: &WorkspaceStore, request: &mut Value) -> Result<()> {
-    let target = match request["kind"].as_str() {
-        Some("create") => &mut request["spec"],
-        Some("update") => request,
-        _ => return Ok(()),
+/// The installation's `default-timezone` setting, checked against the images'
+/// tzdata list (ADM-153). A made-up zone stored before they were checked is
+/// refused with the way out.
+pub(crate) fn default_timezone(connection: &rusqlite::Connection) -> Result<Option<String>> {
+    let Some(timezone) =
+        crate::settings::read_installation_settings(connection)?.value(DEFAULT_TIMEZONE)?
+    else {
+        return Ok(None);
     };
-    let target = target
+    crate::setup::validate_timezone(&timezone).with_context(|| {
+        format!(
+            "the setting {DEFAULT_TIMEZONE} is wrong; change it with adm settings set {DEFAULT_TIMEZONE} ZONE"
+        )
+    })?;
+    Ok(Some(timezone))
+}
+
+/// Fills the timezone of a create that names none from the `default-timezone`
+/// setting. An image update keeps a workspace's own timezone
+/// (`Workspace::apply_update`) and fills from this setting only when the
+/// workspace has no zone at all (ADM-383). A create's model comes from the
+/// harness's default-model setting (`models::admit_create_model`).
+pub fn apply_to_request(store: &WorkspaceStore, request: &mut Value) -> Result<()> {
+    if request["kind"].as_str() != Some("create") {
+        return Ok(());
+    }
+    let target = request["spec"]
         .as_object_mut()
         .context("invalid lifecycle operation request: spec is not an object")?;
     if target.get("timezone").is_none_or(Value::is_null)
-        && let Some(timezone) = store.installation_settings()?.value(DEFAULT_TIMEZONE)?
+        && let Some(timezone) = default_timezone(&store.connection)?
     {
-        crate::setup::validate_timezone(&timezone).with_context(|| {
-            format!("the setting {DEFAULT_TIMEZONE} is wrong; change it with adm settings set {DEFAULT_TIMEZONE} ZONE")
-        })?;
         target.insert("timezone".into(), timezone.into());
     }
     Ok(())
