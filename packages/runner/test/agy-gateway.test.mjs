@@ -703,6 +703,7 @@ test("headers filtering, no redirects (3xx -> 502), response header stripping, a
       "user-agent": "agy/1.6.6",
       "x-goog-api-client": "gl-node/24",
       "x-goog-request-params": "project=p1",
+      "x-aicode-account-track": "consumer",
       "content-length": String(Buffer.byteLength(payload)),
       // Must be dropped:
       "x-goog-api-key": "attacker-api-key",
@@ -724,6 +725,7 @@ test("headers filtering, no redirects (3xx -> 502), response header stripping, a
   assert.equal(sentHeaders["user-agent"], "agy/1.6.6");
   assert.equal(sentHeaders["x-goog-api-client"], "gl-node/24");
   assert.equal(sentHeaders["x-goog-request-params"], "project=p1");
+  assert.equal(sentHeaders["x-aicode-account-track"], "consumer");
   assert.equal(sentHeaders["content-length"], String(Buffer.byteLength(payload)));
   // Dropped headers & pod token never reach Google
   assert.equal(sentHeaders["x-goog-api-key"], undefined);

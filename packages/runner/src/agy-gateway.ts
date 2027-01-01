@@ -101,6 +101,9 @@ const FORWARDED_CALLER_HEADERS = [
   "user-agent",
   "x-goog-api-client",
   "x-goog-request-params",
+  // agy names its kind of account here. Without it Google answers that the
+  // client is not eligible, and every agy agent fails to sign in.
+  "x-aicode-account-track",
 ] as const;
 
 // Response headers dropped from Google's answer (plus Connection-nominated ones).
