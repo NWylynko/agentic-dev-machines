@@ -9638,6 +9638,14 @@ fn adm_name_opens_a_shell_in_a_workspace_with_no_agent() {
     );
 
     // Listed and shown with harness none.
+    fs::write(
+        root.path().join(format!(
+            "runtime-status-{}.json",
+            shell["id"].as_str().unwrap()
+        )),
+        r#"{"activity":{"status":"none"}}"#,
+    )
+    .unwrap();
     let table = assert_ok_text(adm(root.path(), &["list"]));
     let row = table
         .lines()
